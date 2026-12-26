@@ -1,6 +1,6 @@
 # Drover: one workflow runtime for Vibe, Codex and Claude
 
-Status: Draft r3 (2026-12-26). r2 addressed council design round 1 (E8); r3 records Chris's decisions on the script language (Starlark), routes, Claude on isolated checkouts, publishing and dogfooding. The repo name and license stay open.
+Status: Draft r4 (2026-12-26). r2 addressed council design round 1 (E8); r3 recorded Chris's decisions on the script language (Starlark), routes, Claude on isolated checkouts, publishing and dogfooding; r4 applies the lifecycle model check (E10): settle `failed` only from herder's run state, wait for a killed drover's herder processes before resuming, and treat an executor error as an unknown outcome. The repo name and license stay open.
 
 **In one sentence:** drover runs a workflow script (`agent()`, `parallel()`, `pipeline()`) and sends each agent call to Vibe, Codex or Claude through herder, so one panel or swarm definition works for every harness.
 
@@ -52,13 +52,14 @@ Multi-model panels and swarms are written today as skill prose plus coordinator 
 3. Drover renders the brief and dispatches.
    - The brief wraps the prompt in herder's review contract: `<task>` (prompt), `<action_safety>` (read-only), `<default_follow_through_policy>`, `<structured_output_contract>` (full report, then one fenced JSON block matching the schema).
    - The brief file lives in the drover run directory, outside the reviewed repo.
-   - Command: `herder --json dispatch --mode review --repo <repo> --brief <file> --executor <e> --model <m> [--effort <x>] --request-id drover:<run>:<hash> --name <label>`.
+   - Command: `herder --json dispatch --mode review --repo <repo> --brief <file> --executor <e> --model <m> [--effort <x>] --request-id drover:<run>:<hash> --name <label>`. A replay sends byte-identical arguments and brief bytes, or herder answers `request_conflict`.
+   - A dispatch that exits 1 with a run ID (a launch gate failed after the worker started) goes on to step 4. A dispatch error without a run ID is retried under the same request ID, which herder either replays or launches for the first time.
 4. Drover waits for the run to settle and checks its state.
-   - It calls `herder --json wait <run> --soft-deadline <remaining>`, where `remaining` counts from the journaled dispatch time.
+   - It calls `herder --json wait <run> --repo <repo> --soft-deadline <remaining>`, where `remaining` counts from the journaled dispatch time and is clamped at 0. `--repo` makes a missing run read `not_found`.
    - It reads the JSON envelope, not the exit code (`wait` exits 1 on stopped, failed and timed-out runs).
-   - Only `finished` for the current attempt counts as a result. `blocked` (for example Claude waiting for permission) is stopped with `herder stop`, then recorded as `failed`. `stopped` output is kept as partial evidence, never as a result.
+   - Only `finished` for the current attempt counts as a result. Drover settles an attempt `failed` only when herder reports its run `stopped` or `failed`. `blocked` (for example Claude waiting for permission) is stopped with `herder stop`. A wait that times out or reads `unknown` is followed by `herder stop`. After any stop, and after a stop that fails, drover reads the run's state again. A run that finished before the stop landed goes on to step 5, so a blocked run that someone answered settles from its own result. `stopped` output is kept as partial evidence, never as a result.
 5. Drover reads `herder --json report <run>`, writes the full report to the workflow's artifact path when one is set, and validates the last fenced JSON block.
-   - On failure it sends one corrective `herder --json resume <run> --brief <delta> --request-id drover:<run>:<hash>/fix` and repeats step 4 to 5.
+   - On failure it sends one corrective `herder --json resume <run> --brief <delta> --request-id drover:<run>:<hash>/fix` and repeats step 4 to 5. The delta is written once per call attempt under `briefs/` and resent byte-identical on replay.
    - A second failure records `schema_null` and returns `null` to the script.
 6. Drover appends the outcome, herder run ID and usage to the journal, then releases the slot.
 
@@ -106,7 +107,7 @@ Drover accepts an option only where it can enforce it on every executor the rout
 |---|---|---|
 | Resume without rework | `drover resume <run>` returns journaled results and dispatches only unfinished calls of that run | Journal + run-scoped request IDs |
 | No cross-run reuse | A new `drover run` never receives another run's herder results | D8 |
-| At most one launch per call attempt | A dispatch interrupted after herder accepted it is recovered under the same request ID; if herder never published the run, the call is `unresolved` and needs a human decision, never a silent relaunch | Herder receipts (E5) |
+| At most one launch per call attempt | A dispatch interrupted after herder accepted it is recovered under the same request ID. A call is `unresolved` only when, after the killed drover's herder processes have exited, herder holds a receipt whose run was never published; it needs a human decision, never a silent relaunch | Herder receipts (E5); orphan wait on resume (E10) |
 | Determinism | The script receives no time, randomness, file or network value. Statically invalid scripts fail before any dispatch; a runtime violation stops further dispatch and keeps the recorded prefix | Starlark has none of these built-ins, and drover adds none |
 | Budget | Before each dispatch, completed usage plus in-flight reservations must fit the budget; exhaustion ends the workflow with an error, counting every attempt including corrective and wrap-up ones | Journal usage; herder F1 |
 
@@ -115,11 +116,12 @@ Drover accepts an option only where it can enforce it on every executor the rout
 | Failure | What the user sees | Requirement |
 |---|---|---|
 | Output fails the schema twice | `null`; the summary lists the member as `review_incomplete` | Script handles `null` |
-| Worker blocked (e.g. Claude permission prompt) | Drover stops it; the call is `failed` and retried once on resume | Never count `blocked` as settled |
+| Worker blocked (e.g. Claude permission prompt) | Drover stops it; the call is `failed` and retried once on resume, unless the run finished before the stop landed | Never count `blocked` as settled; read the state again after the stop |
 | Deadline reached | Herder soft-stops the run; with F4-lite the last message is kept as partial evidence | Deadline counted from dispatch, also on resume |
-| Drover killed mid-run | `drover resume <run>` finishes the remaining calls; stale `wait` processes of the killed drover are terminated | Journal fsync, process-group cleanup |
+| Drover killed mid-run | `drover resume <run>` waits for the herder dispatch, resume and stop processes the killed drover started, ends its stale `wait` processes, then finishes the remaining calls | Drover leads its own process group and records it in meta.json before the first dispatch; the wait is bounded |
 | Route changed on resume (file or `--route`) | Calls on that route re-dispatch under a new key; calls on other routes return from the journal | D7, D8 |
-| Launch or provider error | That call is `failed`; resume retries it once under a new attempt suffix | Attempt suffix journaled before dispatch |
+| Launch or provider error | That call is `failed` when herder reports the run failed or no run started; resume retries it once under a new attempt suffix | Attempt suffix journaled before dispatch |
+| Executor error with an unknown outcome (herder unreachable, unreadable output, drover cancelled) | The workflow ends with that error; the attempt stays open and the next resume replays it under the same request ID | The engine settles only from an executor outcome, never from a Go error |
 
 ## What changes vs. what stays
 
@@ -183,6 +185,7 @@ Drover accepts an option only where it can enforce it on every executor the rout
 | E7 | Spike B, `/tmp/drover-spike.lZZq/out-b.txt` | 2026-12-26 | Starlark results |
 | E8 | Council design round 1, `/tmp/vibe-council/05da76e3/drover-design-1/` (Opus, Neon, Astra; all changes_requested, 2 P0 and 15 P1 combined, all addressed in r2) | 2026-12-26 | r2 changes, D2 recommendation |
 | E9 | Herder `src/isolation.rs` at 5f66d59 (`claude_gateway` accepts any non-empty `ANTHROPIC_BASE_URL`); ai-skills `herder_round.py` allows only Vibe and Codex reviewers; no herder MCP server in the Vibe, Claude or Codex configs | 2026-12-26 | D11 |
+| E10 | Lifecycle model check, `.vibe-council/statechart-1/report.md` (TLA+, one call, 2 attempts; 7,377,372 states with the fixes, all six rules hold; two rules broke without them) | 2026-12-26 | Steps 3-5, unresolved rule, orphan wait, executor errors |
 
 ## Appendix: script language comparison
 
