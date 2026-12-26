@@ -1,6 +1,6 @@
 # Drover: one workflow runtime for Vibe, Codex and Claude
 
-Status: Draft r4 (2026-12-26). r2 addressed council design round 1 (E8); r3 recorded Chris's decisions on the script language (Starlark), routes, Claude on isolated checkouts, publishing and dogfooding; r4 applies the lifecycle model check (E10): settle `failed` only from herder's run state, wait for a killed drover's herder processes before resuming, and treat an executor error as an unknown outcome. The repo name and license stay open.
+Status: Draft r4 (2026-12-26). r2 addressed council design round 1 (E8); r3 recorded Chris's decisions on the script language (Starlark), routes, Claude on isolated checkouts, publishing and dogfooding; r4 applies the lifecycle model check (E10): settle `failed` only from herder's run state, wait for a killed drover's herder processes before resuming, and treat an executor error as an unknown outcome; it also records the build-vs-adopt decision after a prior-art survey (D14). The repo name and license stay open.
 
 **In one sentence:** drover runs a workflow script (`agent()`, `parallel()`, `pipeline()`) and sends each agent call to Vibe, Codex or Claude through herder, so one panel or swarm definition works for every harness.
 
@@ -40,6 +40,7 @@ Multi-model panels and swarms are written today as skill prose plus coordinator 
 | D11 Claude on isolated checkouts | Herder F0: on a checkout the agent-report config isolates, every `ANTHROPIC_BASE_URL` set in the environment or the Claude profile's settings must be listed in that config, and no provider or transport switch may be set | Drover calls herder directly, so the ai-skills shell hook never sees its Claude dispatches, and herder 0.13.1 accepts any non-empty base URL (E9) | Decided (Chris) |
 | D12 Publishing | Open source after sustained personal use, rewriting what needs it then; v0 takes no open-source constraints. Herder is already public, so F0 keeps employer values in user config | Avoids designing for users who do not exist yet | Decided (Chris); license open |
 | D13 Dogfooding | From the first working v0, drover runs the council reviews of its own later milestones, with a Vibe-session council as control; drover becomes the default council and swarm route once the A/B replay shows it at least as good | The build is the first real workload | Decided (Chris) |
+| D14 Build vs. adopt | Build drover, borrowing from prior art (see [Prior art](#prior-art)) | Open-source clones of Claude Code's workflow model exist, but none combines Vibe workers, employer isolation through herder's gateway pin, and exact crash-safe resume | Decided (Chris); revisit if a maintained tool gains all three |
 
 ## Design
 
@@ -125,6 +126,19 @@ Drover accepts an option only where it can enforce it on every executor the rout
 | Launch or provider error | That call is `failed` when herder reports the run failed or no run started; resume retries it once under a new attempt suffix | Attempt suffix journaled before dispatch |
 | Executor error with an unknown outcome (herder unreachable, unreadable output, drover cancelled) | The workflow ends with that error; the attempt stays open and the next resume replays it under the same request ID | The engine settles only from an executor outcome, never from a Go error |
 
+## Prior art
+
+A survey on 2026-12-26 (E11) found the same script model in Claude Code's dynamic workflows (proprietary) and in several MIT clones. None runs Vibe, isolates employer checkouts, or recovers a half-finished call exactly.
+
+| Project | Overlap | What drover does differently |
+|---|---|---|
+| open-dynamic-workflow, codex-dynamic-workflows | `agent` / `parallel` / `pipeline` over Claude Code, Codex or Gemini CLIs; model per call, schema retries, budget, worktrees, resume | Hermetic Starlark instead of JavaScript; call-position keys and an fsynced journal instead of best-effort replay; Vibe; herder isolation |
+| Claw Orchestrator | Cross-engine council (a refuter on another engine per finding), schema retry, spend caps | A script instead of a JSON node graph; exactly-once per attempt instead of at-least-once |
+| Archon | YAML graphs over Claude Code and Codex, database-backed resume, an explicit "outcome unknown" state | A script language and a correction turn; drover's open attempt plays the role of "outcome unknown" |
+| Zeron #712, Coder #31189 | Starlark plus a journal keyed by call site | Both were closed unmerged; drover ships the idea |
+
+Borrowed: Claude Code's primitive names, so scripts stay portable; the CLIs' own structured-output flags where herder can pass them; a hash of the script recorded per run, so a resume notices a changed script. Lessons from reading their code feed the M2b brief.
+
 ## What changes vs. what stays
 
 | Component | Change |
@@ -188,6 +202,7 @@ Drover accepts an option only where it can enforce it on every executor the rout
 | E8 | Council design round 1, `/tmp/vibe-council/05da76e3/drover-design-1/` (Opus, Neon, Astra; all changes_requested, 2 P0 and 15 P1 combined, all addressed in r2) | 2026-12-26 | r2 changes, D2 recommendation |
 | E9 | Herder `src/isolation.rs` at 5f66d59 (`claude_gateway` accepts any non-empty `ANTHROPIC_BASE_URL`); ai-skills `herder_round.py` allows only Vibe and Codex reviewers; no herder MCP server in the Vibe, Claude or Codex configs | 2026-12-26 | D11 |
 | E10 | Lifecycle model check, `.vibe-council/statechart-1/report.md` (TLA+, one call, 2 attempts; 7,377,372 states with the fixes, all six rules hold; two rules broke without them) | 2026-12-26 | Steps 3-5, unresolved rule, orphan wait, executor errors |
+| E11 | Prior-art survey (subagent with web search; two closest projects spot-checked), saved in the session scratchpad | 2026-12-26 | D14, Prior art |
 
 ## Appendix: script language comparison
 
