@@ -1,0 +1,4 @@
+{"target": "src/payments/ledger.go", "members": [
+ {"label": "r1", "model": "opus",   "effort": "high",   "prompt": "Review src/payments/ledger.go for correctness."},
+ {"label": "r2", "model": "gpt",    "effort": "high",   "prompt": "Review src/payments/ledger.go for security."},
+ {"label": "r3", "model": "gemini", "effort": "medium", "prompt": "Review src/payments/ledger.go for performance."}]}

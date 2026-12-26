@@ -1,0 +1,171 @@
+// Package engine runs drover workflow scripts (Starlark) against an Executor.
+// Every agent call is journaled under Config.RunDir, so an interrupted run
+// resumes by replaying settled calls and re-attaching to open attempts.
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+
+	"go.starlark.net/starlark"
+	"go.starlark.net/syntax"
+)
+
+// Route is a resolved model route: the executor that runs the call and the
+// executor-side model, effort and profile it uses.
+type Route struct{ Executor, Model, Effort, Profile string }
+
+// Resolver maps a requested model and effort to a Route. Resolve must be
+// deterministic within a run and safe for concurrent use: every script
+// thread calls it and the call key hashes its output.
+type Resolver interface {
+	Resolve(model, effort string) (Route, error)
+}
+
+// Options are the agent() keyword options. Label, Phase and Artifact are not
+// part of the call key.
+type Options struct {
+	Model, Effort          string
+	Schema                 json.RawMessage
+	Label, Phase, Artifact string
+}
+
+type Call struct {
+	Key, Path string
+	Attempt   int
+	Prompt    string
+	Options   Options
+	Route     Route
+}
+
+// Status is the settle status of a call.
+type Status string
+
+const (
+	StatusOK         Status = "ok"
+	StatusSchemaNull Status = "schema_null"
+	StatusFailed     Status = "failed"
+	StatusUnresolved Status = "unresolved"
+)
+
+// Outcome is what an Executor returns for one attempt. Backends return ok,
+// failed or unresolved; the engine decides schema_null.
+type Outcome struct {
+	Status              Status
+	Text, RunRef, Error string
+}
+
+// Executor runs agent calls.
+//
+// Run and Correct must be idempotent per (Key, Attempt) — Correct whatever
+// problem text it receives, because M2b persists the corrective delta once
+// per attempt — and safe for concurrent use: after a crash the engine
+// re-issues both for an open attempt.
+//
+// Correct returns the corrective turn's own reply; the engine appends it to
+// the first turn's report and validates the correction's fenced json block.
+//
+// The engine settles a call only from an Outcome whose status is ok, failed
+// or unresolved. A Go error from either method leaves the attempt open: no
+// settle line is written and the next Run replays the same attempt. The same
+// holds when the context is cancelled, even if the method returns a normal
+// Outcome and a nil error. An unresolved outcome is the one exception to the
+// open-attempt rule for local write failures: its settle is still written
+// (with an empty report reference when the partial report could not be
+// persisted) so the next Run reports it without re-dispatching.
+type Executor interface {
+	Run(ctx context.Context, call Call) (Outcome, error)
+	Correct(ctx context.Context, call Call, prev Outcome, problem string) (Outcome, error)
+}
+
+type Config struct {
+	RunDir, WorkDir string
+	Cap             int
+	Exec            Executor
+	Routes          Resolver
+	Progress        io.Writer
+}
+
+// Run executes the workflow script and returns main()'s return value as JSON.
+//
+// An existing journal in Config.RunDir is replayed per call key, using the
+// latest lines for that key:
+//
+//  1. latest settle ok or schema_null: return its value (None for
+//     schema_null) without calling the Executor;
+//  2. latest settle failed: dispatch attempt = last attempt + 1; within one
+//     Run a failed call returns None and is not retried, and the next Run
+//     (resume) retries it once;
+//  3. a dispatch line without a settle (crash): call Exec.Run again with the
+//     same attempt and write no second dispatch line; the executor's
+//     idempotency prevents a second launch;
+//  4. latest settle unresolved: do not dispatch; the workflow ends with an
+//     error listing the unresolved paths.
+//
+// A Go error from Run or Correct, a cancelled context, an Outcome with any
+// other status, or a local write failure (report file or journal) leaves the
+// attempt open: no settle line is written, new dispatches stop, in-flight
+// calls settle and are journaled, and Run returns the error. A cancellation
+// observed after an executor method returns, whatever its error, also leaves
+// the attempt open, even for an ok outcome; a settle already written is never
+// reversed. One exception: an unresolved outcome still settles unresolved
+// when its partial report cannot be persisted — the settle line carries an
+// empty report reference, the run error names both the path and the write
+// failure, and the next Run reports it unresolved without re-dispatching it.
+func Run(ctx context.Context, cfg Config, script []byte, filename string, args json.RawMessage) (json.RawMessage, error) {
+	capLimit, err := checkConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	// Compile once, before anything is created in RunDir: parse and resolve
+	// errors (unknown names) and the static checks all fail here.
+	file, prog, err := starlark.SourceProgramOptions(&syntax.FileOptions{}, filename, script, isPredeclared)
+	if err != nil {
+		return nil, err
+	}
+	if err := staticChecks(cfg, file); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Join(cfg.RunDir, "reports"), 0o755); err != nil {
+		return nil, fmt.Errorf("run dir: %w", err)
+	}
+	r, err := openRunner(ctx, cfg, capLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer r.close()
+	return newHost(r, args).run(prog)
+}
+
+// isPredeclared reports the script surface names to the resolver.
+func isPredeclared(name string) bool {
+	switch name {
+	case "agent", "parallel", "pipeline", "phase", "log", "args":
+		return true
+	}
+	return false
+}
+
+func checkConfig(cfg Config) (int, error) {
+	capLimit := cfg.Cap
+	if capLimit == 0 {
+		capLimit = 4
+	}
+	if capLimit < 1 || capLimit > 16 {
+		return 0, fmt.Errorf("cap %d out of range 1..16", cfg.Cap)
+	}
+	if cfg.RunDir == "" || cfg.WorkDir == "" {
+		return 0, fmt.Errorf("RunDir and WorkDir are required")
+	}
+	if cfg.Exec == nil {
+		return 0, fmt.Errorf("Exec is required")
+	}
+	if cfg.Routes == nil {
+		return 0, fmt.Errorf("Routes is required")
+	}
+	return capLimit, nil
+}
