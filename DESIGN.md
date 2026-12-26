@@ -1,6 +1,6 @@
 # Drover: one workflow runtime for Vibe, Codex and Claude
 
-Status: Draft r3 (2026-12-26). r2 addressed council design round 1 (E8); r3 records Chris's decisions on the script language (Starlark), routes, Claude on isolated checkouts and publishing. The repo name and license stay open.
+Status: Draft r3 (2026-12-26). r2 addressed council design round 1 (E8); r3 records Chris's decisions on the script language (Starlark), routes, Claude on isolated checkouts, publishing and dogfooding. The repo name and license stay open.
 
 **In one sentence:** drover runs a workflow script (`agent()`, `parallel()`, `pipeline()`) and sends each agent call to Vibe, Codex or Claude through herder, so one panel or swarm definition works for every harness.
 
@@ -33,12 +33,13 @@ Multi-model panels and swarms are written today as skill prose plus coordinator 
 | D4 Concurrency cap | Drover semaphore; a slot is held until the herder run settles | Herder processes on one state dir are already safe; a herder `queued` state is not backward compatible (E5) | Proposed, council keep |
 | D5 Herder changes | F1 usage + effective model; F4-lite last message on kill | Budget needs usage; lost write-ups were the top herder failure (E4) | Proposed, council keep with fixes below |
 | D6 Chill | Out of v1 | The semaphore covers concurrency | Revisit if agents plus builds cause swapping |
-| D7 Model routing | A route maps a model name to an executor, executor model, effort map and optional Claude profile. Three layers, later wins: `routes.generated.toml` (ai-skills writes it from `presets.json`), the user's `routes.toml`, then `drover run --route <model>=<executor>:<executor model>` | One source for model names and efforts, the user can reroute per run, and drover never reads ai-skills formats | Decided (Chris) |
+| D7 Model routing | A route maps a model name to an executor, executor model, effort map and optional Claude profile. Three layers, later wins: ai-skills `presets.json` (each listed model runs on Vibe under its own name, with its allowed efforts), the user's `routes.toml`, then `drover run --route <model>=<executor>:<executor model>` | One source for model names and efforts, and the user can reroute per run | Decided (Chris) |
 | D8 Request namespace | Herder request ID = `drover:<run id>:<sha256(call key, resolved route)>` | Herder scopes receipts by repo and key only, so unscoped keys replay old runs into new ones (E8) | Proposed |
 | D9 Report files | Reviewers return their full report in the final message; drover writes files | Codex review mode is read-only, so a reviewer cannot write its own artifact (E8) | Proposed |
 | D10 v0 scope | Review mode only, no `isolation: 'worktree'` | Direct mode needs an 8-block brief contract and worktree cleanup; neither is needed for panels and swarms | Proposed |
 | D11 Claude on isolated checkouts | Herder F0: on a checkout the agent-report config isolates, every `ANTHROPIC_BASE_URL` set in the environment or the Claude profile's settings must be listed in that config, and no provider or transport switch may be set | Drover calls herder directly, so the ai-skills shell hook never sees its Claude dispatches, and herder 0.13.1 accepts any non-empty base URL (E9) | Decided (Chris) |
-| D12 Publishing | Open source after sustained personal use. Employer-specific values (gateway URLs, isolated paths, model aliases) live only in user config, never in code, defaults or tests | Publishing then needs no rewrite, only a scrub of this doc's evidence and risk numbers | Decided (Chris); license open |
+| D12 Publishing | Open source after sustained personal use, rewriting what needs it then; v0 takes no open-source constraints. Herder is already public, so F0 keeps employer values in user config | Avoids designing for users who do not exist yet | Decided (Chris); license open |
+| D13 Dogfooding | From the first working v0, drover runs the council reviews of its own later milestones, with a Vibe-session council as control; drover becomes the default council and swarm route once the A/B replay shows it at least as good | The build is the first real workload | Decided (Chris) |
 
 ## Design
 
@@ -83,6 +84,7 @@ Drover accepts an option only where it can enforce it on every executor the rout
 | `model`, `effort` | `--model`, `--effort` via the routes effort map | Yes | Yes | Yes |
 | `schema` | Brief contract + drover validation | Yes | Yes | Yes |
 | `label`, `phase` | `--name`; drover progress only | Yes | Yes | Yes |
+| `artifact` | None: drover writes the full report to this path | Yes | Yes | Yes |
 | `disallowedTools` | None: review mode is read-only for Codex only | Rejected | No-op (already read-only) | Rejected |
 | `isolation: 'worktree'` | `--worktree` | Out of v0 (D10) | Out of v0 | Out of v0 |
 
@@ -90,8 +92,7 @@ Drover accepts an option only where it can enforce it on every executor the rout
 
 | Path | Content | Consumer |
 |---|---|---|
-| `~/.config/drover/routes.generated.toml` | Generated routes; ai-skills writes it from `presets.json` (D7) | Step 3 |
-| `~/.config/drover/routes.toml` | The user's routes; an entry replaces the generated route for that model | Step 3 |
+| `~/.config/drover/routes.toml` | The user's routes; an entry replaces the `presets.json` default for that model (D7) | Step 3 |
 | `$DROVER_STATE_DIR/runs/<run>/meta.json` | Repo, herder state dir, routes snapshot, budget, deadline, cap, status | `drover resume`, `drover status` |
 | `.../script`, `args.json`, `briefs/` | Exact inputs and rendered briefs | Resume, audit |
 | `.../journal.jsonl` | Append-only, fsync per line: key, request ID, herder run ID, status `ok, schema_null, failed, unresolved`, result, usage | Resume, budget |
@@ -126,7 +127,7 @@ Drover accepts an option only where it can enforce it on every executor the rout
 |---|---|
 | `drover` repo | New |
 | Herder | F0: Claude on isolated checkouts needs a listed gateway URL and no provider switch (D11); F1: additive `attempt_usage{N}` (input, output, cached tokens, `cost_usd`, effective model) in run.json; F4-lite: last message written only after `Intent::Stopped` is saved, so a killed Codex run never reads `finished`. No F2, no F3, no protected-run change |
-| ai-skills | v0: writes `routes.generated.toml` from `presets.json`. Council and swarm keep their routes until a drover route is chosen per round; the council host keeps writing `.vibe-council` files and stamping |
+| ai-skills council and swarm | No change in v0; drover reads `presets.json` as it is. A drover route is added later and becomes the default after the A/B replay (D13); the council host keeps writing `.vibe-council` files and stamping |
 | Claude Code ultracode | No change |
 | Chill | No change |
 
@@ -135,14 +136,14 @@ Drover accepts an option only where it can enforce it on every executor the rout
 1. **Herder F0: a listed gateway for Claude on isolated checkouts.**
    - Exit: on an isolated checkout, a Claude dispatch is refused when `ANTHROPIC_BASE_URL` is unset or unlisted or a provider switch is set; a listed gateway passes; other checkouts behave as in 0.13.1.
 2. **v0, drover on herder with F0, review mode.**
-   - Scope: Starlark runtime, the three route layers and the ai-skills routes generator, journal, brief contract, schema validation, report files, semaphore, `drover run|resume|status`.
+   - Scope: Starlark runtime, the three route layers, journal, brief contract, schema validation, report files, semaphore, `drover run|resume|status`.
    - Exit: the acceptance criteria below pass against real herder with one reviewer per executor.
 3. **Herder F1: usage and effective model per attempt.**
    - Exit: `report --json` shows usage for Vibe, Codex and Claude runs; drover enforces a budget.
 4. **Herder F4-lite: keep the last agent message on kill.**
    - Exit: a deadline kill leaves a non-empty partial report and the run still reads `stopped`.
 5. **ai-skills route.**
-   - Council and swarm gain a drover route; the 2026-12-26 A/B harness replays one round on drover vs the current route before any default changes.
+   - Council and swarm gain a drover route; the 2026-12-26 A/B harness replays one round on drover vs the current route, and drover becomes the default when it is at least as good (D13).
 
 ## Acceptance criteria
 
@@ -152,7 +153,7 @@ Drover accepts an option only where it can enforce it on every executor the rout
 - With the third reviewer held back, killing drover after two reviewers finish and resuming dispatches exactly one new reviewer run; killing after all three were accepted dispatches zero.
 - A serial two-call workflow with a budget below one call's usage stops before the second dispatch with a budget error (needs F1).
 - A script that names an unknown global or a rejected option fails before any dispatch.
-- A `--route` flag overrides `routes.toml`, which overrides the generated routes; resuming with one route changed re-dispatches only that route's calls.
+- A `--route` flag overrides `routes.toml`, which overrides the `presets.json` defaults; resuming with one route changed re-dispatches only that route's calls.
 - On an isolated checkout, a Claude-routed call is refused before launch unless herder sees a listed gateway URL and no provider switch (F0).
 
 ## Risks
