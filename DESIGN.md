@@ -1,6 +1,6 @@
 # Drover: one workflow runtime for Vibe, Codex and Claude
 
-Status: Draft r5 (2026-12-26). r2 addressed council design round 1 (E8); r3 recorded Chris's decisions on the script language (Starlark), routes, Claude on isolated checkouts, publishing and dogfooding; r4 applies the lifecycle model check (E10): settle `failed` only from herder's run state, wait for a killed drover's herder processes before resuming, and treat an executor error as an unknown outcome; it also records the build-vs-adopt decision after a prior-art survey (D14). r5 applies lessons from the prior-art code (E12): pin the reviewed code, keep the first report after a correction, cap calls until F1, treat Ctrl-C as a pause (D15), lock the run, and default a per-call deadline with a wrap-up turn; the CLIs' structured-output flags are deferred. The repo name and license stay open.
+Status: Draft r6 (2026-12-26). r2 addressed council design round 1 (E8); r3 recorded Chris's decisions on the script language (Starlark), routes, Claude on isolated checkouts, publishing and dogfooding; r4 applies the lifecycle model check (E10): settle `failed` only from herder's run state, wait for a killed drover's herder processes before resuming, and treat an executor error as an unknown outcome; it also records the build-vs-adopt decision after a prior-art survey (D14). r5 applies lessons from the prior-art code (E12): pin the reviewed code, keep the first report after a correction, cap calls until F1, treat Ctrl-C as a pause (D15), lock the run, and default a per-call deadline with a wrap-up turn; the CLIs' structured-output flags are deferred. r6 applies the packets design council (E13): `herder wait` stays read-only, the wrap-up turn is deferred, the first report is saved before a correction so a crash cannot lose it, mutating herder commands are never killed, deadlines are per run, and implementation waves become the milestone after v0 (D16). The repo name and license stay open.
 
 **In one sentence:** drover runs a workflow script (`agent()`, `parallel()`, `pipeline()`) and sends each agent call to Vibe, Codex or Claude through herder, so one panel or swarm definition works for every harness.
 
@@ -34,7 +34,7 @@ Multi-model panels and swarms are written today as skill prose plus coordinator 
 | D5 Herder changes | F1 usage + effective model; F4-lite last message on kill | Budget needs usage; lost write-ups were the top herder failure (E4) | Proposed, council keep with fixes below |
 | D6 Chill | Out of v1 | The semaphore covers concurrency | Revisit if agents plus builds cause swapping |
 | D7 Model routing | A route maps a model name to an executor, executor model, effort map and optional Claude profile. Three layers, later wins: ai-skills `presets.json` (each listed model runs on Vibe under its own name, with its allowed efforts), the user's `routes.toml`, then `drover run --route <model>=<executor>:<executor model>` | One source for model names and efforts, and the user can reroute per run | Decided (Chris) |
-| D8 Request namespace | Herder request ID = `drover:<run id>:<sha256(call key, resolved route)>` | Herder scopes receipts by repo and key only, so unscoped keys replay old runs into new ones (E8) | Proposed |
+| D8 Request namespace | Herder request ID = `drover:<run id>:<call key>:<attempt>`; the call key already hashes the resolved route | Herder scopes receipts by repo and key only, so unscoped keys replay old runs into new ones (E8) | Proposed |
 | D9 Report files | Reviewers return their full report in the final message; drover writes files | Codex review mode is read-only, so a reviewer cannot write its own artifact (E8) | Proposed |
 | D10 v0 scope | Review mode only, no `isolation: 'worktree'` | Direct mode needs an 8-block brief contract and worktree cleanup; neither is needed for panels and swarms | Proposed |
 | D11 Claude on isolated checkouts | Herder F0: on a checkout the agent-report config isolates, every `ANTHROPIC_BASE_URL` set in the environment or the Claude profile's settings must be listed in that config, and no provider or transport switch may be set | Drover calls herder directly, so the ai-skills shell hook never sees its Claude dispatches, and herder 0.13.1 accepts any non-empty base URL (E9) | Decided (Chris) |
@@ -42,6 +42,7 @@ Multi-model panels and swarms are written today as skill prose plus coordinator 
 | D13 Dogfooding | From the first working v0, drover runs the council reviews of its own later milestones, with a Vibe-session council as control; drover becomes the default council and swarm route once the A/B replay shows it at least as good | The build is the first real workload | Decided (Chris) |
 | D14 Build vs. adopt | Build drover, borrowing from prior art (see [Prior art](#prior-art)) | Open-source clones of Claude Code's workflow model exist, but none combines Vibe workers, employer isolation through herder's gateway pin, and exact crash-safe resume | Decided (Chris); revisit if a maintained tool gains all three |
 | D15 Ctrl-C | A pause: drover stops dispatching and exits, running workers continue, and `drover resume` collects their results | Reuses the verified open-attempt path (E10). Stopping workers instead would need a new call state, and a resume would relaunch them from scratch | Proposed; revisit after dogfooding |
+| D16 Implementation waves | After v0, drover runs implementation packets: one keyed herder dispatch per packet in direct mode inside a managed worktree, then `herder verify` with the coordinator's checks. One drover run per wave; drover never commits, merges or cleans worktrees; a failed verification settles `failed` with no automatic fix loop until that lifecycle is model-checked | Writing in parallel shortens the write, and the packet protocol is already in use through Vibe sessions; herder rejects `--check` with `--request-id` and `--accept-with` with `--worktree`, so verification is a separate step. Whether waves use a fixed `drover implement` command or new `agent()` options is decided with the M3 design | Proposed (E13) |
 
 ## Design
 
@@ -54,19 +55,20 @@ Multi-model panels and swarms are written today as skill prose plus coordinator 
 3. Drover renders the brief and dispatches.
    - The brief wraps the prompt in herder's review contract: `<task>` (prompt), `<action_safety>` (read-only), `<default_follow_through_policy>`, `<structured_output_contract>` (full report, then one fenced JSON block matching the schema).
    - The brief file lives in the drover run directory, outside the reviewed repo.
-   - Command: `herder --json dispatch --mode review --repo <repo> --brief <file> --executor <e> --model <m> [--effort <x>] --request-id drover:<run>:<hash> --expected-head <sha> --name <label>`. A replay sends byte-identical arguments and brief bytes, or herder answers `request_conflict`.
+   - Command: `herder --json dispatch --mode review --repo <repo> --brief <file> --executor <e> --model <m> [--effort <x>] --request-id drover:<run>:<key>:<attempt> --expected-head <sha> --name <label>`. A replay sends byte-identical arguments and brief bytes, or herder answers `request_conflict`.
    - The reviewed code is pinned. At run start drover records the checkout's HEAD and a hash of its uncommitted changes (the diff against HEAD plus untracked files, read without writing to the repo) in meta.json. Every dispatch passes `--expected-head`, and drover rechecks the hash before each dispatch and after each settle, which also catches a reviewer that edits the checkout (Vibe runs auto-approve).
    - A dispatch that exits 1 with a run ID (a launch gate failed after the worker started) goes on to step 4. A dispatch error without a run ID is retried under the same request ID, which herder either replays or launches for the first time.
 4. Drover waits for the run to settle and checks its state.
-   - It calls `herder --json wait <run> --repo <repo> --soft-deadline <remaining> --wrap-up`, where `remaining` counts from the journaled dispatch time and is clamped at 0. The deadline defaults to 30 minutes per call, and a route can override it. `--repo` makes a missing run read `not_found`.
-   - At the deadline herder stops the run and runs a bounded wrap-up turn that asks for the findings so far. A wrap-up report is validated like any other.
+   - It calls `herder --json wait <run> --repo <repo> --timeout <remaining>`, where `remaining` counts from the journaled dispatch time and is clamped at 0. The deadline defaults to 30 minutes per call and is set per run (`--deadline`). `--repo` makes a missing run read `not_found`.
+   - `wait` stays a read-only observer: drover never passes `--soft-deadline` or `--wrap-up`, because with them `wait` stops the worker and starts an unkeyed resume that a cancelled wait would interrupt. A wait that times out is followed by a stop and a fresh read, as below.
    - It reads the JSON envelope, not the exit code (`wait` exits 1 on stopped, failed and timed-out runs).
    - Only `finished` for the current attempt counts as a result. Drover settles an attempt `failed` only when herder reports its run `stopped` or `failed`; `stopped` output is kept as partial evidence, never as a result.
    - `blocked` (for example Claude waiting for permission), a wait that times out and a run that reads `unknown` are all followed by `herder stop`.
    - After any stop, including one that fails, drover reads the run's state again. A run that finished before the stop landed goes on to step 5, so a blocked run that someone answered settles from its own result.
 5. Drover reads `herder --json report <run>`, writes the full report to the workflow's artifact path when one is set, and validates the last fenced JSON block.
-   - On failure it sends one corrective `herder --json resume <run> --brief <delta> --request-id drover:<run>:<hash>/fix` that asks only for the corrected JSON block, and repeats step 4 to 5. The delta is written once per call attempt under `briefs/` and resent byte-identical on replay. Each attempt is its own herder run and herder scopes resume request IDs per run, so the ID needs no attempt number.
-   - The saved report keeps the first turn's report and appends the correction's reply, so the full report survives and the last fenced block, the one validated, is the corrected one.
+   - On failure it sends one corrective `herder --json resume <run> --brief <delta> --request-id drover:<run>:<key>:<attempt>/fix` that asks only for the corrected JSON block, and repeats step 4 to 5. The delta is written once per call attempt under `briefs/` and resent byte-identical on replay. Each attempt is its own herder run and herder scopes resume request IDs per run, so the ID needs no attempt number.
+   - The saved report keeps the first turn's report and appends the correction's reply; the value comes from the correction's own block.
+   - Before sending the correction, drover saves the first turn's report under the run directory. `herder report` returns only the latest turn, so a drover resumed after the correction finished uses the saved copy for the first turn.
    - A second failure records `schema_null` and returns `null` to the script.
 6. Drover appends the outcome, herder run ID and usage to the journal, then releases the slot.
 
@@ -124,9 +126,9 @@ Drover accepts an option only where it can enforce it on every executor the rout
 |---|---|---|
 | Output fails the schema twice | `null`; the summary lists the member as `review_incomplete` | Script handles `null` |
 | Worker blocked (e.g. Claude permission prompt) | Drover stops it; the call is `failed` and retried once on resume, unless the run finished before the stop landed | Never count `blocked` as settled; read the state again after the stop |
-| Deadline reached | Herder soft-stops the run and runs a wrap-up turn; a valid wrap-up report is the call's result, otherwise the call is `failed` (with F4-lite the last message is kept as evidence) | Deadline counted from dispatch, also on resume |
+| Deadline reached | Drover stops the run; the call is `failed`, with the stopped output kept as evidence. A wrap-up turn that asks for the findings so far is deferred past v0 (it must be keyed and model-checked first) | Deadline counted from dispatch, also on resume |
 | Drover killed mid-run | `drover resume <run>` waits for the herder dispatch, resume and stop processes the killed drover started, ends its stale `wait` processes, then finishes the remaining calls | Drover leads its own process group and records it in meta.json before the first dispatch; the wait is bounded. Before signalling a recorded process, drover checks the boot ID and that the process is a herder process started after the run began, so a reused PID is never signalled |
-| Ctrl-C (D15) | Drover stops dispatching, exits, and prints the running workers' herder run IDs. `drover resume` collects their results; `herder stop` ends them, and a call stopped that way is `failed` on the next resume and retried on the one after | Same path as an executor error with an unknown outcome: the attempts stay open |
+| Ctrl-C (D15) | Drover stops dispatching, exits, and prints the running workers' herder run IDs. It never kills a herder dispatch, resume or stop: those finish, and only waits are cancelled. `drover resume` collects their results; `herder stop` ends them, and a call stopped that way is `failed` on the next resume and retried on the one after | Same path as an executor error with an unknown outcome: the attempts stay open |
 | Two drovers on one run | The second `drover resume` is refused while the first is alive | An exclusive lock on the run directory, released by the kernel when drover exits |
 | Code changed under a run | The workflow stops with an error naming the change, and `drover resume` refuses the run; a new run reviews the new code | Pinned HEAD and uncommitted-change hash (step 3) |
 | Provider-wide failure (quota, login, unknown model) | Every call on that route is `failed` and listed in the summary, drover exits non-zero, and resume retries them once the cause is fixed | Drover does not parse failure text; herder should report a structured failure cause (follow-up) |
@@ -145,7 +147,7 @@ A survey on 2026-12-26 (E11) found the same script model in Claude Code's dynami
 | Archon | YAML graphs over Claude Code and Codex, database-backed resume, an explicit "outcome unknown" state | A script language and a correction turn; drover's open attempt plays the role of "outcome unknown" |
 | Zeron #712, Coder #31189 | Starlark plus a journal keyed by call site | Both were closed unmerged; drover ships the idea |
 
-Borrowed: Claude Code's primitive names, so scripts stay portable; a hash of the script recorded per run, so a resume notices a changed script; and the lessons from reading their code (E12): pinning the reviewed code, keeping the first report after a correction, a call cap, the run lock, verified process signalling, and a per-call deadline with a wrap-up turn.
+Borrowed: Claude Code's primitive names, so scripts stay portable; a hash of the script recorded per run, so a resume notices a changed script; and the lessons from reading their code (E12): pinning the reviewed code, keeping the first report after a correction, a call cap, the run lock, verified process signalling, and a per-call deadline.
 
 Deferred: the CLIs' own structured-output flags (`--json-schema`, `--output-schema`). They reduce the final message to JSON, which breaks the full-report contract (D9), and herder passes neither (Codex extras are limited to `--image` and `-p`, and F0 refuses extras on isolated Claude).
 
@@ -170,7 +172,9 @@ Deferred: the CLIs' own structured-output flags (`--json-schema`, `--output-sche
    - Exit: `report --json` shows usage for Vibe, Codex and Claude runs; drover enforces a budget.
 4. **Herder F4-lite: keep the last agent message on kill.**
    - Exit: a deadline kill leaves a non-empty partial report and the run still reads `stopped`.
-5. **ai-skills route.**
+5. **Implementation waves (D16).**
+   - Exit: two parallel packets on a scratch repo against the stub herder, then one real wave; a writer that edits the main checkout stops the run through the pin; a kill during verification and a resume re-run the verification without a second launch.
+6. **ai-skills route.**
    - Council and swarm gain a drover route; the 2026-12-26 A/B harness replays one round on drover vs the current route, and drover becomes the default when it is at least as good (D13).
 
 ## Acceptance criteria
@@ -216,6 +220,7 @@ Deferred: the CLIs' own structured-output flags (`--json-schema`, `--output-sche
 | E10 | Lifecycle model check, `.vibe-council/statechart-1/report.md` (TLA+, one call, 2 attempts; 7,377,372 states with the fixes, all six rules hold; two rules broke without them) | 2026-12-26 | Steps 3-5, unresolved rule, orphan wait, executor errors |
 | E11 | Prior-art survey (subagent with web search; two closest projects spot-checked), saved in the session scratchpad | 2026-12-26 | D14, Prior art |
 | E12 | Prior-art code reading (subagent; source of open-dynamic-workflow, codex-dynamic-workflows, Claw Orchestrator, Archon and Zeron #712 at pinned commits; 12 lessons, each checked against drover and herder code before adoption), saved in the session scratchpad | 2026-12-26 | r5 changes, D15 |
+| E13 | Packets design council, `.vibe-council/packets-design-1/` (Opus max, Neon xhigh, Astra xhigh; 2 P0 and 16 P1 combined, verified against drover, herder 0.14.0 and implementer-core). M2a timing from the writer's session logs: first write 14 of 266 minutes to the stamp, fix turns 96, review and triage 155 | 2026-12-26 | r6 changes, D16 |
 
 ## Appendix: script language comparison
 
