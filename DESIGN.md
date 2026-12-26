@@ -1,15 +1,15 @@
 # Drover: one workflow runtime for Vibe, Codex and Claude
 
-Status: Draft r2 (2026-12-26), revised after council design round 1 (E8). Script language decision open; the council recommends B for v0, see [Script language](#script-language-the-open-decision).
+Status: Draft r3 (2026-12-26). r2 addressed council design round 1 (E8); r3 records Chris's decisions on the script language (Starlark), routes, Claude on isolated checkouts and publishing. The repo name and license stay open.
 
 **In one sentence:** drover runs a workflow script (`agent()`, `parallel()`, `pipeline()`) and sends each agent call to Vibe, Codex or Claude through herder, so one panel or swarm definition works for every harness.
 
 ## TL;DR
 
 - **Recommended:** a small Go CLI in its own repo. A deterministic script decides which agents run, in what order, on which model, and what each must return. Herder launches each agent in review mode. Drover wraps each prompt in herder's brief contract, validates results, writes report files, journals every call for resume, enforces a token budget and a concurrency cap.
-- **What changes now:** nothing in herder is required for v0. Drover uses herder 0.13.1 as it is: one keyed single-arm `dispatch --mode review` per agent call, run in parallel, plus `wait`, `report` and `stop`. Herder later gains usage reporting (F1) and last-message recovery on kill (F4-lite).
+- **What changes now:** herder first gets F0, which lets Claude work on an isolated checkout only through a gateway URL listed in the agent-report config (D11). Otherwise drover uses herder 0.13.1 as it is: one keyed single-arm `dispatch --mode review` per agent call, run in parallel, plus `wait`, `report` and `stop`. Herder later gains usage reporting (F1) and last-message recovery on kill (F4-lite).
 - **What does not change:** herder's run records, envelopes, exit codes, protected-run lifecycle and formal model; ai-skills council and swarm keep their current routes until drover replaces one on evidence; chill is not involved; Claude Code ultracode keeps running its own workflows natively.
-- **Open decision:** the script language. A runs Claude Code's workflow syntax on embedded QuickJS (cgo); B uses Starlark (pure Go) and needs every workflow ported. All three council members recommend B for v0 (E8).
+- **Script language:** Starlark on the pure-Go interpreter (D2). Ultracode workflows are ported by hand; the comparison with QuickJS is in the [appendix](#appendix-script-language-comparison).
 
 ## Problem and evidence
 
@@ -28,15 +28,17 @@ Multi-model panels and swarms are written today as skill prose plus coordinator 
 | Decision | Choice | Why | Status |
 |---|---|---|---|
 | D1 Runtime home | Own repo, Go | Versioned binary pinned by ai-skills like herder; the boundary is herder's JSON CLI | Decided (Chris) |
-| D2 Script language | A: Claude Code syntax on QuickJS, or B: Starlark | See [Script language](#script-language-the-open-decision) | **Open** (Chris); council: B for v0 |
+| D2 Script language | Starlark (`go.starlark.net`) | Deterministic and sandboxed by design, so resume replays by call-tree path; pure Go. Revisit if more than two workflows must be kept in both ultracode and drover ([appendix](#appendix-script-language-comparison)) | Decided (Chris); council unanimous (E8) |
 | D3 Output validation | In drover, not herder | Herder F2's corrective resume on protected runs breaks two formal invariants (E5) | Proposed, council keep |
 | D4 Concurrency cap | Drover semaphore; a slot is held until the herder run settles | Herder processes on one state dir are already safe; a herder `queued` state is not backward compatible (E5) | Proposed, council keep |
 | D5 Herder changes | F1 usage + effective model; F4-lite last message on kill | Budget needs usage; lost write-ups were the top herder failure (E4) | Proposed, council keep with fixes below |
 | D6 Chill | Out of v1 | The semaphore covers concurrency | Revisit if agents plus builds cause swapping |
-| D7 Model routing | Routes file: model -> executor, executor model, effort map, optional Claude profile | Scripts name gateway models; herder needs an executor and its vocabulary | Proposed |
+| D7 Model routing | A route maps a model name to an executor, executor model, effort map and optional Claude profile. Three layers, later wins: `routes.generated.toml` (ai-skills writes it from `presets.json`), the user's `routes.toml`, then `drover run --route <model>=<executor>:<executor model>` | One source for model names and efforts, the user can reroute per run, and drover never reads ai-skills formats | Decided (Chris) |
 | D8 Request namespace | Herder request ID = `drover:<run id>:<sha256(call key, resolved route)>` | Herder scopes receipts by repo and key only, so unscoped keys replay old runs into new ones (E8) | Proposed |
 | D9 Report files | Reviewers return their full report in the final message; drover writes files | Codex review mode is read-only, so a reviewer cannot write its own artifact (E8) | Proposed |
 | D10 v0 scope | Review mode only, no `isolation: 'worktree'` | Direct mode needs an 8-block brief contract and worktree cleanup; neither is needed for panels and swarms | Proposed |
+| D11 Claude on isolated checkouts | Herder F0: on a checkout the agent-report config isolates, every `ANTHROPIC_BASE_URL` set in the environment or the Claude profile's settings must be listed in that config, and no provider or transport switch may be set | Drover calls herder directly, so the ai-skills shell hook never sees its Claude dispatches, and herder 0.13.1 accepts any non-empty base URL (E9) | Decided (Chris) |
+| D12 Publishing | Open source after sustained personal use. Employer-specific values (gateway URLs, isolated paths, model aliases) live only in user config, never in code, defaults or tests | Publishing then needs no rewrite, only a scrub of this doc's evidence and risk numbers | Decided (Chris); license open |
 
 ## Design
 
@@ -44,7 +46,7 @@ Multi-model panels and swarms are written today as skill prose plus coordinator 
 
 1. The script calls `agent(prompt, {model, effort, schema, label, phase})`. Unsupported options fail the run before dispatch (see [Option compatibility](#option-compatibility)).
 2. Drover computes the call key and checks the run's journal.
-   - Key: the call's position (A: issue order; B: call-tree path), `sha256(prompt, options)` and the resolved route.
+   - Key: the call's call-tree path, `sha256(prompt, options)` and the resolved route.
    - A journaled `ok` or `schema_null` result returns at once; `failed` calls are retried with an attempt suffix recorded before dispatch.
 3. Drover renders the brief and dispatches.
    - The brief wraps the prompt in herder's review contract: `<task>` (prompt), `<action_safety>` (read-only), `<default_follow_through_policy>`, `<structured_output_contract>` (full report, then one fenced JSON block matching the schema).
@@ -74,7 +76,7 @@ Text twin: the script calls drover; drover answers from the journal when it can,
 
 ### Option compatibility
 
-Drover accepts an option only where it can enforce it on every executor the route allows, and rejects the rest before dispatch. This applies under A and B alike.
+Drover accepts an option only where it can enforce it on every executor the route allows, and rejects the rest before dispatch.
 
 | Option | Herder mapping | Vibe | Codex | Claude |
 |---|---|---|---|---|
@@ -88,7 +90,8 @@ Drover accepts an option only where it can enforce it on every executor the rout
 
 | Path | Content | Consumer |
 |---|---|---|
-| `~/.config/drover/routes.toml` | Model name -> executor, executor model, effort map, optional Claude profile | Step 3 |
+| `~/.config/drover/routes.generated.toml` | Generated routes; ai-skills writes it from `presets.json` (D7) | Step 3 |
+| `~/.config/drover/routes.toml` | The user's routes; an entry replaces the generated route for that model | Step 3 |
 | `$DROVER_STATE_DIR/runs/<run>/meta.json` | Repo, herder state dir, routes snapshot, budget, deadline, cap, status | `drover resume`, `drover status` |
 | `.../script`, `args.json`, `briefs/` | Exact inputs and rendered briefs | Resume, audit |
 | `.../journal.jsonl` | Append-only, fsync per line: key, request ID, herder run ID, status `ok, schema_null, failed, unresolved`, result, usage | Resume, budget |
@@ -103,7 +106,7 @@ Drover accepts an option only where it can enforce it on every executor the rout
 | Resume without rework | `drover resume <run>` returns journaled results and dispatches only unfinished calls of that run | Journal + run-scoped request IDs |
 | No cross-run reuse | A new `drover run` never receives another run's herder results | D8 |
 | At most one launch per call attempt | A dispatch interrupted after herder accepted it is recovered under the same request ID; if herder never published the run, the call is `unresolved` and needs a human decision, never a silent relaunch | Herder receipts (E5) |
-| Determinism | The script receives no time, randomness, file or network value. Statically invalid scripts fail before any dispatch; a runtime violation stops further dispatch and keeps the recorded prefix | Option A: removed built-ins; option B: by design |
+| Determinism | The script receives no time, randomness, file or network value. Statically invalid scripts fail before any dispatch; a runtime violation stops further dispatch and keeps the recorded prefix | Starlark has none of these built-ins, and drover adds none |
 | Budget | Before each dispatch, completed usage plus in-flight reservations must fit the budget; exhaustion ends the workflow with an error, counting every attempt including corrective and wrap-up ones | Journal usage; herder F1 |
 
 ### Failure and recovery
@@ -114,47 +117,31 @@ Drover accepts an option only where it can enforce it on every executor the rout
 | Worker blocked (e.g. Claude permission prompt) | Drover stops it; the call is `failed` and retried once on resume | Never count `blocked` as settled |
 | Deadline reached | Herder soft-stops the run; with F4-lite the last message is kept as partial evidence | Deadline counted from dispatch, also on resume |
 | Drover killed mid-run | `drover resume <run>` finishes the remaining calls; stale `wait` processes of the killed drover are terminated | Journal fsync, process-group cleanup |
-| Route edited after failures | Failed calls re-dispatch under a new key that includes the route | D8 |
+| Route changed on resume (file or `--route`) | Calls on that route re-dispatch under a new key; calls on other routes return from the journal | D7, D8 |
 | Launch or provider error | That call is `failed`; resume retries it once under a new attempt suffix | Attempt suffix journaled before dispatch |
-
-## Script language: the open decision
-
-Both options passed the same spike on 2026-12-26 (E6, E7): one council panel workflow (3 reviewers, a pipelined checker per finding) against a fake 300 ms `agent()` that ignores options.
-
-| | A: Claude Code syntax on QuickJS | B: Starlark |
-|---|---|---|
-| Ultracode file reuse | Same syntax; ran after a loader rewrote `export` and wrapped the top-level `return`. Options still need the compatibility table, so semantics are not identical | No reuse; ported by hand (72 -> 98 lines) |
-| Parallel and pipeline | 603-608 ms for 9 calls (2.7 s serial) | 603-610 ms |
-| Journal replay | 0 calls on rerun, only with results replayed in original arrival order | 0 calls; call-tree keys are timing-independent |
-| Determinism | Block-list (`Date.now`, `new Date()`, `Math.random` throw); `eval`, `WeakRef` remain unless removed | No clock, random or I/O by design |
-| Toolchain | cgo and a C compiler; 10.8 s cold build, 9.0 MB | Pure Go; 2.3 s cold build, 7.1 MB |
-| Crash surface | QuickJS C code; a stack limit is mandatory | Go only |
-| Kill and resume | Not tested in the spike | Not tested in the spike |
-
-- **Council position (E8):** all three members recommend B for v0. Under A the advantage shrinks to shared syntax, while cgo, the C crash surface and order-dependent replay remain.
-- **Choose A** if one source file for ultracode and drover is a binding requirement.
-- **Revisit trigger:** with B, more than two workflows maintained in both ultracode and drover.
 
 ## What changes vs. what stays
 
 | Component | Change |
 |---|---|
 | `drover` repo | New |
-| Herder | F1: additive `attempt_usage{N}` (input, output, cached tokens, `cost_usd`, effective model) in run.json; F4-lite: last message written only after `Intent::Stopped` is saved, so a killed Codex run never reads `finished`. No F2, no F3, no protected-run change |
-| ai-skills council and swarm | No change in v0; later a drover route chosen per round. The council host keeps writing `.vibe-council` files and stamping |
+| Herder | F0: Claude on isolated checkouts needs a listed gateway URL and no provider switch (D11); F1: additive `attempt_usage{N}` (input, output, cached tokens, `cost_usd`, effective model) in run.json; F4-lite: last message written only after `Intent::Stopped` is saved, so a killed Codex run never reads `finished`. No F2, no F3, no protected-run change |
+| ai-skills | v0: writes `routes.generated.toml` from `presets.json`. Council and swarm keep their routes until a drover route is chosen per round; the council host keeps writing `.vibe-council` files and stamping |
 | Claude Code ultracode | No change |
 | Chill | No change |
 
 ## Rollout
 
-1. **v0, drover only, on herder 0.13.1, review mode.**
-   - Scope: runtime, routes file, journal, brief contract, schema validation, report files, semaphore, `drover run|resume|status`.
+1. **Herder F0: a listed gateway for Claude on isolated checkouts.**
+   - Exit: on an isolated checkout, a Claude dispatch is refused when `ANTHROPIC_BASE_URL` is unset or unlisted or a provider switch is set; a listed gateway passes; other checkouts behave as in 0.13.1.
+2. **v0, drover on herder with F0, review mode.**
+   - Scope: Starlark runtime, the three route layers and the ai-skills routes generator, journal, brief contract, schema validation, report files, semaphore, `drover run|resume|status`.
    - Exit: the acceptance criteria below pass against real herder with one reviewer per executor.
-2. **Herder F1: usage and effective model per attempt.**
+3. **Herder F1: usage and effective model per attempt.**
    - Exit: `report --json` shows usage for Vibe, Codex and Claude runs; drover enforces a budget.
-3. **Herder F4-lite: keep the last agent message on kill.**
+4. **Herder F4-lite: keep the last agent message on kill.**
    - Exit: a deadline kill leaves a non-empty partial report and the run still reads `stopped`.
-4. **ai-skills route.**
+5. **ai-skills route.**
    - Council and swarm gain a drover route; the 2026-12-26 A/B harness replays one round on drover vs the current route before any default changes.
 
 ## Acceptance criteria
@@ -165,6 +152,8 @@ Both options passed the same spike on 2026-12-26 (E6, E7): one council panel wor
 - With the third reviewer held back, killing drover after two reviewers finish and resuming dispatches exactly one new reviewer run; killing after all three were accepted dispatches zero.
 - A serial two-call workflow with a budget below one call's usage stops before the second dispatch with a budget error (needs F1).
 - A script that names an unknown global or a rejected option fails before any dispatch.
+- A `--route` flag overrides `routes.toml`, which overrides the generated routes; resuming with one route changed re-dispatches only that route's calls.
+- On an isolated checkout, a Claude-routed call is refused before launch unless herder sees a listed gateway URL and no provider switch (F0).
 
 ## Risks
 
@@ -177,10 +166,8 @@ Both options passed the same spike on 2026-12-26 (E6, E7): one council panel wor
 
 ## Open questions
 
-1. Script language A or B (Chris).
-2. Repo name: `drover` is a working name (Chris).
-3. Routes file source: hand-written, or generated from ai-skills `presets.json` (Chris, before v0 exit).
-4. Employer isolation: confirm herder's own isolation guard refuses Claude dispatches on Mistral repos without the gateway, since drover's calls bypass the agent shell hook (before v0 exit).
+1. Repo name: `drover` is a working name; check for clashes with existing projects before publishing (Chris).
+2. License, before publishing: Apache-2.0 OR MIT as in herder, unless Chris prefers another (Chris).
 
 ## Evidence index
 
@@ -194,3 +181,21 @@ Both options passed the same spike on 2026-12-26 (E6, E7): one council panel wor
 | E6 | Spike A, `/tmp/drover-spike.lZZq/out-a.txt` | 2026-12-26 | QuickJS results |
 | E7 | Spike B, `/tmp/drover-spike.lZZq/out-b.txt` | 2026-12-26 | Starlark results |
 | E8 | Council design round 1, `/tmp/vibe-council/05da76e3/drover-design-1/` (Opus, Neon, Astra; all changes_requested, 2 P0 and 15 P1 combined, all addressed in r2) | 2026-12-26 | r2 changes, D2 recommendation |
+| E9 | Herder `src/isolation.rs` at 5f66d59 (`claude_gateway` accepts any non-empty `ANTHROPIC_BASE_URL`); ai-skills `herder_round.py` allows only Vibe and Codex reviewers; no herder MCP server in the Vibe, Claude or Codex configs | 2026-12-26 | D11 |
+
+## Appendix: script language comparison
+
+Chris chose B on 2026-12-26 (D2). Both options passed the same spike (E6, E7): one council panel workflow (3 reviewers, a pipelined checker per finding) against a fake 300 ms `agent()` that ignores options.
+
+| | A: Claude Code syntax on QuickJS | B: Starlark |
+|---|---|---|
+| Ultracode file reuse | Same syntax; ran after a loader rewrote `export` and wrapped the top-level `return`. Options still need the compatibility table, so semantics are not identical | No reuse; ported by hand (72 -> 98 lines) |
+| Parallel and pipeline | 603-608 ms for 9 calls (2.7 s serial) | 603-610 ms |
+| Journal replay | 0 calls on rerun, only with results replayed in original arrival order | 0 calls; call-tree keys are timing-independent |
+| Determinism | Block-list (`Date.now`, `new Date()`, `Math.random` throw); `eval`, `WeakRef` remain unless removed | No clock, random or I/O by design |
+| Toolchain | cgo and a C compiler; 10.8 s cold build, 9.0 MB | Pure Go; 2.3 s cold build, 7.1 MB |
+| Crash surface | QuickJS C code; a stack limit is mandatory | Go only |
+| Kill and resume | Not tested in the spike | Not tested in the spike |
+
+- **Council position (E8):** all three members recommended B for v0. Under A the advantage shrinks to shared syntax, while cgo, the C crash surface and order-dependent replay remain.
+- **When A would win:** one source file for ultracode and drover as a binding requirement.
