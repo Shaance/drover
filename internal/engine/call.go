@@ -9,18 +9,21 @@ import (
 // settled lines, otherwise by dispatching to the Executor. It returns the
 // value as JSON, whether the script should see None, and a workflow error.
 func (r *runner) answer(call Call) (json.RawMessage, bool, error) {
+	ks, ok := r.j.lookup(call.Key)
+	terminal := ok && ks.sett != nil && (ks.disp == nil || ks.disp.Attempt <= ks.sett.Attempt)
 	if r.isStopped() {
+		if terminal {
+			r.stoppedHit(call.Path, ks.sett.Status)
+		}
 		return nil, false, stoppedError{"workflow already stopping"}
 	}
-	ks, ok := r.j.lookup(call.Key)
-	if ok && ks.sett != nil && (ks.disp == nil || ks.disp.Attempt <= ks.sett.Attempt) {
+	if terminal {
 		s := ks.sett
 		switch s.Status {
 		case StatusOK, StatusSchemaNull:
 			if err := r.writeArtifact(call, s.Report); err != nil {
 				return nil, false, r.fail(err)
 			}
-			// A terminal replay hit resolves the path for this run.
 			r.markResolved(call.Path)
 			return s.Value, s.Status == StatusSchemaNull, nil
 		case StatusFailed:

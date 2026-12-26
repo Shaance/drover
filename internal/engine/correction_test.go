@@ -720,6 +720,15 @@ def main():
 			correctText: fence + "\nSorry, I cannot correct this.",
 			wantResult:  `null`, wantCorrect: 1, wantStatus: "schema_null",
 		},
+		{
+			// A second opening line inside an open block is data, not a
+			// restart: the correction's block stays malformed and settles
+			// schema_null instead of being accepted.
+			name:        "opener inside an open block is data, not a restart",
+			text:        "bad",
+			correctText: fence + "json\nbad\n" + fence + "json\n{\"x\":1}\n" + fence + "\n",
+			wantResult:  `null`, wantCorrect: 1, wantStatus: "schema_null",
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1559,6 +1568,21 @@ def main():
 `),
 		want: "RESULT: [131072]", wantCalls: 0,
 	},
+	{
+		// A real keyword-only default is walked as a child and must not be
+		// charged again as a mandatory placeholder: with *args and **kw
+		// trailing slots the depth-18 DAG stays under the cap.
+		name: "tuple DAG with a real kwonly default",
+		script: `def main():
+    def f(*args, k=1, **kw):
+        pass
+    t = f
+    for i in range(18):
+        t = (t, t)
+    return parallel([lambda: len(t)])
+`,
+		want: "RESULT: [2]", wantCalls: 0,
+	},
 }
 
 func TestFreezeCycle(t *testing.T) {
@@ -1847,6 +1871,90 @@ def main():
 		}
 		if n := fake4.numCalls(); n != 0 {
 			t.Errorf("run 4: want 0 executor calls, got %d", n)
+		}
+	})
+
+	t.Run("return to a previously unresolved profile", func(t *testing.T) {
+		// BB then AA, then resume BB: both calls replay their unresolved
+		// hits from the first run. Whichever sibling stops the run first,
+		// the other's stopped lookup must still contribute its path, because
+		// the latest persisted status per path is ok from the AA run.
+		script := `
+def main():
+    return parallel([
+        lambda: agent("a", model="ma", label="a"),
+        lambda: agent("b", model="mb", label="b"),
+    ])
+`
+		resolver := &fakeResolver{profiles: map[string]string{"ma": "pB", "mb": "pB"}}
+		fake1 := &fakeExec{unresolvedFor: map[string]bool{"a": true, "b": true}}
+		cfg := testConfig(t, fake1, resolver)
+		fake1.onRun = rendezvousSibling(t, cfg.RunDir, "a", "b")
+		if _, err := runScript(t, cfg, script, ""); err == nil {
+			t.Fatal("run BB: want the unresolved error")
+		}
+		resolver.profiles["ma"] = "pA"
+		resolver.profiles["mb"] = "pA"
+		fake2 := &fakeExec{}
+		cfg.Exec = fake2
+		if _, err := runScript(t, cfg, script, ""); err != nil {
+			t.Fatalf("run AA: %v", err)
+		}
+		resolver.profiles["ma"] = "pB"
+		resolver.profiles["mb"] = "pB"
+		fake3 := &fakeExec{}
+		cfg.Exec = fake3
+		_, err := runScript(t, cfg, script, "")
+		if err == nil {
+			t.Fatal("resume BB: want the unresolved error")
+		}
+		for _, p := range []string{"main/parallel0[0]/agent0", "main/parallel0[1]/agent0"} {
+			if !strings.Contains(err.Error(), p) {
+				t.Errorf("resume BB: error does not list %s: %v", p, err)
+			}
+		}
+		if n := fake3.numCalls(); n != 0 {
+			t.Errorf("resume BB: want 0 executor calls, got %d", n)
+		}
+	})
+
+	t.Run("mixed profile resume after both histories", func(t *testing.T) {
+		// AA then BB, then resume AB: a replays its ok hit from AA and b its
+		// unresolved hit from BB. Only b's path is listed, whether a looked
+		// up its key before or after b stopped the run.
+		script := `
+def main():
+    return parallel([
+        lambda: agent("a", model="ma", label="a"),
+        lambda: agent("b", model="mb", label="b"),
+    ])
+`
+		resolver := &fakeResolver{profiles: map[string]string{"ma": "pA", "mb": "pA"}}
+		fake1 := &fakeExec{}
+		cfg := testConfig(t, fake1, resolver)
+		if _, err := runScript(t, cfg, script, ""); err != nil {
+			t.Fatalf("run AA: %v", err)
+		}
+		resolver.profiles["ma"] = "pB"
+		resolver.profiles["mb"] = "pB"
+		fake2 := &fakeExec{unresolvedFor: map[string]bool{"a": true, "b": true}}
+		cfg.Exec = fake2
+		fake2.onRun = rendezvousSibling(t, cfg.RunDir, "a", "b")
+		if _, err := runScript(t, cfg, script, ""); err == nil {
+			t.Fatal("run BB: want the unresolved error")
+		}
+		resolver.profiles["ma"] = "pA"
+		fake3 := &fakeExec{}
+		cfg.Exec = fake3
+		_, err := runScript(t, cfg, script, "")
+		if err == nil || !strings.Contains(err.Error(), "main/parallel0[1]/agent0") {
+			t.Fatalf("resume AB: want b's path, got %v", err)
+		}
+		if strings.Contains(err.Error(), "main/parallel0[0]/agent0") {
+			t.Errorf("resume AB lists a's path although a replayed ok: %v", err)
+		}
+		if n := fake3.numCalls(); n != 0 {
+			t.Errorf("resume AB: want 0 executor calls, got %d", n)
 		}
 	})
 }

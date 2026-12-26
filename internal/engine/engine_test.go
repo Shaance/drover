@@ -110,14 +110,10 @@ def main():
     rs = parallel([make("a", "one"), make("b", "two"), make("c", "three")])
     return agent("got " + "|".join(rs), model="m", label="sum")
 `
-	// Two fresh runs with opposite completion orders, each with a dependent
-	// stage whose prompt consumes the ordered values. The first finisher is
-	// pinned by a test-only channel, so the orders do not depend on dispatch
-	// timing. Keys must not depend on timing.
-	forward := map[string]time.Duration{"a": 30 * time.Millisecond, "b": 20 * time.Millisecond, "c": 10 * time.Millisecond, "sum": 5 * time.Millisecond}
-	reverse := map[string]time.Duration{"a": 10 * time.Millisecond, "b": 20 * time.Millisecond, "c": 30 * time.Millisecond, "sum": 5 * time.Millisecond}
-	run := func(delays map[string]time.Duration, first string) (json.RawMessage, map[string]string, []string, *fakeExec, Config) {
-		fake := &fakeExec{delayFor: delays, firstFinisher: first, finisherDone: make(chan struct{})}
+	// Two fresh runs with opposite completion orders; the fake's ordered
+	// completion chain pins the whole order, so no sleeps are needed.
+	run := func(order ...string) (json.RawMessage, map[string]string, []string, *fakeExec, Config) {
+		fake := &fakeExec{order: order}
 		cfg := testConfig(t, fake, fakeResolver{})
 		result, err := runScript(t, cfg, script, "")
 		if err != nil {
@@ -126,14 +122,17 @@ def main():
 		if n := fake.numCalls(); n != 4 {
 			t.Fatalf("want 4 calls, got %d", n)
 		}
+		if len(fake.orderTimeouts) != 0 {
+			t.Errorf("ordered waits expired for %v", fake.orderTimeouts)
+		}
 		keys := map[string]string{}
 		for _, d := range dispatchesOf(readJournal(t, cfg.RunDir)) {
 			keys[d.Path] = d.Key
 		}
 		return result, keys, fake.completionOrder(), fake, cfg
 	}
-	result1, keys1, order1, fake1, cfg1 := run(forward, "c")
-	result2, keys2, order2, _, _ := run(reverse, "a")
+	result1, keys1, order1, fake1, cfg1 := run("c", "b", "a")
+	result2, keys2, order2, _, _ := run("a", "b", "c")
 	// The runs really completed in opposite orders, so the key comparison is
 	// not vacuous: the whole orders are exact reverses of each other.
 	if got := strings.Join(order1, ","); got != "c,b,a,sum" {
@@ -157,7 +156,7 @@ def main():
 		}
 	}
 	// Resume the first run under the opposite order: zero calls, same result.
-	fake3 := &fakeExec{delayFor: reverse}
+	fake3 := &fakeExec{}
 	cfg1.Exec = fake3
 	result3, err := runScript(t, cfg1, script, "")
 	if err != nil {

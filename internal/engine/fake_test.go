@@ -37,8 +37,9 @@ type fakeExec struct {
 	honorCtx       bool
 	onRun          func(call Call)
 	onCorrect      func(call Call)
-	firstFinisher  string // label that must complete first; the others wait on finisherDone
-	finisherDone   chan struct{}
+	order          []string // completion order a test pins; each label waits for its predecessor
+	orderDone      map[string]chan struct{}
+	orderTimeouts  []string // labels whose ordered wait expired
 
 	calls        []Call
 	correctCalls []Call
@@ -79,24 +80,37 @@ func (f *fakeExec) Run(ctx context.Context, call Call) (Outcome, error) {
 	}
 	label := call.Options.Label
 	defer func() {
-		// A test that sets firstFinisher makes every other label wait
-		// (bounded) until the chosen one has entered the completion log, so
-		// the completion order does not depend on dispatch timing.
-		if f.firstFinisher != "" && label != f.firstFinisher {
-			f.mu.Lock()
-			done := f.finisherDone
-			f.mu.Unlock()
-			if done != nil {
-				select {
-				case <-done:
-				case <-time.After(5 * time.Second):
-				}
+		// A test that sets order makes each label wait (bounded) for its
+		// predecessor's completion signal before entering the log, so the
+		// order does not depend on dispatch timing; an expired wait is
+		// recorded for the test to fail on.
+		var wait <-chan struct{}
+		f.mu.Lock()
+		if f.orderDone == nil && len(f.order) > 0 {
+			f.orderDone = map[string]chan struct{}{}
+			for _, l := range f.order {
+				f.orderDone[l] = make(chan struct{})
+			}
+		}
+		for i, l := range f.order {
+			if l == label && i > 0 {
+				wait = f.orderDone[f.order[i-1]]
+			}
+		}
+		f.mu.Unlock()
+		if wait != nil {
+			select {
+			case <-wait:
+			case <-time.After(5 * time.Second):
+				f.mu.Lock()
+				f.orderTimeouts = append(f.orderTimeouts, label)
+				f.mu.Unlock()
 			}
 		}
 		f.mu.Lock()
 		f.completed = append(f.completed, label)
-		if label == f.firstFinisher && f.finisherDone != nil {
-			close(f.finisherDone)
+		if ch, ok := f.orderDone[label]; ok {
+			close(ch)
 		}
 		f.mu.Unlock()
 	}()
