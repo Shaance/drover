@@ -57,7 +57,9 @@ Multi-model panels and swarms are written today as skill prose plus coordinator 
 4. Drover waits for the run to settle and checks its state.
    - It calls `herder --json wait <run> --repo <repo> --soft-deadline <remaining>`, where `remaining` counts from the journaled dispatch time and is clamped at 0. `--repo` makes a missing run read `not_found`.
    - It reads the JSON envelope, not the exit code (`wait` exits 1 on stopped, failed and timed-out runs).
-   - Only `finished` for the current attempt counts as a result. Drover settles an attempt `failed` only when herder reports its run `stopped` or `failed`. `blocked` (for example Claude waiting for permission) is stopped with `herder stop`. A wait that times out or reads `unknown` is followed by `herder stop`. After any stop, and after a stop that fails, drover reads the run's state again. A run that finished before the stop landed goes on to step 5, so a blocked run that someone answered settles from its own result. `stopped` output is kept as partial evidence, never as a result.
+   - Only `finished` for the current attempt counts as a result. Drover settles an attempt `failed` only when herder reports its run `stopped` or `failed`; `stopped` output is kept as partial evidence, never as a result.
+   - `blocked` (for example Claude waiting for permission), a wait that times out and a run that reads `unknown` are all followed by `herder stop`.
+   - After any stop, including one that fails, drover reads the run's state again. A run that finished before the stop landed goes on to step 5, so a blocked run that someone answered settles from its own result.
 5. Drover reads `herder --json report <run>`, writes the full report to the workflow's artifact path when one is set, and validates the last fenced JSON block.
    - On failure it sends one corrective `herder --json resume <run> --brief <delta> --request-id drover:<run>:<hash>/fix` and repeats step 4 to 5. The delta is written once per call attempt under `briefs/` and resent byte-identical on replay.
    - A second failure records `schema_null` and returns `null` to the script.
