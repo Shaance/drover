@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	"go.starlark.net/starlark"
 	"go.starlark.net/syntax"
@@ -37,9 +38,18 @@ type Options struct {
 type Call struct {
 	Key, Path string
 	Attempt   int
-	Prompt    string
-	Options   Options
-	Route     Route
+	// DispatchedAt is the attempt's journaled dispatch time; on a re-attached
+	// attempt, the time already in the journal. Backends count per-call
+	// deadlines from it.
+	DispatchedAt time.Time
+	// Reattached reports that the attempt was open in the journal when this
+	// invocation reached it (no new dispatch line). A backend must not treat
+	// a pre-receipt refusal on a re-attached attempt as proof the original
+	// launch never happened.
+	Reattached bool
+	Prompt     string
+	Options    Options
+	Route      Route
 }
 
 // Status is the settle status of a call.
@@ -85,9 +95,14 @@ type Executor interface {
 type Config struct {
 	RunDir, WorkDir string
 	Cap             int
-	Exec            Executor
-	Routes          Resolver
-	Progress        io.Writer
+	// MaxCalls caps the run at this many dispatch lines, counted across
+	// resumes: the run stops before writing dispatch line MaxCalls+1. A
+	// re-attached open attempt writes no line and does not count. 0 means no
+	// cap.
+	MaxCalls int
+	Exec     Executor
+	Routes   Resolver
+	Progress io.Writer
 }
 
 // Run executes the workflow script and returns main()'s return value as JSON.
@@ -157,6 +172,9 @@ func checkConfig(cfg Config) (int, error) {
 	}
 	if capLimit < 1 || capLimit > 16 {
 		return 0, fmt.Errorf("cap %d out of range 1..16", cfg.Cap)
+	}
+	if cfg.MaxCalls < 0 {
+		return 0, fmt.Errorf("max calls %d out of range (0 means no cap)", cfg.MaxCalls)
 	}
 	if cfg.RunDir == "" || cfg.WorkDir == "" {
 		return 0, fmt.Errorf("RunDir and WorkDir are required")

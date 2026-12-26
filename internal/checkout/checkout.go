@@ -1,0 +1,315 @@
+// Package checkout pins a work tree's reviewed state: HEAD plus a hash of the uncommitted changes, read without writing to the repo.
+package checkout
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+)
+
+// Pin identifies the reviewed state of a checkout.
+type Pin struct {
+	Head    string // full commit SHA
+	Changes string // hex sha256 over the diff against HEAD and the untracked files
+}
+
+// ErrNotWorkTree means repo is not a git work tree or has no commit yet.
+var ErrNotWorkTree = errors.New("not a git work tree or has no commit")
+
+// ErrFilteredPath means a tracked path's filter attribute names a configured
+// driver. Read refuses to pin it: with the driver's clean overridden empty,
+// the raw content git compares depends on the stat cache, not only on
+// content, so the pin would move when a reviewer merely touches the file.
+var ErrFilteredPath = errors.New("tracked path uses a configured git filter")
+
+// ChangedError means the checkout no longer matches the pinned state.
+type ChangedError struct{ Want, Got Pin }
+
+func (e *ChangedError) Error() string {
+	var what []string
+	if e.Want.Head != e.Got.Head {
+		what = append(what, "HEAD")
+	}
+	if e.Want.Changes != e.Got.Changes {
+		what = append(what, "uncommitted changes")
+	}
+	return "checkout changed: " + strings.Join(what, " and ")
+}
+
+// gitCmd builds a read-only git invocation: no optional locks, no fsmonitor
+// hook, no repo-configured programs. env carries extras such as GIT_INDEX_FILE.
+func gitCmd(ctx context.Context, repo string, env []string, args ...string) *exec.Cmd {
+	argv := append([]string{"-C", repo, "-c", "core.fsmonitor=false"}, args...)
+	cmd := exec.CommandContext(ctx, "git", argv...)
+	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
+	cmd.Env = append(cmd.Env, env...)
+	return cmd
+}
+
+func gitOut(ctx context.Context, repo string, env []string, args ...string) (string, error) {
+	cmd := gitCmd(ctx, repo, env, args...)
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(errBuf.String()))
+	}
+	return out.String(), nil
+}
+
+// scratchIndex copies the repo's index into a scratch directory and returns
+// the GIT_INDEX_FILE entry for the copy plus a cleanup func: git diff writes
+// the refreshed stat cache back even with GIT_OPTIONAL_LOCKS=0, so commands
+// run against the copy and the repo's index is never opened for writing. A
+// repo without an index gets a nonexistent path, which git treats as empty.
+func scratchIndex(gitDir string) ([]string, func(), error) {
+	dir, err := os.MkdirTemp("", "checkout-index-")
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanup := func() { os.RemoveAll(dir) }
+	tmp := filepath.Join(dir, "index")
+	data, err := os.ReadFile(filepath.Join(gitDir, "index"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []string{"GIT_INDEX_FILE=" + tmp}, cleanup, nil
+		}
+		cleanup()
+		return nil, nil, err
+	}
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	return []string{"GIT_INDEX_FILE=" + tmp}, cleanup, nil
+}
+
+// filterDriver is a configured git filter driver: any filter.<name>.* key
+// configures the name; clean and process record the overrides Read must pass.
+type filterDriver struct{ clean, process bool }
+
+// filterArgs enumerates the configured filter drivers and returns -c options
+// overriding each driver's clean and process to empty, plus the drivers
+// themselves. The overrides stay on every later git call so no configured
+// program runs even if attributes change before the diff. Exit 1 means no
+// driver is configured.
+func filterArgs(ctx context.Context, repo string) ([]string, map[string]filterDriver, error) {
+	out, err := gitOut(ctx, repo, nil, "config", "-z", "--get-regexp", `^filter\.`)
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return nil, nil, nil // no driver configured
+		}
+		return nil, nil, fmt.Errorf("checkout %s: %w", repo, err)
+	}
+	drivers := map[string]filterDriver{}
+	for _, entry := range strings.Split(out, "\x00") {
+		key, _, _ := strings.Cut(entry, "\n")
+		rest := strings.TrimPrefix(key, "filter.")
+		i := strings.LastIndex(rest, ".")
+		if i < 0 {
+			continue
+		}
+		d := drivers[rest[:i]]
+		switch rest[i+1:] {
+		case "clean":
+			d.clean = true
+		case "process":
+			d.process = true
+		}
+		drivers[rest[:i]] = d
+	}
+	names := make([]string, 0, len(drivers))
+	for name := range drivers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var args []string
+	for _, name := range names {
+		if drivers[name].clean {
+			args = append(args, "-c", "filter."+name+".clean=")
+		}
+		if drivers[name].process {
+			args = append(args, "-c", "filter."+name+".process=")
+		}
+	}
+	return args, drivers, nil
+}
+
+// checkFilteredPaths fails with ErrFilteredPath when a tracked path's filter
+// attribute names a configured driver, naming the driver and the first such
+// path in ls-files order; unused drivers are ignored, required or not.
+// check-attr reads attribute files only and runs no programs.
+func checkFilteredPaths(ctx context.Context, repo string, env, fa []string, drivers map[string]filterDriver) error {
+	out, err := gitOut(ctx, repo, env, slices.Concat(fa, []string{"ls-files", "-z"})...)
+	if err != nil {
+		return fmt.Errorf("checkout %s: %w", repo, err)
+	}
+	ca := gitCmd(ctx, repo, env, slices.Concat(fa, []string{"check-attr", "--stdin", "-z", "filter"})...)
+	ca.Stdin = strings.NewReader(out)
+	var attr, errBuf bytes.Buffer
+	ca.Stdout = &attr
+	ca.Stderr = &errBuf
+	if err := ca.Run(); err != nil {
+		return fmt.Errorf("checkout %s: git check-attr: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
+	}
+	// Triples of path, attribute, value, NUL-separated, in ls-files order.
+	f := strings.Split(attr.String(), "\x00")
+	for i := 0; i+2 < len(f); i += 3 {
+		if _, ok := drivers[f[i+2]]; ok {
+			return fmt.Errorf("checkout %s: tracked path %q uses configured filter driver %q: %w", repo, f[i], f[i+2], ErrFilteredPath)
+		}
+	}
+	return nil
+}
+
+// notWorkTree wraps err as ErrNotWorkTree when git ran and rejected the repo;
+// other errors (git missing, cancelled context) pass through unchanged.
+func notWorkTree(repo string, err error) error {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return fmt.Errorf("checkout %s: %v: %w", repo, err, ErrNotWorkTree)
+	}
+	return err
+}
+
+// Read pins the checkout at repo: it never writes to the repo, never runs
+// configured programs (external diff, textconv, fsmonitor, clean/process
+// filters), and refuses tracked paths using a configured driver.
+func Read(ctx context.Context, repo string) (Pin, error) {
+	if err := ctx.Err(); err != nil {
+		return Pin{}, err
+	}
+	out, err := gitOut(ctx, repo, nil, "rev-parse", "--is-inside-work-tree", "--show-toplevel")
+	if err != nil {
+		return Pin{}, notWorkTree(repo, err)
+	}
+	// Refuse non-root paths: herder requires the root and a subdirectory pin
+	// misses outside untracked files; SameFile lets symlinks to the root pass.
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 2 || lines[0] != "true" {
+		return Pin{}, fmt.Errorf("checkout %s: %w", repo, ErrNotWorkTree)
+	}
+	root := lines[1]
+	rootInfo, rerr := os.Stat(root)
+	argInfo, aerr := os.Stat(repo)
+	if err := errors.Join(rerr, aerr); err != nil {
+		return Pin{}, fmt.Errorf("checkout %s: %w", repo, err)
+	}
+	if !os.SameFile(rootInfo, argInfo) {
+		return Pin{}, fmt.Errorf("checkout %s: not the work tree root %s: %w", repo, root, ErrNotWorkTree)
+	}
+	head, err := gitOut(ctx, repo, nil, "rev-parse", "--verify", "HEAD")
+	if err != nil {
+		return Pin{}, notWorkTree(repo, err)
+	}
+	fa, drivers, err := filterArgs(ctx, repo)
+	if err != nil {
+		return Pin{}, err
+	}
+	gitDir, err := gitOut(ctx, repo, nil, slices.Concat(fa, []string{"rev-parse", "--absolute-git-dir"})...)
+	if err != nil {
+		return Pin{}, fmt.Errorf("checkout %s: %w", repo, err)
+	}
+	env, cleanup, err := scratchIndex(strings.TrimSpace(gitDir))
+	if err != nil {
+		return Pin{}, fmt.Errorf("checkout %s: %w", repo, err)
+	}
+	defer cleanup()
+	if len(drivers) > 0 {
+		if err := checkFilteredPaths(ctx, repo, env, fa, drivers); err != nil {
+			return Pin{}, err
+		}
+	}
+	pin := Pin{Head: strings.TrimSpace(head)}
+
+	h := sha256.New()
+	// The diff streams straight into the hash; it is never buffered whole.
+	cmd := gitCmd(ctx, repo, env, slices.Concat(fa, []string{"diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD"})...)
+	cmd.Stdout = h
+	var errBuf bytes.Buffer
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		return Pin{}, fmt.Errorf("checkout %s: git diff: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
+	}
+
+	out, err = gitOut(ctx, repo, env, slices.Concat(fa, []string{"ls-files", "--others", "--exclude-standard", "-z"})...)
+	if err != nil {
+		return Pin{}, fmt.Errorf("checkout %s: %w", repo, err)
+	}
+	var paths []string
+	for _, p := range strings.Split(out, "\x00") {
+		if p != "" {
+			paths = append(paths, p)
+		}
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		h.Write([]byte(p))
+		h.Write([]byte{0})
+		sum, err := entryHash(filepath.Join(repo, filepath.FromSlash(p)))
+		if err != nil {
+			return Pin{}, fmt.Errorf("checkout %s: %w", repo, err)
+		}
+		h.Write([]byte(sum))
+		h.Write([]byte{0})
+	}
+	pin.Changes = hex.EncodeToString(h.Sum(nil))
+	return pin, nil
+}
+
+// dirEntryHash is the fixed digest for an untracked directory entry (nested repo or worktree): sha256 of "directory".
+var dirEntryHash = fmt.Sprintf("%x", sha256.Sum256([]byte("directory")))
+
+// entryHash hashes an untracked entry the way git stores it: a symlink's link
+// text, a directory's fixed marker, else content streamed into a fresh sha256.
+// Directory entries are hashed by name only — edits inside do not move the pin.
+func entryHash(path string) (string, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if fi.IsDir() {
+		return dirEntryHash, nil
+	}
+	h := sha256.New()
+	if fi.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(path)
+		if err != nil {
+			return "", err
+		}
+		h.Write([]byte(target))
+	} else {
+		f, err := os.Open(path)
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+		if _, err := io.Copy(h, f); err != nil {
+			return "", err
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// Verify returns nil when the checkout still matches want, else *ChangedError.
+func Verify(ctx context.Context, repo string, want Pin) error {
+	got, err := Read(ctx, repo)
+	if err != nil {
+		return err
+	}
+	if got != want {
+		return &ChangedError{Want: want, Got: got}
+	}
+	return nil
+}

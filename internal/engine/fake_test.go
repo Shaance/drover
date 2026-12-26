@@ -298,6 +298,7 @@ func runScript(t *testing.T, cfg Config, script, args string) (json.RawMessage, 
 // names.
 type journalLine struct {
 	Type    string          `json:"type"`
+	Time    string          `json:"time"`
 	Key     string          `json:"key"`
 	Path    string          `json:"path"`
 	Attempt int             `json:"attempt"`

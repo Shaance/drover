@@ -1,0 +1,253 @@
+// Package routes loads drover's model routing table from three layers —
+// presets.json, routes.toml, then --route flags, later winning per model —
+// and resolves (model, effort) to engine.Route.
+package routes
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/BurntSushi/toml"
+	"github.com/Shaance/drover/internal/engine"
+)
+
+// Sources are the three routing layers, in increasing precedence.
+type Sources struct {
+	PresetsPath string   // ai-skills presets.json; a missing file is an empty layer
+	RoutesPath  string   // the user's routes.toml; a missing file is an empty layer
+	Flags       []string // values of repeated --route flags, in command-line order
+}
+
+// FlagError is a malformed --route value.
+type FlagError struct {
+	Flag string
+	Err  error
+}
+
+func (e *FlagError) Error() string { return fmt.Sprintf("invalid --route value %q: %v", e.Flag, e.Err) }
+func (e *FlagError) Unwrap() error { return e.Err }
+
+// FileError is an unreadable or malformed presets.json or routes.toml.
+type FileError struct {
+	Path string
+	Err  error
+}
+
+func (e *FileError) Error() string { return fmt.Sprintf("%s: %v", e.Path, e.Err) }
+func (e *FileError) Unwrap() error { return e.Err }
+
+// entry is one model's effective route plus the effort rule of its layer.
+type entry struct {
+	source    string // "presets", "routes" or "flag"
+	executor  string
+	model     string
+	profile   string
+	efforts   []string          // presets: the allowed efforts
+	effortMap map[string]string // routes.toml: requested -> executor effort; nil passes through
+}
+
+// validate checks a routes.toml or --route entry; flag entries never carry a
+// profile, so the profile rule only bites file entries.
+func (e *entry) validate() error {
+	switch e.executor {
+	case "vibe", "codex", "claude":
+	case "":
+		return errors.New("executor is required (vibe, codex or claude)")
+	default:
+		return fmt.Errorf("unknown executor %q (vibe, codex or claude)", e.executor)
+	}
+	if e.model == "" {
+		return errors.New("model is required")
+	}
+	if e.profile != "" && e.executor != "claude" {
+		return fmt.Errorf("profile is only valid for the claude executor, not %q", e.executor)
+	}
+	return nil
+}
+
+// Table is the effective routing table once all layers are applied; Resolve
+// only reads it, so it is safe for concurrent use.
+type Table struct {
+	byModel map[string]entry
+}
+
+var _ engine.Resolver = (*Table)(nil)
+
+// Load merges the layers: presets.json, then routes.toml, then the --route
+// flags; a later layer replaces an earlier one for the same model.
+func Load(src Sources) (*Table, error) {
+	t := &Table{byModel: map[string]entry{}}
+	if err := t.loadPresets(src.PresetsPath); err != nil {
+		return nil, err
+	}
+	if err := t.loadRoutes(src.RoutesPath); err != nil {
+		return nil, err
+	}
+	for _, flag := range src.Flags {
+		if err := t.applyFlag(flag); err != nil {
+			return nil, err
+		}
+	}
+	return t, nil
+}
+
+// loadPresets applies layer 1: every model in the presets.json models object
+// runs on vibe under its own name with its listed efforts; other top-level
+// keys are ignored.
+func (t *Table) loadPresets(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return &FileError{Path: path, Err: err}
+	}
+	var doc struct {
+		Models map[string][]string `json:"models"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return &FileError{Path: path, Err: err}
+	}
+	for name, efforts := range doc.Models {
+		t.byModel[name] = entry{source: "presets", executor: "vibe", model: name, efforts: efforts}
+	}
+	return nil
+}
+
+// tomlDoc is the routes.toml shape; keys outside it are rejected through
+// MetaData.Undecoded.
+type tomlDoc struct {
+	Models map[string]tomlModel `toml:"models"`
+}
+
+type tomlModel struct {
+	Executor string            `toml:"executor"`
+	Model    string            `toml:"model"`
+	Profile  string            `toml:"profile"`
+	Efforts  map[string]string `toml:"efforts"`
+}
+
+// loadRoutes applies layer 2: a routes.toml entry replaces the layer-1 route
+// for that model entirely.
+func (t *Table) loadRoutes(path string) error {
+	var doc tomlDoc
+	md, err := toml.DecodeFile(path, &doc)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return &FileError{Path: path, Err: err}
+	}
+	if keys := md.Undecoded(); len(keys) > 0 {
+		names := make([]string, len(keys))
+		for i, k := range keys {
+			names[i] = k.String()
+		}
+		return &FileError{Path: path, Err: fmt.Errorf("unknown keys: %s", strings.Join(names, ", "))}
+	}
+	// Sorted names keep the reported error deterministic.
+	for _, name := range slices.Sorted(maps.Keys(doc.Models)) {
+		m := doc.Models[name]
+		e := entry{source: "routes", executor: m.Executor, model: m.Model, profile: m.Profile, effortMap: m.Efforts}
+		if e.profile != "" && !filepath.IsAbs(e.profile) {
+			// A relative profile resolves against the routes.toml directory, so
+			// key, snapshot and herder argv carry one absolute path from any cwd.
+			abs, err := filepath.Abs(filepath.Join(filepath.Dir(path), e.profile))
+			if err != nil {
+				return &FileError{Path: path, Err: err}
+			}
+			e.profile = abs
+		}
+		if err := e.validate(); err != nil {
+			return &FileError{Path: path, Err: fmt.Errorf("models.%s: %w", name, err)}
+		}
+		t.byModel[name] = e
+	}
+	return nil
+}
+
+// applyFlag applies layer 3: <model>=<executor>:<executor model>; the
+// requested effort passes through unchanged, no profile, later flag wins.
+func (t *Table) applyFlag(flag string) error {
+	model, rest, ok1 := strings.Cut(flag, "=")
+	executor, exModel, ok2 := strings.Cut(rest, ":")
+	if !ok1 || !ok2 || model == "" || exModel == "" {
+		return &FlagError{Flag: flag, Err: errors.New("want <model>=<executor>:<executor model>")}
+	}
+	e := entry{source: "flag", executor: executor, model: exModel}
+	if err := e.validate(); err != nil {
+		return &FlagError{Flag: flag, Err: err}
+	}
+	t.byModel[model] = e
+	return nil
+}
+
+// Resolve maps a requested model and effort to the effective route.
+func (t *Table) Resolve(model, effort string) (engine.Route, error) {
+	e, ok := t.byModel[model]
+	if !ok {
+		return engine.Route{}, fmt.Errorf("no route for model %s; add it to routes.toml or pass --route", model)
+	}
+	r := engine.Route{Executor: e.executor, Model: e.model, Profile: e.profile}
+	// An empty requested effort resolves with an empty Effort in every
+	// layer; a non-empty effort follows the layer's rule.
+	switch e.source {
+	case "presets":
+		if effort != "" && !slices.Contains(e.efforts, effort) {
+			return engine.Route{}, fmt.Errorf("model %s: effort %q not allowed (allowed: %s)",
+				model, effort, strings.Join(e.efforts, ", "))
+		}
+		r.Effort = effort
+	case "routes":
+		if effort != "" && e.effortMap != nil {
+			mapped, ok := e.effortMap[effort]
+			if !ok {
+				return engine.Route{}, fmt.Errorf("model %s: effort %q not in efforts table (allowed: %s)",
+					model, effort, strings.Join(slices.Sorted(maps.Keys(e.effortMap)), ", "))
+			}
+			r.Effort = mapped
+		} else {
+			r.Effort = effort
+		}
+	default: // "flag": the requested effort passes through unchanged.
+		r.Effort = effort
+	}
+	return r, nil
+}
+
+// Snapshot returns the effective table as deterministic JSON: sorted map
+// keys, fixed field order, byte-identical across calls and processes.
+func (t *Table) Snapshot() json.RawMessage {
+	type snapEntry struct {
+		Source   string          `json:"source"`
+		Executor string          `json:"executor"`
+		Model    string          `json:"model"`
+		Profile  string          `json:"profile,omitempty"`
+		Efforts  json.RawMessage `json:"efforts,omitempty"`
+	}
+	models := make(map[string]snapEntry, len(t.byModel))
+	for name, e := range t.byModel {
+		s := snapEntry{Source: e.source, Executor: e.executor, Model: e.model, Profile: e.profile}
+		switch e.source {
+		case "presets":
+			s.Efforts, _ = json.Marshal(e.efforts)
+		case "routes":
+			if e.effortMap != nil {
+				s.Efforts, _ = json.Marshal(e.effortMap)
+			}
+		}
+		models[name] = s
+	}
+	// Strings and string maps never fail to marshal.
+	out, _ := json.Marshal(struct {
+		Models map[string]snapEntry `json:"models"`
+	}{Models: models})
+	return out
+}

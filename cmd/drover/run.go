@@ -1,0 +1,385 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"syscall"
+	"time"
+
+	"github.com/Shaance/drover/internal/atomicfile"
+	"github.com/Shaance/drover/internal/checkout"
+	"github.com/Shaance/drover/internal/engine"
+	"github.com/Shaance/drover/internal/herder"
+	"github.com/Shaance/drover/internal/proc"
+	"github.com/Shaance/drover/internal/routes"
+)
+
+func fail(stderr io.Writer, code int, format string, args ...any) int {
+	fmt.Fprintf(stderr, "drover: "+format+"\n", args...)
+	return code
+}
+
+// intFlag parses an optional non-negative integer flag with a default.
+func intFlag(vals map[string][]string, name string, def int) (int, error) {
+	v := first(vals, name)
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("bad --%s %q", name, v)
+	}
+	return n, nil
+}
+
+func cmdRun(args []string, stdout, stderr io.Writer) int {
+	pos, vals, err := parseFlags(args,
+		[]string{"args", "repo", "route", "max-calls", "cap", "deadline"}, []string{"route"})
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
+	if len(pos) != 1 {
+		return fail(stderr, 2, "run: want exactly one script path")
+	}
+	scriptPath := pos[0]
+	script, err := os.ReadFile(scriptPath)
+	if err != nil {
+		return fail(stderr, 2, "reading script: %v", err)
+	}
+	argsJSON := json.RawMessage("{}")
+	if f := first(vals, "args"); f != "" {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			return fail(stderr, 2, "reading --args: %v", err)
+		}
+		argsJSON = json.RawMessage(data)
+	}
+	maxCalls, err := intFlag(vals, "max-calls", 200)
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
+	capN, err := intFlag(vals, "cap", 4)
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
+	if capN < 1 || capN > 16 {
+		// Usage error before any setup: no checkout read, no run directory.
+		return fail(stderr, 2, "cap %d out of range 1..16", capN)
+	}
+	deadline := 30 * time.Minute
+	if v := first(vals, "deadline"); v != "" {
+		if deadline, err = time.ParseDuration(v); err != nil {
+			return fail(stderr, 2, "bad --deadline %q", v)
+		}
+		if deadline <= 0 {
+			return fail(stderr, 2, "bad --deadline %q: must be positive", v)
+		}
+	}
+	repo := first(vals, "repo")
+	if repo == "" {
+		if repo, err = os.Getwd(); err != nil {
+			return fail(stderr, 2, "cwd: %v", err)
+		}
+	}
+	// The canonical checkout (absolute, symlinks resolved) is what every
+	// herder call and the pin use, so a resume from another directory cannot
+	// silently accept a different clone. Join the cwd without cleaning:
+	// filepath.Abs cleans lexically, misresolving a symlink followed by ".."
+	// (the kernel resolves ".." against the symlink's target).
+	if !filepath.IsAbs(repo) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return fail(stderr, 2, "cwd: %v", err)
+		}
+		repo = cwd + string(os.PathSeparator) + repo
+	}
+	if repo, err = filepath.EvalSymlinks(repo); err != nil {
+		return fail(stderr, 2, "repo: %v", err)
+	}
+	ctx := context.Background()
+	pin, err := checkout.Read(ctx, repo)
+	if err != nil {
+		return fail(stderr, exitCode(err), "%v", err)
+	}
+	src, err := routeSources(vals["route"])
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
+	table, err := routes.Load(src)
+	if err != nil {
+		return fail(stderr, exitCode(err), "%v", err)
+	}
+	bin, err := resolveHerder()
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
+	herderDir, err := herderStateDir()
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
+	stateDir, err := stateDir()
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
+	runID, runDir, err := reserveRunDir(filepath.Join(stateDir, "runs"), newRunID)
+	if err != nil {
+		return fail(stderr, 1, "run dir: %v", err)
+	}
+	lock, err := proc.TryLock(filepath.Join(runDir, "lock"))
+	if err != nil {
+		return fail(stderr, exitCode(err), "%v", err)
+	}
+	defer lock.Close()
+	sum := sha256.Sum256(script)
+	m := &meta{
+		RunID: runID, Repo: repo, Pin: pin,
+		ScriptName: filepath.Base(scriptPath), ScriptSHA256: hex.EncodeToString(sum[:]),
+		HerderBin: bin, HerderStateDir: herderDir,
+		Routes: table.Snapshot(), RouteFlags: vals["route"], MaxCalls: maxCalls, Cap: capN,
+		Deadline: deadline.String(),
+		Status:   "running",
+	}
+	if err := atomicfile.Write(filepath.Join(runDir, "script"), script, 0o644); err != nil {
+		return fail(stderr, 1, "storing script: %v", err)
+	}
+	if err := atomicfile.Write(filepath.Join(runDir, "args.json"), argsJSON, 0o644); err != nil {
+		return fail(stderr, 1, "storing args: %v", err)
+	}
+	if err := recordProcess(m); err != nil {
+		return fail(stderr, 1, "%v", err)
+	}
+	if err := writeMeta(runDir, m); err != nil {
+		return fail(stderr, 1, "writing meta.json: %v", err)
+	}
+	// The run ID is durable: print it before the script runs so an operator
+	// can resume after a crash without scanning the state directory.
+	fmt.Fprintf(stderr, "drover: run %s\n", runID)
+	backend, engCfg := engineFor(m, runDir, table, deadline, stderr)
+	return execute(runDir, m, backend, engCfg, script, argsJSON, stdout, stderr)
+}
+
+func cmdResume(args []string, stdout, stderr io.Writer) int {
+	pos, vals, err := parseFlags(args, []string{"route", "max-calls"}, []string{"route"})
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
+	if len(pos) != 1 {
+		return fail(stderr, 2, "resume: want exactly one run ID")
+	}
+	stateDir, err := stateDir()
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
+	runDir := filepath.Join(stateDir, "runs", pos[0])
+	if _, err := os.Stat(runDir); err != nil {
+		return fail(stderr, 2, "no such run %s", pos[0])
+	}
+	lock, err := proc.TryLock(filepath.Join(runDir, "lock"))
+	if err != nil {
+		return fail(stderr, exitCode(err), "resume refused: %v", err)
+	}
+	defer lock.Close()
+	m, err := readMeta(runDir)
+	if err != nil {
+		return fail(stderr, 1, "%v", err)
+	}
+	// The stored deadline is validated before anything else touches the run:
+	// no orphan handling, no meta write, no checkout read.
+	deadline, err := time.ParseDuration(m.Deadline)
+	if err != nil {
+		return fail(stderr, 1, "meta.json: bad deadline %q: %v", m.Deadline, err)
+	}
+	if deadline <= 0 {
+		return fail(stderr, 1, "meta.json: bad deadline %q: must be positive", m.Deadline)
+	}
+	script, err := os.ReadFile(filepath.Join(runDir, "script"))
+	if err != nil {
+		return fail(stderr, 1, "reading stored script: %v", err)
+	}
+	sum := sha256.Sum256(script)
+	if hex.EncodeToString(sum[:]) != m.ScriptSHA256 {
+		return fail(stderr, 1, "resume refused: the stored script's hash differs from meta.json")
+	}
+	argsJSON, err := os.ReadFile(filepath.Join(runDir, "args.json"))
+	if err != nil {
+		// Stored inputs are part of the work: never substitute {} for a
+		// read failure, which would run different work under the same keys.
+		return fail(stderr, 1, "reading stored args: %v", err)
+	}
+	ctx := context.Background()
+	if err := checkout.Verify(ctx, m.Repo, m.Pin); err != nil {
+		return fail(stderr, exitCode(err), "resume refused: %v", err)
+	}
+	// Resume rebuilds the flag layer from the run's recorded flag routes,
+	// then applies new --route flags last; the file layers reload fresh.
+	flags := append(append([]string{}, m.RouteFlags...), vals["route"]...)
+	src, err := routeSources(flags)
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
+	table, err := routes.Load(src)
+	if err != nil {
+		return fail(stderr, exitCode(err), "%v", err)
+	}
+	maxCalls, err := intFlag(vals, "max-calls", m.MaxCalls)
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
+	// Orphan handling (statechart rule 4): wait for the killed drover's
+	// herder mutators before replaying, then end its stale observers.
+	if err := handleOrphans(m, orphanBound, stderr); err != nil {
+		return fail(stderr, 1, "resume refused: %v", err)
+	}
+	// The resume leads its own group and records it before the first dispatch.
+	if err := recordProcess(m); err != nil {
+		return fail(stderr, 1, "%v", err)
+	}
+	m.MaxCalls = maxCalls
+	m.RouteFlags = flags
+	m.Routes = table.Snapshot()
+	m.Status = "running"
+	if err := writeMeta(runDir, m); err != nil {
+		return fail(stderr, 1, "writing meta.json: %v", err)
+	}
+	backend, engCfg := engineFor(m, runDir, table, deadline, stderr)
+	return execute(runDir, m, backend, engCfg, script, argsJSON, stdout, stderr)
+}
+
+func engineFor(m *meta, runDir string, table *routes.Table, deadline time.Duration, stderr io.Writer) (*herder.Backend, engine.Config) {
+	backend := herder.New(herder.Config{
+		Bin: m.HerderBin, Repo: m.Repo, StateDir: m.HerderStateDir, RunID: m.RunID, RunDir: runDir,
+		ExpectedHead: m.Pin.Head, Deadline: deadline,
+		CheckPin: func(ctx context.Context) error { return checkout.Verify(ctx, m.Repo, m.Pin) },
+	})
+	cfg := engine.Config{
+		RunDir: runDir, WorkDir: m.Repo, Cap: m.Cap, MaxCalls: m.MaxCalls,
+		Exec: backend, Routes: table, Progress: stderr,
+	}
+	return backend, cfg
+}
+
+// execute runs the engine with signal handling: 0 with the result JSON on
+// stdout and in result.json, 3 when the workflow finished but calls settled
+// failed during this invocation, 1 on a workflow error, 130 on interrupt
+// after printing the in-flight herder runs.
+func execute(runDir string, m *meta, backend *herder.Backend, engCfg engine.Config, script, argsJSON []byte, stdout, stderr io.Writer) int {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sig := make(chan os.Signal, 2)
+	signal.Notify(sig, syscall.SIGINT)
+	defer signal.Stop(sig)
+	go func() {
+		<-sig
+		cancel() // first SIGINT: a pause; running workers continue
+		<-sig
+		os.Exit(130) // second SIGINT: exit at once
+	}()
+	interrupted := func() int {
+		ids := backend.InFlight()
+		for _, id := range ids {
+			fmt.Fprintf(stderr, "drover: herder run %s still in flight\n", id)
+		}
+		fmt.Fprintf(stderr, "drover: interrupted; drover resume %s collects them; herder stop <id> ends them\n", m.RunID)
+		if err := setStatus(runDir, m, "interrupted"); err != nil {
+			fmt.Fprintf(stderr, "drover: writing meta.json: %v\n", err)
+		}
+		return 130
+	}
+	// The per-key journal view before the run, under the run lock the caller
+	// holds: exit 3 counts only keys that settle failed during this invocation.
+	before, err := engine.ReadState(runDir)
+	if err != nil {
+		return fail(stderr, 1, "reading journal: %v", err)
+	}
+	result, err := engine.Run(ctx, engCfg, script, m.ScriptName, argsJSON)
+	if err != nil {
+		if ctx.Err() != nil {
+			// An interrupt landing after a real workflow error keeps its
+			// cause: print it before the pause guidance.
+			if !errors.Is(err, context.Canceled) {
+				fmt.Fprintf(stderr, "drover: %s\n", err)
+			}
+			return interrupted()
+		}
+		fmt.Fprintf(stderr, "drover: %s\n", err)
+		if err := setStatus(runDir, m, "error"); err != nil {
+			fmt.Fprintf(stderr, "drover: writing meta.json: %v\n", err)
+		}
+		return 1
+	}
+	// A cancellation observed when the engine returns successfully still
+	// exits 130: script-only work after the last call never checks the
+	// context, so the engine can finish normally under a cancelled one.
+	if ctx.Err() != nil {
+		return interrupted()
+	}
+	if err := atomicfile.Write(filepath.Join(runDir, "result.json"), result, 0o644); err != nil {
+		fmt.Fprintf(stderr, "drover: writing result.json: %v\n", err)
+		if err := setStatus(runDir, m, "error"); err != nil {
+			fmt.Fprintf(stderr, "drover: writing meta.json: %v\n", err)
+		}
+		return 1
+	}
+	fmt.Fprintln(stdout, string(result))
+	after, err := engine.ReadState(runDir)
+	if err != nil {
+		return fail(stderr, 1, "reading journal: %v", err)
+	}
+	// Exit 3: the workflow finished but a key settled failed during this
+	// invocation — a new key, an advanced attempt, or an attempt open at
+	// start. A key failed in an earlier invocation (a route change
+	// re-dispatches under a new key) is not retried and does not count.
+	if failed := failedDuring(before, after); len(failed) > 0 {
+		for _, p := range failed {
+			fmt.Fprintf(stderr, "drover: %s settled failed; drover resume %s retries them\n", p, m.RunID)
+		}
+		if err := setStatus(runDir, m, "ok"); err != nil {
+			fmt.Fprintf(stderr, "drover: writing meta.json: %v\n", err)
+		}
+		return 3
+	}
+	if err := setStatus(runDir, m, "ok"); err != nil {
+		fmt.Fprintf(stderr, "drover: writing meta.json: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// failedDuring returns the sorted paths whose key settled failed during this
+// invocation, comparing the per-key views read before and after the run under
+// the run lock. schema_null is not a failure.
+func failedDuring(before, after []engine.CallState) []string {
+	prior := make(map[string]engine.CallState, len(before))
+	for _, cs := range before {
+		prior[cs.Key] = cs
+	}
+	var out []string
+	for _, cs := range after {
+		if cs.Status != engine.StatusFailed {
+			continue
+		}
+		if b, ok := prior[cs.Key]; ok && b.Attempt == cs.Attempt && b.Status != "" {
+			continue // already settled before this invocation
+		}
+		out = append(out, cs.Path)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func first(vals map[string][]string, key string) string {
+	if v := vals[key]; len(v) > 0 {
+		return v[0]
+	}
+	return ""
+}

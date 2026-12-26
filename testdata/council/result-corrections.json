@@ -1,0 +1,1 @@
+{"findings":[{"author":"opus","check":null,"id":"C1","location":"src/payments/ledger.go:200","severity":"P2","summary":"Comment drift","survives":true}],"members":[{"artifact":".vibe-council/round-3/opus.md","counts":{"p0":0,"p1":0,"p2":0},"model":"opus","status":"ok","verdict":"approve"},{"artifact":".vibe-council/round-3/astra.md","model":"astra","status":"review_incomplete"}]}

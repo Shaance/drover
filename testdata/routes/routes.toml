@@ -1,0 +1,18 @@
+# Synthetic routes fixture for internal/routes tests.
+
+[models."alpha-model"]
+executor = "codex"
+model = "codex-alpha"
+
+[models."beta-model"]
+executor = "claude"
+model = "claude-beta"
+profile = "/profiles/beta"
+
+[models."beta-model".efforts]
+high = "high"
+max = "xhigh"
+
+[models."gamma-model"]
+executor = "vibe"
+model = "vibe-gamma"

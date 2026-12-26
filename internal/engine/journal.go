@@ -53,14 +53,16 @@ type keyState struct {
 }
 
 // journal owns the journal file: the loaded per-key index, the latest settle
-// per path, and the synced appends. The index is read-only during a Run; mu
+// per path, the number of dispatch lines (loaded plus appended, for the call
+// cap), and the synced appends. The index is read-only during a Run; mu
 // serializes appends (lock order: runner.mu, then journal.mu).
 type journal struct {
-	mu     sync.Mutex
-	f      *os.File
-	end    int64 // offset just past the last complete line
-	keys   map[string]keyState
-	latest map[string]Status // path -> status of its latest settle line, in journal order
+	mu        sync.Mutex
+	f         *os.File
+	end       int64 // offset just past the last complete line
+	keys      map[string]keyState
+	latest    map[string]Status // path -> status of its latest settle line, in journal order
+	dispCount int               // dispatch lines loaded plus appended this run
 }
 
 func openJournal(path string) (*journal, error) {
@@ -131,6 +133,7 @@ func (j *journal) loadLine(ln []byte) error {
 			return err
 		}
 		ks.disp = &d
+		j.dispCount++
 	case "settle":
 		var s settleLine
 		if err := json.Unmarshal(ln, &s); err != nil {
@@ -173,10 +176,22 @@ func (j *journal) append(v any) error {
 		return err
 	}
 	j.end += int64(n)
+	if _, ok := v.(*dispatchLine); ok {
+		j.dispCount++
+	}
 	if s, ok := v.(*settleLine); ok {
 		j.latest[s.Path] = s.Status
 	}
 	return nil
+}
+
+// dispatchCount returns the number of dispatch lines in the journal, loaded
+// plus appended. Called from the dispatch gate, which holds runner.mu; the
+// lock order (runner.mu, then journal.mu) is preserved.
+func (j *journal) dispatchCount() int {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.dispCount
 }
 
 func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }

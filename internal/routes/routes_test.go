@@ -1,0 +1,364 @@
+package routes
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/Shaance/drover/internal/engine"
+)
+
+const (
+	presetsFixture = "../../testdata/routes/presets.json"
+	routesFixture  = "../../testdata/routes/routes.toml"
+)
+
+// fullStack is the Sources used by the precedence and snapshot tests: every
+// layer present, alpha-model in all three, beta-model in presets and routes,
+// epsilon-model in presets only, gamma-model in routes only, delta-model in
+// flags only.
+var fullStack = Sources{
+	PresetsPath: presetsFixture,
+	RoutesPath:  routesFixture,
+	Flags:       []string{"delta-model=vibe:delta-v1", "alpha-model=claude:claude-alpha"},
+}
+
+func load(t *testing.T, src Sources) *Table {
+	t.Helper()
+	table, err := Load(src)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	return table
+}
+
+func mustResolve(t *testing.T, table *Table, model, effort string) engine.Route {
+	t.Helper()
+	r, err := table.Resolve(model, effort)
+	if err != nil {
+		t.Fatalf("Resolve(%q, %q): %v", model, effort, err)
+	}
+	return r
+}
+
+func writeFile(t *testing.T, name, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// Rule 1: each presets.json model runs on vibe under its own name; the
+// fixture's other top-level keys (schema, routes) are ignored, which Load
+// succeeding at all proves.
+func TestPresetsLayer(t *testing.T) {
+	table := load(t, Sources{PresetsPath: presetsFixture})
+	if r := mustResolve(t, table, "alpha-model", "low"); r != (engine.Route{Executor: "vibe", Model: "alpha-model", Effort: "low"}) {
+		t.Errorf("alpha-model/low: got %+v", r)
+	}
+	if r := mustResolve(t, table, "beta-model", "max"); r != (engine.Route{Executor: "vibe", Model: "beta-model", Effort: "max"}) {
+		t.Errorf("beta-model/max: got %+v", r)
+	}
+}
+
+// Rule 1 effort rules: a listed effort resolves, an unlisted one fails naming
+// the model and the allowed efforts, an empty effort resolves empty.
+func TestPresetsEffortRules(t *testing.T) {
+	table := load(t, Sources{PresetsPath: presetsFixture})
+	if r := mustResolve(t, table, "alpha-model", ""); r.Effort != "" || r.Executor != "vibe" {
+		t.Errorf("empty effort: got %+v", r)
+	}
+	_, err := table.Resolve("alpha-model", "max")
+	want := `model alpha-model: effort "max" not allowed (allowed: low, high)`
+	if err == nil || err.Error() != want {
+		t.Errorf("got %v, want error %q", err, want)
+	}
+}
+
+// Rule 2: a routes.toml entry sets executor, executor-side model and profile;
+// without an efforts table the requested effort passes through unchanged.
+func TestRoutesLayer(t *testing.T) {
+	table := load(t, Sources{RoutesPath: routesFixture})
+	if r := mustResolve(t, table, "alpha-model", "xhigh"); r != (engine.Route{Executor: "codex", Model: "codex-alpha", Effort: "xhigh"}) {
+		t.Errorf("alpha-model: got %+v", r)
+	}
+	if r := mustResolve(t, table, "gamma-model", ""); r != (engine.Route{Executor: "vibe", Model: "vibe-gamma"}) {
+		t.Errorf("gamma-model: got %+v", r)
+	}
+	if r := mustResolve(t, table, "beta-model", "high"); r != (engine.Route{Executor: "claude", Model: "claude-beta", Effort: "high", Profile: "/profiles/beta"}) {
+		t.Errorf("beta-model: got %+v", r)
+	}
+}
+
+// Rule 2 effort rules: with an efforts table only its keys resolve, mapped to
+// the executor effort; an empty requested effort resolves empty in every layer.
+func TestRoutesEffortsMap(t *testing.T) {
+	table := load(t, Sources{RoutesPath: routesFixture})
+	if r := mustResolve(t, table, "beta-model", "max"); r.Effort != "xhigh" {
+		t.Errorf("beta-model/max: got effort %q, want xhigh", r.Effort)
+	}
+	// Empty effort resolves empty even with an efforts table; non-empty
+	// efforts outside the table fail.
+	if r := mustResolve(t, table, "beta-model", ""); r.Effort != "" {
+		t.Errorf("beta-model empty effort: got %+v, want empty Effort", r)
+	}
+	for _, effort := range []string{"low", "medium"} {
+		_, err := table.Resolve("beta-model", effort)
+		want := fmt.Sprintf("model beta-model: effort %q not in efforts table (allowed: high, max)", effort)
+		if err == nil || err.Error() != want {
+			t.Errorf("effort %q: got %v, want error %q", effort, err, want)
+		}
+	}
+}
+
+// Rule 2: an entry replaces the layer-1 route for that model entirely,
+// effort rule included.
+func TestEntryReplacesPresets(t *testing.T) {
+	table := load(t, Sources{PresetsPath: presetsFixture, RoutesPath: routesFixture})
+	// presets allowed only low/high for alpha-model; the routes entry drops
+	// that list, so xhigh passes through on codex.
+	if r := mustResolve(t, table, "alpha-model", "xhigh"); r != (engine.Route{Executor: "codex", Model: "codex-alpha", Effort: "xhigh"}) {
+		t.Errorf("alpha-model: got %+v", r)
+	}
+	// presets allowed medium for beta-model; the routes efforts table does
+	// not list it, so it now fails.
+	if _, err := table.Resolve("beta-model", "medium"); err == nil {
+		t.Error("beta-model/medium: presets effort list still applied")
+	}
+}
+
+// Rule 3: a flag maps model to executor and executor-side model; the
+// requested effort passes through unchanged and there is no profile.
+func TestFlagLayer(t *testing.T) {
+	table := load(t, Sources{Flags: []string{"alpha-model=codex:codex-alpha", "delta-model=vibe:delta-v1"}})
+	if r := mustResolve(t, table, "alpha-model", "max"); r != (engine.Route{Executor: "codex", Model: "codex-alpha", Effort: "max"}) {
+		t.Errorf("alpha-model: got %+v", r)
+	}
+	if r := mustResolve(t, table, "delta-model", ""); r != (engine.Route{Executor: "vibe", Model: "delta-v1"}) {
+		t.Errorf("delta-model: got %+v", r)
+	}
+}
+
+// Rule 3: a later flag for the same model wins.
+func TestFlagLaterWins(t *testing.T) {
+	table := load(t, Sources{Flags: []string{"delta-model=vibe:delta-v1", "delta-model=codex:delta-c1"}})
+	if r := mustResolve(t, table, "delta-model", "high"); r != (engine.Route{Executor: "codex", Model: "delta-c1", Effort: "high"}) {
+		t.Errorf("got %+v", r)
+	}
+}
+
+// Precedence: flags over routes.toml over presets.json.
+func TestPrecedence(t *testing.T) {
+	table := load(t, fullStack)
+	cases := []struct {
+		model, effort string
+		want          engine.Route
+	}{
+		{"alpha-model", "max", engine.Route{Executor: "claude", Model: "claude-alpha", Effort: "max"}},                            // flag over routes over presets
+		{"beta-model", "max", engine.Route{Executor: "claude", Model: "claude-beta", Effort: "xhigh", Profile: "/profiles/beta"}}, // routes over presets
+		{"gamma-model", "low", engine.Route{Executor: "vibe", Model: "vibe-gamma", Effort: "low"}},                                // routes only
+		{"epsilon-model", "low", engine.Route{Executor: "vibe", Model: "epsilon-model", Effort: "low"}},                           // presets only
+		{"delta-model", "high", engine.Route{Executor: "vibe", Model: "delta-v1", Effort: "high"}},                                // flag only
+	}
+	for _, c := range cases {
+		if r := mustResolve(t, table, c.model, c.effort); r != c.want {
+			t.Errorf("%s/%s: got %+v, want %+v", c.model, c.effort, r, c.want)
+		}
+	}
+}
+
+// Rule 2 profile rules: profile is a FileError for any executor but claude (accepted case: TestRoutesLayer).
+func TestProfileRules(t *testing.T) {
+	for _, executor := range []string{"codex", "vibe"} {
+		path := writeFile(t, executor+".toml", "[models.\"m\"]\nexecutor = \""+executor+"\"\nmodel = \"x\"\nprofile = \"/p\"\n")
+		_, err := Load(Sources{RoutesPath: path})
+		var fe *FileError
+		if !errors.As(err, &fe) {
+			t.Errorf("executor %s: got %v, want *FileError", executor, err)
+			continue
+		}
+		if fe.Path != path {
+			t.Errorf("executor %s: FileError.Path = %q, want %q", executor, fe.Path, path)
+		}
+	}
+}
+
+func TestRelativeProfileResolvesAtLoad(t *testing.T) {
+	path := writeFile(t, "routes.toml", "[models.\"m\"]\nexecutor = \"claude\"\nmodel = \"x\"\nprofile = \"prof\"\n")
+	want := filepath.Join(filepath.Dir(path), "prof")
+	t.Chdir(t.TempDir())
+	a := load(t, Sources{RoutesPath: path})
+	t.Chdir(filepath.Dir(path))
+	b := load(t, Sources{RoutesPath: path})
+	ra, rb := mustResolve(t, a, "m", ""), mustResolve(t, b, "m", "")
+	if ra.Profile != want || rb.Profile != want || string(a.Snapshot()) != string(b.Snapshot()) || !strings.Contains(string(a.Snapshot()), want) {
+		t.Errorf("profiles %q/%q, want %q; snapshots equal: %v", ra.Profile, rb.Profile, want, string(a.Snapshot()) == string(b.Snapshot()))
+	}
+}
+
+// Rule 2: unknown keys anywhere in routes.toml are a FileError; extra
+// top-level keys in presets.json are ignored.
+func TestUnknownKeys(t *testing.T) {
+	cases := map[string]string{
+		"key in model entry": "[models.\"m\"]\nexecutor = \"vibe\"\nmodel = \"x\"\nbogus = 1\n",
+		"top-level key":      "bogus = 1\n[models.\"m\"]\nexecutor = \"vibe\"\nmodel = \"x\"\n",
+		"unknown table":      "[models.\"m\"]\nexecutor = \"vibe\"\nmodel = \"x\"\n[other]\na = 1\n",
+		"key in efforts":     "[models.\"m\"]\nexecutor = \"vibe\"\nmodel = \"x\"\n[models.\"m\".efforts]\nhigh = 1\n",
+	}
+	for name, content := range cases {
+		path := writeFile(t, "routes.toml", content)
+		_, err := Load(Sources{RoutesPath: path})
+		var fe *FileError
+		if !errors.As(err, &fe) {
+			t.Errorf("%s: got %v, want *FileError", name, err)
+		}
+	}
+	// presets.json: keys outside models are read past, not rejected.
+	path := writeFile(t, "presets.json", `{"schema": "v1", "models": {"m": ["low"]}, "extra": {"a": 1}}`)
+	table := load(t, Sources{PresetsPath: path})
+	if r := mustResolve(t, table, "m", "low"); r.Executor != "vibe" {
+		t.Errorf("got %+v", r)
+	}
+}
+
+// Rule 3: a malformed --route value is a *FlagError carrying the value.
+func TestFlagError(t *testing.T) {
+	bad := []string{"noequal", "=vibe:x", "m=vibe", "m=vibe:", "m=bogus:x", "m="}
+	for _, flag := range bad {
+		_, err := Load(Sources{Flags: []string{flag}})
+		var fe *FlagError
+		if !errors.As(err, &fe) {
+			t.Errorf("%q: got %v, want *FlagError", flag, err)
+			continue
+		}
+		if fe.Flag != flag {
+			t.Errorf("%q: FlagError.Flag = %q", flag, fe.Flag)
+		}
+		if fe.Unwrap() == nil {
+			t.Errorf("%q: FlagError.Unwrap() = nil", flag)
+		}
+	}
+}
+
+// Rule 1/2: an unreadable or malformed presets.json or routes.toml is a
+// *FileError carrying the path.
+func TestFileError(t *testing.T) {
+	dir := t.TempDir()
+	cases := map[string]Sources{
+		"presets is a directory":    {PresetsPath: dir},
+		"malformed presets json":    {PresetsPath: writeFile(t, "bad.json", "not json")},
+		"presets models wrong type": {PresetsPath: writeFile(t, "type.json", `{"models": {"m": "high"}}`)},
+		"malformed routes toml":     {RoutesPath: writeFile(t, "bad.toml", "[[[")},
+		"routes unknown executor":   {RoutesPath: writeFile(t, "exec.toml", "[models.\"m\"]\nexecutor = \"bogus\"\nmodel = \"x\"\n")},
+		"routes missing executor":   {RoutesPath: writeFile(t, "noexec.toml", "[models.\"m\"]\nmodel = \"x\"\n")},
+		"routes missing model":      {RoutesPath: writeFile(t, "nomodel.toml", "[models.\"m\"]\nexecutor = \"vibe\"\n")},
+	}
+	for name, src := range cases {
+		_, err := Load(src)
+		var fe *FileError
+		if !errors.As(err, &fe) {
+			t.Errorf("%s: got %v, want *FileError", name, err)
+			continue
+		}
+		want := src.PresetsPath
+		if want == "" {
+			want = src.RoutesPath
+		}
+		if fe.Path != want {
+			t.Errorf("%s: FileError.Path = %q, want %q", name, fe.Path, want)
+		}
+		if fe.Unwrap() == nil {
+			t.Errorf("%s: FileError.Unwrap() = nil", name)
+		}
+	}
+}
+
+// A missing file is an empty layer: Load succeeds and the table stays empty.
+func TestMissingFiles(t *testing.T) {
+	dir := t.TempDir()
+	table := load(t, Sources{
+		PresetsPath: filepath.Join(dir, "no-presets.json"),
+		RoutesPath:  filepath.Join(dir, "no-routes.toml"),
+	})
+	if got := string(table.Snapshot()); got != `{"models":{}}` {
+		t.Errorf("Snapshot = %s, want empty models", got)
+	}
+	_, err := table.Resolve("alpha-model", "")
+	want := "no route for model alpha-model; add it to routes.toml or pass --route"
+	if err == nil || err.Error() != want {
+		t.Errorf("got %v, want error %q", err, want)
+	}
+}
+
+// Rule 6: Snapshot is exact bytes, sorted, with efforts per layer shape.
+func TestSnapshot(t *testing.T) {
+	full := load(t, fullStack)
+	wantFull := `{"models":{"alpha-model":{"source":"flag","executor":"claude","model":"claude-alpha"},"beta-model":{"source":"routes","executor":"claude","model":"claude-beta","profile":"/profiles/beta","efforts":{"high":"high","max":"xhigh"}},"delta-model":{"source":"flag","executor":"vibe","model":"delta-v1"},"epsilon-model":{"source":"presets","executor":"vibe","model":"epsilon-model","efforts":["low"]},"gamma-model":{"source":"routes","executor":"vibe","model":"vibe-gamma"}}}`
+	if got := string(full.Snapshot()); got != wantFull {
+		t.Errorf("full stack:\n got %s\nwant %s", got, wantFull)
+	}
+	// Byte-identical across calls.
+	if a, b := full.Snapshot(), full.Snapshot(); string(a) != string(b) {
+		t.Errorf("two calls differ:\n%s\n%s", a, b)
+	}
+
+	presetsOnly := load(t, Sources{PresetsPath: presetsFixture})
+	wantPresets := `{"models":{"alpha-model":{"source":"presets","executor":"vibe","model":"alpha-model","efforts":["low","high"]},"beta-model":{"source":"presets","executor":"vibe","model":"beta-model","efforts":["medium","max"]},"epsilon-model":{"source":"presets","executor":"vibe","model":"epsilon-model","efforts":["low"]}}}`
+	if got := string(presetsOnly.Snapshot()); got != wantPresets {
+		t.Errorf("presets only:\n got %s\nwant %s", got, wantPresets)
+	}
+
+	routesOnly := load(t, Sources{RoutesPath: routesFixture})
+	wantRoutes := `{"models":{"alpha-model":{"source":"routes","executor":"codex","model":"codex-alpha"},"beta-model":{"source":"routes","executor":"claude","model":"claude-beta","profile":"/profiles/beta","efforts":{"high":"high","max":"xhigh"}},"gamma-model":{"source":"routes","executor":"vibe","model":"vibe-gamma"}}}`
+	if got := string(routesOnly.Snapshot()); got != wantRoutes {
+		t.Errorf("routes only:\n got %s\nwant %s", got, wantRoutes)
+	}
+
+	if got := string(load(t, Sources{}).Snapshot()); got != `{"models":{}}` {
+		t.Errorf("empty: got %s", got)
+	}
+}
+
+// Rule 5: Resolve is pure over the loaded table and safe for concurrent use.
+func TestConcurrentResolve(t *testing.T) {
+	table := load(t, fullStack)
+	cases := []struct {
+		model, effort string
+		want          engine.Route
+	}{
+		{"alpha-model", "max", engine.Route{Executor: "claude", Model: "claude-alpha", Effort: "max"}},
+		{"beta-model", "high", engine.Route{Executor: "claude", Model: "claude-beta", Effort: "high", Profile: "/profiles/beta"}},
+		{"epsilon-model", "low", engine.Route{Executor: "vibe", Model: "epsilon-model", Effort: "low"}},
+		{"gamma-model", "", engine.Route{Executor: "vibe", Model: "vibe-gamma"}},
+		{"delta-model", "xhigh", engine.Route{Executor: "vibe", Model: "delta-v1", Effort: "xhigh"}},
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				c := cases[(i+j)%len(cases)]
+				r, err := table.Resolve(c.model, c.effort)
+				// t.Errorf is safe from multiple goroutines; report the
+				// first failure and return so a broken Resolve cannot
+				// deadlock the test on a full error channel.
+				if err != nil {
+					t.Errorf("Resolve(%q, %q): %v", c.model, c.effort, err)
+					return
+				}
+				if r != c.want {
+					t.Errorf("Resolve(%q, %q) = %+v, want %+v", c.model, c.effort, r, c.want)
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+}

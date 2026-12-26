@@ -1,0 +1,11 @@
+{
+  "target": "src/payments/ledger.go: correctness",
+  "identity": "0123456789abcdef0123456789abcdef01234567",
+  "artifact_dir": ".vibe-council/round-3",
+  "contract": "Review contract line one.",
+  "members": [
+    {"model": "opus", "effort": "max", "role": "Correctness reviewer", "family": "anthropic"},
+    {"model": "astra", "effort": "high", "role": "Security reviewer", "family": "openai"}
+  ],
+  "check": false
+}

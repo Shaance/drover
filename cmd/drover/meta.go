@@ -1,0 +1,120 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/Shaance/drover/internal/atomicfile"
+	"github.com/Shaance/drover/internal/checkout"
+	"github.com/Shaance/drover/internal/proc"
+	"golang.org/x/sys/unix"
+)
+
+// meta is meta.json, the run's record: everything resume and status need.
+type meta struct {
+	RunID          string          `json:"run_id"`
+	Repo           string          `json:"repo"`
+	Pin            checkout.Pin    `json:"pin"`
+	ScriptName     string          `json:"script_name"`
+	ScriptSHA256   string          `json:"script_sha256"`
+	HerderBin      string          `json:"herder_bin"`
+	HerderStateDir string          `json:"herder_state_dir"`
+	Routes         json.RawMessage `json:"routes"`
+	RouteFlags     []string        `json:"route_flags"`
+	MaxCalls       int             `json:"max_calls"`
+	Cap            int             `json:"cap"`
+	Deadline       string          `json:"deadline"`
+	PGID           int             `json:"pgid"`
+	BootID         string          `json:"boot_id"`
+	Started        string          `json:"started"`
+	Status         string          `json:"status"`
+}
+
+func metaPath(runDir string) string { return filepath.Join(runDir, "meta.json") }
+
+func readMeta(runDir string) (*meta, error) {
+	data, err := os.ReadFile(metaPath(runDir))
+	if err != nil {
+		return nil, err
+	}
+	var m meta
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil, fmt.Errorf("meta.json: %w", err)
+	}
+	return &m, nil
+}
+
+func writeMeta(runDir string, m *meta) error {
+	data, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicfile.Write(metaPath(runDir), data, 0o644)
+}
+
+// setStatus updates the in-memory record and persists it. A write failure is
+// returned so the caller can report it; the journal stays authoritative and a
+// retry regenerates the final files without relaunching.
+func setStatus(runDir string, m *meta, status string) error {
+	m.Status = status
+	return writeMeta(runDir, m)
+}
+
+// leadGroup makes drover lead its process group when it does not already, so
+// resume can find the herder children a killed drover started. Limit: when
+// setpgid moves drover out of the terminal's foreground group (a parent
+// without job control, like a shell script or make), Ctrl-C reaches the
+// parent and not drover, so the interrupt pause does not happen.
+func leadGroup() int {
+	// EPERM means drover is a session leader and already leads its group.
+	if err := unix.Setpgid(0, 0); err != nil && !errors.Is(err, unix.EPERM) {
+		fmt.Fprintf(os.Stderr, "drover: setpgid: %v\n", err)
+	}
+	pgid, err := unix.Getpgid(0)
+	if err != nil {
+		return os.Getpid()
+	}
+	return pgid
+}
+
+// recordProcess stamps the process group, boot ID and start time into m
+// before the first dispatch, so a later resume can find and wait for the
+// herder processes a killed drover leaves behind.
+func recordProcess(m *meta) error {
+	m.PGID = leadGroup()
+	boot, err := proc.BootID()
+	if err != nil {
+		return err
+	}
+	m.BootID = boot
+	start, err := proc.StartTime(os.Getpid())
+	if err != nil {
+		return err
+	}
+	m.Started = start.UTC().Format(time.RFC3339Nano)
+	return nil
+}
+
+// reserveRunDir exclusively creates the run directory, retrying with a fresh
+// ID on collision, and returns the reserved run ID and directory. An existing
+// directory is never accepted: it could be an older unlocked run whose stored
+// inputs a second run would overwrite.
+func reserveRunDir(runsDir string, newID func() string) (string, string, error) {
+	if err := os.MkdirAll(runsDir, 0o755); err != nil {
+		return "", "", err
+	}
+	for attempts := 0; attempts < 100; attempts++ {
+		id := newID()
+		dir := filepath.Join(runsDir, id)
+		if err := os.Mkdir(dir, 0o755); err == nil {
+			return id, dir, nil
+		} else if !os.IsExist(err) {
+			return "", "", err
+		}
+	}
+	return "", "", fmt.Errorf("run ID collision: no fresh run directory after 100 attempts")
+}

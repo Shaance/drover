@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"go.starlark.net/starlark"
 )
@@ -77,23 +78,40 @@ func (r *runner) close() error { return r.j.close() }
 // context is live, and writes no second line for a (key, attempt) that is
 // already durably dispatched (an orphan replay re-uses the first line, keeping
 // the original dispatch time). It holds r.mu across the checks and the append.
-func (r *runner) gate(d *dispatchLine) error {
+// It returns the durable dispatch line's time: the journal's original time on
+// a re-attach, the just-written line's time on a fresh dispatch. A new dispatch
+// line beyond Config.MaxCalls is refused with a call-cap error.
+func (r *runner) gate(d *dispatchLine) (time.Time, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := r.ctx.Err(); err != nil {
 		r.stopped = true
-		return err
+		return time.Time{}, err
 	}
 	if r.stopped {
 		if r.primary != nil {
-			return stoppedError{fmt.Sprintf("workflow already stopping: %s", errText(r.primary))}
+			return time.Time{}, stoppedError{fmt.Sprintf("workflow already stopping: %s", errText(r.primary))}
 		}
-		return stoppedError{"workflow already stopping (unresolved call)"}
+		return time.Time{}, stoppedError{"workflow already stopping (unresolved call)"}
 	}
 	if ks, ok := r.j.lookup(d.Key); ok && ks.disp != nil && ks.disp.Attempt == d.Attempt {
-		return nil
+		t, err := time.Parse(time.RFC3339Nano, ks.disp.Time)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("journal: bad dispatch time %q: %w", ks.disp.Time, err)
+		}
+		return t, nil
 	}
-	return r.j.append(d)
+	if r.cfg.MaxCalls > 0 && r.j.dispatchCount() >= r.cfg.MaxCalls {
+		return time.Time{}, fmt.Errorf("call cap of %d reached: refusing dispatch of %s attempt %d", r.cfg.MaxCalls, d.Path, d.Attempt)
+	}
+	if err := r.j.append(d); err != nil {
+		return time.Time{}, err
+	}
+	t, err := time.Parse(time.RFC3339Nano, d.Time)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("journal: bad dispatch time %q: %w", d.Time, err)
+	}
+	return t, nil
 }
 
 func (r *runner) stop(err error) {

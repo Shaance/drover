@@ -38,8 +38,13 @@ func (r *runner) answer(call Call) (json.RawMessage, bool, error) {
 	}
 	if ok && ks.disp != nil {
 		// Dispatch without settle: the run crashed mid-call. Re-attach to the
-		// same attempt; the gate writes no second dispatch line.
+		// same attempt and its journaled label, so a replayed dispatch sends
+		// the same --name; the gate writes no second dispatch line. The label
+		// is not part of the call key, so the script may name it differently
+		// on resume.
 		call.Attempt = ks.disp.Attempt
+		call.Options.Label = ks.disp.Label
+		call.Reattached = true
 		return r.dispatch(call)
 	}
 	call.Attempt = 1
@@ -66,9 +71,11 @@ func (r *runner) dispatch(call Call) (json.RawMessage, bool, error) {
 		Type: "dispatch", Time: now(), Key: call.Key, Path: call.Path,
 		Attempt: call.Attempt, Route: routeOf(call.Route), Label: call.Options.Label,
 	}
-	if err := r.gate(d); err != nil {
+	dispatchedAt, err := r.gate(d)
+	if err != nil {
 		return nil, false, r.fail(err)
 	}
+	call.DispatchedAt = dispatchedAt
 	out, err := r.cfg.Exec.Run(r.ctx, call)
 	if ctxErr := r.ctx.Err(); ctxErr != nil {
 		// Cancelled whatever the executor returned: the attempt's outcome is

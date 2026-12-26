@@ -1,0 +1,242 @@
+package herdertest_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Shaance/drover/internal/herdertest"
+)
+
+// runStub executes the built stub once and returns its stdout and exit code. The environment is
+// explicit about the scenario and the FIFO self-timeout so nothing ambient changes the outcome.
+func runStub(t *testing.T, stateDir, scenario string, args ...string) (string, int) {
+	t.Helper()
+	bin := herdertest.BuildStub(t)
+	cmd := exec.Command(bin, args...)
+	cmd.Env = append(os.Environ(),
+		"HERDER_STATE_DIR="+stateDir,
+		"DROVER_STUB_SCENARIO="+scenario,
+		"DROVER_STUB_FIFO_SELF_TIMEOUT=30s",
+	)
+	out, err := cmd.Output()
+	code := 0
+	if exitErr, ok := err.(*exec.ExitError); ok {
+		code = exitErr.ExitCode()
+	} else if err != nil {
+		t.Fatalf("running stub: %v", err)
+	}
+	return string(out), code
+}
+
+func mustStub(t *testing.T, stateDir string, want int, args ...string) string {
+	t.Helper()
+	out, code := runStub(t, stateDir, "", args...)
+	if code != want {
+		t.Fatalf("exit %d, want %d: %s", code, want, out)
+	}
+	return out
+}
+
+// startChild starts cmd with exactly one Wait owner and returns a bounded join. The cleanup kills
+// the child first when the test did not join it, so a failing test never leaks a stub.
+func startChild(t *testing.T, cmd *exec.Cmd) (join func() error) {
+	t.Helper()
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("starting stub: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	joined := false
+	t.Cleanup(func() {
+		if joined {
+			return
+		}
+		_ = cmd.Process.Kill()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Errorf("stub still running at teardown")
+		}
+	})
+	return func() error {
+		select {
+		case err := <-done:
+			joined = true
+			return err
+		case <-time.After(5 * time.Second):
+			return fmt.Errorf("stub did not exit within 5s")
+		}
+	}
+}
+
+func writeBrief(t *testing.T, dir, name, content string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func envelopeData(t *testing.T, out string) map[string]any {
+	t.Helper()
+	var env map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &env); err != nil {
+		t.Fatalf("bad envelope %q: %v", out, err)
+	}
+	data, _ := env["data"].(map[string]any)
+	return data
+}
+
+func TestStubDispatchReceiptReplayAndConflict(t *testing.T) {
+	stateDir := t.TempDir()
+	brief := writeBrief(t, t.TempDir(), "b.md", "brief one")
+	args := []string{"--json", "dispatch", "--mode", "review", "--repo", "/repo", "--brief", brief,
+		"--executor", "vibe", "--model", "m", "--request-id", "drover:r1:k:1", "--name", "lbl"}
+	out := mustStub(t, stateDir, 0, args...)
+	data := envelopeData(t, out)
+	runID, _ := data["run_id"].(string)
+	if runID == "" {
+		t.Fatalf("no run_id in %v", data)
+	}
+	// Same request ID and byte-identical brief: replayed, same run ID.
+	out = mustStub(t, stateDir, 0, args...)
+	data = envelopeData(t, out)
+	if data["outcome"] != "replayed" || data["run_id"] != runID {
+		t.Fatalf("replay answered %v, want replayed with %s", data, runID)
+	}
+	if ids := herdertest.RunIDs(t, stateDir); len(ids) != 1 {
+		t.Fatalf("replay created a second run: %v", ids)
+	}
+	// Same request ID, different brief bytes: request_conflict (dispatch shape).
+	brief2 := writeBrief(t, t.TempDir(), "b2.md", "brief two")
+	args2 := []string{"--json", "dispatch", "--mode", "review", "--repo", "/repo", "--brief", brief2,
+		"--executor", "vibe", "--model", "m", "--request-id", "drover:r1:k:1", "--name", "lbl"}
+	out = mustStub(t, stateDir, 1, args2...)
+	if data := envelopeData(t, out); data["outcome"] != "request_conflict" {
+		t.Fatalf("conflict answered %v", data)
+	}
+}
+
+func TestStubWaitReportStatusLifecycle(t *testing.T) {
+	stateDir := t.TempDir()
+	brief := writeBrief(t, t.TempDir(), "b.md", "brief")
+	out, _ := runStub(t, stateDir, "", "--json", "dispatch", "--repo", "/repo", "--brief", brief,
+		"--executor", "vibe", "--model", "m", "--request-id", "r:1")
+	runID := envelopeData(t, out)["run_id"].(string)
+
+	// A running run: wait times out, report has no content yet.
+	out, code := runStub(t, stateDir, "", "--json", "wait", runID, "--repo", "/repo", "--timeout", "5")
+	if code != 1 || envelopeData(t, out)["timed_out"] != true {
+		t.Fatalf("wait on running run: exit %d out %s", code, out)
+	}
+	out = mustStub(t, stateDir, 1, "--json", "report", runID, "--repo", "/repo")
+
+	// The worker finishes: wait reads finished, report returns the text.
+	herdertest.SetRunState(t, stateDir, runID, "finished")
+	herdertest.SetRunReport(t, stateDir, runID, "full report\n```json\n{}\n```\n")
+	out = mustStub(t, stateDir, 0, "--json", "wait", runID, "--repo", "/repo", "--timeout", "5")
+	out, code = runStub(t, stateDir, "", "--json", "report", runID, "--repo", "/repo")
+	if code != 0 || !strings.Contains(out, "full report") {
+		t.Fatalf("report: exit %d out %s", code, out)
+	}
+
+	// A missing run reads not_found for wait, status and report.
+	for _, cmd := range []string{"wait", "status", "report"} {
+		out, code = runStub(t, stateDir, "", "--json", cmd, "stub-9999", "--repo", "/repo")
+		if code != 1 || envelopeData(t, out)["outcome"] != "not_found" {
+			t.Fatalf("%s on missing run: exit %d out %s", cmd, code, out)
+		}
+	}
+}
+
+// TestStubStop: stop is accepted only in running or blocked (herder refuses
+// any other state) and a missing run is an error.
+func TestStubStop(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		state    string // "" means no such run
+		wantCode int
+		want     string
+	}{
+		{"running", "running", 0, `"state":"stopped"`},
+		{"blocked", "blocked", 0, `"state":"stopped"`},
+		{"starting", "starting", 1, "cannot stop"},
+		{"finished", "finished", 1, "cannot stop"},
+		{"missing run", "", 1, "unknown run"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			brief := writeBrief(t, t.TempDir(), "b.md", "brief")
+			out, _ := runStub(t, stateDir, "", "--json", "dispatch", "--repo", "/repo", "--brief", brief,
+				"--executor", "vibe", "--model", "m", "--request-id", "r:1")
+			runID := envelopeData(t, out)["run_id"].(string)
+			if tc.state == "" {
+				runID = "stub-9999"
+			} else {
+				herdertest.SetRunState(t, stateDir, runID, tc.state)
+			}
+			out, code := runStub(t, stateDir, "", "--json", "stop", runID)
+			if code != tc.wantCode || !strings.Contains(out, tc.want) {
+				t.Fatalf("stop: exit %d out %s, want exit %d containing %q", code, out, tc.wantCode, tc.want)
+			}
+		})
+	}
+}
+
+func TestStubResumeAdvancesReportAndReplays(t *testing.T) {
+	stateDir := t.TempDir()
+	brief := writeBrief(t, t.TempDir(), "b.md", "brief")
+	out, _ := runStub(t, stateDir, "", "--json", "dispatch", "--repo", "/repo", "--brief", brief,
+		"--executor", "vibe", "--model", "m", "--request-id", "r:1")
+	runID := envelopeData(t, out)["run_id"].(string)
+	herdertest.SetRunState(t, stateDir, runID, "finished")
+	herdertest.SetRunReport(t, stateDir, runID, "turn one")
+
+	delta := writeBrief(t, t.TempDir(), "d.md", "delta bytes")
+	scenario := herdertest.WriteScenario(t, t.TempDir(), herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "resume", SetReport: "turn two"},
+	}})
+	resumeArgs := []string{"--json", "resume", runID, "--brief", delta, "--request-id", "r:1/fix"}
+	out, code := runStub(t, stateDir, scenario, resumeArgs...)
+	if code != 0 {
+		t.Fatalf("resume: exit %d out %s", code, out)
+	}
+	out, _ = runStub(t, stateDir, "", "--json", "report", runID, "--repo", "/repo")
+	if !strings.Contains(out, "turn two") {
+		t.Fatalf("report after resume did not advance: %s", out)
+	}
+	// Replay with the same request ID and bytes: no second advance.
+	out, code = runStub(t, stateDir, scenario, resumeArgs...)
+	if code != 0 {
+		t.Fatalf("resume replay: exit %d out %s", code, out)
+	}
+	out, _ = runStub(t, stateDir, "", "--json", "status", runID, "--repo", "/repo")
+	if !strings.Contains(out, `"observed_attempt":2`) {
+		t.Fatalf("resume replay advanced the attempt again: %s", out)
+	}
+	// Different bytes under the same request ID: herder's conflict error with data null — only dispatch answers outcome request_conflict.
+	delta2 := writeBrief(t, t.TempDir(), "d2.md", "other delta")
+	args2 := []string{"--json", "resume", runID, "--brief", delta2, "--request-id", "r:1/fix"}
+	out, code = runStub(t, stateDir, scenario, args2...)
+	if code != 1 || !strings.Contains(out, "already owns attempt 2 with different brief bytes") || strings.Contains(out, "request_conflict") {
+		t.Fatalf("resume conflict: exit %d out %s, want herder's data-null error", code, out)
+	}
+	if data := envelopeData(t, out); data != nil {
+		t.Fatalf("resume conflict data %v, want null", data)
+	}
+}
+
+// TestMain removes the process-scoped stub build directory once the package
+// suite has finished.
+func TestMain(m *testing.M) {
+	code := m.Run()
+	herdertest.RemoveBuildDirs()
+	os.Exit(code)
+}

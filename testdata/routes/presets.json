@@ -1,0 +1,11 @@
+{
+  "schema": "ai-skills.council-presets.v1",
+  "models": {
+    "alpha-model": ["low", "high"],
+    "beta-model": ["medium", "max"],
+    "epsilon-model": ["low"]
+  },
+  "routes": {
+    "writer": {"model": "alpha-model", "reasoning_effort": "high"}
+  }
+}
