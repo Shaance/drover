@@ -35,7 +35,7 @@ func waitSeconds(d time.Duration) string {
 // wait, and the state is re-read after any stop. Every observation must name
 // this attempt's turn; notFound settles unresolved only for a replayed dispatch.
 func (b *Backend) waitSettled(ctx context.Context, runID string, timeout time.Duration, replayed bool, turn int) (engine.Outcome, error) {
-	out, runErr := b.run(ctx, observer, mutatorBound, "--json", "wait", runID, "--repo", b.cfg.Repo, "--timeout", waitSeconds(timeout))
+	out, runErr := b.run(ctx, mutatorBound, "--json", "wait", runID, "--repo", b.cfg.Repo, "--timeout", waitSeconds(timeout))
 	if ctx.Err() != nil {
 		return engine.Outcome{}, ctx.Err()
 	}
@@ -83,7 +83,7 @@ func (b *Backend) waitSettled(ctx context.Context, runID string, timeout time.Du
 // stopRun sends herder stop; its own failure is not fatal (the fresh read
 // decides), but a cancelled context is returned.
 func (b *Backend) stopRun(ctx context.Context, runID string) error {
-	_, _ = b.run(ctx, mutator, mutatorBound, "--json", "stop", runID)
+	_, _ = b.run(ctx, mutatorBound, "--json", "stop", runID)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -91,7 +91,7 @@ func (b *Backend) stopRun(ctx context.Context, runID string) error {
 }
 
 func (b *Backend) freshRead(ctx context.Context, runID string, turn int) (engine.Outcome, error) {
-	out, runErr := b.run(ctx, observer, mutatorBound, "--json", "status", runID, "--repo", b.cfg.Repo)
+	out, runErr := b.run(ctx, mutatorBound, "--json", "status", runID, "--repo", b.cfg.Repo)
 	if ctx.Err() != nil {
 		return engine.Outcome{}, ctx.Err()
 	}
@@ -140,7 +140,7 @@ func (b *Backend) settledReport(ctx context.Context, runID string, status engine
 // run.attempt, so both turn names must match — a stale observation would
 // return an earlier turn's report.
 func (b *Backend) readReport(ctx context.Context, runID string, turn int) (text string, has bool, err error) {
-	out, runErr := b.run(ctx, observer, mutatorBound, "--json", "report", runID, "--repo", b.cfg.Repo)
+	out, runErr := b.run(ctx, mutatorBound, "--json", "report", runID, "--repo", b.cfg.Repo)
 	if ctx.Err() != nil {
 		return "", false, ctx.Err()
 	}

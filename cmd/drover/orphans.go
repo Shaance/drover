@@ -56,10 +56,9 @@ func waitOrphans(pgid int, started time.Time, bin string, bound time.Duration, s
 			if !p.Start.After(started) {
 				continue
 			}
-			switch herderOp(p.Args, bin) {
-			case "dispatch", "resume", "stop":
+			if cls := herder.ProcessClass(p.Args, bin); cls == herder.Mutator {
 				mutators = append(mutators, p)
-			case "wait", "report", "status":
+			} else if cls == herder.Observer {
 				observers = append(observers, p)
 			}
 		}
@@ -78,22 +77,6 @@ func waitOrphans(pgid int, started time.Time, bin string, bound time.Duration, s
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-}
-
-// herderOp returns the herder operation of a process argv, but only when the
-// argv is exactly the recorded binary or drover's exact sh wrapper running
-// it: `<herder> --json <op>` or `/bin/sh -c <shield> <herder> --json <op>`.
-// A shell that merely mentions the binary anywhere in its arguments is not
-// hers and is never signalled.
-func herderOp(args []string, bin string) string {
-	if len(args) >= 3 && args[0] == bin && args[1] == "--json" {
-		return args[2]
-	}
-	if len(args) >= 6 && args[0] == "/bin/sh" && args[1] == "-c" && args[2] == herder.ShieldScript &&
-		args[3] == bin && args[4] == "--json" {
-		return args[5]
-	}
-	return ""
 }
 
 // terminate ends a stale observer: SIGTERM, a bounded graceful period, then

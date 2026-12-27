@@ -16,24 +16,29 @@ const (
 	stderrCap = 1 << 20
 )
 
-// ShieldScript is the signal-shielding wrapper every herder process starts
+// shieldScript is the signal-shielding wrapper every herder process starts
 // through: an ignored signal survives exec, so Ctrl-C, a terminal hangup and
 // Ctrl-\ reach only drover. The resume's orphan matching recognizes this
 // exact prefix.
-const ShieldScript = `trap "" INT HUP QUIT; exec "$0" "$@"`
+const shieldScript = `trap "" INT HUP QUIT; exec "$0" "$@"`
 
 // mutatorBound bounds how long a cancelled context waits for a mutator.
 const mutatorBound = 2 * time.Minute
 
-// class is a herder process class: observers (wait, report, status) are
-// cancellable at any time; mutators (dispatch, resume, stop) are never
-// killed by drover.
-type class int
+// Class is a herder process class: mutators are never killed by drover, observers are killed
+// on cancel, and the resume orphan gate waits for mutators. opClass owns the op-to-class rule.
+type Class int
 
 const (
-	observer class = iota
-	mutator
+	NoClass Class = iota
+	Observer
+	Mutator
 )
+
+var opClass = map[string]Class{
+	"dispatch": Mutator, "resume": Mutator, "stop": Mutator,
+	"wait": Observer, "status": Observer, "report": Observer,
+}
 
 // limitWriter caps what it stores and reports whether more was written.
 type limitWriter struct {
@@ -58,6 +63,19 @@ func subcommand(args []string) string {
 	return args[1]
 }
 
+// ProcessClass classifies a process argv as a herder mutator or observer, only for the exact
+// forms `<herder> --json <op>` and `/bin/sh -c <shield> <herder> --json <op>`; otherwise NoClass.
+func ProcessClass(args []string, bin string) Class {
+	if len(args) >= 3 && args[0] == bin && args[1] == "--json" {
+		return opClass[args[2]]
+	}
+	if len(args) >= 6 && args[0] == "/bin/sh" && args[1] == "-c" && args[2] == shieldScript &&
+		args[3] == bin && args[4] == "--json" {
+		return opClass[args[5]]
+	}
+	return NoClass
+}
+
 // withStateDir sets HERDER_STATE_DIR to the run's recorded state root.
 func withStateDir(env []string, dir string) []string {
 	if dir == "" {
@@ -74,18 +92,17 @@ func withStateDir(env []string, dir string) []string {
 }
 
 // run starts one herder process through the SIGINT-shielding shell wrapper
-// and waits for it. On cancellation an observer is killed at once; a mutator
-// is never killed: the wait is bounded at bound (production passes
-// mutatorBound), then the process is left running for orphan handling. Captured
-// stdout returns only on a joined path, so the pipe copy can no longer write
-// the buffer; on the bound's expiry the context error returns without reading
-// it. The exit code is never read.
-func (b *Backend) run(ctx context.Context, cls class, bound time.Duration, args ...string) ([]byte, error) {
+// and waits for it in the op's class (see Class). The wait is bounded at bound
+// (production passes mutatorBound); on expiry the process is left running for
+// orphan handling and the context error returns without reading the captured
+// stdout, which returns only on a joined path. The exit code is never read.
+func (b *Backend) run(ctx context.Context, bound time.Duration, args ...string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	what := subcommand(args)
-	argv := append([]string{"-c", ShieldScript, b.cfg.Bin}, args...)
+	cls := opClass[what]
+	argv := append([]string{"-c", shieldScript, b.cfg.Bin}, args...)
 	cmd := exec.Command("/bin/sh", argv...)
 	cmd.Env = withStateDir(os.Environ(), b.cfg.StateDir)
 	out := &limitWriter{cap: stdoutCap}
@@ -110,7 +127,7 @@ func (b *Backend) run(ctx context.Context, cls class, bound time.Duration, args 
 	case err := <-done:
 		return out.buf.Bytes(), waitErr(err)
 	case <-ctx.Done():
-		if cls == observer {
+		if cls == Observer {
 			_ = cmd.Process.Kill()
 			<-done
 			return out.buf.Bytes(), ctx.Err()

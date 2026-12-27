@@ -167,8 +167,8 @@ End it with one fenced json block matching this schema:
 // Ctrl-\ cannot kill a herder process mid-launch; orphan matching reads it too.
 func TestShieldScriptLiteral(t *testing.T) {
 	const want = `trap "" INT HUP QUIT; exec "$0" "$@"`
-	if ShieldScript != want {
-		t.Fatalf("ShieldScript = %q, want %q", ShieldScript, want)
+	if shieldScript != want {
+		t.Fatalf("shieldScript = %q, want %q", shieldScript, want)
 	}
 }
 
@@ -213,6 +213,67 @@ func TestRunOKPath(t *testing.T) {
 	if string(data) != wantBrief {
 		t.Errorf("persisted brief differs from the literal")
 	}
+}
+
+// TestStopStatusArgvLiterals pins the complete argv of the stop and post-stop
+// status invocations as literals: the herder argv is an external contract, so
+// a refactor must not reshape these bytes.
+func TestStopStatusArgvLiterals(t *testing.T) {
+	b, stateDir, _ := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "wait", Limit: 1, SetState: "blocked"},
+		{Cmd: "stop", SetState: "finished", SetReport: validReport},
+	}}, nil)
+	out := mustRun(t, b, testCall(1))
+	if out.Status != engine.StatusOK || out.Text != validReport {
+		t.Fatalf("outcome %+v, want ok with the report", out)
+	}
+	entries := herdertest.ReadLog(t, stateDir)
+	var cmds []string
+	for _, e := range entries {
+		cmds = append(cmds, e.Command())
+	}
+	if strings.Join(cmds, ",") != "dispatch,wait,stop,status,report" {
+		t.Fatalf("commands %v, want [dispatch wait stop status report]", cmds)
+	}
+	runID := out.RunRef
+	wantArgv := [][]string{
+		{"--json", "stop", runID},
+		{"--json", "status", runID, "--repo", "/repo"},
+	}
+	for i, want := range wantArgv {
+		if got := entries[2+i].Argv; !slices.Equal(got, want) {
+			t.Errorf("invocation %d argv\n got: %q\nwant: %q", 2+i, got, want)
+		}
+	}
+}
+
+// TestResumeArgvLiteral pins the complete argv of the corrective resume
+// invocation as a literal: the run ID, delta path and request ID are the
+// herder contract a replay depends on.
+func TestResumeArgvLiteral(t *testing.T) {
+	runDir := t.TempDir()
+	b, stateDir, _ := newTestBackendAt(t, runDir, herdertest.Scenario{Rules: []herdertest.Rule{
+		finishedWaitOnce("turn one without a json block"),
+		{Cmd: "resume", SetReport: validReport},
+	}}, nil)
+	call := testCall(1)
+	first := mustRun(t, b, call)
+	corr := mustCorrect(t, b, call, first, "missing fenced json block")
+	if corr.Status != engine.StatusOK {
+		t.Fatalf("correction %+v, want ok", corr)
+	}
+	want := []string{"--json", "resume", first.RunRef,
+		"--brief", filepath.Join(runDir, "briefs", testKey+"-1-fix.md"),
+		"--request-id", "drover:run1:" + testKey + ":1/fix"}
+	for _, e := range herdertest.ReadLog(t, stateDir) {
+		if e.Command() == "resume" {
+			if !slices.Equal(e.Argv, want) {
+				t.Errorf("resume argv\n got: %q\nwant: %q", e.Argv, want)
+			}
+			return
+		}
+	}
+	t.Fatal("no resume invocation logged")
 }
 
 // TestRunStopFlows covers the waitSettled stop paths: an unknown state at the
@@ -943,8 +1004,9 @@ func TestPinChecked(t *testing.T) {
 }
 
 // TestRunRefusesCanceledContextBeforeStart: no herder command starts under an
-// already-cancelled context, in either process class. The fake herder writes
-// a marker when it runs, so a start under cancellation is observable.
+// already-cancelled context, in either process class (an observer op and a
+// mutator op). The fake herder writes a marker when it runs, so a start under
+// cancellation is observable.
 func TestRunRefusesCanceledContextBeforeStart(t *testing.T) {
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "started")
@@ -953,9 +1015,9 @@ func TestRunRefusesCanceledContextBeforeStart(t *testing.T) {
 	b := New(Config{Bin: fake, Repo: "/repo", StateDir: t.TempDir(), RunID: "r", RunDir: t.TempDir()})
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	for _, cls := range []class{observer, mutator} {
-		if _, err := b.run(ctx, cls, mutatorBound, "--json", "dispatch"); !errors.Is(err, context.Canceled) {
-			t.Fatalf("class %d: got %v, want context.Canceled", cls, err)
+	for _, op := range []string{"wait", "dispatch"} {
+		if _, err := b.run(ctx, mutatorBound, "--json", op); !errors.Is(err, context.Canceled) {
+			t.Fatalf("op %s: got %v, want context.Canceled", op, err)
 		}
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
@@ -975,7 +1037,7 @@ func TestCancelBoundDoesNotReadBuffer(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		out, err := b.run(ctx, mutator, 200*time.Millisecond, "--json", "dispatch")
+		out, err := b.run(ctx, 200*time.Millisecond, "--json", "dispatch")
 		if out != nil {
 			t.Errorf("timer branch returned captured output %q, want nil", out)
 		}
@@ -1099,7 +1161,7 @@ func TestCancelDuringDispatchMutator(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
 		go func() {
-			_, err := b.run(ctx, mutator, 300*time.Millisecond, "--json", "dispatch", "--repo", "/repo",
+			_, err := b.run(ctx, 300*time.Millisecond, "--json", "dispatch", "--repo", "/repo",
 				"--brief", brief, "--executor", "vibe", "--model", "m", "--request-id", "drover:run1:k:1")
 			done <- err
 		}()

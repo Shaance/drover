@@ -201,7 +201,7 @@ func (b *Backend) sendLaunch(ctx context.Context, args []string, reattached bool
 		if err := b.checkPin(ctx); err != nil {
 			return launchReply{}, err
 		}
-		out, runErr := b.run(ctx, mutator, mutatorBound, args...)
+		out, runErr := b.run(ctx, mutatorBound, args...)
 		if ctx.Err() != nil {
 			b.registerFromEnvelope(out)
 			return launchReply{}, ctx.Err()

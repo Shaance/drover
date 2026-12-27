@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Shaance/drover/internal/herder"
 	"github.com/Shaance/drover/internal/herdertest"
 	"github.com/Shaance/drover/internal/proc"
 )
@@ -505,8 +504,8 @@ func TestCLIEditDuringRun(t *testing.T) {
 }
 
 // TestWaitOrphansUnit: the orphan gate refuses when a mutator outlives the
-// bound, announces the wait on stderr, and never waits on or signals a
-// process the recorded metadata excludes.
+// bound, announces the wait on stderr, never waits on or signals a process
+// the recorded metadata excludes, and ignores a herder op it does not know.
 func TestWaitOrphansUnit(t *testing.T) {
 	stubBin := herdertest.BuildStub(t)
 	stateDir := t.TempDir()
@@ -563,6 +562,41 @@ func TestWaitOrphansUnit(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("ignores an unknown herder op", func(t *testing.T) {
+		// An argv that is exactly the recorded binary with --json and an op
+		// drover does not know is neither waited for nor signalled: the gate
+		// returns at once and the process exits cleanly once released.
+		exit0 := 0
+		fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
+		c, started := startStub(t, herdertest.Scenario{Rules: []herdertest.Rule{
+			{Cmd: "frobnicate", Fifo: fifo, Envelope: json.RawMessage(`{"ok":true,"data":null,"error":null}`), Exit: &exit0},
+		}}, "--json", "frobnicate")
+		// Hold the FIFO's write end open so the child stays blocked in its
+		// read: the gate then lists a fully exec'd process with its herder
+		// argv, and the row cannot pass because the child was not visible yet.
+		var w *os.File
+		waitForCondition(t, "the unknown-op child to block on the FIFO", func() bool {
+			f, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+			if err != nil {
+				return false
+			}
+			w = f
+			return true
+		})
+		defer w.Close()
+		var buf strings.Builder
+		if err := handleOrphans(orphanMeta(t, c, started), 2*time.Second, &buf); err != nil {
+			t.Fatalf("handleOrphans: %v", err)
+		}
+		if buf.Len() != 0 {
+			t.Errorf("gate waited on an unknown op: %q", buf.String())
+		}
+		herdertest.ReleaseFifo(t, fifo)
+		if code := c.wait(t); code != 0 {
+			t.Errorf("child exit %d, want 0 (never signalled)", code)
+		}
+	})
 
 	t.Run("ignores a herder child started before the recorded start", func(t *testing.T) {
 		fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
@@ -839,30 +873,6 @@ func TestCLIInterruptKeepsErrorCause(t *testing.T) {
 	}
 	if errAt >= 0 && guideAt >= 0 && errAt > guideAt {
 		t.Errorf("stderr %q, want the error before the pause guidance", stderr)
-	}
-}
-
-// TestHerderOpExactPrefix: orphan matching recognizes only the exact binary
-// prefix or drover's exact sh wrapper; a shell that merely mentions the
-// binary is not hers.
-func TestHerderOpExactPrefix(t *testing.T) {
-	bin := "/usr/local/bin/herder"
-	for _, tc := range []struct {
-		name string
-		args []string
-		want string
-	}{
-		{"direct", []string{bin, "--json", "wait", "stub-0001", "--repo", "/r"}, "wait"},
-		{"wrapper", []string{"/bin/sh", "-c", herder.ShieldScript, bin, "--json", "dispatch", "--repo", "/r"}, "dispatch"},
-		{"shell mentioning the binary", []string{"/bin/sh", "-c", "read ignored", bin, "--json", "wait"}, ""},
-		{"wrong shield bytes", []string{"/bin/sh", "-c", `trap '' INT; exec "$0" "$@"`, bin, "--json", "wait"}, ""},
-		{"binary without --json", []string{bin, "wait"}, ""},
-		{"other binary", []string{"/bin/other", "--json", "wait"}, ""},
-		{"empty", nil, ""},
-	} {
-		if got := herderOp(tc.args, bin); got != tc.want {
-			t.Errorf("%s: herderOp(%q) = %q, want %q", tc.name, tc.args, got, tc.want)
-		}
 	}
 }
 
