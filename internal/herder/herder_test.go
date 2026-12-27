@@ -449,12 +449,11 @@ func TestCorrectIsolatedRepoSettlesFailed(t *testing.T) {
 	}
 }
 
-// TestCorrectIsolatedRepoRetryRefused pins defect D2 as it is today: a
-// corrective resume refused for isolation on a retry — after an earlier
-// try's unknown outcome — returns a Go error, although herder looks up the
-// resume reservation before admission so the refusal proves no turn was
-// reserved. The attempt stays open: a later Correct replays the resume under
-// the same request ID and settles. D2's fix is a separate change.
+// TestCorrectIsolatedRepoRetryRefused: herder looks up a keyed resume's
+// reservation before admission, so a corrective resume refused for isolation
+// on a retry — after an earlier try's unknown outcome — proves no turn was
+// reserved and settles failed on every try: no Go error, no wait or stop,
+// and the run unregistered from InFlight.
 func TestCorrectIsolatedRepoRetryRefused(t *testing.T) {
 	exit1 := 1
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{
@@ -462,26 +461,22 @@ func TestCorrectIsolatedRepoRetryRefused(t *testing.T) {
 		{Cmd: "resume", Limit: 1, Exit: &exit1, Envelope: json.RawMessage(`{"ok":false,"data":null,"error":"reply lost"}`)},
 		{Cmd: "resume", Limit: 1, Exit: &exit1, Envelope: json.RawMessage(
 			`{"ok":false,"data":{"outcome":"isolated_repo","executor":"claude","matched":"/Users/x/Work"},"error":null}`)},
-		{Cmd: "resume", SetReport: validReport},
 	}}
 	b, stateDir, _ := newTestBackend(t, sc, nil)
 	call := testCall(1)
 	call.Route.Executor = "claude"
 	first := mustRun(t, b, call)
 	// Try 0's reply carries no known outcome, try 1 is refused for isolation:
-	// a Go error, not a settled failure.
-	_, err := b.Correct(context.Background(), call, first, "missing fenced json block")
-	if err == nil || !strings.Contains(err.Error(), "isolated checkout refusal") {
-		t.Fatalf("got %v, want the refusal Go error", err)
+	// a settled failure, not a Go error.
+	out, err := b.Correct(context.Background(), call, first, "missing fenced json block")
+	if err != nil || out.Status != engine.StatusFailed || !strings.Contains(out.Error, "isolated checkout") {
+		t.Fatalf("got %v %+v, want a settled refusal failure", err, out)
 	}
 	if cmds := logCommands(t, stateDir); strings.Join(cmds, ",") != "dispatch,wait,report,resume,resume" {
 		t.Fatalf("commands %v, want [dispatch wait report resume resume] (no wait or stop after the refusal)", cmds)
 	}
-	// The attempt stays open: a later Correct replays the resume under the
-	// same request ID and collects the correction.
-	corr := mustCorrect(t, b, call, first, "missing fenced json block")
-	if corr.Status != engine.StatusOK || corr.Text != validReport {
-		t.Fatalf("correction %+v, want ok with the correction's report", corr)
+	if got := b.InFlight(); len(got) != 0 {
+		t.Fatalf("InFlight %v, want the refused correction unregistered", got)
 	}
 	for _, e := range herdertest.ReadLog(t, stateDir) {
 		if e.Command() == "resume" && e.Flag("request-id") != "drover:run1:"+testKey+":1/fix" {
@@ -645,19 +640,25 @@ func TestRunObserverDataNull(t *testing.T) {
 	}
 }
 
-// TestRunFinishedWithoutReport: a finished run with no report file is a Go error
-// (the attempt stays open); present content — empty, whitespace or padded —
-// settles ok with its exact untrimmed text so the engine's schema check can send
-// its correction (revision 6 reverted the empty-is-missing rule).
+// TestRunFinishedWithoutReport: a finished run whose report is missing, empty
+// or whitespace-only never leaves the attempt open. A schema call settles ok
+// with the text as is ("" when the report is missing), so the engine's schema
+// check sends its one correction; a schema-free call settles failed with an
+// error naming the run. Non-blank content settles ok with its exact untrimmed
+// text either way.
 func TestRunFinishedWithoutReport(t *testing.T) {
 	for _, tc := range []struct {
 		name, envelope, wantText string
-		wantErr                  bool
+		noSchema                 bool
+		wantStatus               engine.Status
 	}{
-		{"no report file", "", "", true},
-		{"empty content settles", `{"ok":true,"data":{"run":{"id":"{{run_id}}","attempt":1},"observed_attempt":1,"report":{"path":"/x","content":""}},"error":null}`, "", false},
-		{"whitespace settles", `{"ok":true,"data":{"run":{"id":"{{run_id}}","attempt":1},"observed_attempt":1,"report":{"path":"/x","content":" \n"}},"error":null}`, " \n", false},
-		{"untrimmed kept", `{"ok":true,"data":{"run":{"id":"{{run_id}}","attempt":1},"observed_attempt":1,"report":{"path":"/x","content":"  padded  "}},"error":null}`, "  padded  ", false},
+		{"schema call, no report file", "", "", false, engine.StatusOK},
+		{"schema call, empty content", `{"ok":true,"data":{"run":{"id":"{{run_id}}","attempt":1},"observed_attempt":1,"report":{"path":"/x","content":""}},"error":null}`, "", false, engine.StatusOK},
+		{"schema call, whitespace content", `{"ok":true,"data":{"run":{"id":"{{run_id}}","attempt":1},"observed_attempt":1,"report":{"path":"/x","content":" \n"}},"error":null}`, " \n", false, engine.StatusOK},
+		{"schema call, untrimmed kept", `{"ok":true,"data":{"run":{"id":"{{run_id}}","attempt":1},"observed_attempt":1,"report":{"path":"/x","content":"  padded  "}},"error":null}`, "  padded  ", false, engine.StatusOK},
+		{"no schema, no report file", "", "", true, engine.StatusFailed},
+		{"no schema, empty content", `{"ok":true,"data":{"run":{"id":"{{run_id}}","attempt":1},"observed_attempt":1,"report":{"path":"/x","content":""}},"error":null}`, "", true, engine.StatusFailed},
+		{"no schema, whitespace content", `{"ok":true,"data":{"run":{"id":"{{run_id}}","attempt":1},"observed_attempt":1,"report":{"path":"/x","content":" \n"}},"error":null}`, "", true, engine.StatusFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rules := []herdertest.Rule{{Cmd: "wait", SetState: "finished"}}
@@ -665,15 +666,22 @@ func TestRunFinishedWithoutReport(t *testing.T) {
 				rules = append(rules, herdertest.Rule{Cmd: "report", Envelope: json.RawMessage(tc.envelope)})
 			}
 			b, _, _ := newTestBackend(t, herdertest.Scenario{Rules: rules}, nil)
-			out, err := b.Run(context.Background(), testCall(1))
-			if tc.wantErr {
-				if err == nil || !strings.Contains(err.Error(), "no report content") {
-					t.Fatalf("got %v, want a no-report-content Go error", err)
-				}
-				return
+			call := testCall(1)
+			if tc.noSchema {
+				call.Options.Schema = nil
 			}
-			if err != nil || out.Status != engine.StatusOK || out.Text != tc.wantText {
-				t.Fatalf("got %v %+v, want ok with %q", err, out, tc.wantText)
+			out, err := b.Run(context.Background(), call)
+			if err != nil {
+				t.Fatalf("got %v, want a settled %s (the attempt never stays open)", err, tc.wantStatus)
+			}
+			if out.Status != tc.wantStatus || out.Text != tc.wantText {
+				t.Fatalf("got %+v, want %s with text %q", out, tc.wantStatus, tc.wantText)
+			}
+			if tc.wantStatus == engine.StatusFailed {
+				if out.RunRef == "" || !strings.Contains(out.Error, out.RunRef) ||
+					!strings.Contains(out.Error, "finished with an empty report") {
+					t.Fatalf("error %q, want it to name the run %q and the empty report", out.Error, out.RunRef)
+				}
 			}
 		})
 	}
@@ -1363,6 +1371,45 @@ func TestEngineRunOnBackend(t *testing.T) {
 	}
 	if n := len(herdertest.ReadLog(t, stateDir)); n != logLen {
 		t.Fatalf("replay made %d stub calls, want 0", n-logLen)
+	}
+}
+
+// TestEngineRunEmptyFirstReportCorrected: a schema call whose finished first
+// report is a single newline settles ok with that text, the engine's schema
+// check sends its one correction, and the valid correction ends the call ok
+// with the corrected value — the finished-without-report rule end to end.
+func TestEngineRunEmptyFirstReportCorrected(t *testing.T) {
+	bin := herdertest.BuildStub(t)
+	stateDir := t.TempDir()
+	runDir := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("DROVER_STUB_FIFO_SELF_TIMEOUT", "30s")
+	t.Setenv("DROVER_STUB_SCENARIO", herdertest.WriteScenario(t, t.TempDir(), herdertest.Scenario{Rules: []herdertest.Rule{
+		finishedWaitOnce("\n"),
+		{Cmd: "resume", SetReport: validReport},
+	}}))
+	b := New(Config{
+		Bin: bin, Repo: "/repo", StateDir: stateDir, RunID: "run1", RunDir: runDir,
+		ExpectedHead: "abc123", Deadline: time.Minute,
+	})
+	cfg := engine.Config{RunDir: runDir, WorkDir: t.TempDir(), Exec: b, Routes: fakeResolver{}}
+	script := []byte(`def main():
+    return agent("review this code", model="m", label="a", schema={"type": "object", "properties": {"verdict": {"type": "string"}}})
+`)
+	v, err := engine.Run(context.Background(), cfg, script, "test.star", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]string
+	if err := json.Unmarshal(v, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["verdict"] != "approve" {
+		t.Fatalf("result %v, want the corrected value", got)
+	}
+	cmds := logCommands(t, stateDir)
+	if strings.Join(cmds, ",") != "dispatch,wait,report,resume,wait,report" {
+		t.Fatalf("commands %v, want [dispatch wait report resume wait report] (exactly one correction)", cmds)
 	}
 }
 

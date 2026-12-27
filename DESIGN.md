@@ -125,6 +125,7 @@ Drover accepts an option only where it can enforce it on every executor the rout
 | Failure | What the user sees | Requirement |
 |---|---|---|
 | Output fails the schema twice | `null`; the summary lists the member as `review_incomplete` | Script handles `null` |
+| Finished worker with no or empty report | Schema call: corrected like invalid output, then `null`; no schema: the call is `failed` and retried once on resume | Never leave the attempt open |
 | Worker blocked (e.g. Claude permission prompt) | Drover stops it; the call is `failed` and retried once on resume, unless the run finished before the stop landed | Never count `blocked` as settled; read the state again after the stop |
 | Deadline reached | Drover stops the run; the call is `failed`, with the stopped output kept as evidence. A wrap-up turn that asks for the findings so far is deferred past v0 (it must be keyed and model-checked first) | Deadline counted from dispatch, also on resume |
 | Drover killed mid-run | `drover resume <run>` waits for the herder dispatch, resume and stop processes the killed drover started, ends its stale `wait` processes, then finishes the remaining calls | Drover leads its own process group and records it in meta.json before the first dispatch; the wait is bounded. Before signalling a recorded process, drover checks the boot ID and that the process is a herder process started after the run began, so a reused PID is never signalled |

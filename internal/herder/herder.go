@@ -143,7 +143,7 @@ func (b *Backend) Run(ctx context.Context, call engine.Call) (engine.Outcome, er
 		return *launch.failed, nil
 	}
 	b.register(launch.runID)
-	out, err := b.waitSettled(ctx, launch.runID, b.remaining(call), launch.replayed, launch.turn)
+	out, err := b.waitSettled(ctx, launch.runID, b.remaining(call), launch.replayed, launch.turn, call.Options.Schema != nil)
 	if err != nil {
 		// The attempt stays open; the possibly-live run stays registered.
 		return engine.Outcome{}, err
@@ -176,7 +176,7 @@ func (b *Backend) Correct(ctx context.Context, call engine.Call, prev engine.Out
 		b.unregister(prev.RunRef)
 		return *launch.failed, nil
 	}
-	out, err := b.waitSettled(ctx, launch.runID, 10*time.Minute, false, launch.turn)
+	out, err := b.waitSettled(ctx, launch.runID, 10*time.Minute, false, launch.turn, call.Options.Schema != nil)
 	if err != nil {
 		return engine.Outcome{}, err
 	}
@@ -185,11 +185,12 @@ func (b *Backend) Correct(ctx context.Context, call engine.Call, prev engine.Out
 }
 
 // launchKind is one keyed launch: the op, its request ID, and whether an
-// isolated_repo refusal on the first try proves no launch happened. A fresh
-// dispatch's proves it (admission is checked before the receipt), a
-// re-attached dispatch's or any retry's proves nothing; a keyed resume's
-// proves no turn was reserved (the reservation is looked up first), so
-// Correct passes true — on a retry the refusal is still a Go error (D2).
+// isolated_repo refusal proves no launch happened. A fresh dispatch's proves
+// it on the first try only (admission is checked before the receipt), a
+// re-attached dispatch's or a dispatch retry's proves nothing; a keyed
+// resume's proves no turn was reserved on every try (the reservation is
+// looked up before admission), so Correct passes true and a resume refusal
+// settles failed whenever it happens.
 type launchKind struct {
 	op                    string
 	requestID             string
@@ -234,7 +235,9 @@ func (b *Backend) sendLaunch(ctx context.Context, kind launchKind, args []string
 		}
 		switch d.Outcome {
 		case "isolated_repo":
-			if kind.refusalProvesNoLaunch && try == 0 {
+			// A resume refusal proves no turn was reserved on every try; a
+			// dispatch refusal proves no launch only on a fresh first try.
+			if kind.refusalProvesNoLaunch && (try == 0 || kind.op == "resume") {
 				return launchReply{failed: refusedOutcome(d.Executor, d.Matched)}, nil
 			}
 			return launchReply{}, fmt.Errorf("herder %s: isolated checkout refusal (executor %s, matched %s); restore the gateway configuration or reroute the call — the attempt stays open", what, d.Executor, d.Matched)
