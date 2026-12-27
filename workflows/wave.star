@@ -1,0 +1,174 @@
+# Wave workflow: a manifest-driven parallel implementation wave. Each packet
+# is one worktree-isolated implement() call verified through herder verify;
+# packets run in one parallel() fan-out, and an optional read-only cross-model
+# review stage runs on every passing packet's worktree afterwards.
+#
+# args: packets: non-empty list of {id, prompt, model?, effort?, paths,
+# checks, ignore_globs?, allow_overlap?}. Omitted model/effort inherit the
+# top-level default_model/default_effort. phase: optional fan-out phase name
+# (default "implement"). review: optional {members: [{model, effort?, role?}],
+# contract?, artifact_dir?}; after the wave, each passing packet gets a
+# "review" phase parallel() of read-only agent() calls, one per member, with
+# the packet's worktree path, changed files and check results in the prompt.
+# artifact_dir, when set, saves each review as <dir>/<packet>-<model>.md (it
+# must be ignored or excluded from git: drover's checkout pin counts untracked
+# files that are not ignored).
+#
+# Upfront validation (before any implement() dispatch): non-empty packets,
+# unique ids, non-empty paths and checks per packet, and pairwise-disjoint
+# paths across every packet that does not pass allow_overlap=True (those
+# packets race and are exempt, enabling best-of-N races).
+#
+# Output: {"packets": [{"id", "receipt"}], "passed": [id], "failed": [id],
+# "overlaps": [{"packets": [a, b], "files": [...]}], "reviews": [...]}
+# receipt is implement()'s uniform dict; overlaps is the pure-Starlark
+# changed_files intersection across passing packets (writers leave
+# uncommitted edits on detached worktrees, so scripts intersect the reported
+# files directly: zero git calls in Starlark).
+
+def _norm(p):
+    return p.rstrip("/")
+
+def _overlap(a, b):
+    a = _norm(a)
+    b = _norm(b)
+    return a == b or b.startswith(a + "/") or a.startswith(b + "/")
+
+def _validate(packets, review):
+    if not packets:
+        fail("wave: args needs a non-empty packets list")
+    seen = {}
+    for p in packets:
+        pid = p.get("id")
+        if not pid:
+            fail("wave: every packet needs an id")
+        if pid in seen:
+            fail("wave: duplicate packet id " + pid)
+        seen[pid] = True
+        if not p.get("prompt"):
+            fail("wave: packet " + pid + " needs a prompt")
+        if not p.get("paths"):
+            fail("wave: packet " + pid + " needs a non-empty paths list")
+        if not p.get("checks"):
+            fail("wave: packet " + pid + " needs a non-empty checks list")
+    # Pairwise-disjoint paths across the packets that do not allow overlap.
+    reserved = []
+    for p in packets:
+        if p.get("allow_overlap"):
+            continue
+        for path in p["paths"]:
+            for rid, rpath in reserved:
+                if _overlap(path, rpath):
+                    fail("wave: packet " + p["id"] + " path " + path + " overlaps packet " + rid + " path " + rpath + " (give each packet disjoint paths or pass allow_overlap=True to race them)")
+            reserved.append([p["id"], path])
+    if review != None:
+        members = review.get("members")
+        if not members:
+            fail("wave: review needs a non-empty members list")
+        models = {}
+        for m in members:
+            if not m.get("model"):
+                fail("wave: every review member needs a model")
+            if m["model"] in models:
+                fail("wave: duplicate review member model " + m["model"])
+            models[m["model"]] = True
+
+def _implement_thunk(p, model, effort):
+    return lambda: implement(
+        p["prompt"],
+        model = model,
+        effort = effort,
+        paths = p["paths"],
+        checks = p["checks"],
+        ignore_globs = p.get("ignore_globs") or [],
+        label = p["id"],
+        allow_overlap = p.get("allow_overlap") or False,
+    )
+
+def _review_thunk(pid, prompt, member, artifact):
+    label = "review-" + pid + "-" + member["model"]
+    return lambda: agent(
+        prompt,
+        model = member["model"],
+        effort = member.get("effort") or "",
+        label = label,
+        artifact = artifact,
+    )
+
+def main():
+    phase(args.get("phase") or "implement")
+    packets = args.get("packets")
+    review = args.get("review")
+    _validate(packets, review)
+    default_model = args.get("default_model")
+    default_effort = args.get("default_effort") or ""
+    thunks = []
+    for p in packets:
+        model = p.get("model") or default_model
+        if not model:
+            fail("wave: packet " + p["id"] + " has no model and no default_model")
+        thunks.append(_implement_thunk(p, model, p.get("effort") or default_effort))
+    results = parallel(thunks)
+    entries = []
+    passed = []
+    failed = []
+    changed = []
+    for i in range(len(packets)):
+        r = results[i]
+        pid = packets[i]["id"]
+        entries.append({"id": pid, "receipt": r})
+        if r["status"] == "ok":
+            passed.append(pid)
+            changed.append([pid, r["changed_files"]])
+        else:
+            failed.append(pid)
+    overlaps = []
+    for i in range(len(changed)):
+        for j in range(i + 1, len(changed)):
+            shared = [f for f in changed[i][1] if f in changed[j][1]]
+            if shared:
+                overlaps.append({"packets": [changed[i][0], changed[j][0]], "files": shared})
+    reviews = []
+    if review != None:
+        members = review["members"]
+        contract = review.get("contract") or ""
+        artifact_dir = review.get("artifact_dir") or ""
+        phase("review")
+        for i in range(len(packets)):
+            r = results[i]
+            if r["status"] != "ok":
+                continue
+            pid = packets[i]["id"]
+            blocks = [
+                "Read-only review of packet " + pid + ": edit no files.",
+                "Worktree: " + r["worktree"],
+                "Base SHA: " + r["base_sha"],
+                "Changed files: " + ", ".join(r["changed_files"]),
+                "Checks: " + str(r["checks"]),
+            ]
+            if contract:
+                blocks.append(contract)
+            prompt = "\n".join(blocks)
+            rthunks = []
+            for m in members:
+                role = m.get("role") or "Reviewer"
+                artifact = ""
+                if artifact_dir:
+                    artifact = artifact_dir + "/" + pid + "-" + m["model"] + ".md"
+                rthunks.append(_review_thunk(pid, prompt + "\n\nYou are the " + role + ".", m, artifact))
+            refs = parallel(rthunks)
+            reviews.append({
+                "id": pid,
+                "worktree": r["worktree"],
+                "reviews": [
+                    {"model": members[j]["model"], "role": members[j].get("role") or "Reviewer", "value": refs[j]}
+                    for j in range(len(members))
+                ],
+            })
+    return {
+        "packets": entries,
+        "passed": passed,
+        "failed": failed,
+        "overlaps": overlaps,
+        "reviews": reviews,
+    }
