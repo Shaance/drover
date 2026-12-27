@@ -408,10 +408,12 @@ func TestReadStateMalformedLine(t *testing.T) {
 }
 
 // TestReadStateRejectsImpossibleJournal: a journal no drover binary writes
-// fails at load, not at first use: a settle without its dispatch, a settle
-// whose attempt does not match the key's latest dispatch, a dispatch attempt
-// that drops below the key's latest, and a settle status the engine never
-// writes.
+// fails at load, not at first use: a settle whose attempt does not match the
+// key's latest dispatch, a dispatch attempt that drops below the key's
+// latest, and a settle status the engine never writes. A settle without its
+// dispatch is pinned through Run (TestRunRejectsSettleWithoutDispatch); as a
+// row here it passed for the wrong reason, its attempt tripping the attempt
+// check.
 func TestReadStateRejectsImpossibleJournal(t *testing.T) {
 	disp := func(attempt int) string {
 		return fmt.Sprintf("{\"type\":\"dispatch\",\"time\":\"2026-12-27T12:00:00Z\",\"key\":\"k\",\"path\":\"p\",\"attempt\":%d}\n", attempt)
@@ -423,7 +425,6 @@ func TestReadStateRejectsImpossibleJournal(t *testing.T) {
 		name  string
 		lines string
 	}{
-		{"settle without dispatch", sett(1, "ok")},
 		{"settle attempt above latest dispatch", disp(1) + sett(2, "ok")},
 		{"settle attempt below latest dispatch", disp(2) + sett(1, "ok")},
 		{"dispatch attempt regression", disp(2) + disp(1)},

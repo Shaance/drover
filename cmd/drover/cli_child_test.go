@@ -553,8 +553,8 @@ func TestWaitOrphansUnit(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "refusing to resume") {
 				t.Fatalf("got %v, want a refusal", err)
 			}
-			if !strings.Contains(buf.String(), "waiting up to 300ms for 1 herder mutator") {
-				t.Errorf("gate line %q, want count and bound", buf.String())
+			if want := "drover: waiting up to 300ms for 1 herder mutator process(es) of the killed drover to exit\n"; buf.String() != want {
+				t.Errorf("gate line %q, want exactly %q (announced once)", buf.String(), want)
 			}
 			herdertest.ReleaseFifo(t, fifo)
 			if code := c.wait(t); code != tc.code {
@@ -614,6 +614,43 @@ func TestWaitOrphansUnit(t *testing.T) {
 		}
 		if buf.Len() != 0 {
 			t.Errorf("gate waited on an earlier child: %q", buf.String())
+		}
+		herdertest.ReleaseFifo(t, fifo)
+		if code := c.wait(t); code != 0 {
+			t.Errorf("child exit %d, want 0 (never signalled)", code)
+		}
+	})
+
+	t.Run("ignores a different boot ID", func(t *testing.T) {
+		// A recorded boot ID that is not this machine's means nothing from
+		// the killed drover survived: the gate returns at once, waiting for
+		// and signalling nothing. The child is held blocked on its FIFO with
+		// the write end held open, so the row cannot pass because the child
+		// was not visible yet — with the boot check disabled the gate would
+		// see the mutator and refuse.
+		fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
+		brief := filepath.Join(t.TempDir(), "b.md")
+		mustWrite(t, brief, []byte("brief"))
+		c, started := startStub(t, herdertest.Scenario{Rules: []herdertest.Rule{{Cmd: "dispatch", Fifo: fifo}}},
+			"--json", "dispatch", "--repo", "/repo", "--brief", brief, "--request-id", "r:1")
+		var w *os.File
+		waitForCondition(t, "the child to block on the FIFO", func() bool {
+			f, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+			if err != nil {
+				return false
+			}
+			w = f
+			return true
+		})
+		defer w.Close()
+		m := orphanMeta(t, c, started)
+		m.BootID = "another-boot"
+		var buf strings.Builder
+		if err := handleOrphans(m, 300*time.Millisecond, &buf); err != nil {
+			t.Fatalf("handleOrphans: %v", err)
+		}
+		if buf.Len() != 0 {
+			t.Errorf("gate waited on a different boot ID: %q", buf.String())
 		}
 		herdertest.ReleaseFifo(t, fifo)
 		if code := c.wait(t); code != 0 {

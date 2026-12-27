@@ -14,6 +14,9 @@ func TestProcessClassExactPrefix(t *testing.T) {
 	}{
 		{"direct observer", []string{bin, "--json", "wait", "stub-0001", "--repo", "/r"}, Observer},
 		{"direct mutator", []string{bin, "--json", "stop", "stub-0001"}, Mutator},
+		{"resume mutator", []string{bin, "--json", "resume", "stub-0001", "--brief", "/b", "--request-id", "r:1/fix"}, Mutator},
+		{"status observer", []string{bin, "--json", "status", "stub-0001", "--repo", "/r"}, Observer},
+		{"report observer", []string{bin, "--json", "report", "stub-0001", "--repo", "/r"}, Observer},
 		{"wrapper", []string{"/bin/sh", "-c", shieldScript, bin, "--json", "dispatch", "--repo", "/r"}, Mutator},
 		{"unknown op", []string{bin, "--json", "frobnicate"}, NoClass},
 		{"shell mentioning the binary", []string{"/bin/sh", "-c", "read ignored", bin, "--json", "wait"}, NoClass},

@@ -228,8 +228,14 @@ func TestStubResumeAdvancesReportAndReplays(t *testing.T) {
 	if code != 1 || !strings.Contains(out, "already owns attempt 2 with different brief bytes") || strings.Contains(out, "request_conflict") {
 		t.Fatalf("resume conflict: exit %d out %s, want herder's data-null error", code, out)
 	}
-	if data := envelopeData(t, out); data != nil {
-		t.Fatalf("resume conflict data %v, want null", data)
+	// The conflict carries data null exactly: a false, absent or non-null
+	// data would read as no conflict data through a map assertion.
+	var conflict struct{ Data json.RawMessage }
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &conflict); err != nil {
+		t.Fatalf("bad envelope %q: %v", out, err)
+	}
+	if string(conflict.Data) != "null" {
+		t.Fatalf("resume conflict data %s, want null", conflict.Data)
 	}
 }
 

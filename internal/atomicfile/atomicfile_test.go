@@ -37,6 +37,10 @@ func TestWriteReplacesExisting(t *testing.T) {
 	if err := os.WriteFile(path, []byte("old content, longer than the new"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := Write(path, []byte("new"), 0644); err != nil {
 		t.Fatalf("Write: %v", err)
 	}
@@ -50,6 +54,9 @@ func TestWriteReplacesExisting(t *testing.T) {
 	st, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if os.SameFile(before, st) {
+		t.Errorf("Write replaced the file in place; want a rename over a fresh inode")
 	}
 	if st.Mode().Perm() != 0644 {
 		t.Errorf("mode = %o, want 644", st.Mode().Perm())

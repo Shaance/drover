@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -177,6 +178,49 @@ func TestShieldScriptLiteral(t *testing.T) {
 	}
 }
 
+// TestShieldSurvivesExec: the wrapper's ignored signals survive the exec, so
+// SIGHUP and SIGQUIT cannot kill a herder process mid-launch. The fake records
+// its PID, blocks on a FIFO and then prints completed; the signals are sent
+// while it is blocked and the fake must still print completed.
+func TestShieldSurvivesExec(t *testing.T) {
+	dir := t.TempDir()
+	ready := filepath.Join(dir, "ready")
+	fifo := herdertest.Mkfifo(t, dir, "gate")
+	fake := filepath.Join(dir, "herder")
+	script := "#!/bin/sh\necho $$ > \"" + ready + "\"\ncat \"" + fifo + "\" > /dev/null\necho completed\n"
+	mustWrite(t, fake, []byte(script), 0o755)
+	b := New(Config{Bin: fake, Repo: "/repo", StateDir: t.TempDir(), RunID: "r", RunDir: t.TempDir()}, noopCheckPin)
+	done := make(chan error, 1)
+	var out []byte
+	go func() {
+		var err error
+		out, err = b.run(context.Background(), mutatorBound, opDispatch)
+		done <- err
+	}()
+	releaseOnce := runOnce(func() { herdertest.ReleaseFifo(t, fifo) })
+	var joinErr error
+	join := runOnce(func() { joinErr = waitErr(t, done, "run") })
+	t.Cleanup(func() { releaseOnce(); join() })
+	waitForFile(t, ready) // the fake exec'd, recorded its PID and blocked on the FIFO
+	pid, err := strconv.Atoi(strings.TrimSpace(string(mustRead(t, ready))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sig := range []syscall.Signal{syscall.SIGHUP, syscall.SIGQUIT} {
+		if err := syscall.Kill(pid, sig); err != nil {
+			t.Fatalf("signal %v to %d: %v", sig, pid, err)
+		}
+	}
+	releaseOnce()
+	join()
+	if joinErr != nil {
+		t.Fatalf("run: %v, want the fake to have survived the signals", joinErr)
+	}
+	if !strings.Contains(string(out), "completed") {
+		t.Errorf("output %q, want the fake to have printed completed after the signals", out)
+	}
+}
+
 // TestRunOKPath: dispatch, wait finished, report; the brief is persisted byte-identical to the
 // independent literal and every invocation carries its exact argv — the scoped wait with --repo and its timeout, the dispatch with --name and --profile.
 func TestRunOKPath(t *testing.T) {
@@ -197,6 +241,10 @@ func TestRunOKPath(t *testing.T) {
 	}
 	runID := out.RunRef
 	briefPath := filepath.Join(runDir, "briefs", testKey+"-1.md")
+	// The wait timeout is ceil(60s minus the time since the dispatch), so it
+	// lands in [ceil(60-elapsed), 60] with elapsed measured after Run; every
+	// other argv element stays exact.
+	minTimeout := int(math.Ceil(60 - time.Since(call.DispatchedAt).Seconds()))
 	wantArgv := [][]string{
 		{"--json", "dispatch", "--mode", "review", "--repo", "/repo", "--brief", briefPath,
 			"--executor", "claude", "--model", "m",
@@ -206,7 +254,13 @@ func TestRunOKPath(t *testing.T) {
 		{"--json", "report", runID, "--repo", "/repo"},
 	}
 	for i, want := range wantArgv {
-		if got := entries[i].Argv; !slices.Equal(got, want) {
+		got := entries[i].Argv
+		if i == 1 && len(got) == 6 && got[4] == "--timeout" {
+			if n, err := strconv.Atoi(got[5]); err == nil && n >= minTimeout && n <= 60 {
+				got = append(slices.Clone(got[:5]), "60")
+			}
+		}
+		if !slices.Equal(got, want) {
 			t.Errorf("invocation %d argv\n got: %q\nwant: %q", i, got, want)
 		}
 	}
@@ -307,7 +361,7 @@ func TestRunStopFlows(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			b, stateDir, _ := newTestBackend(t, herdertest.Scenario{Rules: tc.rules}, nil)
 			out := mustRun(t, b, testCall(1))
-			if out.Status != tc.want || (tc.text != "" && out.Text != tc.text) {
+			if out.Status != tc.want || out.Text != tc.text {
 				t.Fatalf("outcome %+v, want status %v text %q", out, tc.want, tc.text)
 			}
 			cmds := logCommands(t, stateDir)
@@ -692,6 +746,23 @@ func TestRunFinishedWithoutReport(t *testing.T) {
 	}
 }
 
+// TestCorrectBlankReportKeepsSchemaSettle: a correction turn that finishes
+// with a whitespace-only report settles ok with that text for a schema call
+// (the engine then settles schema_null), not failed — Correct passes the
+// call's schema flag to the settle, like Run does.
+func TestCorrectBlankReportKeepsSchemaSettle(t *testing.T) {
+	b, _, _ := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{
+		finishedWaitOnce("turn one without a json block"),
+		{Cmd: "resume", SetReport: " \n"},
+	}}, nil)
+	call := testCall(1)
+	first := mustRun(t, b, call)
+	corr := mustCorrect(t, b, call, first, "missing fenced json block")
+	if corr.Status != engine.StatusOK || corr.Text != " \n" {
+		t.Fatalf("correction %+v, want ok with the blank text \" \\n\"", corr)
+	}
+}
+
 // TestRunTurnMismatch: an observation naming a different turn than this attempt
 // owns is a Go error, not a settle and not a stop. Report rows vary one turn name
 // at a time; the stale wait entry stops nothing.
@@ -1029,6 +1100,21 @@ func TestPinChecked(t *testing.T) {
 			t.Errorf("dispatch called %d times, want 1 (the pin refusal precedes the retry)", n)
 		}
 	})
+	t.Run("before corrective resume", func(t *testing.T) {
+		b, stateDir, _ := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{
+			finishedWaitOnce("turn one without a json block"),
+			{Cmd: "resume", SetReport: validReport},
+		}}, nil)
+		call := testCall(1)
+		first := mustRun(t, b, call)
+		b.checkPin = func(context.Context) error { return pinErr }
+		if _, err := b.Correct(context.Background(), call, first, "missing fenced json block"); !errors.Is(err, pinErr) {
+			t.Fatalf("got %v, want the pin error", err)
+		}
+		if n := countCmd(t, stateDir, "resume"); n != 0 {
+			t.Errorf("resume called %d times despite the pin failure", n)
+		}
+	})
 	t.Run("after settle", func(t *testing.T) {
 		calls := 0
 		b, _ := okBackend(t)
@@ -1085,7 +1171,7 @@ func TestCancelBoundDoesNotReadBuffer(t *testing.T) {
 	ready := filepath.Join(dir, "ready")
 	fifo := herdertest.Mkfifo(t, dir, "gate")
 	fake := filepath.Join(dir, "herder")
-	script := "#!/bin/sh\necho $$ > \"" + ready + ".tmp\"\nmv \"" + ready + ".tmp\" \"" + ready + "\"\ncat \"" + fifo + "\" > /dev/null\necho suffix\n"
+	script := "#!/bin/sh\necho prefix\necho $$ > \"" + ready + ".tmp\"\nmv \"" + ready + ".tmp\" \"" + ready + "\"\ncat \"" + fifo + "\" > /dev/null\necho suffix\n"
 	mustWrite(t, fake, []byte(script), 0o755)
 	b := New(Config{Bin: fake, Repo: "/repo", StateDir: t.TempDir(), RunID: "r", RunDir: t.TempDir()}, noopCheckPin)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1098,6 +1184,7 @@ func TestCancelBoundDoesNotReadBuffer(t *testing.T) {
 		done <- err
 	}()
 	started := false
+	pid := 0
 	releaseOnce := runOnce(func() {
 		if started {
 			herdertest.ReleaseFifo(t, fifo)
@@ -1105,20 +1192,27 @@ func TestCancelBoundDoesNotReadBuffer(t *testing.T) {
 	})
 	var joinErr error
 	join := runOnce(func() { joinErr = waitErr(t, done, "run") })
-	t.Cleanup(func() { cancel(); releaseOnce(); join() })
+	t.Cleanup(func() {
+		cancel()
+		releaseOnce()
+		join()
+		if pid != 0 {
+			waitForExit(t, pid)
+		}
+	})
 	waitForFile(t, ready) // the fake recorded its PID and blocked on the FIFO
 	started = true
-	pid, err := strconv.Atoi(strings.TrimSpace(string(mustRead(t, ready))))
+	n, err := strconv.Atoi(strings.TrimSpace(string(mustRead(t, ready))))
 	if err != nil {
 		t.Fatal(err)
 	}
+	pid = n
 	cancel()
 	join() // the timer branch returns while the child is still blocked
 	if !errors.Is(joinErr, context.Canceled) {
 		t.Errorf("got %v, want context.Canceled", joinErr)
 	}
 	releaseOnce()
-	waitForExit(t, pid)
 }
 
 // waitForFile polls for path with a bounded deadline; it fails the test on
