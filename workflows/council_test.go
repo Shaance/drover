@@ -19,27 +19,35 @@ import (
 )
 
 // schemaJSON is the exact compact, sorted-key rendering of the REVIEW schema
-// that the script must substitute into the output rule.
+// that agent() must receive as its schema option; the backend's brief
+// contract renders it into the prompt, so the script never embeds it (PD3).
 const schemaJSON = `{"properties":{"counts":{"properties":{"p0":{"minimum":0,"type":"integer"},"p1":{"minimum":0,"type":"integer"},"p2":{"minimum":0,"type":"integer"}},"required":["p0","p1","p2"],"type":"object"},"findings":{"items":{"properties":{"id":{"type":"string"},"location":{"type":"string"},"severity":{"enum":["P0","P1","P2","P3"],"type":"string"},"summary":{"type":"string"}},"required":["id","location","severity","summary"],"type":"object"},"type":"array"},"verdict":{"enum":["approve","changes_requested","block","review_incomplete"],"type":"string"}},"required":["counts","findings","verdict"],"type":"object"}`
 
 // checkSchemaJSON is the same independent rendering for the CHECK schema.
 const checkSchemaJSON = `{"properties":{"evidence":{"type":"string"},"verdict":{"enum":["upheld","refuted","unverifiable"],"type":"string"}},"required":["evidence","verdict"],"type":"object"}`
 
 // fakeExec answers Run and Correct from canned report texts keyed by call
-// label and records every call, read after engine.Run returns.
+// label and records every call, read after engine.Run returns. statuses
+// optionally overrides the outcome status per label, for workflows that must
+// see a failed call come back as None.
 type fakeExec struct {
 	mu       sync.Mutex
 	calls    []engine.Call
 	corrects []engine.Call
 	reports  map[string]string
 	fixes    map[string]string
+	statuses map[string]engine.Status
 }
 
 func (f *fakeExec) Run(_ context.Context, call engine.Call) (engine.Outcome, error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, call)
 	text, ok := f.reports[call.Options.Label]
+	status := f.statuses[call.Options.Label]
 	f.mu.Unlock()
+	if status != "" {
+		return engine.Outcome{Status: status, RunRef: "run-" + call.Options.Label}, nil
+	}
 	if !ok {
 		return engine.Outcome{}, fmt.Errorf("no canned report for label %q", call.Options.Label)
 	}
@@ -121,12 +129,17 @@ type harness struct {
 
 func newHarness(t *testing.T, argsFixture string, reports, fixes map[string]string) *harness {
 	t.Helper()
+	return newHarnessJSON(t, readFixture(t, argsFixture), reports, fixes)
+}
+
+func newHarnessJSON(t *testing.T, argsJSON string, reports, fixes map[string]string) *harness {
+	t.Helper()
 	script, err := os.ReadFile("council.star")
 	if err != nil {
 		t.Fatalf("reading council.star: %v", err)
 	}
 	dir := t.TempDir()
-	h := &harness{t: t, script: script, args: []byte(readFixture(t, argsFixture)), progress: &bytes.Buffer{}}
+	h := &harness{t: t, script: script, args: []byte(argsJSON), progress: &bytes.Buffer{}}
 	h.fake = &fakeExec{reports: reports, fixes: fixes}
 	h.cfg = engine.Config{
 		RunDir:   filepath.Join(dir, "run"),
@@ -150,7 +163,7 @@ func (h *harness) run() json.RawMessage {
 // resume reruns the same run directory with a fresh executor.
 func (h *harness) resume() json.RawMessage {
 	h.t.Helper()
-	h.fake = &fakeExec{reports: h.fake.reports, fixes: h.fake.fixes}
+	h.fake = &fakeExec{reports: h.fake.reports, fixes: h.fake.fixes, statuses: h.fake.statuses}
 	h.cfg.Exec = h.fake
 	return h.run()
 }
@@ -165,13 +178,14 @@ func (h *harness) artifact(t *testing.T, a councilArgs, model string) string {
 }
 
 // expectedPrompt builds the member prompt from the brief's literals: five
-// parts separated by blank lines, the last one the exact output rule.
+// parts separated by blank lines, the last one the exact output rule. The
+// rule carries the header lines only; the schema reaches the member through
+// the backend's brief contract, not through the prompt (PD3).
 func expectedPrompt(a councilArgs, role string) string {
 	rule := "Drover saves your final message as your review artifact, so do not write any file. Your final message is the complete review. Its first three lines are exactly:\n" +
 		"Identity: " + a.Identity + "\n" +
 		"Verdict: <approve|changes_requested|block|review_incomplete>\n" +
-		"Counts: P0=<n>, P1=<n>, P2=<n>\n" +
-		"End it with one fenced json block that matches this schema:\n" + schemaJSON
+		"Counts: P0=<n>, P1=<n>, P2=<n>"
 	return strings.Join([]string{
 		"You are a member of a multi-model review council.",
 		"Role: " + role,
@@ -368,5 +382,51 @@ func TestCouncilDeterminism(t *testing.T) {
 	}
 	if !bytes.Equal(result1, result3) {
 		t.Errorf("resume result differs:\n run1: %s\n resume: %s", result1, result3)
+	}
+}
+
+// TestCouncilPromptContract (PD3+N1): the member prompt carries the exact
+// Identity: header line and the optional Base:/Preset: context lines, embeds
+// no raw copy of the JSON schema, and agent() still receives schema=REVIEW
+// so the backend's brief contract stays the single schema source.
+func TestCouncilPromptContract(t *testing.T) {
+	argsJSON := `{
+		"target": "src/payments/ledger.go",
+		"identity": "0123456789abcdef0123456789abcdef01234567",
+		"artifact_dir": ".vibe-council/round-1",
+		"contract": "Review contract.",
+		"base": "main",
+		"preset": "council-reviewers",
+		"check": false,
+		"members": [
+			{"model": "opus", "effort": "max", "role": "Correctness reviewer", "family": "anthropic"},
+			{"model": "astra", "effort": "high", "role": "Security reviewer", "family": "openai"}
+		]
+	}`
+	reports := map[string]string{
+		"opus":  readFixture(t, "report-b-opus.md"),
+		"astra": readFixture(t, "report-b-astra.md"),
+	}
+	h := newHarnessJSON(t, argsJSON, reports, nil)
+	h.run()
+	if n := len(h.fake.calls); n != 2 {
+		t.Fatalf("want 2 executor calls (reviews only), got %d", n)
+	}
+	for _, c := range h.fake.calls {
+		for _, want := range []string{
+			"\nIdentity: 0123456789abcdef0123456789abcdef01234567\n",
+			"\nBase: main\n",
+			"\nPreset: council-reviewers\n",
+		} {
+			if !strings.Contains(c.Prompt, want) {
+				t.Errorf("%s: prompt misses %q", c.Options.Label, want)
+			}
+		}
+		if strings.Contains(c.Prompt, schemaJSON) {
+			t.Errorf("%s: prompt still embeds the raw REVIEW schema (PD3)", c.Options.Label)
+		}
+		if string(c.Options.Schema) != schemaJSON {
+			t.Errorf("%s: agent() schema = %s, want the REVIEW literal", c.Options.Label, c.Options.Schema)
+		}
 	}
 }

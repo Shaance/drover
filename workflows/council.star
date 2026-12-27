@@ -5,6 +5,32 @@
 # .vibe-council/ in .git/info/exclude): drover's checkout pin counts
 # untracked files that are not ignored, so artifacts written inside the
 # reviewed checkout would change the pin and stop the run.
+#
+# args["identity"] and `council_ctl.py verify --stamp` (N1): each member's
+# final message must open with exactly these three lines, before any prose or
+# json echo, because council_ctl's parse_header locks the FIRST occurrence of
+# each field word within the first 60 lines (it skips contract-template lines
+# containing "<approve|" or "p0=<n>"):
+#   Identity: <args["identity"]>
+#   Verdict: <approve|changes_requested|block|review_incomplete>
+#   Counts: P0=<n>, P1=<n>, P2=<n>
+# The identity value must parse as "none" or 40 lowercase hex, the verdict
+# must be unbracketed, and all three counts must be present. For `verify
+# --stamp` to accept the round, callers must pass args["identity"] =
+# workflow_gate.patch_identity(repo, base): the verbatim git patch-id of the
+# worktree diff against base, the same value verify recomputes and compares
+# against every artifact. A commit SHA parses but mismatches that patch id,
+# so verify rejects the round on identity mismatch. When not stamping
+# (verify without --repo/--base skips the identity check), any 40-hex value
+# such as the commit SHA, or "none", is fine. Optional args["base"] and
+# args["preset"] add Base:/Preset: context lines to the member prompt;
+# args shapes without them are unchanged.
+#
+# The JSON schema is deliberately NOT rendered into the prompt (PD3): the
+# herder backend's brief contract (internal/herder/brief.go renderBrief)
+# appends "End it with one fenced json block matching this schema:" plus the
+# schema whenever agent() is called with schema=..., so REVIEW and CHECK
+# below are the single source of truth and go straight to agent().
 REVIEW = {
     "type": "object",
     "properties": {
@@ -30,65 +56,23 @@ CHECK = {
     "properties": {"verdict": {"type": "string", "enum": ["upheld", "refuted", "unverifiable"]}, "evidence": {"type": "string"}},
     "required": ["evidence", "verdict"],
 }
-# render_json encodes a value as compact JSON with sorted object keys, so the
-# schema text substituted into the prompt always matches the schema option.
-# The engine forbids recursion and while loops, so the traversal is an
-# explicit worklist; schema strings are plain ASCII, so only " and \ escape.
-def render_json(root):
-    out = []
-    stack = [("val", root)]
-    for _ in range(10000):
-        if not stack:
-            break
-        kind, v = stack.pop()
-        if kind == "emit":
-            out.append(v)
-            continue
-        t = type(v)
-        if t == "NoneType":
-            out.append("null")
-        elif t == "bool":
-            out.append("true" if v else "false")
-        elif t == "int":
-            out.append(str(v))
-        elif t == "string":
-            out.append("\"" + v.replace("\\", "\\\\").replace("\"", "\\\"") + "\"")
-        elif t == "list" or t == "tuple":
-            out.append("[")
-            stack.append(("emit", "]"))
-            for i in range(len(v) - 1, -1, -1):
-                stack.append(("val", v[i]))
-                if i > 0:
-                    stack.append(("emit", ","))
-        elif t == "dict":
-            out.append("{")
-            stack.append(("emit", "}"))
-            keys = sorted(v.keys())
-            for i in range(len(keys) - 1, -1, -1):
-                stack.append(("val", v[keys[i]]))
-                stack.append(("emit", ":"))
-                stack.append(("val", keys[i]))
-                if i > 0:
-                    stack.append(("emit", ","))
-        else:
-            fail("render_json: unsupported type " + t)
-    if stack:
-        fail("render_json: value too large")
-    return "".join(out)
 def output_rule():
     return "\n".join([
         "Drover saves your final message as your review artifact, so do not write any file. Your final message is the complete review. Its first three lines are exactly:",
         "Identity: " + args["identity"],
         "Verdict: <approve|changes_requested|block|review_incomplete>",
         "Counts: P0=<n>, P1=<n>, P2=<n>",
-        "End it with one fenced json block that matches this schema:",
-        render_json(REVIEW),
     ])
 def review_prompt(m):
+    target = "Target: " + args["target"]
+    if args.get("base"):
+        target += "\nBase: " + args["base"]
+    if args.get("preset"):
+        target += "\nPreset: " + args["preset"]
     return "\n\n".join([
         "You are a member of a multi-model review council.",
         "Role: " + m["role"],
-        "Target: " + args["target"],
+        target,
         args["contract"],
         output_rule(),
     ])
