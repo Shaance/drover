@@ -2,8 +2,10 @@ package atomicfile
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -74,6 +76,67 @@ func TestWriteFailureLeavesNoTemp(t *testing.T) {
 		t.Fatal("Write over an existing directory: want an error, got nil")
 	}
 	assertOnly(t, dir, "target")
+}
+
+// TestWriteSymlinkParent: a symlink followed by .. resolves physically for
+// the kernel but lexically for filepath.Dir. The temp file and the directory
+// fsync must follow the kernel: with the lexical parent read-only and the
+// physical one writable, only the physical resolution lets the write succeed.
+func TestWriteSymlinkParent(t *testing.T) {
+	root := t.TempDir()
+	t.Cleanup(func() { os.Chmod(root, 0o755) })
+	phys := filepath.Join(root, "phys")
+	inner := filepath.Join(phys, "inner")
+	if err := os.MkdirAll(inner, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(inner, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	// The lexical parent of the path below is root (Clean drops link/..);
+	// the kernel resolves it to phys. root goes read-only so a lexical temp
+	// file cannot be created there.
+	if err := os.Chmod(root, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	path := root + "/link/../out.txt"
+	data := []byte("via symlink\n")
+	if err := Write(path, data, 0o640); err != nil {
+		t.Fatalf("Write through a symlinked parent: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Errorf("content = %q, want %q", got, data)
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o640 {
+		t.Errorf("mode = %o, want 640", st.Mode().Perm())
+	}
+	assertOnly(t, phys, "inner", "out.txt")
+	assertOnly(t, root, "link", "phys")
+}
+
+// TestSyncWriteChmodBeforeSync: a pipe accepts writes but refuses both chmod
+// (EINVAL) and sync (EBADF), so the returned error names the first failing
+// step. With the mode set before the sync the chmod error surfaces; with the
+// order swapped the sync error would, and this test would fail.
+func TestSyncWriteChmodBeforeSync(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	err = syncWrite(w, []byte("x"), 0o644)
+	if !errors.Is(err, syscall.EINVAL) {
+		t.Errorf("syncWrite on a pipe: err = %v, want the chmod EINVAL (mode set before the sync)", err)
+	}
 }
 
 // assertOnly fails when dir holds anything but the named entries.
