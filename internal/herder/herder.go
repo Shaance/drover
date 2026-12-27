@@ -249,7 +249,11 @@ func (b *Backend) sendLaunch(ctx context.Context, kind launchKind, args []string
 		case "checkout_mismatch":
 			return launchReply{}, fmt.Errorf("herder %s: checkout mismatch (%s); the attempt stays open and resume refuses on the pin", what, d.Reason)
 		case "request_conflict":
-			return launchReply{}, fmt.Errorf("herder %s: request_conflict for %s: replay bytes differ, a determinism bug", what, id)
+			// The payload herder hashed for this request ID no longer matches:
+			// the script, prompt or options changed, or the ambient environment
+			// drifted (a different CLAUDE_CONFIG_DIR when routes.toml pins no
+			// claude profile). Non-retryable; the attempt stays open.
+			return launchReply{}, fmt.Errorf("herder %s: request_conflict for %s: the replay payload changed (script, prompt, options, or ambient drift such as a different CLAUDE_CONFIG_DIR when no claude profile is pinned in routes.toml); the attempt stays open", what, id)
 		case "checkout_busy":
 			lastErr = fmt.Errorf("herder %s: checkout busy", what)
 			continue

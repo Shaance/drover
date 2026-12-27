@@ -502,10 +502,10 @@ func TestRunRefusalErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		envelope string
-		want     string
+		want     []string
 	}{
-		{"checkout_mismatch", `{"ok":false,"data":{"outcome":"checkout_mismatch","reason":"head"},"error":null}`, "head"},
-		{"request_conflict", `{"ok":false,"data":{"outcome":"request_conflict"},"error":null}`, "request_conflict"},
+		{"checkout_mismatch", `{"ok":false,"data":{"outcome":"checkout_mismatch","reason":"head"},"error":null}`, []string{"head"}},
+		{"request_conflict", `{"ok":false,"data":{"outcome":"request_conflict"},"error":null}`, []string{"request_conflict", "replay payload changed", "CLAUDE_CONFIG_DIR", "the attempt stays open"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sc := herdertest.Scenario{Rules: []herdertest.Rule{
@@ -513,8 +513,10 @@ func TestRunRefusalErrors(t *testing.T) {
 			}}
 			b, stateDir, _ := newTestBackend(t, sc, nil)
 			_, err := b.Run(context.Background(), testCall(1))
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("got %v, want a Go error naming %s", err, tc.want)
+			for _, want := range tc.want {
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatalf("got %v, want a Go error naming %s", err, want)
+				}
 			}
 			if n := countCmd(t, stateDir, "dispatch"); n != 1 {
 				t.Errorf("dispatch called %d times, want 1 (no retry)", n)
