@@ -222,19 +222,36 @@ func (t *Table) Resolve(model, effort string) (engine.Route, error) {
 	return r, nil
 }
 
+// SnapshotEntry is one model's route as recorded in a snapshot: the layer
+// that set it, the executor and executor-side model, and the layer's effort
+// rule (profile, efforts as raw JSON per layer shape).
+type SnapshotEntry struct {
+	Source   string          `json:"source"`
+	Executor string          `json:"executor"`
+	Model    string          `json:"model"`
+	Profile  string          `json:"profile,omitempty"`
+	Efforts  json.RawMessage `json:"efforts,omitempty"`
+}
+
+// ReadSnapshot decodes the bytes Snapshot writes. It stays lenient — unknown
+// fields ignored, missing fields allowed, no validation — so a reader such
+// as drover status accepts snapshots written by any drover version.
+func ReadSnapshot(data []byte) (map[string]SnapshotEntry, error) {
+	var snap struct {
+		Models map[string]SnapshotEntry `json:"models"`
+	}
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return nil, err
+	}
+	return snap.Models, nil
+}
+
 // Snapshot returns the effective table as deterministic JSON: sorted map
 // keys, fixed field order, byte-identical across calls and processes.
 func (t *Table) Snapshot() json.RawMessage {
-	type snapEntry struct {
-		Source   string          `json:"source"`
-		Executor string          `json:"executor"`
-		Model    string          `json:"model"`
-		Profile  string          `json:"profile,omitempty"`
-		Efforts  json.RawMessage `json:"efforts,omitempty"`
-	}
-	models := make(map[string]snapEntry, len(t.byModel))
+	models := make(map[string]SnapshotEntry, len(t.byModel))
 	for name, e := range t.byModel {
-		s := snapEntry{Source: e.source, Executor: e.executor, Model: e.model, Profile: e.profile}
+		s := SnapshotEntry{Source: e.source, Executor: e.executor, Model: e.model, Profile: e.profile}
 		switch e.source {
 		case "presets":
 			s.Efforts, _ = json.Marshal(e.efforts)
@@ -247,7 +264,7 @@ func (t *Table) Snapshot() json.RawMessage {
 	}
 	// Strings and string maps never fail to marshal.
 	out, _ := json.Marshal(struct {
-		Models map[string]snapEntry `json:"models"`
+		Models map[string]SnapshotEntry `json:"models"`
 	}{Models: models})
 	return out
 }

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
@@ -13,6 +12,7 @@ import (
 	"github.com/Shaance/drover/internal/engine"
 	"github.com/Shaance/drover/internal/herder"
 	"github.com/Shaance/drover/internal/proc"
+	"github.com/Shaance/drover/internal/routes"
 )
 
 // stallAfter is how long a live run may go without a settlement before status
@@ -125,17 +125,12 @@ func printRoutes(stdout io.Writer, m *meta) error {
 	if len(m.Routes) == 0 {
 		return nil
 	}
-	var snap struct {
-		Models map[string]struct {
-			Executor string `json:"executor"`
-			Model    string `json:"model"`
-		} `json:"models"`
-	}
-	if err := json.Unmarshal(m.Routes, &snap); err != nil {
+	models, err := routes.ReadSnapshot(m.Routes)
+	if err != nil {
 		return fmt.Errorf("meta.json routes: %w", err)
 	}
 	var pairs []string
-	for name, e := range snap.Models {
+	for name, e := range models {
 		pairs = append(pairs, name+"="+e.Executor+":"+e.Model)
 	}
 	slices.Sort(pairs)

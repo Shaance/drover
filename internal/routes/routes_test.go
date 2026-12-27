@@ -1,10 +1,12 @@
 package routes
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -322,6 +324,46 @@ func TestSnapshot(t *testing.T) {
 
 	if got := string(load(t, Sources{}).Snapshot()); got != `{"models":{}}` {
 		t.Errorf("empty: got %s", got)
+	}
+}
+
+// The snapshot round-trips: ReadSnapshot decodes field for field what
+// Snapshot writes.
+func TestSnapshotRoundTrip(t *testing.T) {
+	models, err := ReadSnapshot(load(t, fullStack).Snapshot())
+	if err != nil {
+		t.Fatalf("ReadSnapshot: %v", err)
+	}
+	want := map[string]SnapshotEntry{
+		"alpha-model":   {Source: "flag", Executor: "claude", Model: "claude-alpha"},
+		"beta-model":    {Source: "routes", Executor: "claude", Model: "claude-beta", Profile: "/profiles/beta", Efforts: json.RawMessage(`{"high":"high","max":"xhigh"}`)},
+		"delta-model":   {Source: "flag", Executor: "vibe", Model: "delta-v1"},
+		"epsilon-model": {Source: "presets", Executor: "vibe", Model: "epsilon-model", Efforts: json.RawMessage(`["low"]`)},
+		"gamma-model":   {Source: "routes", Executor: "vibe", Model: "vibe-gamma"},
+	}
+	if !reflect.DeepEqual(models, want) {
+		t.Errorf("ReadSnapshot(Snapshot()):\n got %+v\nwant %+v", models, want)
+	}
+}
+
+// ReadSnapshot stays lenient: an extra unknown field is ignored and missing
+// optional fields are allowed, so status reads snapshots written by any
+// drover version.
+func TestReadSnapshotLenient(t *testing.T) {
+	data := []byte(`{"models":{"m":{"source":"flag","executor":"vibe","model":"m1","future":42},"n":{"executor":"codex","model":"c1"}}}`)
+	models, err := ReadSnapshot(data)
+	if err != nil {
+		t.Fatalf("ReadSnapshot: %v", err)
+	}
+	if len(models) != 2 {
+		t.Fatalf("got %d models, want 2", len(models))
+	}
+	if e := models["m"]; e.Source != "flag" || e.Executor != "vibe" || e.Model != "m1" {
+		t.Errorf("m (unknown field ignored): got %+v", e)
+	}
+	// n carries no source, profile or efforts: zero values, no error.
+	if e := models["n"]; e.Source != "" || e.Profile != "" || e.Efforts != nil || e.Executor != "codex" || e.Model != "c1" {
+		t.Errorf("n (missing optional fields): got %+v", e)
 	}
 }
 
