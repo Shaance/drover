@@ -99,3 +99,52 @@ type reportData struct {
 		Content string `json:"content"`
 	} `json:"report"`
 }
+
+// verifyCheck is one row of a stored verification's checks: herder writes the
+// scope row first, then the evidence collector, then the user commands
+// (herder/src/verify.rs user_checks recognizes each built-in only in its own
+// position). ExitCode is null when the command was killed or timed out.
+type verifyCheck struct {
+	Command  string `json:"command"`
+	ExitCode *int   `json:"exit_code"`
+	Output   string `json:"output"`
+}
+
+// verification is one entry of data.run.verifications (herder/src/domain.rs
+// Verification): verdict is "pass" or "fail".
+type verification struct {
+	Verdict   string        `json:"verdict"`
+	Checks    []verifyCheck `json:"checks"`
+	Timestamp string        `json:"timestamp"`
+	Attempt   int           `json:"attempt"`
+}
+
+// runView decodes the run object herder embeds in status and verify replies.
+// SourceRepo and WorktreeManaged are flattened worktree metadata: both keys
+// are present only for a managed worktree, absent otherwise (domain.rs
+// WorktreeRecord serializes nothing when unmanaged).
+type runView struct {
+	ID              string         `json:"id"`
+	Repo            string         `json:"repo"`
+	SourceRepo      string         `json:"source_repo"`
+	WorktreeManaged bool           `json:"worktree_managed"`
+	Attempt         int            `json:"attempt"`
+	RequestAttempts map[string]int `json:"request_attempts"`
+	Verifications   []verification `json:"verifications"`
+}
+
+// runReply decodes a status or verify reply's data; Message carries a
+// rejection (herder renders Output::Rejection as data.message).
+type runReply struct {
+	Run     runView `json:"run"`
+	Message string  `json:"message"`
+}
+
+// directStatusData decodes the pre-verify status reply of a direct call.
+type directStatusData struct {
+	Outcome     string `json:"outcome"`
+	Observation struct {
+		State string `json:"state"`
+	} `json:"observation"`
+	Run runView `json:"run"`
+}

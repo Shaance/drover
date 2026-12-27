@@ -5,12 +5,16 @@ package herder
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os/exec"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/Shaance/drover/internal/engine"
+	"github.com/Shaance/drover/internal/proc"
 )
 
 type Config struct {
@@ -33,14 +37,37 @@ type Backend struct {
 	// separately from the config so a caller cannot leave it out.
 	checkPin func(context.Context) error
 
+	// verifySem serializes herder verify runs; bootID tags the PGID records.
+	verifySem chan struct{}
+	bootID    string
+
 	mu       sync.Mutex
 	inflight map[string]bool // herder run IDs dispatched and not yet settled
 }
 
 var _ engine.Executor = (*Backend)(nil)
+var _ engine.DirectExecutor = (*Backend)(nil)
 
 func New(cfg Config, checkPin func(context.Context) error) *Backend {
-	return &Backend{cfg: cfg, checkPin: checkPin, inflight: map[string]bool{}}
+	verifyCap := cfg.VerifyCap
+	if verifyCap < 1 {
+		verifyCap = 1
+	}
+	bootID := cfg.BootID
+	if bootID == "" {
+		if id, err := proc.BootID(); err == nil {
+			bootID = id
+		}
+	}
+	return &Backend{cfg: cfg, checkPin: checkPin, verifySem: make(chan struct{}, verifyCap), bootID: bootID, inflight: map[string]bool{}}
+}
+
+// verifyDeadline returns the per-verify deadline, defaulting to 10 minutes.
+func (b *Backend) verifyDeadline() time.Duration {
+	if b.cfg.VerifyDeadline > 0 {
+		return b.cfg.VerifyDeadline
+	}
+	return 10 * time.Minute
 }
 
 // RequestID is "drover:<run id>:<key>:<attempt>"; the corrective resume
@@ -142,7 +169,7 @@ func (b *Backend) Run(ctx context.Context, call engine.Call) (engine.Outcome, er
 	if call.OnLaunched != nil {
 		call.OnLaunched(launch.runID)
 	}
-	out, err := b.waitSettled(ctx, launch.runID, b.remaining(call), launch.replayed, launch.turn, call.Options.Schema != nil)
+	out, err := b.waitSettled(ctx, launch.runID, b.remaining(call), launch.replayed, launch.turn, waitOpts{hasSchema: call.Options.Schema != nil, repo: b.cfg.Repo})
 	if err != nil {
 		// The attempt stays open; the possibly-live run stays registered.
 		return engine.Outcome{}, err
@@ -178,7 +205,7 @@ func (b *Backend) Correct(ctx context.Context, call engine.Call, prev engine.Out
 	if call.OnLaunched != nil {
 		call.OnLaunched(launch.runID)
 	}
-	out, err := b.waitSettled(ctx, launch.runID, 10*time.Minute, false, launch.turn, call.Options.Schema != nil)
+	out, err := b.waitSettled(ctx, launch.runID, 10*time.Minute, false, launch.turn, waitOpts{hasSchema: call.Options.Schema != nil, repo: b.cfg.Repo})
 	if err != nil {
 		return engine.Outcome{}, err
 	}
@@ -191,10 +218,15 @@ type launchKind struct {
 	op        op
 	requestID string
 	fresh     bool // a dispatch that is not a re-attach
+	direct    bool // a direct-mode dispatch: permanent rejections never retry
 }
 
 func dispatchLaunch(id string, fresh bool) launchKind {
 	return launchKind{op: opDispatch, requestID: id, fresh: fresh}
+}
+
+func directDispatchLaunch(id string, fresh bool) launchKind {
+	return launchKind{op: opDispatch, requestID: id, fresh: fresh, direct: true}
 }
 
 func resumeLaunch(id string) launchKind {
@@ -243,6 +275,18 @@ func (b *Backend) sendLaunch(ctx context.Context, kind launchKind, args []string
 		if perr != nil {
 			lastErr = firstErr(runErr, perr)
 			continue
+		}
+		if kind.direct {
+			// A direct dispatch never retries a permanent rejection: herder
+			// exits 2 on usage errors and answers data null with its error
+			// text on operational rejections (brief lint, pin refusal), both
+			// of which a retry under the same request ID would just repeat.
+			if code, ok := exitCodeOf(runErr); ok && code == 2 {
+				return launchReply{}, fmt.Errorf("herder %s: usage rejection (exit 2): %s; the attempt stays open", what, rejectionText(env, out))
+			}
+			if len(env.Data) == 0 || string(env.Data) == "null" {
+				return launchReply{}, fmt.Errorf("herder %s: permanent rejection: %s; the attempt stays open", what, rejectionText(env, out))
+			}
 		}
 		var d launchData
 		if derr := json.Unmarshal(env.Data, &d); derr != nil {
@@ -303,4 +347,31 @@ func firstErr(a, b error) error {
 		return a
 	}
 	return b
+}
+
+// exitCodeOf extracts a process exit code from a run error.
+func exitCodeOf(err error) (int, bool) {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode(), true
+	}
+	return 0, false
+}
+
+// rejectionText renders a refused reply's message: the envelope error, a
+// data-carried message, or the raw output.
+func rejectionText(env envelope, out []byte) string {
+	if env.Error != "" {
+		return env.Error
+	}
+	var m struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(env.Data, &m) == nil && m.Message != "" {
+		return m.Message
+	}
+	if s := strings.TrimSpace(string(out)); s != "" {
+		return s
+	}
+	return "no error text"
 }

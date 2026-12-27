@@ -49,10 +49,11 @@ var (
 	opWait     = op{"wait", Observer}
 	opStatus   = op{"status", Observer}
 	opReport   = op{"report", Observer}
+	opVerify   = op{"verify", Observer}
 )
 
 // ops lists every op drover starts; ProcessClass scans it for foreign argv.
-var ops = []op{opDispatch, opResume, opStop, opWait, opStatus, opReport}
+var ops = []op{opDispatch, opResume, opStop, opWait, opStatus, opReport, opVerify}
 
 // limitWriter caps what it stores and reports whether more was written.
 type limitWriter struct {
@@ -84,14 +85,16 @@ func classOf(name string) Class {
 }
 
 // ProcessClass classifies a process argv as a herder mutator or observer, only for the exact
-// forms `<herder> --json <op>` and `/bin/sh -c <shield> <herder> --json <op>`; otherwise NoClass.
+// forms `<herder> --json <op>`, `/bin/sh -c <shield> <herder> --json <op>` and
+// `/bin/sh -c <verify gate> <herder> --json <op>`; otherwise NoClass.
 func ProcessClass(args []string, bin string) Class {
 	if len(args) >= 3 && args[0] == bin && args[1] == "--json" {
 		return classOf(args[2])
 	}
-	if len(args) >= 6 && args[0] == "/bin/sh" && args[1] == "-c" && args[2] == shieldScript &&
-		args[3] == bin && args[4] == "--json" {
-		return classOf(args[5])
+	if len(args) >= 6 && args[0] == "/bin/sh" && args[1] == "-c" && args[3] == bin && args[4] == "--json" {
+		if args[2] == shieldScript || args[2] == verifyGateScript {
+			return classOf(args[5])
+		}
 	}
 	return NoClass
 }

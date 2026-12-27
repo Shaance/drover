@@ -113,6 +113,92 @@ func TestRealHerderContract(t *testing.T) {
 		}
 		assertNoWorkerLaunch(t, filepath.Join(root, "state"))
 	})
+
+	t.Run("verify without --repo is accepted", func(t *testing.T) {
+		// drover runs herder verify with no --repo flag; clap must accept
+		// the invocation and fail only on the unknown run, not on usage.
+		root := realHerderSandbox(t)
+		cmd := exec.Command(bin, "--json", "verify", "nonexistent-run-xyz", "--path", "src/", "--check", "true")
+		cmd.Env = append(os.Environ(), "HERDER_STATE_DIR="+filepath.Join(root, "state"))
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		err := cmd.Run()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			t.Fatalf("herder verify: err = %v, want exit 1 (unknown run, not a usage error)", err)
+		}
+		env, perr := parseEnvelope(out.Bytes())
+		if perr != nil {
+			t.Fatalf("parseEnvelope: %v", perr)
+		}
+		if len(env.Data) != 0 && string(env.Data) != "null" {
+			t.Errorf("data = %s, want null for an unscoped unknown run", env.Data)
+		}
+		if !strings.Contains(env.Error, "nonexistent-run-xyz") {
+			t.Errorf("error = %q, want it to name the unknown run", env.Error)
+		}
+	})
+
+	t.Run("verify --repo scopes the lookup", func(t *testing.T) {
+		// Empirically verified against herder 0.14.0 (installed Homebrew
+		// binary and a fresh release build of source a6322dc): the clap
+		// `requires = "accept_with"` attribute on verify's --repo
+		// (cli.rs:185) does NOT fire — --repo alone is accepted as a scope
+		// filter, and an unknown run answers the scoped not_found outcome.
+		// drover therefore never relies on herder rejecting --repo; it omits
+		// the flag and validates data.run.source_repo from the reply.
+		root := realHerderSandbox(t)
+		repo, _ := realHerderRepo(t, root, "")
+		cmd := exec.Command(bin, "--json", "verify", "nonexistent-run-xyz", "--repo", repo, "--path", "src/", "--check", "true")
+		cmd.Env = append(os.Environ(), "HERDER_STATE_DIR="+filepath.Join(root, "state"))
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		err := cmd.Run()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			t.Fatalf("herder verify --repo: err = %v, want exit 1 (scoped not_found, not a usage error)", err)
+		}
+		env, perr := parseEnvelope(out.Bytes())
+		if perr != nil {
+			t.Fatalf("parseEnvelope: %v", perr)
+		}
+		var d struct {
+			Outcome string `json:"outcome"`
+		}
+		if err := json.Unmarshal(env.Data, &d); err != nil {
+			t.Fatalf("data: %v", err)
+		}
+		if d.Outcome != "not_found" {
+			t.Errorf("outcome = %q, want not_found (the scoped lookup ran; --repo was accepted)", d.Outcome)
+		}
+		assertNoWorkerLaunch(t, filepath.Join(root, "state"))
+	})
+
+	t.Run("verify --accept-with without --repo is a usage error", func(t *testing.T) {
+		// The direction clap actually enforces (cli.rs: accept_with
+		// requires_all ["repo", "paths"]).
+		root := realHerderSandbox(t)
+		cmd := exec.Command(bin, "--json", "verify", "nonexistent-run-xyz", "--accept-with", "/tmp/check.sh", "--path", "src/")
+		cmd.Env = append(os.Environ(), "HERDER_STATE_DIR="+filepath.Join(root, "state"))
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		err := cmd.Run()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+			t.Fatalf("herder verify --accept-with: err = %v, want exit 2 (usage error)", err)
+		}
+		env, perr := parseEnvelope(out.Bytes())
+		if perr != nil {
+			t.Fatalf("parseEnvelope: %v", perr)
+		}
+		if len(env.Data) != 0 && string(env.Data) != "null" {
+			t.Errorf("data = %s, want null on a usage error", env.Data)
+		}
+		if !strings.Contains(env.Error, "--repo") {
+			t.Errorf("error = %q, want it to name the missing --repo", env.Error)
+		}
+		assertNoWorkerLaunch(t, filepath.Join(root, "state"))
+	})
 }
 
 // realHerderSandbox isolates every child spawn: scratch HOME, state, skills

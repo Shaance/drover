@@ -18,6 +18,8 @@ func TestProcessClassExactPrefix(t *testing.T) {
 		{"status observer", []string{bin, "--json", "status", "stub-0001", "--repo", "/r"}, Observer},
 		{"report observer", []string{bin, "--json", "report", "stub-0001", "--repo", "/r"}, Observer},
 		{"wrapper", []string{"/bin/sh", "-c", shieldScript, bin, "--json", "dispatch", "--repo", "/r"}, Mutator},
+		{"verify gate wrapper", []string{"/bin/sh", "-c", verifyGateScript, bin, "--json", "verify", "stub-0001", "--path", "src/"}, Observer},
+		{"verify gate wrapper bad op", []string{"/bin/sh", "-c", verifyGateScript, bin, "--json", "frobnicate"}, NoClass},
 		{"unknown op", []string{bin, "--json", "frobnicate"}, NoClass},
 		{"shell mentioning the binary", []string{"/bin/sh", "-c", "read ignored", bin, "--json", "wait"}, NoClass},
 		{"wrong shield bytes", []string{"/bin/sh", "-c", `trap '' INT; exec "$0" "$@"`, bin, "--json", "wait"}, NoClass},

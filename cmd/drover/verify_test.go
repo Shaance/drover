@@ -241,21 +241,88 @@ func TestExitFailuresUnit(t *testing.T) {
 	}
 }
 
-// TestImplementNeedsDirectExecutor: with a backend that has no RunDirect yet,
-// an implement() call fails cleanly before any herder dispatch.
-func TestImplementNeedsDirectExecutor(t *testing.T) {
-	e := newCLIEnv(t, herdertest.Scenario{})
-	script := e.writeScript("impl.star", `def main():
-    return implement("do a thing", model="m", paths=["a"], checks=["make"])
+// TestCLIImplementE2E drives real direct implement() calls end to end through
+// drover run, drover status --json, and drover resume using the stub herder:
+// one passing packet and one terminal verify_failed packet (exit 3 on both run
+// and resume with zero new dispatches on resume).
+func TestCLIImplementE2E(t *testing.T) {
+	sc := herdertest.Scenario{Rules: []herdertest.Rule{
+		{
+			Cmd: "dispatch", Match: map[string]string{"executor": "vibe"}, CreateRun: true, SetState: "finished",
+			WorktreeEdits: []herdertest.FileEdit{{Path: "a/one.txt", Content: "ok\n"}},
+		},
+		{
+			Cmd: "dispatch", Match: map[string]string{"executor": "codex"}, CreateRun: true, SetState: "finished",
+			WorktreeEdits: []herdertest.FileEdit{{Path: "b/two.txt", Content: "bad\n"}},
+		},
+		{Cmd: "wait"},
+		{Cmd: "report"},
+		{Cmd: "status"},
+		{Cmd: "verify"},
+	}}
+	e := newCLIEnv(t, sc)
+	script := e.writeScript("wave_e2e.star", `def main():
+    return parallel([
+        lambda: implement("edit a", model="m1", paths=["a"], checks=["true"], label="p1"),
+        lambda: implement("edit b", model="m2", paths=["b"], checks=["false"], label="p2"),
+    ])
 `)
-	_, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1")
-	if code != 1 {
-		t.Fatalf("exit %d, want 1\n%s", code, stderr)
+	stdout, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m1=vibe:v1", "--route", "m2=codex:c1", "--verify-cap", "1")
+	if code != 3 {
+		t.Fatalf("run exit %d, want 3\nstdout: %s\nstderr: %s", code, stdout, stderr)
 	}
-	if !strings.Contains(stderr, "does not support direct calls") {
-		t.Errorf("stderr %q, want the missing-RunDirect error", stderr)
+	if !strings.Contains(stderr, "verify_failed") {
+		t.Errorf("stderr %q, want verify_failed guidance", stderr)
 	}
-	if n := e.logCount("dispatch"); n != 0 {
-		t.Errorf("stub saw %d dispatches, want 0 (refused before any launch)", n)
+	var res []map[string]any
+	if err := json.Unmarshal([]byte(stdout), &res); err != nil || len(res) != 2 {
+		t.Fatalf("stdout JSON = %q (err %v), want 2 receipts", stdout, err)
+	}
+	statuses := map[string]int{}
+	for _, r := range res {
+		statuses[r["status"].(string)]++
+		if r["worktree"] == "" {
+			t.Errorf("receipt %v missing worktree", r)
+		}
+	}
+	if statuses["ok"] != 1 || statuses["verify_failed"] != 1 {
+		t.Fatalf("statuses = %v, want 1 ok and 1 verify_failed", statuses)
+	}
+	dispatchesBefore := e.logCount("dispatch")
+	if dispatchesBefore != 2 {
+		t.Fatalf("dispatches = %d, want 2", dispatchesBefore)
+	}
+	runID := runIDFrom(t, stderr)
+	stOut, stErr, stCode := e.run("status", runID, "--json")
+	if stCode != 0 {
+		t.Fatalf("status --json exit %d\n%s", stCode, stErr)
+	}
+	var snap struct {
+		Counts struct {
+			OK           int `json:"ok"`
+			VerifyFailed int `json:"verify_failed"`
+		} `json:"counts"`
+		Calls []struct {
+			Worktree string `json:"worktree"`
+		} `json:"calls"`
+	}
+	if err := json.Unmarshal([]byte(stOut), &snap); err != nil {
+		t.Fatalf("status --json parse: %v\n%s", err, stOut)
+	}
+	if snap.Counts.OK != 1 || snap.Counts.VerifyFailed != 1 {
+		t.Errorf("status counts = %+v, want ok=1 verify_failed=1", snap.Counts)
+	}
+	for _, c := range snap.Calls {
+		if c.Worktree == "" {
+			t.Errorf("status --json call missing worktree: %s", stOut)
+		}
+	}
+	// Resume must replay both terminal calls with zero new dispatches and still exit 3.
+	_, resErr, resCode := e.run("resume", runID)
+	if resCode != 3 {
+		t.Fatalf("resume exit %d, want 3\n%s", resCode, resErr)
+	}
+	if got := e.logCount("dispatch"); got != dispatchesBefore {
+		t.Errorf("resume dispatched %d times, want 0 new dispatches (total %d)", got-dispatchesBefore, dispatchesBefore)
 	}
 }

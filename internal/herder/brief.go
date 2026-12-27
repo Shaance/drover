@@ -23,6 +23,15 @@ func briefFile(runDir, key string, attempt int, suffix string) string {
 	return filepath.Join(runDir, "briefs", fmt.Sprintf("%s-%d%s", key, attempt, suffix))
 }
 
+// key16 shortens a call key for file names: the full key stays in the request
+// ID, the first 16 hex chars name the brief and PGID record files.
+func key16(key string) string {
+	if len(key) > 16 {
+		return key[:16]
+	}
+	return key
+}
+
 // compactJSON renders raw as compact JSON; invalid JSON passes through.
 func compactJSON(raw json.RawMessage) string {
 	var buf bytes.Buffer
@@ -30,6 +39,75 @@ func compactJSON(raw json.RawMessage) string {
 		return string(raw)
 	}
 	return buf.String()
+}
+
+// renderDirectBrief renders herder's 8-block direct contract for one
+// implement() call. Its bytes are a pure function of the call, so a replay
+// renders byte-identical bytes; the block set and wording satisfy
+// check_brief.sh direct with zero warnings, including the "Rejected
+// alternative:" escape hatch the surface-word lint requires.
+func renderDirectBrief(call engine.Call) []byte {
+	var sb strings.Builder
+	sb.WriteString("<task>\n")
+	sb.WriteString(call.Prompt)
+	sb.WriteString("\n</task>\n")
+	sb.WriteString("<workstream_contract>\n")
+	sb.WriteString("Repository and working directory: the detached worktree herder created for this run at the pinned base commit; edit only inside it.\n")
+	sb.WriteString("Authorized paths:\n")
+	if call.Direct != nil {
+		for _, p := range call.Direct.Paths {
+			sb.WriteString("- ")
+			sb.WriteString(p)
+			sb.WriteString("\n")
+		}
+	}
+	sb.WriteString("Read-only: everything outside Authorized paths and the main checkout\n")
+	sb.WriteString("Rejected alternative: none, no new surface\n")
+	sb.WriteString("</workstream_contract>\n")
+	sb.WriteString("<implementation_authority>\n")
+	sb.WriteString("Implement the task within the Authorized paths, reusing existing code, stdlib and dependencies. ")
+	sb.WriteString("State any new public surface before editing; this call adds no new field, module, or flag beyond the Authorized paths. ")
+	sb.WriteString("Verify every external JSON field name against the producing system's source before coding against it.\n")
+	sb.WriteString("</implementation_authority>\n")
+	sb.WriteString("<action_safety>\n")
+	sb.WriteString("Do not commit. Do not push. Edit no files outside the worktree and the Authorized paths, and touch nothing in the main checkout. ")
+	sb.WriteString("Run no mutating commands outside the worktree. Do not load implementer or delegation skills; this brief is the whole contract.\n")
+	sb.WriteString("</action_safety>\n")
+	sb.WriteString("<default_follow_through_policy>\n")
+	sb.WriteString("Work through the whole task without stopping for confirmation. When something cannot be done as written, do the closest safe version inside the Authorized paths and report the difference in your final message.\n")
+	sb.WriteString("</default_follow_through_policy>\n")
+	sb.WriteString("<verification_loop>\n")
+	sb.WriteString("Run these checks in the worktree before finishing, and keep refining until they pass:\n")
+	if call.Direct != nil {
+		for _, c := range call.Direct.Checks {
+			sb.WriteString("- ")
+			sb.WriteString(c)
+			sb.WriteString("\n")
+		}
+		for _, g := range call.Direct.IgnoreGlobs {
+			sb.WriteString("Untracked files matching this glob are ignored by verify: ")
+			sb.WriteString(g)
+			sb.WriteString("\n")
+		}
+	}
+	sb.WriteString("</verification_loop>\n")
+	sb.WriteString("<economy_contract>\n")
+	sb.WriteString("Leave unrelated code untouched and mention issues instead of fixing them. No abstraction for fewer than three usages; split large additions into focused files.\n")
+	sb.WriteString("</economy_contract>\n")
+	sb.WriteString("<structured_output_contract>\n")
+	sb.WriteString("Your final message is a short summary of what changed and the check results; the deliverable is the worktree diff, which herder verify checks, so write no report file.\n")
+	sb.WriteString("</structured_output_contract>\n")
+	return []byte(sb.String())
+}
+
+// writeDirectBrief writes the direct brief idempotently: a replay reuses the
+// existing bytes, and a mismatch is a determinism bug and a Go error.
+func (b *Backend) writeDirectBrief(call engine.Call) (string, error) {
+	path := filepath.Join(b.cfg.RunDir, "briefs", fmt.Sprintf("%s-%d.md", key16(call.Key), call.Attempt))
+	if err := writeOnce(path, renderDirectBrief(call)); err != nil {
+		return "", fmt.Errorf("direct brief: %w", err)
+	}
+	return path, nil
 }
 
 // renderBrief wraps the prompt in herder's review contract; its bytes are a
