@@ -43,6 +43,15 @@ func RequestID(runID, key string, attempt int) string {
 	return fmt.Sprintf("drover:%s:%s:%d", runID, key, attempt)
 }
 
+// requestID builds the call's request ID with the suffix, enforcing herder's byte limit.
+func (b *Backend) requestID(call engine.Call, suffix string) (string, error) {
+	id := RequestID(b.cfg.RunID, call.Key, call.Attempt) + suffix
+	if len(id) > maxRequestID {
+		return "", fmt.Errorf("request ID is %d bytes, over herder's %d-byte limit", len(id), maxRequestID)
+	}
+	return id, nil
+}
+
 // InFlight returns the herder run IDs dispatched and not yet settled, sorted.
 func (b *Backend) InFlight() []string {
 	b.mu.Lock()
@@ -109,9 +118,9 @@ func (b *Backend) Run(ctx context.Context, call engine.Call) (engine.Outcome, er
 	if err != nil {
 		return engine.Outcome{}, err
 	}
-	id := RequestID(b.cfg.RunID, call.Key, call.Attempt)
-	if len(id) > maxRequestID {
-		return engine.Outcome{}, fmt.Errorf("request ID is %d bytes, over herder's %d-byte limit", len(id), maxRequestID)
+	id, err := b.requestID(call, "")
+	if err != nil {
+		return engine.Outcome{}, err
 	}
 	args := []string{"--json", "dispatch", "--mode", "review",
 		"--repo", b.cfg.Repo, "--brief", briefPath,
@@ -151,9 +160,9 @@ func (b *Backend) Correct(ctx context.Context, call engine.Call, prev engine.Out
 	if err != nil {
 		return engine.Outcome{}, err
 	}
-	id := RequestID(b.cfg.RunID, call.Key, call.Attempt) + "/fix"
-	if len(id) > maxRequestID {
-		return engine.Outcome{}, fmt.Errorf("request ID is %d bytes, over herder's %d-byte limit", len(id), maxRequestID)
+	id, err := b.requestID(call, "/fix")
+	if err != nil {
+		return engine.Outcome{}, err
 	}
 	// Register the known run before the send so an interrupt during the
 	// resume still lists it.
