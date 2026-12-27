@@ -2077,6 +2077,9 @@ func TestMixedFailureKeepsUnresolvedPath(t *testing.T) {
 
 	t.Run("primary-only stop lists no unresolved path", func(t *testing.T) {
 		r := newRunner()
+		// Journal history holds an unresolved settle for a: only the
+		// len(r.unresolved) > 0 guard keeps it out of a primary-only stop.
+		r.j.idx.latest["a"] = StatusUnresolved
 		r.stop(sentinel)
 		r.stoppedHit("a", StatusUnresolved)
 		err := r.stateErr()
@@ -2087,4 +2090,28 @@ func TestMixedFailureKeepsUnresolvedPath(t *testing.T) {
 			t.Errorf("stateErr does not unwrap to the primary sentinel: %v", err)
 		}
 	})
+}
+
+// sentinelExec wraps an Executor and fails every Run with a fixed sentinel,
+// so a test can pin the run error's identity chain with errors.Is.
+type sentinelExec struct {
+	Executor
+	sentinel error
+}
+
+func (s sentinelExec) Run(context.Context, Call) (Outcome, error) { return Outcome{}, s.sentinel }
+
+// The executor's Go error keeps its identity through Run: the executor-error
+// wrapper must wrap with %w, so errors.Is still finds the sentinel.
+func TestExecutorErrorKeepsIdentityThroughRun(t *testing.T) {
+	sentinel := errors.New("sentinel executor failure")
+	cfg := testConfig(t, sentinelExec{Executor: &fakeExec{}, sentinel: sentinel}, fakeResolver{})
+	script := `def main():
+    return agent("one", model="m", label="a")
+`
+	if _, err := runScript(t, cfg, script, ""); err == nil {
+		t.Fatal("want the executor error")
+	} else if !errors.Is(err, sentinel) {
+		t.Errorf("run error does not unwrap to the executor sentinel: %v", err)
+	}
 }

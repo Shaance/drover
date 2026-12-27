@@ -325,17 +325,17 @@ func TestSnapshot(t *testing.T) {
 	}
 }
 
-// ReadSnapshot stays lenient: an extra unknown field is ignored and missing
-// optional fields are allowed, so status reads snapshots written by any
-// drover version.
+// ReadSnapshot stays lenient: an extra unknown field is ignored, missing
+// optional fields are allowed and populated ones survive the decode, so
+// status reads snapshots written by any drover version.
 func TestReadSnapshotLenient(t *testing.T) {
-	data := []byte(`{"models":{"m":{"source":"flag","executor":"vibe","model":"m1","future":42},"n":{"executor":"codex","model":"c1"}}}`)
+	data := []byte(`{"models":{"m":{"source":"flag","executor":"vibe","model":"m1","future":42},"n":{"executor":"codex","model":"c1"},"p":{"source":"routes","executor":"claude","model":"c2","profile":"/profiles/beta","efforts":{"high":"high","max":"xhigh"}},"q":{"source":"presets","executor":"vibe","model":"v2","efforts":["low","high"]}}}`)
 	models, err := ReadSnapshot(data)
 	if err != nil {
 		t.Fatalf("ReadSnapshot: %v", err)
 	}
-	if len(models) != 2 {
-		t.Fatalf("got %d models, want 2", len(models))
+	if len(models) != 4 {
+		t.Fatalf("got %d models, want 4", len(models))
 	}
 	if e := models["m"]; e.Source != "flag" || e.Executor != "vibe" || e.Model != "m1" {
 		t.Errorf("m (unknown field ignored): got %+v", e)
@@ -343,6 +343,13 @@ func TestReadSnapshotLenient(t *testing.T) {
 	// n carries no source, profile or efforts: zero values, no error.
 	if e := models["n"]; e.Source != "" || e.Profile != "" || e.Efforts != nil || e.Executor != "codex" || e.Model != "c1" {
 		t.Errorf("n (missing optional fields): got %+v", e)
+	}
+	// p and q carry populated optional fields: the reader keeps them.
+	if e := models["p"]; e.Profile != "/profiles/beta" || string(e.Efforts) != `{"high":"high","max":"xhigh"}` {
+		t.Errorf("p (populated profile and efforts map): got %+v", e)
+	}
+	if e := models["q"]; string(e.Efforts) != `["low","high"]` {
+		t.Errorf("q (populated efforts list): got %+v", e)
 	}
 }
 

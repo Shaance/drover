@@ -187,7 +187,7 @@ func TestShieldSurvivesExec(t *testing.T) {
 	ready := filepath.Join(dir, "ready")
 	fifo := herdertest.Mkfifo(t, dir, "gate")
 	fake := filepath.Join(dir, "herder")
-	script := "#!/bin/sh\necho $$ > \"" + ready + "\"\ncat \"" + fifo + "\" > /dev/null\necho completed\n"
+	script := "#!/bin/sh\necho $$ > \"" + ready + ".tmp\"\nmv \"" + ready + ".tmp\" \"" + ready + "\"\ncat \"" + fifo + "\" > /dev/null\necho completed\n"
 	mustWrite(t, fake, []byte(script), 0o755)
 	b := New(Config{Bin: fake, Repo: "/repo", StateDir: t.TempDir(), RunID: "r", RunDir: t.TempDir()}, noopCheckPin)
 	done := make(chan error, 1)
@@ -241,10 +241,10 @@ func TestRunOKPath(t *testing.T) {
 	}
 	runID := out.RunRef
 	briefPath := filepath.Join(runDir, "briefs", testKey+"-1.md")
-	// The wait timeout is ceil(60s minus the time since the dispatch), so it
-	// lands in [ceil(60-elapsed), 60] with elapsed measured after Run; every
-	// other argv element stays exact.
-	minTimeout := int(math.Ceil(60 - time.Since(call.DispatchedAt).Seconds()))
+	// The wait timeout is ceil(60s minus the time since the dispatch), floored
+	// at 1 like waitSeconds, so it lands in [max(1, ceil(60-elapsed)), 60]
+	// with elapsed measured after Run; every other argv element stays exact.
+	minTimeout := max(1, int(math.Ceil(60-time.Since(call.DispatchedAt).Seconds())))
 	wantArgv := [][]string{
 		{"--json", "dispatch", "--mode", "review", "--repo", "/repo", "--brief", briefPath,
 			"--executor", "claude", "--model", "m",
@@ -255,9 +255,9 @@ func TestRunOKPath(t *testing.T) {
 	}
 	for i, want := range wantArgv {
 		got := entries[i].Argv
-		if i == 1 && len(got) == 6 && got[4] == "--timeout" {
-			if n, err := strconv.Atoi(got[5]); err == nil && n >= minTimeout && n <= 60 {
-				got = append(slices.Clone(got[:5]), "60")
+		if i == 1 && len(got) == 7 && got[5] == "--timeout" {
+			if n, err := strconv.Atoi(got[6]); err == nil && n >= minTimeout && n <= 60 {
+				got = append(slices.Clone(got[:6]), "60")
 			}
 		}
 		if !slices.Equal(got, want) {

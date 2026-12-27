@@ -896,6 +896,19 @@ func TestCLIResumeBadMeta(t *testing.T) {
 	}
 }
 
+// TestStateDirAbsolute: a relative DROVER_STATE_DIR is made absolute against
+// the process working directory.
+func TestStateDirAbsolute(t *testing.T) {
+	t.Setenv("DROVER_STATE_DIR", "relstate")
+	d, err := stateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(d) {
+		t.Errorf("stateDir %q, want an absolute path", d)
+	}
+}
+
 // TestCLIExit3KeepsCodeOnMetaWriteFailure: in the exit-3 branch a failed
 // final meta write is reported but the exit code stays 3 (an earlier code
 // applies).
