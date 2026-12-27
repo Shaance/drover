@@ -1,10 +1,8 @@
 package engine
 
 import (
-	"bytes"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -25,10 +23,10 @@ type CallState struct {
 // journal with a torn tail (crash debris after the last newline) it returns
 // the complete prefix and leaves the file's bytes unchanged. A missing
 // journal reads as empty. A malformed complete line is an error. Decoding
-// reuses the journal's own loader on an in-memory index, so the read-only
-// projection cannot diverge from the writer's replay.
+// reuses the journal's own loader and per-key projection on an in-memory
+// index, so the read-only view cannot diverge from the writer's replay.
 func ReadState(runDir string) ([]CallState, error) {
-	data, err := os.ReadFile(filepath.Join(runDir, "journal.jsonl"))
+	data, err := os.ReadFile(journalPath(runDir))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -36,37 +34,14 @@ func ReadState(runDir string) ([]CallState, error) {
 		return nil, err
 	}
 	j := &journal{keys: map[string]keyState{}, latest: map[string]Status{}}
-	good := int64(bytes.LastIndexByte(data, '\n') + 1)
-	if err := j.load(data[:good]); err != nil {
+	if err := j.load(data[:completePrefix(data)]); err != nil {
 		return nil, fmt.Errorf("journal: %w", err)
 	}
 	out := make([]CallState, 0, len(j.keys))
 	for key, ks := range j.keys {
-		cs := CallState{Key: key}
-		if ks.sett != nil && (ks.disp == nil || ks.disp.Attempt <= ks.sett.Attempt) {
-			cs.Path, cs.Attempt = ks.sett.Path, ks.sett.Attempt
-			cs.Status, cs.RunRef = ks.sett.Status, ks.sett.RunRef
-			if cs.Settled, err = time.Parse(time.RFC3339Nano, ks.sett.Time); err != nil {
-				return nil, fmt.Errorf("journal: bad settle time %q: %w", ks.sett.Time, err)
-			}
-			if ks.disp != nil && ks.disp.Attempt == ks.sett.Attempt {
-				if cs.Dispatched, err = time.Parse(time.RFC3339Nano, ks.disp.Time); err != nil {
-					return nil, fmt.Errorf("journal: bad dispatch time %q: %w", ks.disp.Time, err)
-				}
-			}
-		} else {
-			// A dispatch line without a settle for its attempt: open. An
-			// older attempt's settle is still the key's latest settle time,
-			// so Settled keeps it for the stall clock.
-			cs.Path, cs.Attempt = ks.disp.Path, ks.disp.Attempt
-			if cs.Dispatched, err = time.Parse(time.RFC3339Nano, ks.disp.Time); err != nil {
-				return nil, fmt.Errorf("journal: bad dispatch time %q: %w", ks.disp.Time, err)
-			}
-			if ks.sett != nil {
-				if cs.Settled, err = time.Parse(time.RFC3339Nano, ks.sett.Time); err != nil {
-					return nil, fmt.Errorf("journal: bad settle time %q: %w", ks.sett.Time, err)
-				}
-			}
+		cs, err := ks.callState(key)
+		if err != nil {
+			return nil, err
 		}
 		out = append(out, cs)
 	}

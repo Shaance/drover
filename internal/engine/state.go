@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -53,7 +52,7 @@ type runner struct {
 }
 
 func openRunner(ctx context.Context, cfg Config, capLimit int) (*runner, error) {
-	j, err := openJournal(filepath.Join(cfg.RunDir, "journal.jsonl"))
+	j, err := openJournal(journalPath(cfg.RunDir))
 	if err != nil {
 		return nil, err
 	}
@@ -95,11 +94,7 @@ func (r *runner) gate(d *dispatchLine) (time.Time, error) {
 		return time.Time{}, stoppedError{"workflow already stopping (unresolved call)"}
 	}
 	if ks, ok := r.j.lookup(d.Key); ok && ks.disp != nil && ks.disp.Attempt == d.Attempt {
-		t, err := time.Parse(time.RFC3339Nano, ks.disp.Time)
-		if err != nil {
-			return time.Time{}, fmt.Errorf("journal: bad dispatch time %q: %w", ks.disp.Time, err)
-		}
-		return t, nil
+		return journalTime("dispatch", ks.disp.Time)
 	}
 	if r.cfg.MaxCalls > 0 && r.j.dispatchCount() >= r.cfg.MaxCalls {
 		return time.Time{}, fmt.Errorf("call cap of %d reached: refusing dispatch of %s attempt %d", r.cfg.MaxCalls, d.Path, d.Attempt)
@@ -107,11 +102,7 @@ func (r *runner) gate(d *dispatchLine) (time.Time, error) {
 	if err := r.j.append(d); err != nil {
 		return time.Time{}, err
 	}
-	t, err := time.Parse(time.RFC3339Nano, d.Time)
-	if err != nil {
-		return time.Time{}, fmt.Errorf("journal: bad dispatch time %q: %w", d.Time, err)
-	}
-	return t, nil
+	return journalTime("dispatch", d.Time)
 }
 
 func (r *runner) stop(err error) {

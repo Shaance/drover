@@ -10,7 +10,7 @@ import (
 // value as JSON, whether the script should see None, and a workflow error.
 func (r *runner) answer(call Call) (json.RawMessage, bool, error) {
 	ks, ok := r.j.lookup(call.Key)
-	terminal := ok && ks.sett != nil && (ks.disp == nil || ks.disp.Attempt <= ks.sett.Attempt)
+	terminal := ok && ks.settled()
 	if r.isStopped() {
 		if terminal {
 			r.stoppedHit(call.Path, ks.sett.Status)

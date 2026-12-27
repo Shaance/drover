@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -45,11 +46,47 @@ func routeOf(r Route) routeJSON {
 	return routeJSON{r.Executor, r.Model, r.Effort, r.Profile}
 }
 
+func journalTime(kind, value string) (time.Time, error) {
+	t, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("journal: bad %s time %q: %w", kind, value, err)
+	}
+	return t, nil
+}
+
 // keyState is the loaded journal state for one call key: the latest dispatch
 // and settle lines.
 type keyState struct {
 	disp *dispatchLine
 	sett *settleLine
+}
+
+// settled: a settle line with no newer dispatch; the one rule replay and the
+// read-only view share.
+func (ks keyState) settled() bool {
+	return ks.sett != nil && (ks.disp == nil || ks.disp.Attempt <= ks.sett.Attempt)
+}
+
+// callState projects the key's lines into the read-only view. Settled keeps
+// the latest settle time even while a newer attempt is open (stall clock).
+func (ks keyState) callState(key string) (CallState, error) {
+	cs := CallState{Key: key}
+	var err error
+	if ks.settled() {
+		cs.Path, cs.Attempt = ks.sett.Path, ks.sett.Attempt
+		cs.Status, cs.RunRef = ks.sett.Status, ks.sett.RunRef
+		cs.Settled, err = journalTime("settle", ks.sett.Time)
+		if err == nil && ks.disp != nil && ks.disp.Attempt == ks.sett.Attempt {
+			cs.Dispatched, err = journalTime("dispatch", ks.disp.Time)
+		}
+	} else {
+		cs.Path, cs.Attempt = ks.disp.Path, ks.disp.Attempt
+		cs.Dispatched, err = journalTime("dispatch", ks.disp.Time)
+		if err == nil && ks.sett != nil {
+			cs.Settled, err = journalTime("settle", ks.sett.Time)
+		}
+	}
+	return cs, err
 }
 
 // journal owns the journal file: the loaded per-key index, the latest settle
@@ -65,21 +102,23 @@ type journal struct {
 	dispCount int               // dispatch lines loaded plus appended this run
 }
 
+func journalPath(runDir string) string { return filepath.Join(runDir, "journal.jsonl") }
+
+// completePrefix returns the offset just past the last complete line: lines
+// are written and fsynced one at a time, so later bytes are crash debris.
+func completePrefix(data []byte) int64 {
+	return int64(bytes.LastIndexByte(data, '\n') + 1)
+}
+
 func openJournal(path string) (*journal, error) {
 	data, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
 	j := &journal{keys: map[string]keyState{}, latest: map[string]Status{}}
-	var good int64
-	if len(data) > 0 {
-		// Every complete line ends with a newline (lines are written and
-		// fsynced one at a time), so bytes after the last newline are crash
-		// debris from a killed write.
-		good = int64(bytes.LastIndexByte(data, '\n') + 1)
-		if err := j.load(data[:good]); err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
-		}
+	good := completePrefix(data)
+	if err := j.load(data[:good]); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o644)
 	if err != nil {
