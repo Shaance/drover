@@ -4,7 +4,7 @@ import "testing"
 
 // TestProcessClassExactPrefix: orphan matching recognizes only the exact
 // binary prefix or drover's exact sh wrapper; a shell that merely mentions
-// the binary is not hers, and an op outside opClass is NoClass.
+// the binary is not hers, and an op outside the op list is NoClass.
 func TestProcessClassExactPrefix(t *testing.T) {
 	bin := "/usr/local/bin/herder"
 	for _, tc := range []struct {

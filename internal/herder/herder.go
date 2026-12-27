@@ -122,7 +122,7 @@ func (b *Backend) Run(ctx context.Context, call engine.Call) (engine.Outcome, er
 	if err != nil {
 		return engine.Outcome{}, err
 	}
-	args := []string{"--json", "dispatch", "--mode", "review",
+	args := []string{"--mode", "review",
 		"--repo", b.cfg.Repo, "--brief", briefPath,
 		"--executor", call.Route.Executor, "--model", call.Route.Model,
 		"--request-id", id, "--expected-head", b.cfg.ExpectedHead}
@@ -135,7 +135,7 @@ func (b *Backend) Run(ctx context.Context, call engine.Call) (engine.Outcome, er
 	if call.Options.Label != "" {
 		args = append(args, "--name", call.Options.Label)
 	}
-	launch, err := b.sendLaunch(ctx, launchKind{op: "dispatch", requestID: id, refusalProvesNoLaunch: !call.Reattached}, args)
+	launch, err := b.sendLaunch(ctx, dispatchLaunch(id, !call.Reattached), args)
 	if err != nil {
 		return engine.Outcome{}, err
 	}
@@ -167,8 +167,8 @@ func (b *Backend) Correct(ctx context.Context, call engine.Call, prev engine.Out
 	// Register the known run before the send so an interrupt during the
 	// resume still lists it.
 	b.register(prev.RunRef)
-	args := []string{"--json", "resume", prev.RunRef, "--brief", fixPath, "--request-id", id}
-	launch, err := b.sendLaunch(ctx, launchKind{op: "resume", requestID: id, refusalProvesNoLaunch: true}, args)
+	args := []string{prev.RunRef, "--brief", fixPath, "--request-id", id}
+	launch, err := b.sendLaunch(ctx, resumeLaunch(id), args)
 	if err != nil {
 		return engine.Outcome{}, err
 	}
@@ -184,17 +184,31 @@ func (b *Backend) Correct(ctx context.Context, call engine.Call, prev engine.Out
 	return out, nil
 }
 
-// launchKind is one keyed launch: the op, its request ID, and whether an
-// isolated_repo refusal proves no launch happened. A fresh dispatch's proves
-// it on the first try only (admission is checked before the receipt), a
-// re-attached dispatch's or a dispatch retry's proves nothing; a keyed
-// resume's proves no turn was reserved on every try (the reservation is
-// looked up before admission), so Correct passes true and a resume refusal
-// settles failed whenever it happens.
+// launchKind is one keyed launch: the op and its request ID.
 type launchKind struct {
-	op                    string
-	requestID             string
-	refusalProvesNoLaunch bool
+	op        op
+	requestID string
+	fresh     bool // a dispatch that is not a re-attach
+}
+
+func dispatchLaunch(id string, fresh bool) launchKind {
+	return launchKind{op: opDispatch, requestID: id, fresh: fresh}
+}
+
+func resumeLaunch(id string) launchKind {
+	return launchKind{op: opResume, requestID: id}
+}
+
+// refusalProvesNoLaunch reports whether an isolated_repo refusal on this try
+// proves no launch happened: a keyed resume's on every try (the reservation is
+// looked up before admission), a dispatch's only on a fresh first try
+// (admission is checked before the receipt), never a re-attach's or a retry's,
+// so a resume refusal settles failed whenever it happens.
+func (k launchKind) refusalProvesNoLaunch(try int) bool {
+	if k.op == opResume {
+		return true
+	}
+	return k.fresh && try == 0
 }
 
 type launchReply struct {
@@ -211,14 +225,14 @@ type launchReply struct {
 // data.run.request_attempts; a missing reservation is a Go error before any
 // wait or stop.
 func (b *Backend) sendLaunch(ctx context.Context, kind launchKind, args []string) (launchReply, error) {
-	what := kind.op
+	what := kind.op.name
 	id := kind.requestID
 	var lastErr error
 	for try := 0; try <= maxRetries; try++ {
 		if err := b.checkPin(ctx); err != nil {
 			return launchReply{}, err
 		}
-		out, runErr := b.run(ctx, mutatorBound, args...)
+		out, runErr := b.run(ctx, mutatorBound, kind.op, args...)
 		if ctx.Err() != nil {
 			b.registerFromEnvelope(out)
 			return launchReply{}, ctx.Err()
@@ -235,9 +249,7 @@ func (b *Backend) sendLaunch(ctx context.Context, kind launchKind, args []string
 		}
 		switch d.Outcome {
 		case "isolated_repo":
-			// A resume refusal proves no turn was reserved on every try; a
-			// dispatch refusal proves no launch only on a fresh first try.
-			if kind.refusalProvesNoLaunch && (try == 0 || kind.op == "resume") {
+			if kind.refusalProvesNoLaunch(try) {
 				return launchReply{failed: refusedOutcome(d.Executor, d.Matched)}, nil
 			}
 			return launchReply{}, fmt.Errorf("herder %s: isolated checkout refusal (executor %s, matched %s); restore the gateway configuration or reroute the call — the attempt stays open", what, d.Executor, d.Matched)
@@ -249,7 +261,7 @@ func (b *Backend) sendLaunch(ctx context.Context, kind launchKind, args []string
 			lastErr = fmt.Errorf("herder %s: checkout busy", what)
 			continue
 		}
-		if what == "dispatch" {
+		if kind.op == opDispatch {
 			if d.RunID != "" {
 				// A fresh launch names its run's attempt; a replay owns the
 				// receipt run's first turn (turn 1) — any independent advance

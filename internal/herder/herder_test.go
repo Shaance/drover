@@ -1064,9 +1064,9 @@ func TestRunRefusesCanceledContextBeforeStart(t *testing.T) {
 	b := New(Config{Bin: fake, Repo: "/repo", StateDir: t.TempDir(), RunID: "r", RunDir: t.TempDir()})
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	for _, op := range []string{"wait", "dispatch"} {
-		if _, err := b.run(ctx, mutatorBound, "--json", op); !errors.Is(err, context.Canceled) {
-			t.Fatalf("op %s: got %v, want context.Canceled", op, err)
+	for _, o := range []op{opWait, opDispatch} {
+		if _, err := b.run(ctx, mutatorBound, o); !errors.Is(err, context.Canceled) {
+			t.Fatalf("op %s: got %v, want context.Canceled", o.name, err)
 		}
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
@@ -1086,7 +1086,7 @@ func TestCancelBoundDoesNotReadBuffer(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		out, err := b.run(ctx, 200*time.Millisecond, "--json", "dispatch")
+		out, err := b.run(ctx, 200*time.Millisecond, opDispatch)
 		if out != nil {
 			t.Errorf("timer branch returned captured output %q, want nil", out)
 		}
@@ -1210,7 +1210,7 @@ func TestCancelDuringDispatchMutator(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
 		go func() {
-			_, err := b.run(ctx, 300*time.Millisecond, "--json", "dispatch", "--repo", "/repo",
+			_, err := b.run(ctx, 300*time.Millisecond, opDispatch, "--repo", "/repo",
 				"--brief", brief, "--executor", "vibe", "--model", "m", "--request-id", "drover:run1:k:1")
 			done <- err
 		}()

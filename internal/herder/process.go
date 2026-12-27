@@ -26,7 +26,7 @@ const shieldScript = `trap "" INT HUP QUIT; exec "$0" "$@"`
 const mutatorBound = 2 * time.Minute
 
 // Class is a herder process class: mutators are never killed by drover, observers are killed
-// on cancel, and the resume orphan gate waits for mutators. opClass owns the op-to-class rule.
+// on cancel, and the resume orphan gate waits for mutators. The op list owns the op-to-class rule.
 type Class int
 
 const (
@@ -35,10 +35,24 @@ const (
 	Mutator
 )
 
-var opClass = map[string]Class{
-	"dispatch": Mutator, "resume": Mutator, "stop": Mutator,
-	"wait": Observer, "status": Observer, "report": Observer,
+// op is a herder operation with its process class; run builds the argv from
+// it, so each op is spelled once and cannot drift from its class.
+type op struct {
+	name string
+	cls  Class
 }
+
+var (
+	opDispatch = op{"dispatch", Mutator}
+	opResume   = op{"resume", Mutator}
+	opStop     = op{"stop", Mutator}
+	opWait     = op{"wait", Observer}
+	opStatus   = op{"status", Observer}
+	opReport   = op{"report", Observer}
+)
+
+// ops lists every op drover starts; ProcessClass scans it for foreign argv.
+var ops = []op{opDispatch, opResume, opStop, opWait, opStatus, opReport}
 
 // limitWriter caps what it stores and reports whether more was written.
 type limitWriter struct {
@@ -58,20 +72,26 @@ func (w *limitWriter) Write(p []byte) (int, error) {
 	return w.buf.Write(p)
 }
 
-// subcommand names the herder operation: every argv starts "--json <op>".
-func subcommand(args []string) string {
-	return args[1]
+// classOf returns the class of a spelled op name, NoClass for a word drover
+// never starts.
+func classOf(name string) Class {
+	for _, o := range ops {
+		if o.name == name {
+			return o.cls
+		}
+	}
+	return NoClass
 }
 
 // ProcessClass classifies a process argv as a herder mutator or observer, only for the exact
 // forms `<herder> --json <op>` and `/bin/sh -c <shield> <herder> --json <op>`; otherwise NoClass.
 func ProcessClass(args []string, bin string) Class {
 	if len(args) >= 3 && args[0] == bin && args[1] == "--json" {
-		return opClass[args[2]]
+		return classOf(args[2])
 	}
 	if len(args) >= 6 && args[0] == "/bin/sh" && args[1] == "-c" && args[2] == shieldScript &&
 		args[3] == bin && args[4] == "--json" {
-		return opClass[args[5]]
+		return classOf(args[5])
 	}
 	return NoClass
 }
@@ -96,13 +116,11 @@ func withStateDir(env []string, dir string) []string {
 // (production passes mutatorBound); on expiry the process is left running for
 // orphan handling and the context error returns without reading the captured
 // stdout, which returns only on a joined path. The exit code is never read.
-func (b *Backend) run(ctx context.Context, bound time.Duration, args ...string) ([]byte, error) {
+func (b *Backend) run(ctx context.Context, bound time.Duration, o op, args ...string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	what := subcommand(args)
-	cls := opClass[what]
-	argv := append([]string{"-c", shieldScript, b.cfg.Bin}, args...)
+	argv := append([]string{"-c", shieldScript, b.cfg.Bin, "--json", o.name}, args...)
 	cmd := exec.Command("/bin/sh", argv...)
 	cmd.Env = withStateDir(os.Environ(), b.cfg.StateDir)
 	out := &limitWriter{cap: stdoutCap}
@@ -110,16 +128,16 @@ func (b *Backend) run(ctx context.Context, bound time.Duration, args ...string) 
 	cmd.Stdout = out
 	cmd.Stderr = errBuf
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("starting herder %s: %w", what, err)
+		return nil, fmt.Errorf("starting herder %s: %w", o.name, err)
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	waitErr := func(err error) error {
 		if out.overflow {
-			return fmt.Errorf("herder %s: stdout exceeded the %d-byte cap", what, stdoutCap)
+			return fmt.Errorf("herder %s: stdout exceeded the %d-byte cap", o.name, stdoutCap)
 		}
 		if err != nil {
-			return fmt.Errorf("herder %s: %w: %s", what, err, strings.TrimSpace(errBuf.buf.String()))
+			return fmt.Errorf("herder %s: %w: %s", o.name, err, strings.TrimSpace(errBuf.buf.String()))
 		}
 		return nil
 	}
@@ -127,7 +145,7 @@ func (b *Backend) run(ctx context.Context, bound time.Duration, args ...string) 
 	case err := <-done:
 		return out.buf.Bytes(), waitErr(err)
 	case <-ctx.Done():
-		if cls == Observer {
+		if o.cls == Observer {
 			_ = cmd.Process.Kill()
 			<-done
 			return out.buf.Bytes(), ctx.Err()

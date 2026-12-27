@@ -32,16 +32,16 @@ func waitSeconds(d time.Duration) string {
 // observe runs one read-only herder op against runID and decodes its reply
 // into v; a cancelled context, an unreadable envelope or no usable data is a
 // Go error and never triggers a stop.
-func (b *Backend) observe(ctx context.Context, op, runID string, v any, extra ...string) error {
-	out, runErr := b.run(ctx, mutatorBound, append([]string{"--json", op, runID, "--repo", b.cfg.Repo}, extra...)...)
+func (b *Backend) observe(ctx context.Context, o op, runID string, v any, extra ...string) error {
+	out, runErr := b.run(ctx, mutatorBound, o, append([]string{runID, "--repo", b.cfg.Repo}, extra...)...)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	env, perr := parseEnvelope(out)
 	if perr != nil {
-		return fmt.Errorf("herder %s %s: %w", op, runID, firstErr(runErr, perr))
+		return fmt.Errorf("herder %s %s: %w", o.name, runID, firstErr(runErr, perr))
 	}
-	return observerData(env, runErr, op, runID, v)
+	return observerData(env, runErr, o.name, runID, v)
 }
 
 // settleStatus maps a herder run state to the engine status it settles; false means it settles nothing.
@@ -64,7 +64,7 @@ func settleStatus(state string) (engine.Status, bool) {
 // settles.
 func (b *Backend) waitSettled(ctx context.Context, runID string, timeout time.Duration, replayed bool, turn int, hasSchema bool) (engine.Outcome, error) {
 	var w waitData
-	if err := b.observe(ctx, "wait", runID, &w, "--timeout", waitSeconds(timeout)); err != nil {
+	if err := b.observe(ctx, opWait, runID, &w, "--timeout", waitSeconds(timeout)); err != nil {
 		return engine.Outcome{}, err
 	}
 	if w.Outcome == "not_found" {
@@ -97,7 +97,7 @@ func (b *Backend) waitSettled(ctx context.Context, runID string, timeout time.Du
 // stopRun sends herder stop; its own failure is not fatal (the fresh read
 // decides), but a cancelled context is returned.
 func (b *Backend) stopRun(ctx context.Context, runID string) error {
-	_, _ = b.run(ctx, mutatorBound, "--json", "stop", runID)
+	_, _ = b.run(ctx, mutatorBound, opStop, runID)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -106,7 +106,7 @@ func (b *Backend) stopRun(ctx context.Context, runID string) error {
 
 func (b *Backend) freshRead(ctx context.Context, runID string, turn int, hasSchema bool) (engine.Outcome, error) {
 	var st statusData
-	if err := b.observe(ctx, "status", runID, &st); err != nil {
+	if err := b.observe(ctx, opStatus, runID, &st); err != nil {
 		return engine.Outcome{}, err
 	}
 	if st.Outcome == "not_found" {
@@ -151,7 +151,7 @@ func (b *Backend) settledReport(ctx context.Context, runID string, status engine
 // text still returned either way.
 func (b *Backend) readReport(ctx context.Context, runID string, turn int) (text string, has bool, err error) {
 	var r reportData
-	if err := b.observe(ctx, "report", runID, &r); err != nil {
+	if err := b.observe(ctx, opReport, runID, &r); err != nil {
 		return "", false, err
 	}
 	if r.Outcome == "not_found" {
