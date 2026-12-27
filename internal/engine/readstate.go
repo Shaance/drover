@@ -23,8 +23,8 @@ type CallState struct {
 // journal with a torn tail (crash debris after the last newline) it returns
 // the complete prefix and leaves the file's bytes unchanged. A missing
 // journal reads as empty. A malformed complete line is an error. Decoding
-// reuses the journal's own loader and per-key projection on an in-memory
-// index, so the read-only view cannot diverge from the writer's replay.
+// goes through the same parseIndex and per-key projection as the writer, so
+// the read-only view cannot diverge from the writer's replay.
 func ReadState(runDir string) ([]CallState, error) {
 	data, err := os.ReadFile(journalPath(runDir))
 	if err != nil {
@@ -33,12 +33,12 @@ func ReadState(runDir string) ([]CallState, error) {
 		}
 		return nil, err
 	}
-	j := &journal{keys: map[string]keyState{}, latest: map[string]Status{}}
-	if err := j.load(data[:completePrefix(data)]); err != nil {
+	idx, _, err := parseIndex(data)
+	if err != nil {
 		return nil, fmt.Errorf("journal: %w", err)
 	}
-	out := make([]CallState, 0, len(j.keys))
-	for key, ks := range j.keys {
+	out := make([]CallState, 0, len(idx.keys))
+	for key, ks := range idx.keys {
 		cs, err := ks.callState(key)
 		if err != nil {
 			return nil, err

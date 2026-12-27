@@ -93,13 +93,13 @@ func (r *runner) gate(d *dispatchLine) (time.Time, error) {
 		}
 		return time.Time{}, stoppedError{"workflow already stopping (unresolved call)"}
 	}
-	if ks, ok := r.j.lookup(d.Key); ok && ks.disp != nil && ks.disp.Attempt == d.Attempt {
+	if ks, ok := r.j.idx.lookup(d.Key); ok && ks.disp != nil && ks.disp.Attempt == d.Attempt {
 		return journalTime("dispatch", ks.disp.Time)
 	}
 	if r.cfg.MaxCalls > 0 && r.j.dispatchCount() >= r.cfg.MaxCalls {
 		return time.Time{}, fmt.Errorf("call cap of %d reached: refusing dispatch of %s attempt %d", r.cfg.MaxCalls, d.Path, d.Attempt)
 	}
-	if err := r.j.append(d); err != nil {
+	if err := r.j.appendDispatch(d); err != nil {
 		return time.Time{}, err
 	}
 	return journalTime("dispatch", d.Time)
@@ -191,7 +191,7 @@ func (r *runner) stateErr() error {
 	if len(r.unresolved) > 0 {
 		paths = append(paths, r.unresolved...)
 		r.j.mu.Lock()
-		for p, st := range r.j.latest {
+		for p, st := range r.j.idx.latest {
 			if st == StatusUnresolved && !r.resolved[p] {
 				paths = append(paths, p)
 			}

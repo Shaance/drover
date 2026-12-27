@@ -9,7 +9,7 @@ import (
 // settled lines, otherwise by dispatching to the Executor. It returns the
 // value as JSON, whether the script should see None, and a workflow error.
 func (r *runner) answer(call Call) (json.RawMessage, bool, error) {
-	ks, ok := r.j.lookup(call.Key)
+	ks, ok := r.j.idx.lookup(call.Key)
 	terminal := ok && ks.settled()
 	if r.isStopped() {
 		if terminal {
@@ -182,7 +182,7 @@ func (r *runner) finish(call Call, out Outcome) (json.RawMessage, bool, error) {
 	if ctxErr := r.ctx.Err(); ctxErr != nil {
 		return nil, false, r.fail(ctxErr)
 	}
-	if err := r.j.append(s); err != nil {
+	if err := r.j.appendSettle(s); err != nil {
 		return nil, false, r.fail(fmt.Errorf("journaling settle for %s: %w", call.Path, err))
 	}
 	// Only a result (ok or schema_null) is published as an artifact; a failed or

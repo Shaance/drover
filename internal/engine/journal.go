@@ -89,17 +89,32 @@ func (ks keyState) callState(key string) (CallState, error) {
 	return cs, err
 }
 
-// journal owns the journal file: the loaded per-key index, the latest settle
-// per path, the number of dispatch lines (loaded plus appended, for the call
-// cap), and the synced appends. The index is read-only during a Run; mu
-// serializes appends (lock order: runner.mu, then journal.mu).
-type journal struct {
-	mu        sync.Mutex
-	f         *os.File
-	end       int64 // offset just past the last complete line
+// index is the journal's parsed content, built only by parseIndex.
+type index struct {
 	keys      map[string]keyState
 	latest    map[string]Status // path -> status of its latest settle line, in journal order
 	dispCount int               // dispatch lines loaded plus appended this run
+}
+
+// parseIndex parses the complete prefix of data and returns the index with
+// the prefix's length.
+func parseIndex(data []byte) (index, int64, error) {
+	idx := index{keys: map[string]keyState{}, latest: map[string]Status{}}
+	good := completePrefix(data)
+	if err := idx.load(data[:good]); err != nil {
+		return index{}, 0, err
+	}
+	return idx, good, nil
+}
+
+// journal owns the journal file: the parsed index and the synced appends.
+// The index is read-only during a Run; mu serializes appends (lock order:
+// runner.mu, then journal.mu).
+type journal struct {
+	mu  sync.Mutex
+	f   *os.File
+	end int64 // offset just past the last complete line
+	idx index
 }
 
 func journalPath(runDir string) string { return filepath.Join(runDir, "journal.jsonl") }
@@ -115,9 +130,8 @@ func openJournal(path string) (*journal, error) {
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
-	j := &journal{keys: map[string]keyState{}, latest: map[string]Status{}}
-	good := completePrefix(data)
-	if err := j.load(data[:good]); err != nil {
+	idx, good, err := parseIndex(data)
+	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o644)
@@ -136,27 +150,25 @@ func openJournal(path string) (*journal, error) {
 			return nil, err
 		}
 	}
-	j.f = f
-	j.end = good
-	return j, nil
+	return &journal{f: f, end: good, idx: idx}, nil
 }
 
 func (j *journal) close() error { return j.f.Close() }
 
 // load parses the complete prefix; a malformed complete line fails the run.
-func (j *journal) load(data []byte) error {
+func (idx *index) load(data []byte) error {
 	for i, ln := range bytes.Split(data, []byte("\n")) {
 		if len(bytes.TrimSpace(ln)) == 0 {
 			continue
 		}
-		if err := j.loadLine(ln); err != nil {
+		if err := idx.loadLine(ln); err != nil {
 			return fmt.Errorf("line %d: %w", i+1, err)
 		}
 	}
 	return nil
 }
 
-func (j *journal) loadLine(ln []byte) error {
+func (idx *index) loadLine(ln []byte) error {
 	var head struct {
 		Type string `json:"type"`
 		Key  string `json:"key"`
@@ -164,7 +176,7 @@ func (j *journal) loadLine(ln []byte) error {
 	if err := json.Unmarshal(ln, &head); err != nil {
 		return err
 	}
-	ks := j.keys[head.Key]
+	ks := idx.keys[head.Key]
 	switch head.Type {
 	case "dispatch":
 		var d dispatchLine
@@ -172,38 +184,60 @@ func (j *journal) loadLine(ln []byte) error {
 			return err
 		}
 		ks.disp = &d
-		j.dispCount++
+		idx.dispCount++
 	case "settle":
 		var s settleLine
 		if err := json.Unmarshal(ln, &s); err != nil {
 			return err
 		}
 		ks.sett = &s
-		j.latest[s.Path] = s.Status
+		idx.latest[s.Path] = s.Status
 	default:
 		return fmt.Errorf("unknown line type %q", head.Type)
 	}
-	j.keys[head.Key] = ks
+	idx.keys[head.Key] = ks
 	return nil
 }
 
 // lookup returns the loaded state for key. The index is read-only during a
 // Run, so no lock is needed.
-func (j *journal) lookup(key string) (keyState, bool) {
-	ks, ok := j.keys[key]
+func (idx *index) lookup(key string) (keyState, bool) {
+	ks, ok := idx.keys[key]
 	return ks, ok
 }
 
-// append writes one line and fsyncs it. On a failed or short write it
-// truncates back to the previous end, so a later append cannot fuse onto
-// partial bytes.
-func (j *journal) append(v any) error {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	b, err := json.Marshal(v)
+func (j *journal) appendDispatch(d *dispatchLine) error {
+	b, err := json.Marshal(d)
 	if err != nil {
 		return err
 	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if err := j.appendLine(b); err != nil {
+		return err
+	}
+	j.idx.dispCount++
+	return nil
+}
+
+func (j *journal) appendSettle(s *settleLine) error {
+	b, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if err := j.appendLine(b); err != nil {
+		return err
+	}
+	j.idx.latest[s.Path] = s.Status
+	return nil
+}
+
+// appendLine writes one marshaled line and fsyncs it; the caller holds j.mu.
+// On a failed or short write it truncates back to the previous end, so a
+// later append cannot fuse onto partial bytes.
+func (j *journal) appendLine(b []byte) error {
 	line := append(b, '\n')
 	n, err := j.f.Write(line)
 	if err == nil {
@@ -215,12 +249,6 @@ func (j *journal) append(v any) error {
 		return err
 	}
 	j.end += int64(n)
-	if _, ok := v.(*dispatchLine); ok {
-		j.dispCount++
-	}
-	if s, ok := v.(*settleLine); ok {
-		j.latest[s.Path] = s.Status
-	}
 	return nil
 }
 
@@ -230,7 +258,7 @@ func (j *journal) append(v any) error {
 func (j *journal) dispatchCount() int {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	return j.dispCount
+	return j.idx.dispCount
 }
 
 func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
