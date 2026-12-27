@@ -16,6 +16,11 @@ type CallState struct {
 	Status     Status    // "" while the attempt is open
 	Settled    time.Time // the key's latest settle time, also while a newer attempt is open; zero when the key never settled
 	RunRef     string
+	// Label, Phase and Route project the key's latest dispatch line, Error
+	// its settle line. They are additive: replay never reads them, and old
+	// journals without a phase decode Phase as "".
+	Label, Phase, Error string
+	Route               Route
 }
 
 // ReadState returns the journal's per-key state, sorted by Path then Key. It

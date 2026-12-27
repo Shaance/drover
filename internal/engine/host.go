@@ -22,11 +22,13 @@ type host struct {
 }
 
 // threadState is a thread's position in the call tree, its per-builtin call
-// counters, and the function frames active on its ancestor branches (used to
-// detect recursion through the flow builtins, which the interpreter's
-// per-thread recursion check cannot see).
+// counters, the latest phase() title it inherits from its parent thread, and
+// the function frames active on its ancestor branches (used to detect
+// recursion through the flow builtins, which the interpreter's per-thread
+// recursion check cannot see).
 type threadState struct {
 	path      string
+	phase     string // latest phase() title on this thread; child threads inherit it
 	counts    map[string]int
 	ancestors map[string]string // frame identity -> function name
 }
@@ -41,9 +43,11 @@ func newHost(r *runner, args json.RawMessage) *host {
 func (h *host) newThread(parent *starlark.Thread, path string) *starlark.Thread {
 	t := &starlark.Thread{Name: path}
 	ancestors := map[string]string{}
+	var phase string
 	if parent != nil {
 		t.Print = parent.Print
 		ps := ts(parent)
+		phase = ps.phase
 		for k, v := range ps.ancestors {
 			ancestors[k] = v
 		}
@@ -51,7 +55,7 @@ func (h *host) newThread(parent *starlark.Thread, path string) *starlark.Thread 
 			ancestors[k] = v
 		}
 	}
-	t.SetLocal("state", &threadState{path: path, counts: map[string]int{}, ancestors: ancestors})
+	t.SetLocal("state", &threadState{path: path, phase: phase, counts: map[string]int{}, ancestors: ancestors})
 	t.SetMaxExecutionSteps(maxSteps)
 	t.OnMaxSteps = func(th *starlark.Thread) {
 		th.Cancel(fmt.Sprintf("step limit of %d exceeded", maxSteps))
@@ -74,7 +78,9 @@ func (h *host) phase(t *starlark.Thread, b *starlark.Builtin, args starlark.Tupl
 	if err := starlark.UnpackPositionalArgs(b.Name(), args, kwargs, 1, &title); err != nil {
 		return nil, h.r.fail(err)
 	}
+	ts(t).phase = title
 	h.r.prog.Printf("phase: %s\n", title)
+	h.r.telemetry.emit(ProgressEvent{Type: "phase", Time: now(), Title: title})
 	return starlark.None, nil
 }
 

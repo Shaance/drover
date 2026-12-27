@@ -1,0 +1,237 @@
+package engine
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// dispatchView is the test view of a dispatch line, including the optional
+// phase field.
+type dispatchView struct {
+	Type  string    `json:"type"`
+	Path  string    `json:"path"`
+	Label string    `json:"label"`
+	Phase string    `json:"phase"`
+	Route routeJSON `json:"route"`
+}
+
+func readDispatches(t *testing.T, runDir string) []dispatchView {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(runDir, "journal.jsonl"))
+	if err != nil {
+		t.Fatalf("reading journal: %v", err)
+	}
+	var out []dispatchView
+	for _, ln := range strings.Split(string(data), "\n") {
+		if strings.TrimSpace(ln) == "" {
+			continue
+		}
+		var head struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal([]byte(ln), &head); err != nil {
+			t.Fatalf("parsing journal line: %v", err)
+		}
+		if head.Type != "dispatch" {
+			continue
+		}
+		var d dispatchView
+		if err := json.Unmarshal([]byte(ln), &d); err != nil {
+			t.Fatalf("parsing dispatch line: %v", err)
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
+// TestPhaseInheritanceAndProjection: a phase() title inherits per thread into
+// agent() calls that name no phase, an explicit phase= wins for that call
+// only, the title lands on the dispatch line as an additive optional field,
+// and ReadState projects Label, Phase, Route and Error.
+func TestPhaseInheritanceAndProjection(t *testing.T) {
+	fake := &fakeExec{failFor: map[string]bool{"bad": true}}
+	cfg := testConfig(t, fake, fakeResolver{})
+	script := `def main():
+    phase("Review")
+    a = agent("p1", model="m", label="one")
+    b = agent("p2", model="m", phase="Other", label="two")
+    c = agent("p3", model="m", label="bad")
+    def branch():
+        return agent("p4", model="m", label="four")
+    d = parallel([branch])
+    return [a, b, c, d]
+`
+	if _, err := runScript(t, cfg, script, ""); err != nil {
+		// A failed call returns None within one Run and is not retried
+		// until the next Run, so the workflow itself completes.
+		t.Fatalf("run: %v", err)
+	}
+	got := map[string]dispatchView{}
+	for _, d := range readDispatches(t, cfg.RunDir) {
+		got[d.Path] = d
+	}
+	for path, want := range map[string]string{
+		"main/agent0":              "Review",
+		"main/agent1":              "Other", // explicit phase= wins for this call
+		"main/agent2":              "Review",
+		"main/parallel0[0]/agent0": "Review", // inherited by the fanout thread
+	} {
+		d, ok := got[path]
+		if !ok {
+			t.Errorf("no dispatch line for %s", path)
+			continue
+		}
+		if d.Phase != want {
+			t.Errorf("%s phase %q, want %q", path, d.Phase, want)
+		}
+	}
+	// The explicit phase= on one call must not clobber the thread's title.
+	if got["main/agent2"].Phase != "Review" {
+		t.Errorf("agent2 phase %q, want Review (the explicit phase must not leak)", got["main/agent2"].Phase)
+	}
+
+	states, err := ReadState(cfg.RunDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cs := range states {
+		if cs.Route.Executor != "fake" || cs.Route.Model != "m" {
+			t.Errorf("%s route %+v, want fake:m", cs.Path, cs.Route)
+		}
+		switch cs.Path {
+		case "main/agent0":
+			if cs.Label != "one" || cs.Phase != "Review" || cs.Status != StatusOK {
+				t.Errorf("agent0 state %+v", cs)
+			}
+		case "main/agent2":
+			if cs.Status != StatusFailed || cs.Error != "fake failure of bad" {
+				t.Errorf("agent2 state %+v, want failed with its error", cs)
+			}
+		}
+	}
+}
+
+// TestReadStateOldJournal: a journal written before the phase field existed
+// decodes with Phase "" and still projects label, route and error.
+func TestReadStateOldJournal(t *testing.T) {
+	dir := t.TempDir()
+	lines := `{"type":"dispatch","time":"2026-12-27T10:00:00Z","key":"k1","path":"main/agent0","attempt":1,"route":{"executor":"vibe","model":"m1","effort":"","profile":""},"label":"old"}
+{"type":"settle","time":"2026-12-27T10:01:00Z","key":"k1","path":"main/agent0","attempt":1,"status":"failed","run_ref":"r1","value":null,"report":"","error":"boom"}
+`
+	if err := os.WriteFile(filepath.Join(dir, "journal.jsonl"), []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	states, err := ReadState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(states) != 1 {
+		t.Fatalf("got %d states, want 1", len(states))
+	}
+	cs := states[0]
+	if cs.Phase != "" || cs.Label != "old" || cs.Route.Executor != "vibe" || cs.Route.Model != "m1" || cs.Error != "boom" || cs.RunRef != "r1" {
+		t.Errorf("old journal projection %+v", cs)
+	}
+}
+
+// TestProgressEvents: phase, queued and launched events land in
+// progress.jsonl in order, with the fields a viewer needs; the launched event
+// arrives through the executor's OnLaunched hook while the call is in flight.
+func TestProgressEvents(t *testing.T) {
+	fake := &fakeExec{}
+	fake.onRun = func(call Call) {
+		if call.OnLaunched == nil {
+			t.Error("OnLaunched not set before Exec.Run")
+			return
+		}
+		call.OnLaunched("herder-run-1")
+	}
+	cfg := testConfig(t, fake, fakeResolver{})
+	script := `def main():
+    phase("Review")
+    return agent("p", model="m", label="x")
+`
+	if _, err := runScript(t, cfg, script, ""); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	events, err := ReadProgress(cfg.RunDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var types []string
+	for _, e := range events {
+		types = append(types, e.Type)
+	}
+	if len(types) != 3 || types[0] != "phase" || types[1] != "queued" || types[2] != "launched" {
+		t.Fatalf("event types %v, want [phase queued launched]", types)
+	}
+	if events[0].Title != "Review" || events[0].Time == "" {
+		t.Errorf("phase event %+v", events[0])
+	}
+	q := events[1]
+	if q.Path != "main/agent0" || q.Label != "x" || q.Phase != "Review" || q.Key == "" ||
+		q.Route == nil || q.Route.Executor != "fake" || q.Route.Model != "m" {
+		t.Errorf("queued event %+v", q)
+	}
+	l := events[2]
+	if l.RunRef != "herder-run-1" || l.Attempt != 1 || l.Key != q.Key {
+		t.Errorf("launched event %+v", l)
+	}
+}
+
+// TestCorrectingEvent: a schema call whose first turn is invalid emits a
+// correcting event carrying the attempt and the first turn's run ref.
+func TestCorrectingEvent(t *testing.T) {
+	fake := &fakeExec{invalidFor: map[string]bool{"x": true}}
+	cfg := testConfig(t, fake, fakeResolver{})
+	script := `def main():
+    return agent("p", model="m", label="x", schema={"type": "object", "required": ["missing-field"]})
+`
+	if _, err := runScript(t, cfg, script, ""); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	events, err := ReadProgress(cfg.RunDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var correcting *ProgressEvent
+	for i := range events {
+		if events[i].Type == "correcting" {
+			correcting = &events[i]
+		}
+	}
+	if correcting == nil {
+		t.Fatalf("no correcting event in %v", events)
+	}
+	if correcting.Attempt != 1 || correcting.RunRef != "run-x" || correcting.Key == "" {
+		t.Errorf("correcting event %+v, want attempt 1 with the first turn's run ref", *correcting)
+	}
+}
+
+// TestReadProgressTolerance: a missing file reads as empty and is not
+// created; torn and malformed lines are skipped so a partial telemetry write
+// never breaks a viewer.
+func TestReadProgressTolerance(t *testing.T) {
+	dir := t.TempDir()
+	if events, err := ReadProgress(dir); err != nil || events != nil {
+		t.Fatalf("missing file: events %v, err %v", events, err)
+	}
+	if _, err := os.Stat(progressPath(dir)); !os.IsNotExist(err) {
+		t.Fatal("ReadProgress created the file")
+	}
+	good := `{"type":"phase","time":"2026-12-27T10:00:00Z","title":"Review"}` + "\n"
+	data := good + "{torn" + "\n" + `{"type":"queued","key":"k1"}` // no trailing newline
+	if err := os.WriteFile(progressPath(dir), []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	events, err := ReadProgress(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 || events[0].Type != "phase" || events[1].Type != "queued" {
+		t.Errorf("events %v, want the two well-formed lines", events)
+	}
+}

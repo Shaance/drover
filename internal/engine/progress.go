@@ -1,0 +1,100 @@
+package engine
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sync"
+)
+
+// ProgressEvent is one line of <RunDir>/progress.jsonl: non-authoritative UI
+// telemetry for the live progress view. Replay never reads this file — the
+// journal stays the only authority — so a lost or torn event can never change
+// what a run does, only what a viewer shows.
+type ProgressEvent struct {
+	Type    string     `json:"type"`
+	Time    string     `json:"time"`
+	Title   string     `json:"title,omitempty"`   // phase
+	Key     string     `json:"key,omitempty"`     // queued, launched, correcting
+	Path    string     `json:"path,omitempty"`    // queued
+	Label   string     `json:"label,omitempty"`   // queued
+	Phase   string     `json:"phase,omitempty"`   // queued
+	Route   *routeJSON `json:"route,omitempty"`   // queued
+	Attempt int        `json:"attempt,omitempty"` // launched, correcting
+	RunRef  string     `json:"run_ref,omitempty"` // launched, correcting
+}
+
+func progressPath(runDir string) string { return filepath.Join(runDir, "progress.jsonl") }
+
+// progressLog is the best-effort append-only progress.jsonl writer. Every
+// error is ignored by design: telemetry must never fail a workflow or affect
+// crash safety. The file is opened lazily on the first event, so a run that
+// emits nothing leaves no file behind.
+type progressLog struct {
+	mu   sync.Mutex
+	path string
+	f    *os.File
+}
+
+func newProgressLog(runDir string) *progressLog { return &progressLog{path: progressPath(runDir)} }
+
+// emit appends one event line, ignoring every error.
+func (p *progressLog) emit(e ProgressEvent) {
+	b, err := json.Marshal(e)
+	if err != nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.f == nil {
+		f, err := os.OpenFile(p.path, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o644)
+		if err != nil {
+			return
+		}
+		// Repair a torn tail left by a crash so the next line cannot fuse
+		// onto partial bytes; readers also skip malformed lines.
+		if st, err := f.Stat(); err == nil && st.Size() > 0 {
+			var last [1]byte
+			if _, err := f.ReadAt(last[:], st.Size()-1); err == nil && last[0] != '\n' {
+				_, _ = f.Write([]byte("\n"))
+			}
+		}
+		p.f = f
+	}
+	_, _ = p.f.Write(append(b, '\n'))
+}
+
+func (p *progressLog) close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.f != nil {
+		_ = p.f.Close()
+		p.f = nil
+	}
+}
+
+// ReadProgress returns the run's progress events, read-only. A missing file
+// reads as empty; torn or malformed lines are skipped so a partial telemetry
+// write never breaks a viewer. It never creates, truncates or writes the file.
+func ReadProgress(runDir string) ([]ProgressEvent, error) {
+	data, err := os.ReadFile(progressPath(runDir))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []ProgressEvent
+	for _, ln := range bytes.Split(data, []byte("\n")) {
+		if len(bytes.TrimSpace(ln)) == 0 {
+			continue
+		}
+		var e ProgressEvent
+		if err := json.Unmarshal(ln, &e); err != nil || e.Type == "" {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out, nil
+}

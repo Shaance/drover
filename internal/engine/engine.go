@@ -50,6 +50,12 @@ type Call struct {
 	Prompt     string
 	Options    Options
 	Route      Route
+	// OnLaunched, set by the engine before Exec.Run and Exec.Correct, is
+	// called by the executor once it learns the live backend run ID of
+	// this attempt, so the engine records it in progress.jsonl while the
+	// call is still in flight. An executor that never calls it leaves the
+	// run ID to the settle line; nil means no notification.
+	OnLaunched func(runRef string)
 }
 
 // Status is the settle status of a call.

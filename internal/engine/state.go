@@ -37,12 +37,13 @@ func settleable(s Status) bool {
 // dispatch gate holds it across the stop check and the dispatch append so no
 // dispatch starts after a stop. Lock order: mu, then journal.mu.
 type runner struct {
-	cfg  Config
-	ctx  context.Context
-	sem  chan struct{}
-	prog *log.Logger
-	vals *validator
-	j    *journal
+	cfg       Config
+	ctx       context.Context
+	sem       chan struct{}
+	prog      *log.Logger
+	vals      *validator
+	j         *journal
+	telemetry *progressLog
 
 	mu         sync.Mutex
 	stopped    bool
@@ -61,17 +62,21 @@ func openRunner(ctx context.Context, cfg Config, capLimit int) (*runner, error) 
 		w = io.Discard
 	}
 	return &runner{
-		cfg:      cfg,
-		ctx:      ctx,
-		sem:      make(chan struct{}, capLimit),
-		prog:     log.New(w, "", 0),
-		vals:     &validator{},
-		j:        j,
-		resolved: map[string]bool{},
+		cfg:       cfg,
+		ctx:       ctx,
+		sem:       make(chan struct{}, capLimit),
+		prog:      log.New(w, "", 0),
+		vals:      &validator{},
+		j:         j,
+		telemetry: newProgressLog(cfg.RunDir),
+		resolved:  map[string]bool{},
 	}, nil
 }
 
-func (r *runner) close() error { return r.j.close() }
+func (r *runner) close() error {
+	r.telemetry.close()
+	return r.j.close()
+}
 
 // gate appends the dispatch line if the workflow is still running and the
 // context is live, and writes no second line for a (key, attempt) that is

@@ -65,6 +65,10 @@ func (r *runner) dispatch(call Call) (json.RawMessage, bool, error) {
 			return nil, false, r.fail(fmt.Errorf("agent %s: schema does not compile: %s", call.Path, oneLine(err.Error())))
 		}
 	}
+	// Telemetry: the call is queued until it holds a cap slot, so a viewer
+	// sees it now, before any journal line exists. Best-effort only.
+	r.telemetry.emit(ProgressEvent{Type: "queued", Time: now(), Key: call.Key, Path: call.Path,
+		Label: call.Options.Label, Phase: call.Options.Phase, Route: routeRef(call.Route)})
 	select {
 	case r.sem <- struct{}{}:
 		defer func() { <-r.sem }()
@@ -74,13 +78,18 @@ func (r *runner) dispatch(call Call) (json.RawMessage, bool, error) {
 	t := time.Now().UTC().Round(0)
 	d := &dispatchLine{
 		Type: "dispatch", Time: t.Format(time.RFC3339Nano), Key: call.Key, Path: call.Path,
-		Attempt: call.Attempt, Route: routeOf(call.Route), Label: call.Options.Label,
+		Attempt: call.Attempt, Route: routeOf(call.Route), Label: call.Options.Label, Phase: call.Options.Phase,
 	}
 	dispatchedAt, err := r.gate(d, t)
 	if err != nil {
 		return nil, false, r.fail(err)
 	}
 	call.DispatchedAt = dispatchedAt
+	// The executor reports the live backend run ID through this hook while
+	// the call is in flight (internal/herder wires the call in a follow-up).
+	call.OnLaunched = func(runRef string) {
+		r.telemetry.emit(ProgressEvent{Type: "launched", Time: now(), Key: call.Key, Attempt: call.Attempt, RunRef: runRef})
+	}
 	out, err := r.cfg.Exec.Run(r.ctx, call)
 	if ctxErr := r.ctx.Err(); ctxErr != nil {
 		// Cancelled whatever the executor returned: the attempt's outcome is
@@ -113,6 +122,12 @@ func (r *runner) validated(call Call, out Outcome, sch *jsonschema.Schema) (Outc
 	}
 	if ctxErr := r.ctx.Err(); ctxErr != nil {
 		return out, nil, ctxErr
+	}
+	// Telemetry: the attempt enters its corrective turn, so a viewer shows
+	// it as correcting until the settle line lands.
+	r.telemetry.emit(ProgressEvent{Type: "correcting", Time: now(), Key: call.Key, Attempt: call.Attempt, RunRef: out.RunRef})
+	call.OnLaunched = func(runRef string) {
+		r.telemetry.emit(ProgressEvent{Type: "launched", Time: now(), Key: call.Key, Attempt: call.Attempt, RunRef: runRef})
 	}
 	corr, err := r.cfg.Exec.Correct(r.ctx, call, out, problem)
 	if ctxErr := r.ctx.Err(); ctxErr != nil {

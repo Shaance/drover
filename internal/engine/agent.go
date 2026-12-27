@@ -70,6 +70,12 @@ func (h *host) agent(t *starlark.Thread, b *starlark.Builtin, args starlark.Tupl
 	if err != nil {
 		return nil, h.r.fail(err)
 	}
+	if opts.Phase == "" {
+		// Inherit the thread's current phase() title, so a script that
+		// calls phase("review") once groups every agent under it. Phase is
+		// not part of the call key, so this cannot change replay.
+		opts.Phase = ts(t).phase
+	}
 	route, err := h.r.cfg.Routes.Resolve(opts.Model, opts.Effort)
 	if err != nil {
 		return nil, h.r.fail(fmt.Errorf("agent: cannot resolve model %q effort %q: %w", opts.Model, opts.Effort, err))

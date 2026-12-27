@@ -20,6 +20,10 @@ type dispatchLine struct {
 	Attempt int       `json:"attempt"`
 	Route   routeJSON `json:"route"`
 	Label   string    `json:"label"`
+	// Phase is the phase() title the call inherits, purely additive
+	// telemetry for the progress view: old journals decode it as "" and
+	// replay never reads it.
+	Phase string `json:"phase,omitempty"`
 }
 
 type settleLine struct {
@@ -44,6 +48,15 @@ type routeJSON struct {
 
 func routeOf(r Route) routeJSON {
 	return routeJSON{r.Executor, r.Model, r.Effort, r.Profile}
+}
+
+func routeFromJSON(r routeJSON) Route {
+	return Route{r.Executor, r.Model, r.Effort, r.Profile}
+}
+
+func routeRef(r Route) *routeJSON {
+	rj := routeOf(r)
+	return &rj
 }
 
 func journalTime(kind, value string) (time.Time, error) {
@@ -75,12 +88,16 @@ func (ks keyState) settled() bool {
 // the latest settle time even while a newer attempt is open (stall clock).
 // The times were parsed at load, so the projection cannot fail; settAt is
 // zero exactly when sett is nil (parseIndex sets them together), so both
-// times project unconditionally.
+// times project unconditionally. Label, Phase and Route come from the latest
+// dispatch line, Error from the settle; all four are additive read-only
+// projections that replay never reads.
 func (ks keyState) callState(key string) CallState {
-	cs := CallState{Key: key, Dispatched: ks.dispAt, Settled: ks.settAt}
+	cs := CallState{Key: key, Dispatched: ks.dispAt, Settled: ks.settAt,
+		Label: ks.disp.Label, Phase: ks.disp.Phase, Route: routeFromJSON(ks.disp.Route)}
 	if ks.settled() {
 		cs.Path, cs.Attempt = ks.sett.Path, ks.sett.Attempt
 		cs.Status, cs.RunRef = ks.sett.Status, ks.sett.RunRef
+		cs.Error = ks.sett.Error
 	} else {
 		cs.Path, cs.Attempt = ks.disp.Path, ks.disp.Attempt
 	}
