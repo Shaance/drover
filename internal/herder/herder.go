@@ -14,11 +14,11 @@ import (
 )
 
 type Config struct {
-	Bin          string        // absolute herder path, symlinks not resolved
-	Repo         string        // canonical checkout under review
-	StateDir     string        // recorded absolute herder state root; every command runs with HERDER_STATE_DIR set to it
-	RunID        string        // drover run ID
-	RunDir       string        // drover run directory; briefs/ lives under it
+	Bin            string        // absolute herder path, symlinks not resolved
+	Repo           string        // canonical checkout under review
+	StateDir       string        // recorded absolute herder state root; every command runs with HERDER_STATE_DIR set to it
+	RunID          string        // drover run ID
+	RunDir         string        // drover run directory; briefs/ lives under it
 	ExpectedHead   string        // pinned HEAD for --expected-head
 	Deadline       time.Duration // per call, counted from Call.DispatchedAt
 	VerifyDeadline time.Duration // per herder verify run (default 10m when <= 0)
