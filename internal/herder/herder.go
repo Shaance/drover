@@ -19,8 +19,11 @@ type Config struct {
 	StateDir     string        // recorded absolute herder state root; every command runs with HERDER_STATE_DIR set to it
 	RunID        string        // drover run ID
 	RunDir       string        // drover run directory; briefs/ lives under it
-	ExpectedHead string        // pinned HEAD for --expected-head
-	Deadline     time.Duration // per call, counted from Call.DispatchedAt
+	ExpectedHead   string        // pinned HEAD for --expected-head
+	Deadline       time.Duration // per call, counted from Call.DispatchedAt
+	VerifyDeadline time.Duration // per herder verify run (default 10m when <= 0)
+	VerifyCap      int           // max concurrent herder verify runs (default 1 when <= 0)
+	BootID         string        // current boot ID for verify PGID persistence
 }
 
 type Backend struct {

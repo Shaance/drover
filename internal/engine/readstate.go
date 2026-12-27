@@ -21,6 +21,9 @@ type CallState struct {
 	// journals without a phase decode Phase as "".
 	Label, Phase, Error string
 	Route               Route
+	Kind                CallKind
+	Worktree            string
+	Verify              *VerifyReceipt
 }
 
 // ReadState returns the journal's per-key state, sorted by Path then Key. It

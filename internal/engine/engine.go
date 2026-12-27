@@ -35,8 +35,44 @@ type Options struct {
 	Label, Phase, Artifact string
 }
 
+// CallKind distinguishes read-only review agent() calls from direct-mode
+// implement() calls. The zero value ("") is a review call for v0 journal
+// compatibility.
+type CallKind string
+
+const (
+	CallKindReview CallKind = ""
+	CallKindDirect CallKind = "direct"
+)
+
+// DirectSpec carries the frozen direct-mode contract for one implement() call.
+type DirectSpec struct {
+	Paths        []string `json:"paths"`
+	Checks       []string `json:"checks"`
+	IgnoreGlobs  []string `json:"ignore_globs,omitempty"`
+	BaseSHA      string   `json:"base_sha"`
+	AllowOverlap bool     `json:"-"`
+}
+
+// CheckResult is one herder verify check result; ExitCode is nil when a check
+// was killed or timed out without an exit status.
+type CheckResult struct {
+	Cmd      string `json:"cmd"`
+	ExitCode *int   `json:"exit_code"`
+	Passed   bool   `json:"passed"`
+}
+
+// VerifyReceipt is the structured verification record saved on a direct settle.
+type VerifyReceipt struct {
+	Verdict      string        `json:"verdict"`
+	ScopeOK      bool          `json:"scope_ok"`
+	Checks       []CheckResult `json:"checks,omitempty"`
+	ChangedFiles []string      `json:"changed_files,omitempty"`
+}
+
 type Call struct {
 	Key, Path string
+	Kind      CallKind
 	Attempt   int
 	// DispatchedAt is the attempt's journaled dispatch time; on a re-attached
 	// attempt, the time already in the journal. Backends count per-call
@@ -49,6 +85,7 @@ type Call struct {
 	Reattached bool
 	Prompt     string
 	Options    Options
+	Direct     *DirectSpec
 	Route      Route
 	// OnLaunched, set by the engine before Exec.Run and Exec.Correct, is
 	// called by the executor once it learns the live backend run ID of
@@ -62,17 +99,20 @@ type Call struct {
 type Status string
 
 const (
-	StatusOK         Status = "ok"
-	StatusSchemaNull Status = "schema_null"
-	StatusFailed     Status = "failed"
-	StatusUnresolved Status = "unresolved"
+	StatusOK           Status = "ok"
+	StatusSchemaNull   Status = "schema_null"
+	StatusFailed       Status = "failed"
+	StatusVerifyFailed Status = "verify_failed"
+	StatusUnresolved   Status = "unresolved"
 )
 
 // Outcome is what an Executor returns for one attempt. Backends return ok,
-// failed or unresolved; the engine decides schema_null.
+// verify_failed, failed or unresolved; the engine decides schema_null.
 type Outcome struct {
 	Status              Status
 	Text, RunRef, Error string
+	Worktree            string
+	Verify              *VerifyReceipt
 }
 
 // Executor runs agent calls.
@@ -85,17 +125,25 @@ type Outcome struct {
 // Correct returns the corrective turn's own reply; the engine appends it to
 // the first turn's report and validates the correction's fenced json block.
 //
-// The engine settles a call only from an Outcome whose status is ok, failed
-// or unresolved. A Go error from either method leaves the attempt open: no
-// settle line is written and the next Run replays the same attempt. The same
-// holds when the context is cancelled, even if the method returns a normal
-// Outcome and a nil error. An unresolved outcome is the one exception to the
-// open-attempt rule for local write failures: its settle is still written
-// (with an empty report reference when the partial report could not be
-// persisted) so the next Run reports it without re-dispatching.
+// The engine settles a call only from an Outcome whose status is ok,
+// verify_failed, failed or unresolved. A Go error from either method leaves
+// the attempt open: no settle line is written and the next Run replays the
+// same attempt. The same holds when the context is cancelled, even if the
+// method returns a normal Outcome and a nil error. An unresolved outcome is
+// the one exception to the open-attempt rule for local write failures: its
+// settle is still written (with an empty report reference when the partial
+// report could not be persisted) so the next Run reports it without
+// re-dispatching.
 type Executor interface {
 	Run(ctx context.Context, call Call) (Outcome, error)
 	Correct(ctx context.Context, call Call, prev Outcome, problem string) (Outcome, error)
+}
+
+// DirectExecutor is implemented by backends that support worktree-isolated
+// direct implement() calls verified through herder verify.
+type DirectExecutor interface {
+	Executor
+	RunDirect(ctx context.Context, call Call) (Outcome, error)
 }
 
 type Config struct {
@@ -105,10 +153,13 @@ type Config struct {
 	// resumes: the run stops before writing dispatch line MaxCalls+1. A
 	// re-attached open attempt writes no line and does not count. 0 means no
 	// cap.
-	MaxCalls int
-	Exec     Executor
-	Routes   Resolver
-	Progress io.Writer
+	MaxCalls    int
+	BaseSHA     string
+	CleanTracks func(context.Context) error
+	VerifyCap   int
+	Exec        Executor
+	Routes      Resolver
+	Progress    io.Writer
 }
 
 // Run executes the workflow script and returns main()'s return value as JSON.
