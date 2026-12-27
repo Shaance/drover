@@ -19,6 +19,7 @@ type invocation struct {
 	cmd   string
 	pos   []string
 	flags map[string]string
+	multi map[string][]string // every value of a repeated flag, in order
 	brief []byte
 }
 
@@ -44,9 +45,8 @@ func Main(argv []string) int {
 	s := &stub{dir: stateDir, inv: &inv}
 	return s.run()
 }
-
 func parseInv(argv []string) (invocation, error) {
-	inv := invocation{argv: argv, flags: map[string]string{}}
+	inv := invocation{argv: argv, flags: map[string]string{}, multi: map[string][]string{}}
 	for i := 0; i < len(argv); i++ {
 		a := argv[i]
 		if a == "--json" {
@@ -56,10 +56,12 @@ func parseInv(argv []string) (invocation, error) {
 			name := strings.TrimPrefix(a, "--")
 			if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "--") {
 				inv.flags[name] = ""
+				inv.multi[name] = append(inv.multi[name], "")
 				continue
 			}
 			i++
 			inv.flags[name] = argv[i]
+			inv.multi[name] = append(inv.multi[name], argv[i])
 			continue
 		}
 		if inv.cmd == "" {
@@ -115,12 +117,20 @@ type runMeta struct {
 	RequestID       string         `json:"request_id"`
 	Attempt         int            `json:"attempt"`
 	RequestAttempts map[string]int `json:"request_attempts"`
+	// Direct-mode fields: the managed worktree replaces Repo, SourceRepo
+	// records the dispatch --repo, and Verifications lives in its own file.
+	Mode            string   `json:"mode,omitempty"`
+	SourceRepo      string   `json:"source_repo,omitempty"`
+	WorktreeManaged bool     `json:"worktree_managed,omitempty"`
+	BaselineCommit  string   `json:"baseline_commit,omitempty"`
+	AuthorizedPaths []string `json:"authorized_paths,omitempty"`
 }
 
 type stub struct {
 	dir       string
 	inv       *invocation
 	claimedID string // dispatch receipt claimed before a FIFO block, published after
+	rule      *Rule  // the matched scenario rule, for direct-mode actions
 }
 
 // run executes the invocation and returns the exit code.
@@ -128,6 +138,7 @@ func (s *stub) run() int {
 	sc := s.loadScenario()
 	runID, haveRun := s.resolveRun()
 	rule := s.matchRule(sc, runID)
+	s.rule = rule
 	// Log after the rule claim: a logged invocation has already spent its
 	// rule, so a test that waits for the log line and kills the stub cannot
 	// leave a Limit rule unclaimed for the next invocation to match.
@@ -148,6 +159,11 @@ func (s *stub) run() int {
 			printEnvelope(map[string]any{"ok": false, "data": nil, "error": "require_contains " + rc.Path + " missing " + rc.Substr})
 			return 90
 		}
+	}
+	if rule.SpawnGrandchild != "" {
+		// A background child inside the stub's own process group, for the
+		// verify PGID-kill tests; it dies with the group or outlives the stub.
+		s.spawnGrandchild(rule)
 	}
 	if rule.Fifo != "" && s.inv.cmd == "dispatch" {
 		// Statechart rule 4: a dispatch claims its receipt before blocking
@@ -246,20 +262,34 @@ func (s *stub) defaults(runID string, haveRun bool) int {
 		return s.defaultStop(runID, haveRun)
 	case "resume":
 		return s.defaultResume(runID, haveRun)
+	case "verify":
+		return s.defaultVerify(runID, haveRun)
 	}
 	printEnvelope(map[string]any{"ok": false, "data": nil, "error": "stub herder: unknown command " + inv.cmd})
 	return 2
 }
 
 // runJSON renders a run the way herder renders it in reply data: id, name,
-// the run's own attempt and the request-ID reservations.
+// the run's own attempt and the request-ID reservations. A direct-mode run
+// additionally carries its managed-worktree metadata and verification
+// history, matching herder's flattened source_repo / worktree_managed keys.
 func (s *stub) runJSON(runID string) map[string]any {
 	m := s.readMeta(runID)
 	ra := m.RequestAttempts
 	if ra == nil {
 		ra = map[string]int{}
 	}
-	return map[string]any{"id": runID, "name": m.Name, "attempt": m.Attempt, "request_attempts": ra}
+	out := map[string]any{"id": runID, "name": m.Name, "attempt": m.Attempt, "request_attempts": ra}
+	if m.Mode == "direct" {
+		out["mode"] = m.Mode
+		out["repo"] = m.Repo
+		out["source_repo"] = m.SourceRepo
+		out["worktree_managed"] = m.WorktreeManaged
+		out["baseline_commit"] = m.BaselineCommit
+		out["authorized_paths"] = m.AuthorizedPaths
+		out["verifications"] = s.readVerifications(runID)
+	}
+	return out
 }
 
 func (s *stub) defaultDispatch() int {
@@ -306,14 +336,35 @@ func (s *stub) claimDispatchReceipt() string {
 	return id
 }
 
-// publishDispatchRun writes the run record for a claimed run ID.
+// publishDispatchRun writes the run record for a claimed run ID. A direct
+// dispatch additionally creates the managed worktree (a real detached git
+// worktree when the source repo is a git repo, a plain directory otherwise)
+// and applies the matched rule's worktree edits into it.
 func (s *stub) publishDispatchRun(id string) {
 	inv := s.inv
 	m := runMeta{ID: id, Name: inv.flags["name"], Repo: inv.flags["repo"],
 		Executor: inv.flags["executor"], Model: inv.flags["model"],
 		RequestID: inv.flags["request-id"], Attempt: 1, RequestAttempts: map[string]int{}}
+	if inv.flags["mode"] == "direct" {
+		wt := filepath.Join(s.dir, "worktrees", id)
+		s.createWorktree(inv.flags["repo"], wt, inv.flags["worktree"])
+		m.Mode = "direct"
+		m.SourceRepo = inv.flags["repo"]
+		m.WorktreeManaged = true
+		m.Repo = wt
+		m.BaselineCommit = inv.flags["worktree"]
+		m.AuthorizedPaths = nonEmpty(inv.multi["path"])
+	}
 	s.writeJSON(filepath.Join("runs", id), "meta.json", m)
 	s.writeFile(filepath.Join("runs", id), "state", []byte("running"))
+	if m.Mode == "direct" && s.rule != nil {
+		for _, e := range s.rule.WorktreeEdits {
+			path := filepath.Join(m.Repo, e.Path)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err == nil {
+				_ = os.WriteFile(path, []byte(e.Content), 0o644)
+			}
+		}
+	}
 }
 
 // createDispatchRun claims and publishes a fresh dispatch run and returns its

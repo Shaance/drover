@@ -239,6 +239,86 @@ func TestStubResumeAdvancesReportAndReplays(t *testing.T) {
 	}
 }
 
+// TestStubDirectDispatchAndVerify pins the stub's direct-mode contract: a
+// direct dispatch publishes a managed worktree run, verify --repo without
+// --accept-with is refused (the declared cli.rs contract, enforced as a
+// tripwire; the built 0.14.0 binary empirically accepts --repo as a scope
+// filter), and verify without --repo appends a real-herder-shaped entry to
+// data.run.verifications.
+func TestStubDirectDispatchAndVerify(t *testing.T) {
+	stateDir := t.TempDir()
+	brief := writeBrief(t, t.TempDir(), "b.md", "brief")
+	out, code := runStub(t, stateDir, "", "--json", "dispatch", "--mode", "direct", "--repo", "/repo",
+		"--worktree", "abc123", "--expected-head", "abc123", "--brief", brief,
+		"--executor", "vibe", "--model", "m", "--request-id", "r:1", "--path", "src/")
+	if code != 0 {
+		t.Fatalf("direct dispatch: exit %d out %s", code, out)
+	}
+	data := envelopeData(t, out)
+	runID := data["run_id"].(string)
+	run := data["run"].(map[string]any)
+	if run["source_repo"] != "/repo" || run["worktree_managed"] != true {
+		t.Fatalf("direct run metadata = %v, want source_repo /repo and worktree_managed true", run)
+	}
+	if wt, _ := run["repo"].(string); !strings.Contains(wt, "worktrees") {
+		t.Fatalf("direct run repo = %q, want the managed worktree path", wt)
+	}
+	// verify --repo without --accept-with: usage rejection, exit 2, data null.
+	out, code = runStub(t, stateDir, "", "--json", "verify", runID, "--repo", "/repo", "--path", "src/", "--check", "true")
+	if code != 2 || !strings.Contains(out, "accept-with") {
+		t.Fatalf("verify --repo: exit %d out %s, want exit 2 naming --accept-with", code, out)
+	}
+	var rejected struct{ Data json.RawMessage }
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &rejected); err != nil {
+		t.Fatalf("bad envelope %q: %v", out, err)
+	}
+	if string(rejected.Data) != "null" {
+		t.Fatalf("verify --repo data %s, want null", rejected.Data)
+	}
+	// verify without --repo: the Output::Run envelope carries the fresh entry
+	// in data.run.verifications, with the scope row first and no top-level
+	// data.verification. The worktree is not a git repo here, so the scope
+	// row fails and the verdict is fail (exit 1) — the shape is what matters.
+	out, code = runStub(t, stateDir, "", "--json", "verify", runID, "--path", "src/", "--check", "true")
+	if code != 1 {
+		t.Fatalf("verify: exit %d out %s, want exit 1 (fail verdict)", code, out)
+	}
+	if strings.Contains(out, `"verification":`) {
+		t.Fatalf("verify reply carries a top-level data.verification: %s", out)
+	}
+	var reply struct {
+		Data struct {
+			Run struct {
+				Verifications []struct {
+					Verdict string `json:"verdict"`
+					Attempt int    `json:"attempt"`
+					Checks  []struct {
+						Command  string `json:"command"`
+						ExitCode *int   `json:"exit_code"`
+					} `json:"checks"`
+				} `json:"verifications"`
+			} `json:"run"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &reply); err != nil {
+		t.Fatalf("bad verify envelope %q: %v", out, err)
+	}
+	vs := reply.Data.Run.Verifications
+	if len(vs) != 1 {
+		t.Fatalf("verifications = %d entries, want 1 appended", len(vs))
+	}
+	if vs[0].Verdict != "fail" || vs[0].Attempt != 1 {
+		t.Errorf("entry = %+v, want verdict fail on attempt 1", vs[0])
+	}
+	if len(vs[0].Checks) != 3 || vs[0].Checks[0].Command != "baseline scope" ||
+		vs[0].Checks[1].Command != "collect_evidence.sh" || vs[0].Checks[2].Command != "true" {
+		t.Errorf("checks = %+v, want scope, collector, then the user check", vs[0].Checks)
+	}
+	if vs[0].Checks[2].ExitCode == nil || *vs[0].Checks[2].ExitCode != 0 {
+		t.Errorf("user check exit_code = %v, want 0 (true passes even when scope fails)", vs[0].Checks[2].ExitCode)
+	}
+}
+
 // TestMain removes the process-scoped stub build directory once the package
 // suite has finished.
 func TestMain(m *testing.M) {

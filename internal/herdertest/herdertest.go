@@ -33,11 +33,13 @@ type Scenario struct {
 // Rule scripts one invocation match. Match keys: "run", "executor"; all
 // present keys must match. Limit caps how many times the rule fires (0:
 // unlimited); firings persist across stub processes in the state dir. Actions
-// run in order: RequireFileGlob, RequireContains, the receipt claim (dispatch
-// rules with a Fifo claim before blocking and publish after), Fifo, CreateRun,
-// ReceiptRunID, SetState, SetReport. Envelope (with {{run_id}} substituted)
-// and Exit script the answer; Crash exits with that code and no output; with
-// neither, the default herder-like behavior answers.
+// run in order: RequireFileGlob, RequireContains, SpawnGrandchild, the
+// receipt claim (dispatch rules with a Fifo claim before blocking and publish
+// after), Fifo, CreateRun, ReceiptRunID, SetState, SetReport, WorktreeEdits
+// (applied when a direct dispatch publishes its worktree). Envelope (with
+// {{run_id}} substituted) and Exit script the answer; Crash exits with that
+// code and no output; with neither, the default herder-like behavior answers,
+// including direct dispatch worktrees and verify with its scope row.
 type Rule struct {
 	Cmd             string            `json:"cmd"`
 	Match           map[string]string `json:"match,omitempty"`
@@ -52,6 +54,20 @@ type Rule struct {
 	Envelope        json.RawMessage   `json:"envelope,omitempty"`
 	Exit            *int              `json:"exit,omitempty"`
 	Crash           int               `json:"crash,omitempty"`
+	// WorktreeEdits writes files into a direct dispatch's managed worktree
+	// after the run publishes (dispatch rules only).
+	WorktreeEdits []FileEdit `json:"worktree_edits,omitempty"`
+	// SpawnGrandchild starts a background command inside the stub's process
+	// group before any FIFO block, writing its PID to GrandchildPIDFile; the
+	// verify PGID-kill tests use it to prove -pgid kills grandchildren.
+	SpawnGrandchild   string `json:"spawn_grandchild,omitempty"`
+	GrandchildPIDFile string `json:"grandchild_pid_file,omitempty"`
+}
+
+// FileEdit is one file a dispatch rule writes into the managed worktree.
+type FileEdit struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
 }
 
 // FileContains asserts a file holds a substring before the rule answers.
