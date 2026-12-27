@@ -1,0 +1,70 @@
+# Panel workflow: a generic structured multi-model panel for decision
+# councils, retrospectives, architecture spikes and Q&A across any mix of
+# Vibe/Codex/Claude harnesses, with no per-use boilerplate.
+#
+# args: prompt (inline brief text) or brief_path (repo-relative path each
+# member reads in the checkout); at least one required, both may be given.
+# members: non-empty list of {model, effort, role, label?}; label defaults to
+# model and names the artifact file, so two roles can share a model.
+# artifact_dir: optional; when set, drover saves <label>.md per member.
+# schema: optional JSON schema dict passed to every agent() call; the
+# backend's brief contract renders it into the prompt, so this script never
+# duplicates it. Without a schema a member's value is its final message text.
+# phase: optional phase name (default "panel"). contract: optional
+# instructions appended to every member prompt; defaults to read-only.
+#
+# Output: {"members": [{"model", "label", "status", "artifact", "value"}]}
+# status is "ok", or "incomplete" when the member returned no value; artifact
+# is null when artifact_dir is omitted.
+DEFAULT_CONTRACT = "Read-only: do not edit any file. Put the full analysis in your final message; drover saves it as your artifact."
+
+def brief_section():
+    parts = []
+    if args.get("prompt"):
+        parts.append(args["prompt"])
+    if args.get("brief_path"):
+        parts.append("Read the brief at " + args["brief_path"] + " in the checkout before answering.")
+    if not parts:
+        fail("panel: args needs prompt or brief_path")
+    return "\n\n".join(parts)
+
+def member_prompt(m, brief):
+    return "\n\n".join([
+        "You are a member of a structured multi-model panel.",
+        "Role: " + m["role"],
+        brief,
+        args.get("contract") or DEFAULT_CONTRACT,
+    ])
+
+def member_thunk(prompt, model, effort, schema, label, artifact):
+    return lambda: agent(prompt, model=model, effort=effort, schema=schema, label=label, artifact=artifact)
+
+def main():
+    phase(args.get("phase") or "panel")
+    brief = brief_section()
+    members = args.get("members")
+    if not members:
+        fail("panel: args needs a non-empty members list")
+    schema = args.get("schema")
+    artifact_dir = args.get("artifact_dir") or ""
+    thunks = []
+    meta = []
+    for m in members:
+        if not m.get("model") or not m.get("effort") or not m.get("role"):
+            fail("panel: every member needs model, effort and role")
+        label = m.get("label") or m["model"]
+        artifact = artifact_dir + "/" + label + ".md" if artifact_dir else ""
+        thunks.append(member_thunk(member_prompt(m, brief), m["model"], m["effort"], schema, label, artifact))
+        meta.append([m["model"], label, artifact])
+    results = parallel(thunks)
+    entries = []
+    for i in range(len(members)):
+        r = results[i]
+        entries.append({
+            "model": meta[i][0],
+            "label": meta[i][1],
+            "status": "ok" if r != None else "incomplete",
+            "artifact": meta[i][2] or None,
+            "value": r,
+        })
+    return {"members": entries}
