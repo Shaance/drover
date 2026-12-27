@@ -41,7 +41,6 @@ func Main(argv []string) int {
 		printEnvelope(map[string]any{"ok": false, "data": nil, "error": err.Error()})
 		return 2
 	}
-	logInvocation(stateDir, inv)
 	s := &stub{dir: stateDir, inv: &inv}
 	return s.run()
 }
@@ -129,6 +128,10 @@ func (s *stub) run() int {
 	sc := s.loadScenario()
 	runID, haveRun := s.resolveRun()
 	rule := s.matchRule(sc, runID)
+	// Log after the rule claim: a logged invocation has already spent its
+	// rule, so a test that waits for the log line and kills the stub cannot
+	// leave a Limit rule unclaimed for the next invocation to match.
+	logInvocation(s.dir, *s.inv)
 	if rule == nil {
 		return s.defaults(runID, haveRun)
 	}
