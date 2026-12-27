@@ -84,7 +84,7 @@ func (b *Backend) waitSettled(ctx context.Context, runID string, timeout time.Du
 	if status, ok := settleStatus(entry.State); ok {
 		return b.settledReport(ctx, runID, status, entry.State, turn, hasSchema)
 	}
-	if entry.State != "blocked" && entry.State != "unknown" && (w.TimedOut == nil || !*w.TimedOut) {
+	if entry.State != "blocked" && entry.State != "unknown" && !w.TimedOut {
 		return engine.Outcome{}, fmt.Errorf("herder wait %s: state %q with no timeout; the attempt stays open", runID, entry.State)
 	}
 	// blocked, unknown or timed out: stop, then re-read whatever the stop did.
@@ -160,8 +160,5 @@ func (b *Backend) readReport(ctx context.Context, runID string, turn int) (text 
 	if r.ObservedAttempt != turn || r.Run.Attempt != turn {
 		return "", false, fmt.Errorf("herder report %s observed turn %d (run attempt %d), want this attempt's turn %d; the attempt stays open", runID, r.ObservedAttempt, r.Run.Attempt, turn)
 	}
-	if r.Report != nil && r.Report.Content != nil {
-		return *r.Report.Content, strings.TrimSpace(*r.Report.Content) != "", nil
-	}
-	return "", false, nil
+	return r.Report.Content, strings.TrimSpace(r.Report.Content) != "", nil
 }

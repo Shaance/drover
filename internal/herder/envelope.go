@@ -9,10 +9,11 @@ import (
 const maxRequestID = 200
 
 // envelope is herder's stable JSON reply: {ok, data, error}. Classification
-// reads only structured fields, never the error text or the exit code.
+// reads only structured fields, never the error text or the exit code. An
+// absent or null error decodes to "".
 type envelope struct {
 	Data  json.RawMessage `json:"data"`
-	Error *string         `json:"error"`
+	Error string          `json:"error"`
 }
 
 func parseEnvelope(out []byte) (envelope, error) {
@@ -23,23 +24,16 @@ func parseEnvelope(out []byte) (envelope, error) {
 	return e, nil
 }
 
-func (e envelope) errText() string {
-	if e.Error == nil {
-		return ""
-	}
-	return *e.Error
-}
-
 // observerData decodes an observer reply's data into v. No usable data (null
 // or unreadable) is a Go error whatever the exit code said; it never triggers
 // a stop. Herder's error text is included when present.
 func observerData(env envelope, runErr error, what, runID string, v any) error {
 	if len(env.Data) == 0 || string(env.Data) == "null" {
-		if text := env.errText(); text != "" {
+		if env.Error != "" {
 			if runErr != nil {
-				return fmt.Errorf("herder %s %s: %s: %w", what, runID, text, runErr)
+				return fmt.Errorf("herder %s %s: %s: %w", what, runID, env.Error, runErr)
 			}
-			return fmt.Errorf("herder %s %s: %s", what, runID, text)
+			return fmt.Errorf("herder %s %s: %s", what, runID, env.Error)
 		}
 		if runErr != nil {
 			return fmt.Errorf("herder %s %s: no usable data: %w", what, runID, runErr)
@@ -75,7 +69,7 @@ func (d launchData) runIDOf() string {
 
 type waitData struct {
 	Outcome  string `json:"outcome"`
-	TimedOut *bool  `json:"timed_out"`
+	TimedOut bool   `json:"timed_out"`
 	Runs     []struct {
 		State   string `json:"state"`
 		Attempt int    `json:"attempt"`
@@ -93,14 +87,15 @@ type statusData struct {
 
 // Both the observed attempt and the run's own attempt must name this
 // attempt's turn: herder reads the report file of run.attempt, which a stale
-// observation can lag behind.
+// observation can lag behind. An absent or null report decodes to empty
+// content.
 type reportData struct {
 	Outcome         string `json:"outcome"`
 	ObservedAttempt int    `json:"observed_attempt"`
 	Run             struct {
 		Attempt int `json:"attempt"`
 	} `json:"run"`
-	Report *struct {
-		Content *string `json:"content"`
+	Report struct {
+		Content string `json:"content"`
 	} `json:"report"`
 }

@@ -279,7 +279,7 @@ func (b *Backend) sendLaunch(ctx context.Context, kind launchKind, args []string
 			}
 			return launchReply{runID: d.Run.ID, turn: turn}, nil
 		}
-		lastErr = fmt.Errorf("herder %s: no run ID and no known outcome (error: %s)", what, env.errText())
+		lastErr = fmt.Errorf("herder %s: no run ID and no known outcome (error: %s)", what, env.Error)
 		continue
 	}
 	return launchReply{}, fmt.Errorf("herder %s failed after %d retries: %w", what, maxRetries, lastErr)
