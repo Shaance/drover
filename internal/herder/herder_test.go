@@ -449,6 +449,47 @@ func TestCorrectIsolatedRepoSettlesFailed(t *testing.T) {
 	}
 }
 
+// TestCorrectIsolatedRepoRetryRefused pins defect D2 as it is today: a
+// corrective resume refused for isolation on a retry — after an earlier
+// try's unknown outcome — returns a Go error, although herder looks up the
+// resume reservation before admission so the refusal proves no turn was
+// reserved. The attempt stays open: a later Correct replays the resume under
+// the same request ID and settles. D2's fix is a separate change.
+func TestCorrectIsolatedRepoRetryRefused(t *testing.T) {
+	exit1 := 1
+	sc := herdertest.Scenario{Rules: []herdertest.Rule{
+		finishedWaitOnce("turn one without a json block"),
+		{Cmd: "resume", Limit: 1, Exit: &exit1, Envelope: json.RawMessage(`{"ok":false,"data":null,"error":"reply lost"}`)},
+		{Cmd: "resume", Limit: 1, Exit: &exit1, Envelope: json.RawMessage(
+			`{"ok":false,"data":{"outcome":"isolated_repo","executor":"claude","matched":"/Users/x/Work"},"error":null}`)},
+		{Cmd: "resume", SetReport: validReport},
+	}}
+	b, stateDir, _ := newTestBackend(t, sc, nil)
+	call := testCall(1)
+	call.Route.Executor = "claude"
+	first := mustRun(t, b, call)
+	// Try 0's reply carries no known outcome, try 1 is refused for isolation:
+	// a Go error, not a settled failure.
+	_, err := b.Correct(context.Background(), call, first, "missing fenced json block")
+	if err == nil || !strings.Contains(err.Error(), "isolated checkout refusal") {
+		t.Fatalf("got %v, want the refusal Go error", err)
+	}
+	if cmds := logCommands(t, stateDir); strings.Join(cmds, ",") != "dispatch,wait,report,resume,resume" {
+		t.Fatalf("commands %v, want [dispatch wait report resume resume] (no wait or stop after the refusal)", cmds)
+	}
+	// The attempt stays open: a later Correct replays the resume under the
+	// same request ID and collects the correction.
+	corr := mustCorrect(t, b, call, first, "missing fenced json block")
+	if corr.Status != engine.StatusOK || corr.Text != validReport {
+		t.Fatalf("correction %+v, want ok with the correction's report", corr)
+	}
+	for _, e := range herdertest.ReadLog(t, stateDir) {
+		if e.Command() == "resume" && e.Flag("request-id") != "drover:run1:"+testKey+":1/fix" {
+			t.Errorf("resume request-id %q, want the same request ID on every try", e.Flag("request-id"))
+		}
+	}
+}
+
 // TestRunRefusalErrors: checkout_mismatch and request_conflict are Go errors
 // naming the outcome, with no retry; the attempt stays open.
 func TestRunRefusalErrors(t *testing.T) {

@@ -135,7 +135,7 @@ func (b *Backend) Run(ctx context.Context, call engine.Call) (engine.Outcome, er
 	if call.Options.Label != "" {
 		args = append(args, "--name", call.Options.Label)
 	}
-	launch, err := b.sendLaunch(ctx, args, call.Reattached)
+	launch, err := b.sendLaunch(ctx, launchKind{op: "dispatch", requestID: id, refusalProvesNoLaunch: !call.Reattached}, args)
 	if err != nil {
 		return engine.Outcome{}, err
 	}
@@ -168,7 +168,7 @@ func (b *Backend) Correct(ctx context.Context, call engine.Call, prev engine.Out
 	// resume still lists it.
 	b.register(prev.RunRef)
 	args := []string{"--json", "resume", prev.RunRef, "--brief", fixPath, "--request-id", id}
-	launch, err := b.sendLaunch(ctx, args, false)
+	launch, err := b.sendLaunch(ctx, launchKind{op: "resume", requestID: id, refusalProvesNoLaunch: true}, args)
 	if err != nil {
 		return engine.Outcome{}, err
 	}
@@ -184,6 +184,18 @@ func (b *Backend) Correct(ctx context.Context, call engine.Call, prev engine.Out
 	return out, nil
 }
 
+// launchKind is one keyed launch: the op, its request ID, and whether an
+// isolated_repo refusal on the first try proves no launch happened. A fresh
+// dispatch's proves it (admission is checked before the receipt), a
+// re-attached dispatch's or any retry's proves nothing; a keyed resume's
+// proves no turn was reserved (the reservation is looked up first), so
+// Correct passes true — on a retry the refusal is still a Go error (D2).
+type launchKind struct {
+	op                    string
+	requestID             string
+	refusalProvesNoLaunch bool
+}
+
 type launchReply struct {
 	runID    string
 	replayed bool
@@ -191,20 +203,15 @@ type launchReply struct {
 	failed   *engine.Outcome
 }
 
-// sendLaunch sends one keyed launch (dispatch or resume), retrying transient
-// refusals and unknown outcomes under the same request ID; the pin and context
-// are checked before every invocation. Refusals are classified before the run
-// ID (checkout_busy can carry one). A resume's turn is its request ID's
-// reservation in data.run.request_attempts; a missing reservation is a Go error
-// before any wait or stop. An isolated_repo refusal of a dispatch settles
-// failed only for a fresh call's first try: herder checks admission before the
-// receipt, so on a re-attached dispatch or a retry it proves nothing and is a
-// Go error. A keyed resume looks up its reservation before admission, so a
-// refused correction reserved no turn: Correct passes reattached=false and the
-// refusal settles failed whether or not the call was re-attached.
-func (b *Backend) sendLaunch(ctx context.Context, args []string, reattached bool) (launchReply, error) {
-	what := subcommand(args)
-	id := flagValue(args, "--request-id")
+// sendLaunch sends one keyed launch, retrying transient refusals and unknown
+// outcomes under the same request ID; the pin and context are checked before
+// every invocation. Refusals are classified before the run ID (checkout_busy
+// can carry one). A resume's turn is its request ID's reservation in
+// data.run.request_attempts; a missing reservation is a Go error before any
+// wait or stop.
+func (b *Backend) sendLaunch(ctx context.Context, kind launchKind, args []string) (launchReply, error) {
+	what := kind.op
+	id := kind.requestID
 	var lastErr error
 	for try := 0; try <= maxRetries; try++ {
 		if err := b.checkPin(ctx); err != nil {
@@ -227,7 +234,7 @@ func (b *Backend) sendLaunch(ctx context.Context, args []string, reattached bool
 		}
 		switch d.Outcome {
 		case "isolated_repo":
-			if !reattached && try == 0 {
+			if kind.refusalProvesNoLaunch && try == 0 {
 				return launchReply{failed: refusedOutcome(d.Executor, d.Matched)}, nil
 			}
 			return launchReply{}, fmt.Errorf("herder %s: isolated checkout refusal (executor %s, matched %s); restore the gateway configuration or reroute the call — the attempt stays open", what, d.Executor, d.Matched)
@@ -268,15 +275,6 @@ func refusedOutcome(executor, matched string) *engine.Outcome {
 		Status: engine.StatusFailed,
 		Error:  fmt.Sprintf("herder refused the launch on an isolated checkout (executor %s, matched %s)", executor, matched),
 	}
-}
-
-func flagValue(args []string, name string) string {
-	for i, a := range args {
-		if a == name && i+1 < len(args) {
-			return args[i+1]
-		}
-	}
-	return ""
 }
 
 func firstErr(a, b error) error {
