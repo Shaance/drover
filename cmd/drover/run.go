@@ -93,15 +93,9 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	}
 	// The canonical checkout (absolute, symlinks resolved) is what every
 	// herder call and the pin use, so a resume from another directory cannot
-	// silently accept a different clone. Join the cwd without cleaning:
-	// filepath.Abs cleans lexically, misresolving a symlink followed by ".."
-	// (the kernel resolves ".." against the symlink's target).
-	if !filepath.IsAbs(repo) {
-		cwd, err := os.Getwd()
-		if err != nil {
-			return fail(stderr, 2, "cwd: %v", err)
-		}
-		repo = cwd + string(os.PathSeparator) + repo
+	// silently accept a different clone.
+	if repo, err = absNoClean(repo); err != nil {
+		return fail(stderr, 2, "cwd: %v", err)
 	}
 	if repo, err = filepath.EvalSymlinks(repo); err != nil {
 		return fail(stderr, 2, "repo: %v", err)
@@ -123,7 +117,10 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
-	herderDir, err := herderStateDir()
+	// The run records the herder store root so every herder command of the
+	// run uses the same store, even when a symlink in the recorded spelling
+	// is retargeted before a resume.
+	herderDir, err := stateRoot("HERDER_STATE_DIR", "herder")
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
@@ -131,11 +128,11 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
-	runID, runDir, err := reserveRunDir(filepath.Join(stateDir, "runs"), newRunID)
+	runID, runDir, err := reserveRunDir(runsDir(stateDir), newRunID)
 	if err != nil {
 		return fail(stderr, 1, "run dir: %v", err)
 	}
-	lock, err := proc.TryLock(filepath.Join(runDir, "lock"))
+	lock, err := proc.TryLock(lockPath(runDir))
 	if err != nil {
 		return fail(stderr, exitCode(err), "%v", err)
 	}
@@ -180,11 +177,11 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
-	runDir := filepath.Join(stateDir, "runs", pos[0])
+	runDir := runDirPath(stateDir, pos[0])
 	if _, err := os.Stat(runDir); err != nil {
 		return fail(stderr, 2, "no such run %s", pos[0])
 	}
-	lock, err := proc.TryLock(filepath.Join(runDir, "lock"))
+	lock, err := proc.TryLock(lockPath(runDir))
 	if err != nil {
 		return fail(stderr, exitCode(err), "resume refused: %v", err)
 	}

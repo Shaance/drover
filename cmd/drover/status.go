@@ -6,7 +6,6 @@ import (
 	"io"
 	"maps"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -38,7 +37,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "drover: %v\n", err)
 		return 2
 	}
-	runDir := filepath.Join(stateDir, "runs", runID)
+	runDir := runDirPath(stateDir, runID)
 	if _, err := os.Stat(runDir); err != nil {
 		fmt.Fprintf(stderr, "drover: no such run %s\n", runID)
 		return 2
@@ -113,7 +112,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	if stallFrom.IsZero() {
 		stallFrom = earliestOpen
 	}
-	held, pid, err := proc.Probe(filepath.Join(runDir, "lock"))
+	held, pid, err := proc.Probe(lockPath(runDir))
 	if err == nil && held && !stallFrom.IsZero() && now.Sub(stallFrom) > stallAfter {
 		fmt.Fprintf(stdout, "stalled: run is live (lock held by pid %d) but no call has settled for %s\n",
 			pid, ageString(now.Sub(stallFrom)))

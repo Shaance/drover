@@ -105,49 +105,46 @@ func exitCode(err error) int {
 	return 1
 }
 
-// stateDir returns $DROVER_STATE_DIR or the default ~/.local/state/drover,
-// resolved to a physical path so every use names the same directory.
-func stateDir() (string, error) {
-	d := os.Getenv("DROVER_STATE_DIR")
+// stateRoot returns the physical state root for one store: $envVar when set,
+// else $HOME/.local/state/<name>, resolved so every use names the same directory.
+func stateRoot(envVar, name string) (string, error) {
+	d := os.Getenv(envVar)
 	if d == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return "", err
 		}
-		d = filepath.Join(home, ".local", "state", "drover")
+		d = filepath.Join(home, ".local", "state", name)
 	}
 	return physicalRoot(d)
 }
 
-// herderStateDir returns the physical herder state root: HERDER_STATE_DIR
-// resolved, or $HOME/.local/state/herder when unset. The run records it so
-// every herder command of the run uses the same store, even when a symlink
-// in the recorded spelling is retargeted before a resume.
-func herderStateDir() (string, error) {
-	d := os.Getenv("HERDER_STATE_DIR")
-	if d == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		d = filepath.Join(home, ".local", "state", "herder")
+// stateDir returns $DROVER_STATE_DIR or the default ~/.local/state/drover,
+// resolved to a physical path so every use names the same directory.
+func stateDir() (string, error) { return stateRoot("DROVER_STATE_DIR", "drover") }
+
+// absNoClean returns path absolute, joining a relative path to the working
+// directory without lexical cleaning: filepath.Abs cleans, misresolving a
+// symlink followed by ".." (the kernel resolves ".." against the target).
+func absNoClean(path string) (string, error) {
+	if filepath.IsAbs(path) {
+		return path, nil
 	}
-	return physicalRoot(d)
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	return cwd + string(os.PathSeparator) + path, nil
 }
 
 // physicalRoot resolves path to a physical absolute path: the longest
 // existing prefix with symlinks evaluated, then the not-yet-created suffix
-// appended. Nothing is lexically cleaned before resolution, so a symlink
-// followed by ".." follows the link's target (the kernel resolves ".."
-// against the target, not the link's parent), and a root recorded now keeps
-// naming the same store if a symlink in its spelling is later retargeted.
+// appended, so a root recorded now keeps naming the same store if a symlink
+// in its spelling is later retargeted.
 func physicalRoot(path string) (string, error) {
-	if !filepath.IsAbs(path) {
-		cwd, err := os.Getwd()
-		if err != nil {
-			return "", err
-		}
-		path = cwd + string(os.PathSeparator) + path
+	path, err := absNoClean(path)
+	if err != nil {
+		return "", err
 	}
 	prefix := path
 	var suffix []string

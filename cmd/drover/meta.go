@@ -36,6 +36,11 @@ type meta struct {
 
 func metaPath(runDir string) string { return filepath.Join(runDir, "meta.json") }
 
+// The run-directory layout: <stateDir>/runs/<runID> and its lock file.
+func runsDir(stateDir string) string           { return filepath.Join(stateDir, "runs") }
+func runDirPath(stateDir, runID string) string { return filepath.Join(runsDir(stateDir), runID) }
+func lockPath(runDir string) string            { return filepath.Join(runDir, "lock") }
+
 func readMeta(runDir string) (*meta, error) {
 	data, err := os.ReadFile(metaPath(runDir))
 	if err != nil {
