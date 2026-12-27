@@ -202,6 +202,69 @@ func TestRelativeProfileResolvesAtLoad(t *testing.T) {
 	}
 }
 
+// A leading ~ is rejected: drover never expands it, and joining it against
+// the routes.toml directory would silently select a literal "~" directory.
+func TestProfileTildeRejected(t *testing.T) {
+	for _, profile := range []string{"~", "~/prof"} {
+		path := writeFile(t, "routes.toml", "[models.\"m\"]\nexecutor = \"claude\"\nmodel = \"x\"\nprofile = \""+profile+"\"\n")
+		_, err := Load(Sources{RoutesPath: path})
+		var fe *FileError
+		if !errors.As(err, &fe) {
+			t.Errorf("profile %q: got %v, want *FileError", profile, err)
+			continue
+		}
+		if !strings.Contains(err.Error(), "tilde expansion is not supported") {
+			t.Errorf("profile %q: error %q does not explain the tilde refusal", profile, err)
+		}
+	}
+}
+
+// A symlink followed by .. resolves the way the kernel resolves it: an
+// existing profile lands at the symlink target's parent, not the lexical
+// parent filepath.Join would clean to. A profile that does not exist yet
+// keeps the non-cleaned join so the kernel still resolves it at use time.
+func TestRelativeProfileSymlinkParent(t *testing.T) {
+	base := t.TempDir()
+	cfg := filepath.Join(base, "cfg")
+	deep := filepath.Join(base, "elsewhere", "deep")
+	if err := os.MkdirAll(deep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(cfg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(deep, filepath.Join(cfg, "linked")); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, profile string) string {
+		t.Helper()
+		path := filepath.Join(cfg, name)
+		content := "[models.\"m\"]\nexecutor = \"claude\"\nmodel = \"x\"\nprofile = \"" + profile + "\"\n"
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	// Existing profile: resolved to its physical form.
+	prof := filepath.Join(base, "elsewhere", "prof")
+	if err := os.Mkdir(prof, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got := mustResolve(t, load(t, Sources{RoutesPath: write("routes.toml", "linked/../prof")}), "m", "").Profile
+	want, err := filepath.EvalSymlinks(prof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Errorf("profile = %q, want the symlink target's parent %q (lexical cleaning gives %q)", got, want, filepath.Join(cfg, "prof"))
+	}
+	// Missing profile: the non-cleaned absolute join is kept.
+	got = mustResolve(t, load(t, Sources{RoutesPath: write("routes2.toml", "linked/../prof2")}), "m", "").Profile
+	if want := cfg + "/linked/../prof2"; got != want {
+		t.Errorf("missing profile = %q, want the non-cleaned join %q", got, want)
+	}
+}
+
 // Rule 2: unknown keys anywhere in routes.toml are a FileError; extra
 // top-level keys in presets.json are ignored.
 func TestUnknownKeys(t *testing.T) {

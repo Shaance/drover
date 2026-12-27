@@ -157,9 +157,12 @@ func (t *Table) loadRoutes(path string) error {
 		m := doc.Models[name]
 		e := entry{source: "routes", executor: m.Executor, model: m.Model, profile: m.Profile, effortMap: m.Efforts}
 		if e.profile != "" && !filepath.IsAbs(e.profile) {
+			if e.profile == "~" || strings.HasPrefix(e.profile, "~/") {
+				return &FileError{Path: path, Err: fmt.Errorf("models.%s: profile %q: tilde expansion is not supported; use an absolute path or a path relative to routes.toml", name, e.profile)}
+			}
 			// A relative profile resolves against the routes.toml directory, so
 			// key, snapshot and herder argv carry one absolute path from any cwd.
-			abs, err := filepath.Abs(filepath.Join(filepath.Dir(path), e.profile))
+			abs, err := resolveProfile(path, e.profile)
 			if err != nil {
 				return &FileError{Path: path, Err: err}
 			}
@@ -171,6 +174,35 @@ func (t *Table) loadRoutes(path string) error {
 		t.byModel[name] = e
 	}
 	return nil
+}
+
+// resolveProfile makes a relative profile absolute against the routes.toml
+// directory without lexical cleaning: filepath.Join and filepath.Abs clean
+// the result, and cleaning a symlink followed by .. selects a different
+// directory than the kernel resolves. The join keeps every component; an
+// existing path is evaluated to its physical form, and a path that does not
+// exist yet keeps the non-cleaned absolute join so the kernel still resolves
+// it the same way when the profile is used.
+func resolveProfile(routesPath, profile string) (string, error) {
+	dir := filepath.Dir(routesPath)
+	joined := dir + "/" + profile
+	switch dir {
+	case "/":
+		joined = dir + profile
+	case ".":
+		joined = profile
+	}
+	if !filepath.IsAbs(joined) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		joined = cwd + "/" + joined
+	}
+	if resolved, err := filepath.EvalSymlinks(joined); err == nil {
+		return resolved, nil
+	}
+	return joined, nil
 }
 
 // applyFlag applies layer 3: <model>=<executor>:<executor model>; the
