@@ -29,6 +29,9 @@ func newTestBackend(t *testing.T, sc herdertest.Scenario, checkPin func(context.
 	return newTestBackendAt(t, t.TempDir(), sc, checkPin)
 }
 
+// noopCheckPin is the pin check for backends that never exercise it.
+func noopCheckPin(context.Context) error { return nil }
+
 // newTestBackendAt is newTestBackend with a caller-chosen run directory. The fixture pins the stub
 // environment: the scenario lives in the state dir, the FIFO self-timeout is explicit (an ambient value must not shrink it) and HOME is temporary. BuildStub runs before HOME is pinned: the go build cache lives under it.
 func newTestBackendAt(t *testing.T, runDir string, sc herdertest.Scenario, checkPin func(context.Context) error) (*Backend, string, string) {
@@ -38,6 +41,9 @@ func newTestBackendAt(t *testing.T, runDir string, sc herdertest.Scenario, check
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("DROVER_STUB_FIFO_SELF_TIMEOUT", "30s")
 	t.Setenv("DROVER_STUB_SCENARIO", herdertest.WriteScenario(t, stateDir, sc))
+	if checkPin == nil {
+		checkPin = noopCheckPin
+	}
 	cfg := Config{
 		Bin:          bin,
 		Repo:         "/repo",
@@ -46,9 +52,8 @@ func newTestBackendAt(t *testing.T, runDir string, sc herdertest.Scenario, check
 		RunDir:       runDir,
 		ExpectedHead: "abc123",
 		Deadline:     time.Minute,
-		CheckPin:     checkPin,
 	}
-	return New(cfg), stateDir, runDir
+	return New(cfg, checkPin), stateDir, runDir
 }
 
 // okBackend is newTestBackend with the finishedWait(validReport) scenario.
@@ -820,7 +825,7 @@ func TestCorrectReplayAfterCrash(t *testing.T) {
 	logLen := len(herdertest.ReadLog(t, stateDir))
 
 	// Crash: a new backend over the same dirs, before any settle.
-	b2 := New(b.cfg)
+	b2 := New(b.cfg, b.checkPin)
 	replayed := mustRun(t, b2, call)
 	if replayed.Text != first.Text || replayed.RunRef != first.RunRef {
 		t.Fatalf("replayed first turn %+v, want the saved %+v", replayed, first)
@@ -883,7 +888,7 @@ func TestCorrectReplayKeepsReservedTurn(t *testing.T) {
 	herdertest.SetRunReport(t, stateDir, runID, "turn three report")
 	// Replay: a new backend over the same dirs, before any settle. The resume
 	// and wait answers come from the stub's real state after the advance.
-	b2 := New(b.cfg)
+	b2 := New(b.cfg, b.checkPin)
 	replayed := mustRun(t, b2, call)
 	_, err := b2.Correct(context.Background(), call, replayed, "missing fenced json block")
 	if err == nil || !strings.Contains(err.Error(), "observed turn 3") {
@@ -931,7 +936,7 @@ func TestRunUnreadableTurn1(t *testing.T) {
 			saved := mustRead(t, turn1Path)
 			// Crash: a new backend over the same dirs, with the record broken.
 			tc.breakIt(t, turn1Path)
-			b2 := New(b.cfg)
+			b2 := New(b.cfg, b.checkPin)
 			if _, err := b2.Run(context.Background(), call); err == nil {
 				t.Fatal("want a Go error for the broken turn-1 record")
 			}
@@ -997,7 +1002,7 @@ func TestPinChecked(t *testing.T) {
 
 	t.Run("before dispatch", func(t *testing.T) {
 		b, stateDir := okBackend(t)
-		b.cfg.CheckPin = func(context.Context) error { return pinErr }
+		b.checkPin = func(context.Context) error { return pinErr }
 		if _, err := b.Run(context.Background(), testCall(1)); !errors.Is(err, pinErr) {
 			t.Fatalf("got %v, want the pin error", err)
 		}
@@ -1027,7 +1032,7 @@ func TestPinChecked(t *testing.T) {
 	t.Run("after settle", func(t *testing.T) {
 		calls := 0
 		b, _ := okBackend(t)
-		b.cfg.CheckPin = func(context.Context) error {
+		b.checkPin = func(context.Context) error {
 			calls++
 			if calls > 1 {
 				return pinErr
@@ -1042,7 +1047,7 @@ func TestPinChecked(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		b, stateDir := okBackend(t)
-		b.cfg.CheckPin = func(context.Context) error { cancel(); return nil }
+		b.checkPin = func(context.Context) error { cancel(); return nil }
 		if _, err := b.Run(ctx, testCall(1)); !errors.Is(err, context.Canceled) {
 			t.Fatalf("got %v, want context.Canceled", err)
 		}
@@ -1061,7 +1066,7 @@ func TestRunRefusesCanceledContextBeforeStart(t *testing.T) {
 	marker := filepath.Join(dir, "started")
 	fake := filepath.Join(dir, "herder")
 	mustWrite(t, fake, []byte("#!/bin/sh\ntouch \""+marker+"\"\n"), 0o755)
-	b := New(Config{Bin: fake, Repo: "/repo", StateDir: t.TempDir(), RunID: "r", RunDir: t.TempDir()})
+	b := New(Config{Bin: fake, Repo: "/repo", StateDir: t.TempDir(), RunID: "r", RunDir: t.TempDir()}, noopCheckPin)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	for _, o := range []op{opWait, opDispatch} {
@@ -1082,7 +1087,7 @@ func TestCancelBoundDoesNotReadBuffer(t *testing.T) {
 	fake := filepath.Join(dir, "herder")
 	script := "#!/bin/sh\necho $$ > \"" + ready + ".tmp\"\nmv \"" + ready + ".tmp\" \"" + ready + "\"\ncat \"" + fifo + "\" > /dev/null\necho suffix\n"
 	mustWrite(t, fake, []byte(script), 0o755)
-	b := New(Config{Bin: fake, Repo: "/repo", StateDir: t.TempDir(), RunID: "r", RunDir: t.TempDir()})
+	b := New(Config{Bin: fake, Repo: "/repo", StateDir: t.TempDir(), RunID: "r", RunDir: t.TempDir()}, noopCheckPin)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
@@ -1343,7 +1348,7 @@ func TestEngineRunOnBackend(t *testing.T) {
 	b := New(Config{
 		Bin: bin, Repo: "/repo", StateDir: stateDir, RunID: "run1", RunDir: runDir,
 		ExpectedHead: "abc123", Deadline: time.Minute,
-	})
+	}, noopCheckPin)
 	cfg := engine.Config{RunDir: runDir, WorkDir: t.TempDir(), Exec: b, Routes: fakeResolver{}}
 	script := []byte(`def main():
     return agent("review this code", model="m", label="a", schema={"type": "object", "properties": {"verdict": {"type": "string"}}})
@@ -1391,7 +1396,7 @@ func TestEngineRunEmptyFirstReportCorrected(t *testing.T) {
 	b := New(Config{
 		Bin: bin, Repo: "/repo", StateDir: stateDir, RunID: "run1", RunDir: runDir,
 		ExpectedHead: "abc123", Deadline: time.Minute,
-	})
+	}, noopCheckPin)
 	cfg := engine.Config{RunDir: runDir, WorkDir: t.TempDir(), Exec: b, Routes: fakeResolver{}}
 	script := []byte(`def main():
     return agent("review this code", model="m", label="a", schema={"type": "object", "properties": {"verdict": {"type": "string"}}})

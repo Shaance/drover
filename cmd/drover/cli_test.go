@@ -894,6 +894,48 @@ func TestCLIResumeBadDeadline(t *testing.T) {
 	}
 }
 
+// TestCLIResumeMissingHerderStateDir: a meta.json without herder_state_dir
+// refuses the resume right after it is read — before orphan handling, any meta
+// write, or the checkout check — instead of silently defaulting every herder
+// command to the ambient store.
+func TestCLIResumeMissingHerderStateDir(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	script := e.writeScript("one.star", oneAgentScript)
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1"); code != 0 {
+		t.Fatalf("run exit %d\n%s", code, stderr)
+	}
+	metaPath := filepath.Join(e.runDir(), "meta.json")
+	data, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rename the key so the decode leaves HerderStateDir empty.
+	corrupt := bytes.Replace(data, []byte(`"herder_state_dir"`), []byte(`"herder_state_dir_removed"`), 1)
+	if bytes.Equal(corrupt, data) {
+		t.Fatal("herder_state_dir line not found in meta.json")
+	}
+	if err := os.WriteFile(metaPath, corrupt, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(e.repo, "file.txt"), []byte("changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, code := e.run("resume", e.runs()[0])
+	if code != 1 {
+		t.Fatalf("resume exit %d, want 1\nstderr:\n%s", code, stderr)
+	}
+	if !strings.Contains(stderr, "missing herder_state_dir") {
+		t.Errorf("stderr %q, want the herder_state_dir refusal before any other check", stderr)
+	}
+	after, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(after, corrupt) {
+		t.Errorf("meta.json was rewritten before the herder_state_dir refusal")
+	}
+}
+
 // TestStateDirAbsolute: a relative DROVER_STATE_DIR is made absolute against
 // the process working directory.
 func TestStateDirAbsolute(t *testing.T) {

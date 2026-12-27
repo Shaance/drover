@@ -127,7 +127,7 @@ func (b *Backend) freshRead(ctx context.Context, runID string, turn int, hasSche
 // empty evidence.
 func (b *Backend) settledReport(ctx context.Context, runID string, status engine.Status, state string, turn int, hasSchema bool) (engine.Outcome, error) {
 	if err := b.checkPin(ctx); err != nil {
-		return engine.Outcome{}, err
+		return engine.Outcome{}, fmt.Errorf("checkout pin: %w", err)
 	}
 	text, has, err := b.readReport(ctx, runID, turn)
 	if err != nil {

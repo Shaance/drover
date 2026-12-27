@@ -96,11 +96,10 @@ func ProcessClass(args []string, bin string) Class {
 	return NoClass
 }
 
-// withStateDir sets HERDER_STATE_DIR to the run's recorded state root.
+// withStateDir sets HERDER_STATE_DIR to the run's recorded state root,
+// replacing any ambient value; the resume boundary refuses a run without one,
+// so dir is never empty.
 func withStateDir(env []string, dir string) []string {
-	if dir == "" {
-		return env
-	}
 	out := make([]string, 0, len(env)+1)
 	for _, kv := range env {
 		if strings.HasPrefix(kv, "HERDER_STATE_DIR=") {

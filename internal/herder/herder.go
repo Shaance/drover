@@ -14,18 +14,21 @@ import (
 )
 
 type Config struct {
-	Bin          string                      // absolute herder path, symlinks not resolved
-	Repo         string                      // canonical checkout under review
-	StateDir     string                      // recorded absolute herder state root; every command runs with HERDER_STATE_DIR set to it
-	RunID        string                      // drover run ID
-	RunDir       string                      // drover run directory; briefs/ lives under it
-	ExpectedHead string                      // pinned HEAD for --expected-head
-	Deadline     time.Duration               // per call, counted from Call.DispatchedAt
-	CheckPin     func(context.Context) error // returns nil while the checkout matches the pin
+	Bin          string        // absolute herder path, symlinks not resolved
+	Repo         string        // canonical checkout under review
+	StateDir     string        // recorded absolute herder state root; every command runs with HERDER_STATE_DIR set to it
+	RunID        string        // drover run ID
+	RunDir       string        // drover run directory; briefs/ lives under it
+	ExpectedHead string        // pinned HEAD for --expected-head
+	Deadline     time.Duration // per call, counted from Call.DispatchedAt
 }
 
 type Backend struct {
 	cfg Config
+
+	// checkPin returns nil while the checkout matches the pin. New takes it
+	// separately from the config so a caller cannot leave it out.
+	checkPin func(context.Context) error
 
 	mu       sync.Mutex
 	inflight map[string]bool // herder run IDs dispatched and not yet settled
@@ -33,8 +36,8 @@ type Backend struct {
 
 var _ engine.Executor = (*Backend)(nil)
 
-func New(cfg Config) *Backend {
-	return &Backend{cfg: cfg, inflight: map[string]bool{}}
+func New(cfg Config, checkPin func(context.Context) error) *Backend {
+	return &Backend{cfg: cfg, checkPin: checkPin, inflight: map[string]bool{}}
 }
 
 // RequestID is "drover:<run id>:<key>:<attempt>"; the corrective resume
@@ -88,16 +91,6 @@ func (b *Backend) registerFromEnvelope(out []byte) {
 	var d launchData
 	_ = json.Unmarshal(env.Data, &d)
 	b.register(d.runIDOf())
-}
-
-func (b *Backend) checkPin(ctx context.Context) error {
-	if b.cfg.CheckPin == nil {
-		return nil
-	}
-	if err := b.cfg.CheckPin(ctx); err != nil {
-		return fmt.Errorf("checkout pin: %w", err)
-	}
-	return nil
 }
 
 // maxRetries bounds retries under the same request ID.
@@ -230,7 +223,7 @@ func (b *Backend) sendLaunch(ctx context.Context, kind launchKind, args []string
 	var lastErr error
 	for try := 0; try <= maxRetries; try++ {
 		if err := b.checkPin(ctx); err != nil {
-			return launchReply{}, err
+			return launchReply{}, fmt.Errorf("checkout pin: %w", err)
 		}
 		out, runErr := b.run(ctx, mutatorBound, kind.op, args...)
 		if ctx.Err() != nil {

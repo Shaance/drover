@@ -199,6 +199,12 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if deadline <= 0 {
 		return fail(stderr, 1, "meta.json: bad deadline %q: must be positive", m.Deadline)
 	}
+	// The recorded store root is validated before anything else touches the
+	// run: every herder command sets HERDER_STATE_DIR to it, so a run without
+	// one is refused rather than silently defaulted to the ambient store.
+	if m.HerderStateDir == "" {
+		return fail(stderr, 1, "meta.json: missing herder_state_dir")
+	}
 	script, err := os.ReadFile(filepath.Join(runDir, "script"))
 	if err != nil {
 		return fail(stderr, 1, "reading stored script: %v", err)
@@ -256,8 +262,7 @@ func engineFor(m *meta, runDir string, table *routes.Table, deadline time.Durati
 	backend := herder.New(herder.Config{
 		Bin: m.HerderBin, Repo: m.Repo, StateDir: m.HerderStateDir, RunID: m.RunID, RunDir: runDir,
 		ExpectedHead: m.Pin.Head, Deadline: deadline,
-		CheckPin: func(ctx context.Context) error { return checkout.Verify(ctx, m.Repo, m.Pin) },
-	})
+	}, func(ctx context.Context) error { return checkout.Verify(ctx, m.Repo, m.Pin) })
 	cfg := engine.Config{
 		RunDir: runDir, WorkDir: m.Repo, Cap: m.Cap, MaxCalls: m.MaxCalls,
 		Exec: backend, Routes: table, Progress: stderr,
