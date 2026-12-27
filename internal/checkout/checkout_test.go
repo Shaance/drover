@@ -364,6 +364,10 @@ func TestReadRequiresWorkTreeRoot(t *testing.T) {
 	if !strings.Contains(err.Error(), root) {
 		t.Errorf("error %q does not name the root %q", err, root)
 	}
+	want := "checkout " + sub + ": not the work tree root " + root + " (pass --repo " + root + " or run from the root)"
+	if err.Error() != want {
+		t.Errorf("error = %q, want %q (no generic not-a-work-tree suffix)", err, want)
+	}
 	pin := mustRead(t, dir)
 	if err := Verify(ctx, sub, pin); !errors.Is(err, ErrNotWorkTree) {
 		t.Errorf("Verify on a subdirectory: err = %v, want ErrNotWorkTree", err)

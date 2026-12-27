@@ -26,6 +26,21 @@ type Pin struct {
 // ErrNotWorkTree means repo is not a git work tree or has no commit yet.
 var ErrNotWorkTree = errors.New("not a git work tree or has no commit")
 
+// notRootError refuses a subdirectory of the work tree: the message names the
+// root and the remedy instead of ending with ErrNotWorkTree's generic text,
+// and Unwrap keeps errors.Is(err, ErrNotWorkTree) true so the exit code
+// stays 2.
+type notRootError struct {
+	repo string
+	root string
+}
+
+func (e *notRootError) Error() string {
+	return fmt.Sprintf("checkout %s: not the work tree root %s (pass --repo %s or run from the root)", e.repo, e.root, e.root)
+}
+
+func (e *notRootError) Unwrap() error { return ErrNotWorkTree }
+
 // ErrFilteredPath means a tracked path's filter attribute names a configured
 // driver. Read refuses to pin it: with the driver's clean overridden empty,
 // the raw content git compares depends on the stat cache, not only on
@@ -207,7 +222,7 @@ func Read(ctx context.Context, repo string) (Pin, error) {
 		return Pin{}, fmt.Errorf("checkout %s: %w", repo, err)
 	}
 	if !os.SameFile(rootInfo, argInfo) {
-		return Pin{}, fmt.Errorf("checkout %s: not the work tree root %s: %w", repo, root, ErrNotWorkTree)
+		return Pin{}, &notRootError{repo: repo, root: root}
 	}
 	head, err := gitOut(ctx, repo, nil, "rev-parse", "--verify", "HEAD")
 	if err != nil {
