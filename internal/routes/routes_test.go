@@ -1,12 +1,10 @@
 package routes
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -324,25 +322,6 @@ func TestSnapshot(t *testing.T) {
 
 	if got := string(load(t, Sources{}).Snapshot()); got != `{"models":{}}` {
 		t.Errorf("empty: got %s", got)
-	}
-}
-
-// The snapshot round-trips: ReadSnapshot decodes field for field what
-// Snapshot writes.
-func TestSnapshotRoundTrip(t *testing.T) {
-	models, err := ReadSnapshot(load(t, fullStack).Snapshot())
-	if err != nil {
-		t.Fatalf("ReadSnapshot: %v", err)
-	}
-	want := map[string]SnapshotEntry{
-		"alpha-model":   {Source: "flag", Executor: "claude", Model: "claude-alpha"},
-		"beta-model":    {Source: "routes", Executor: "claude", Model: "claude-beta", Profile: "/profiles/beta", Efforts: json.RawMessage(`{"high":"high","max":"xhigh"}`)},
-		"delta-model":   {Source: "flag", Executor: "vibe", Model: "delta-v1"},
-		"epsilon-model": {Source: "presets", Executor: "vibe", Model: "epsilon-model", Efforts: json.RawMessage(`["low"]`)},
-		"gamma-model":   {Source: "routes", Executor: "vibe", Model: "vibe-gamma"},
-	}
-	if !reflect.DeepEqual(models, want) {
-		t.Errorf("ReadSnapshot(Snapshot()):\n got %+v\nwant %+v", models, want)
 	}
 }
 

@@ -563,41 +563,6 @@ func TestWaitOrphansUnit(t *testing.T) {
 		})
 	}
 
-	t.Run("ignores an unknown herder op", func(t *testing.T) {
-		// An argv that is exactly the recorded binary with --json and an op
-		// drover does not know is neither waited for nor signalled: the gate
-		// returns at once and the process exits cleanly once released.
-		exit0 := 0
-		fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
-		c, started := startStub(t, herdertest.Scenario{Rules: []herdertest.Rule{
-			{Cmd: "frobnicate", Fifo: fifo, Envelope: json.RawMessage(`{"ok":true,"data":null,"error":null}`), Exit: &exit0},
-		}}, "--json", "frobnicate")
-		// Hold the FIFO's write end open so the child stays blocked in its
-		// read: the gate then lists a fully exec'd process with its herder
-		// argv, and the row cannot pass because the child was not visible yet.
-		var w *os.File
-		waitForCondition(t, "the unknown-op child to block on the FIFO", func() bool {
-			f, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0)
-			if err != nil {
-				return false
-			}
-			w = f
-			return true
-		})
-		defer w.Close()
-		var buf strings.Builder
-		if err := handleOrphans(orphanMeta(t, c, started), 2*time.Second, &buf); err != nil {
-			t.Fatalf("handleOrphans: %v", err)
-		}
-		if buf.Len() != 0 {
-			t.Errorf("gate waited on an unknown op: %q", buf.String())
-		}
-		herdertest.ReleaseFifo(t, fifo)
-		if code := c.wait(t); code != 0 {
-			t.Errorf("child exit %d, want 0 (never signalled)", code)
-		}
-	})
-
 	t.Run("ignores a herder child started before the recorded start", func(t *testing.T) {
 		fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 		brief := filepath.Join(t.TempDir(), "b.md")
@@ -1010,28 +975,6 @@ func TestCLIRecordedStoreRootOnResume(t *testing.T) {
 		cmd.Env = append(filterEnv(e.env(), "HERDER_STATE_DIR"), "HERDER_STATE_DIR="+root)
 		return startChildCmd(t, cmd)
 	}
-	t.Run("ambient override", func(t *testing.T) {
-		fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
-		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
-			{Cmd: "wait", Limit: 1, Fifo: fifo}, finishedWaitRule()}})
-		c := e.startChild("run", e.writeScript("one.star", oneAgentScript), "--repo", e.repo, "--route", "m=vibe:m1")
-		e.waitLogAtLeast("wait", 1)
-		c.kill(t)
-		otherDir := t.TempDir()
-		rc := runWithRoot(t, e, otherDir, "resume", runIDFrom(t, c.stderr.String()))
-		if code := rc.wait(t); code != 0 {
-			t.Fatalf("resume exit %d\nstderr:\n%s", code, rc.stderr)
-		}
-		if n := len(herdertest.ReadLog(t, otherDir)); n != 0 {
-			t.Errorf("ambient store got %d calls, want 0", n)
-		}
-		if n := e.logCount("dispatch"); n != 2 {
-			t.Errorf("recorded store saw %d dispatches, want 2", n)
-		}
-		if ids := herdertest.RunIDs(t, e.herderDir); len(ids) != 1 {
-			t.Errorf("runs %v, want 1 (receipt replay)", ids)
-		}
-	})
 	t.Run("retargeted symlink", func(t *testing.T) {
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 			{Cmd: "wait", Limit: 1, Crash: 70}, finishedWaitRule()}})

@@ -274,67 +274,6 @@ func TestRunOKPath(t *testing.T) {
 	}
 }
 
-// TestStopStatusArgvLiterals pins the complete argv of the stop and post-stop
-// status invocations as literals: the herder argv is an external contract, so
-// a refactor must not reshape these bytes.
-func TestStopStatusArgvLiterals(t *testing.T) {
-	b, stateDir, _ := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{
-		{Cmd: "wait", Limit: 1, SetState: "blocked"},
-		{Cmd: "stop", SetState: "finished", SetReport: validReport},
-	}}, nil)
-	out := mustRun(t, b, testCall(1))
-	if out.Status != engine.StatusOK || out.Text != validReport {
-		t.Fatalf("outcome %+v, want ok with the report", out)
-	}
-	entries := herdertest.ReadLog(t, stateDir)
-	var cmds []string
-	for _, e := range entries {
-		cmds = append(cmds, e.Command())
-	}
-	if strings.Join(cmds, ",") != "dispatch,wait,stop,status,report" {
-		t.Fatalf("commands %v, want [dispatch wait stop status report]", cmds)
-	}
-	runID := out.RunRef
-	wantArgv := [][]string{
-		{"--json", "stop", runID},
-		{"--json", "status", runID, "--repo", "/repo"},
-	}
-	for i, want := range wantArgv {
-		if got := entries[2+i].Argv; !slices.Equal(got, want) {
-			t.Errorf("invocation %d argv\n got: %q\nwant: %q", 2+i, got, want)
-		}
-	}
-}
-
-// TestResumeArgvLiteral pins the complete argv of the corrective resume
-// invocation as a literal: the run ID, delta path and request ID are the
-// herder contract a replay depends on.
-func TestResumeArgvLiteral(t *testing.T) {
-	runDir := t.TempDir()
-	b, stateDir, _ := newTestBackendAt(t, runDir, herdertest.Scenario{Rules: []herdertest.Rule{
-		finishedWaitOnce("turn one without a json block"),
-		{Cmd: "resume", SetReport: validReport},
-	}}, nil)
-	call := testCall(1)
-	first := mustRun(t, b, call)
-	corr := mustCorrect(t, b, call, first, "missing fenced json block")
-	if corr.Status != engine.StatusOK {
-		t.Fatalf("correction %+v, want ok", corr)
-	}
-	want := []string{"--json", "resume", first.RunRef,
-		"--brief", filepath.Join(runDir, "briefs", testKey+"-1-fix.md"),
-		"--request-id", "drover:run1:" + testKey + ":1/fix"}
-	for _, e := range herdertest.ReadLog(t, stateDir) {
-		if e.Command() == "resume" {
-			if !slices.Equal(e.Argv, want) {
-				t.Errorf("resume argv\n got: %q\nwant: %q", e.Argv, want)
-			}
-			return
-		}
-	}
-	t.Fatal("no resume invocation logged")
-}
-
 // TestRunStopFlows covers the waitSettled stop paths: an unknown state at the
 // wait timeout, the default branch for a timed-out running worker, and a stop
 // that fails because the run finished first, settled by the fresh read.
@@ -368,6 +307,18 @@ func TestRunStopFlows(t *testing.T) {
 			want := []string{"dispatch", "wait", "stop", "status", "report"}
 			if strings.Join(cmds, ",") != strings.Join(want, ",") {
 				t.Fatalf("commands %v, want %v", cmds, want)
+			}
+			// The stop and post-stop status argv are literals too: the herder
+			// argv is an external contract a refactor must not reshape.
+			entries := herdertest.ReadLog(t, stateDir)
+			wantArgv := [][]string{
+				{"--json", "stop", out.RunRef},
+				{"--json", "status", out.RunRef, "--repo", "/repo"},
+			}
+			for i, want := range wantArgv {
+				if got := entries[2+i].Argv; !slices.Equal(got, want) {
+					t.Errorf("invocation %d argv\n got: %q\nwant: %q", 2+i, got, want)
+				}
 			}
 		})
 	}
@@ -852,8 +803,11 @@ func TestCorrectSavesTurn1BeforeResume(t *testing.T) {
 			waitEntry = e
 		}
 	}
-	if got := resumeEntry.Flag("request-id"); got != "drover:run1:"+testKey+":1/fix" {
-		t.Errorf("resume request-id %q", got)
+	wantResumeArgv := []string{"--json", "resume", first.RunRef,
+		"--brief", filepath.Join(runDir, "briefs", testKey+"-1-fix.md"),
+		"--request-id", "drover:run1:" + testKey + ":1/fix"}
+	if got := resumeEntry.Argv; !slices.Equal(got, wantResumeArgv) {
+		t.Errorf("resume argv\n got: %q\nwant: %q", got, wantResumeArgv)
 	}
 	if string(resumeEntry.Brief()) != string(delta) || string(delta) != wantDelta {
 		t.Errorf("sent delta differs from the saved literal")
@@ -1426,23 +1380,16 @@ func TestBriefContract(t *testing.T) {
 // TestEngineRunOnBackend (statechart rule 2 tests 1 and 2): engine.Run on the herder backend; the
 // stub asserts the dispatch line is durable in journal.jsonl before it sees the dispatch, the dispatch exits 1 with a run ID and a launch_error and still goes on to wait (no stop), and a second engine.Run replays from the journal with zero stub calls.
 func TestEngineRunOnBackend(t *testing.T) {
-	bin := herdertest.BuildStub(t)
-	stateDir := t.TempDir()
 	runDir := t.TempDir()
 	journalPath := filepath.Join(runDir, "journal.jsonl")
 	exit1 := 1
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("DROVER_STUB_FIFO_SELF_TIMEOUT", "30s")
-	t.Setenv("DROVER_STUB_SCENARIO", herdertest.WriteScenario(t, t.TempDir(), herdertest.Scenario{Rules: []herdertest.Rule{
+	sc := herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "dispatch", RequireContains: &herdertest.FileContains{Path: journalPath, Substr: `"type":"dispatch"`},
 			CreateRun: true, Exit: &exit1, Envelope: json.RawMessage(
 				`{"ok":false,"data":{"run_id":"{{run_id}}","run":{"id":"{{run_id}}","attempt":1,"request_attempts":{}},"launch_error":"background session stayed idle for 30s with no report","pane_error":null},"error":null}`)},
 		finishedWait(validReport),
-	}}))
-	b := New(Config{
-		Bin: bin, Repo: "/repo", StateDir: stateDir, RunID: "run1", RunDir: runDir,
-		ExpectedHead: "abc123", Deadline: time.Minute,
-	}, noopCheckPin)
+	}}
+	b, stateDir, _ := newTestBackendAt(t, runDir, sc, nil)
 	cfg := engine.Config{RunDir: runDir, WorkDir: t.TempDir(), Exec: b, Routes: fakeResolver{}}
 	script := []byte(`def main():
     return agent("review this code", model="m", label="a", schema={"type": "object", "properties": {"verdict": {"type": "string"}}})
@@ -1478,19 +1425,11 @@ func TestEngineRunOnBackend(t *testing.T) {
 // check sends its one correction, and the valid correction ends the call ok
 // with the corrected value — the finished-without-report rule end to end.
 func TestEngineRunEmptyFirstReportCorrected(t *testing.T) {
-	bin := herdertest.BuildStub(t)
-	stateDir := t.TempDir()
-	runDir := t.TempDir()
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("DROVER_STUB_FIFO_SELF_TIMEOUT", "30s")
-	t.Setenv("DROVER_STUB_SCENARIO", herdertest.WriteScenario(t, t.TempDir(), herdertest.Scenario{Rules: []herdertest.Rule{
+	sc := herdertest.Scenario{Rules: []herdertest.Rule{
 		finishedWaitOnce("\n"),
 		{Cmd: "resume", SetReport: validReport},
-	}}))
-	b := New(Config{
-		Bin: bin, Repo: "/repo", StateDir: stateDir, RunID: "run1", RunDir: runDir,
-		ExpectedHead: "abc123", Deadline: time.Minute,
-	}, noopCheckPin)
+	}}
+	b, stateDir, runDir := newTestBackend(t, sc, nil)
 	cfg := engine.Config{RunDir: runDir, WorkDir: t.TempDir(), Exec: b, Routes: fakeResolver{}}
 	script := []byte(`def main():
     return agent("review this code", model="m", label="a", schema={"type": "object", "properties": {"verdict": {"type": "string"}}})

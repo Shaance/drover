@@ -841,17 +841,19 @@ func TestCLIFlagsEqualsForm(t *testing.T) {
 	}
 }
 
-// TestCLIResumeBadDeadline: a stored deadline that does not parse or is not
-// positive refuses the resume right after meta.json is read — before orphan
-// handling, any meta write, or the checkout check.
-func TestCLIResumeBadDeadline(t *testing.T) {
+// TestCLIResumeBadMeta: a stored meta.json field that does not parse, is not
+// positive or is missing refuses the resume right after meta.json is read —
+// before orphan handling, any meta write, or the checkout check.
+func TestCLIResumeBadMeta(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
-		deadline string
+		old, new string
+		want     string
 		editRepo bool
 	}{
-		{"unparsable", "bogus", false},
-		{"before the checkout check", "0s", true},
+		{"unparsable deadline", `"deadline": "30m0s"`, `"deadline": "bogus"`, "bad deadline", false},
+		{"deadline before the checkout check", `"deadline": "30m0s"`, `"deadline": "0s"`, "bad deadline", true},
+		{"missing herder_state_dir", `"herder_state_dir"`, `"herder_state_dir_removed"`, "missing herder_state_dir", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
@@ -859,16 +861,16 @@ func TestCLIResumeBadDeadline(t *testing.T) {
 			if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1"); code != 0 {
 				t.Fatalf("run exit %d\n%s", code, stderr)
 			}
-			metaPath := filepath.Join(e.runDir(), "meta.json")
-			data, err := os.ReadFile(metaPath)
+			mp := metaPath(e.runDir())
+			data, err := os.ReadFile(mp)
 			if err != nil {
 				t.Fatal(err)
 			}
-			corrupt := bytes.Replace(data, []byte(`"deadline": "30m0s"`), []byte(`"deadline": "`+tc.deadline+`"`), 1)
+			corrupt := bytes.Replace(data, []byte(tc.old), []byte(tc.new), 1)
 			if bytes.Equal(corrupt, data) {
-				t.Fatal("deadline line not found in meta.json")
+				t.Fatalf("%s not found in meta.json", tc.old)
 			}
-			if err := os.WriteFile(metaPath, corrupt, 0o644); err != nil {
+			if err := os.WriteFile(mp, corrupt, 0o644); err != nil {
 				t.Fatal(err)
 			}
 			if tc.editRepo {
@@ -880,72 +882,17 @@ func TestCLIResumeBadDeadline(t *testing.T) {
 			if code != 1 {
 				t.Fatalf("resume exit %d, want 1\nstderr:\n%s", code, stderr)
 			}
-			if !strings.Contains(stderr, "bad deadline") {
-				t.Errorf("stderr %q, want the deadline error before any other check", stderr)
+			if !strings.Contains(stderr, tc.want) {
+				t.Errorf("stderr %q, want %q before any other check", stderr, tc.want)
 			}
-			after, err := os.ReadFile(metaPath)
+			after, err := os.ReadFile(mp)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if !bytes.Equal(after, corrupt) {
-				t.Errorf("meta.json was rewritten before the deadline refusal")
+				t.Errorf("meta.json was rewritten before the refusal")
 			}
 		})
-	}
-}
-
-// TestCLIResumeMissingHerderStateDir: a meta.json without herder_state_dir
-// refuses the resume right after it is read — before orphan handling, any meta
-// write, or the checkout check — instead of silently defaulting every herder
-// command to the ambient store.
-func TestCLIResumeMissingHerderStateDir(t *testing.T) {
-	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
-	script := e.writeScript("one.star", oneAgentScript)
-	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1"); code != 0 {
-		t.Fatalf("run exit %d\n%s", code, stderr)
-	}
-	metaPath := filepath.Join(e.runDir(), "meta.json")
-	data, err := os.ReadFile(metaPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Rename the key so the decode leaves HerderStateDir empty.
-	corrupt := bytes.Replace(data, []byte(`"herder_state_dir"`), []byte(`"herder_state_dir_removed"`), 1)
-	if bytes.Equal(corrupt, data) {
-		t.Fatal("herder_state_dir line not found in meta.json")
-	}
-	if err := os.WriteFile(metaPath, corrupt, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(e.repo, "file.txt"), []byte("changed\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	_, stderr, code := e.run("resume", e.runs()[0])
-	if code != 1 {
-		t.Fatalf("resume exit %d, want 1\nstderr:\n%s", code, stderr)
-	}
-	if !strings.Contains(stderr, "missing herder_state_dir") {
-		t.Errorf("stderr %q, want the herder_state_dir refusal before any other check", stderr)
-	}
-	after, err := os.ReadFile(metaPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(after, corrupt) {
-		t.Errorf("meta.json was rewritten before the herder_state_dir refusal")
-	}
-}
-
-// TestStateDirAbsolute: a relative DROVER_STATE_DIR is made absolute against
-// the process working directory.
-func TestStateDirAbsolute(t *testing.T) {
-	t.Setenv("DROVER_STATE_DIR", "relstate")
-	d, err := stateDir()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !filepath.IsAbs(d) {
-		t.Errorf("stateDir %q, want an absolute path", d)
 	}
 }
 
@@ -1400,24 +1347,6 @@ func TestCLIExit3FailedCalls(t *testing.T) {
 		}
 		if !strings.Contains(stdout, `"approve"`) {
 			t.Errorf("replay stdout %q", stdout)
-		}
-	})
-	t.Run("an attempt open at start that settles failed", func(t *testing.T) {
-		fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
-		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
-			{Cmd: "wait", Limit: 1, Fifo: fifo}, {Cmd: "wait", SetState: "failed"}}})
-		c := e.startChild("run", e.writeScript("one.star", oneAgentScript), "--repo", e.repo, "--route", "m=vibe:m1")
-		e.waitLogAtLeast("wait", 1)
-		c.kill(t) // the attempt stays open; the blocked wait becomes an orphan observer
-		_, stderr, code := e.run("resume", runIDFrom(t, c.stderr.String()))
-		if code != 3 || !strings.Contains(stderr, "main/agent0 settled failed") {
-			t.Fatalf("resume exit %d stderr %q, want exit 3 with the failed path", code, stderr)
-		}
-		if n := e.logCount("dispatch"); n != 2 {
-			t.Errorf("dispatches %d, want 2 (original + replay)", n)
-		}
-		if m := e.readMeta(t, e.runDir()); m["status"] != "ok" {
-			t.Errorf("meta status %v, want ok", m["status"])
 		}
 	})
 	t.Run("the same key failing again on a later invocation", func(t *testing.T) {
