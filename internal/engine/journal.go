@@ -73,19 +73,16 @@ func (ks keyState) settled() bool {
 
 // callState projects the key's lines into the read-only view. Settled keeps
 // the latest settle time even while a newer attempt is open (stall clock).
-// The times were parsed at load, so the projection cannot fail.
+// The times were parsed at load, so the projection cannot fail; settAt is
+// zero exactly when sett is nil (parseIndex sets them together), so both
+// times project unconditionally.
 func (ks keyState) callState(key string) CallState {
-	cs := CallState{Key: key}
+	cs := CallState{Key: key, Dispatched: ks.dispAt, Settled: ks.settAt}
 	if ks.settled() {
 		cs.Path, cs.Attempt = ks.sett.Path, ks.sett.Attempt
 		cs.Status, cs.RunRef = ks.sett.Status, ks.sett.RunRef
-		cs.Settled, cs.Dispatched = ks.settAt, ks.dispAt
 	} else {
 		cs.Path, cs.Attempt = ks.disp.Path, ks.disp.Attempt
-		cs.Dispatched = ks.dispAt
-		if ks.sett != nil {
-			cs.Settled = ks.settAt
-		}
 	}
 	return cs
 }

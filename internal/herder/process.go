@@ -96,20 +96,6 @@ func ProcessClass(args []string, bin string) Class {
 	return NoClass
 }
 
-// withStateDir sets HERDER_STATE_DIR to the run's recorded state root,
-// replacing any ambient value; the resume boundary refuses a run without one,
-// so dir is never empty.
-func withStateDir(env []string, dir string) []string {
-	out := make([]string, 0, len(env)+1)
-	for _, kv := range env {
-		if strings.HasPrefix(kv, "HERDER_STATE_DIR=") {
-			continue
-		}
-		out = append(out, kv)
-	}
-	return append(out, "HERDER_STATE_DIR="+dir)
-}
-
 // run starts one herder process through the SIGINT-shielding shell wrapper
 // and waits for it in the op's class (see Class). The wait is bounded at bound
 // (production passes mutatorBound); on expiry the process is left running for
@@ -121,7 +107,8 @@ func (b *Backend) run(ctx context.Context, bound time.Duration, o op, args ...st
 	}
 	argv := append([]string{"-c", shieldScript, b.cfg.Bin, "--json", o.name}, args...)
 	cmd := exec.Command("/bin/sh", argv...)
-	cmd.Env = withStateDir(os.Environ(), b.cfg.StateDir)
+	// os/exec keeps the last value of a duplicated Env key, so the recorded root overrides any ambient HERDER_STATE_DIR.
+	cmd.Env = append(os.Environ(), "HERDER_STATE_DIR="+b.cfg.StateDir)
 	out := &limitWriter{cap: stdoutCap}
 	errBuf := &limitWriter{cap: stderrCap}
 	cmd.Stdout = out
