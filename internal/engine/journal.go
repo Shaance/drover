@@ -55,16 +55,17 @@ func journalTime(kind, value string) (time.Time, error) {
 }
 
 // keyState is the loaded journal state for one call key: the latest dispatch
-// and settle lines.
+// and settle lines. The dispatch is a value because a key exists only through
+// its first dispatch; the loader rejects a settle without one.
 type keyState struct {
-	disp *dispatchLine
+	disp dispatchLine
 	sett *settleLine
 }
 
 // settled: a settle line with no newer dispatch; the one rule replay and the
 // read-only view share.
 func (ks keyState) settled() bool {
-	return ks.sett != nil && (ks.disp == nil || ks.disp.Attempt <= ks.sett.Attempt)
+	return ks.sett != nil && ks.disp.Attempt == ks.sett.Attempt
 }
 
 // callState projects the key's lines into the read-only view. Settled keeps
@@ -76,7 +77,7 @@ func (ks keyState) callState(key string) (CallState, error) {
 		cs.Path, cs.Attempt = ks.sett.Path, ks.sett.Attempt
 		cs.Status, cs.RunRef = ks.sett.Status, ks.sett.RunRef
 		cs.Settled, err = journalTime("settle", ks.sett.Time)
-		if err == nil && ks.disp != nil && ks.disp.Attempt == ks.sett.Attempt {
+		if err == nil {
 			cs.Dispatched, err = journalTime("dispatch", ks.disp.Time)
 		}
 	} else {
@@ -156,6 +157,9 @@ func openJournal(path string) (*journal, error) {
 func (j *journal) close() error { return j.f.Close() }
 
 // load parses the complete prefix; a malformed complete line fails the run.
+// A line that breaks the journal's writing order fails too: a settle needs
+// the key's latest dispatch at the same attempt, a dispatch attempt never
+// drops below the key's latest, and a settle status is one the engine writes.
 func (idx *index) load(data []byte) error {
 	for i, ln := range bytes.Split(data, []byte("\n")) {
 		if len(bytes.TrimSpace(ln)) == 0 {
@@ -176,19 +180,31 @@ func (idx *index) loadLine(ln []byte) error {
 	if err := json.Unmarshal(ln, &head); err != nil {
 		return err
 	}
-	ks := idx.keys[head.Key]
+	ks, ok := idx.keys[head.Key]
 	switch head.Type {
 	case "dispatch":
 		var d dispatchLine
 		if err := json.Unmarshal(ln, &d); err != nil {
 			return err
 		}
-		ks.disp = &d
+		if ok && d.Attempt < ks.disp.Attempt {
+			return fmt.Errorf("dispatch attempt %d drops below the key's latest %d", d.Attempt, ks.disp.Attempt)
+		}
+		ks.disp = d
 		idx.dispCount++
 	case "settle":
 		var s settleLine
 		if err := json.Unmarshal(ln, &s); err != nil {
 			return err
+		}
+		if !ok {
+			return fmt.Errorf("settle with no dispatch for key %q", head.Key)
+		}
+		if ks.disp.Attempt != s.Attempt {
+			return fmt.Errorf("settle attempt %d does not match the latest dispatch attempt %d", s.Attempt, ks.disp.Attempt)
+		}
+		if !settleable(s.Status) && s.Status != StatusSchemaNull {
+			return fmt.Errorf("unknown settle status %q", s.Status)
 		}
 		ks.sett = &s
 		idx.latest[s.Path] = s.Status

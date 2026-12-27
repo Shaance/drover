@@ -32,11 +32,9 @@ func (r *runner) answer(call Call) (json.RawMessage, bool, error) {
 		case StatusUnresolved:
 			r.addUnresolved(call.Path)
 			return nil, false, unresolvedError{call.Path}
-		default:
-			return nil, false, r.fail(fmt.Errorf("journal: unknown status %q for %s", s.Status, call.Path))
 		}
 	}
-	if ok && ks.disp != nil {
+	if ok {
 		// Dispatch without settle: the run crashed mid-call. Re-attach to the
 		// same attempt and its journaled label, so a replayed dispatch sends
 		// the same --name; the gate writes no second dispatch line. The label

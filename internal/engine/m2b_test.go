@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -403,6 +404,58 @@ func TestReadStateMalformedLine(t *testing.T) {
 	}
 	if _, err := ReadState(dir); err == nil {
 		t.Fatal("want error for bad dispatch time")
+	}
+}
+
+// TestReadStateRejectsImpossibleJournal: a journal no drover binary writes
+// fails at load, not at first use: a settle without its dispatch, a settle
+// whose attempt does not match the key's latest dispatch, a dispatch attempt
+// that drops below the key's latest, and a settle status the engine never
+// writes.
+func TestReadStateRejectsImpossibleJournal(t *testing.T) {
+	disp := func(attempt int) string {
+		return fmt.Sprintf("{\"type\":\"dispatch\",\"time\":\"2026-12-27T12:00:00Z\",\"key\":\"k\",\"path\":\"p\",\"attempt\":%d}\n", attempt)
+	}
+	sett := func(attempt int, status string) string {
+		return fmt.Sprintf("{\"type\":\"settle\",\"time\":\"2026-12-27T12:01:00Z\",\"key\":\"k\",\"path\":\"p\",\"attempt\":%d,\"status\":%q}\n", attempt, status)
+	}
+	rows := []struct {
+		name  string
+		lines string
+	}{
+		{"settle without dispatch", sett(1, "ok")},
+		{"settle attempt above latest dispatch", disp(1) + sett(2, "ok")},
+		{"settle attempt below latest dispatch", disp(2) + sett(1, "ok")},
+		{"dispatch attempt regression", disp(2) + disp(1)},
+		{"unknown settle status", disp(1) + sett(1, "bogus")},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "journal.jsonl"), []byte(row.lines), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ReadState(dir); err == nil {
+				t.Fatal("want error, got nil")
+			}
+		})
+	}
+}
+
+// TestRunRejectsSettleWithoutDispatch: a settle with no dispatch fails the
+// run at load with a clear error. The attempt is 0 on purpose: the
+// attempt-match check alone would not catch it (0 equals the zero dispatch's
+// attempt), so this row pins the existence check itself.
+func TestRunRejectsSettleWithoutDispatch(t *testing.T) {
+	dir := t.TempDir()
+	line := "{\"type\":\"settle\",\"time\":\"2026-12-27T12:01:00Z\",\"key\":\"k\",\"path\":\"p\",\"attempt\":0,\"status\":\"ok\"}\n"
+	if err := os.WriteFile(filepath.Join(dir, "journal.jsonl"), []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{RunDir: dir, WorkDir: dir, Exec: &fakeExec{}, Routes: fakeResolver{}}
+	_, err := runScript(t, cfg, "def main():\n    return agent(\"p\", model=\"m\")\n", "")
+	if err == nil || !strings.Contains(err.Error(), "no dispatch") {
+		t.Fatalf("got %v, want a settle-without-dispatch load error", err)
 	}
 }
 
