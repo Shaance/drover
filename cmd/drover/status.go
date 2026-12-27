@@ -22,6 +22,10 @@ const stallAfter = 20 * time.Minute
 // cmdStatus prints the run's per-call state, read-only: the journal is read
 // only through engine.ReadState and nothing is written.
 func cmdStatus(args []string, stdout, stderr io.Writer) int {
+	if helpRequested(args) {
+		usageStatus(stdout)
+		return 0
+	}
 	pos, _, err := parseFlags(args, nil, nil)
 	if err != nil {
 		fmt.Fprintf(stderr, "drover: %v\n", err)

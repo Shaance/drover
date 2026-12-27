@@ -43,6 +43,10 @@ func intFlag(vals map[string][]string, name string, def int) (int, error) {
 }
 
 func cmdRun(args []string, stdout, stderr io.Writer) int {
+	if helpRequested(args) {
+		usageRun(stdout)
+		return 0
+	}
 	pos, vals, err := parseFlags(args,
 		[]string{"args", "repo", "route", "max-calls", "cap", "deadline"}, []string{"route"})
 	if err != nil {
@@ -166,6 +170,10 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 }
 
 func cmdResume(args []string, stdout, stderr io.Writer) int {
+	if helpRequested(args) {
+		usageResume(stdout)
+		return 0
+	}
 	pos, vals, err := parseFlags(args, []string{"route", "max-calls"}, []string{"route"})
 	if err != nil {
 		return fail(stderr, 2, "%v", err)

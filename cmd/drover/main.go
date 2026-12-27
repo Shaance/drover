@@ -26,6 +26,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	switch args[0] {
+	case "-h", "--help":
+		usage(stdout)
+		return 0
 	case "run":
 		return cmdRun(args[1:], stdout, stderr)
 	case "resume":
@@ -39,12 +42,68 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 }
 
+// helpRequested reports whether args ask for usage: -h or --help anywhere.
+// Each subcommand checks this before flag parsing, so --help wins over every
+// other error and exits 0 with the usage on stdout.
+func helpRequested(args []string) bool {
+	for _, a := range args {
+		if a == "-h" || a == "--help" {
+			return true
+		}
+	}
+	return false
+}
+
 func usage(w io.Writer) {
 	fmt.Fprint(w, `usage:
   drover run <script> [--args <json file>] [--repo <dir>] [--route <model>=<executor>:<model>]...
       [--max-calls N] [--cap N] [--deadline <duration>]
   drover resume <run> [--route ...]... [--max-calls N]
-  drover status <run>
+  drover status <run> [--watch] [--all] [--json] [--interval <duration>]
+  drover -h | --help | <command> --help
+
+notes:
+  --max-calls N caps dispatches across resumes (default 200; 0 means unlimited).
+  --cap N runs at most N calls at once (1..16, default 4); further calls wait queued.
+  Ctrl-C pauses the run (workers keep running); a second Ctrl-C exits at once.
+  drover status <run> --watch follows a live run; --json prints a machine-readable snapshot.
+`)
+}
+
+func usageRun(w io.Writer) {
+	fmt.Fprint(w, `usage:
+  drover run <script> [--args <json file>] [--repo <dir>] [--route <model>=<executor>:<model>]...
+      [--max-calls N] [--cap N] [--deadline <duration>]
+
+notes:
+  --max-calls N caps dispatches across resumes (default 200; 0 means unlimited).
+  --cap N runs at most N calls at once (1..16, default 4); further calls wait queued.
+  --deadline <duration> bounds the run (default 30m).
+  Ctrl-C pauses the run (workers keep running); a second Ctrl-C exits at once.
+  drover status <run> --watch follows the run live; --json prints a snapshot.
+`)
+}
+
+func usageResume(w io.Writer) {
+	fmt.Fprint(w, `usage:
+  drover resume <run> [--route ...]... [--max-calls N]
+
+notes:
+  --max-calls N caps dispatches across resumes (default: the run's recorded value; 0 means unlimited).
+  Resume replays settled calls and re-attaches open attempts; failed calls retry once.
+  Ctrl-C pauses the run (workers keep running); a second Ctrl-C exits at once.
+`)
+}
+
+func usageStatus(w io.Writer) {
+	fmt.Fprint(w, `usage:
+  drover status <run> [--watch] [--all] [--json] [--interval <duration>]
+
+notes:
+  Prints the run's status, phases and per-call state, read-only.
+  --watch (-w) repaints every --interval (default 2s) until the run finishes or Ctrl-C.
+  --all expands completed phases that --watch folds to one line.
+  --json prints one self-describing snapshot (NDJSON, one per tick, with --watch).
 `)
 }
 
@@ -114,7 +173,11 @@ func stateRoot(envVar, name string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		d = filepath.Join(home, ".local", "state", name)
+		// Join textually, never with filepath.Join: Join cleans lexically,
+		// which would resolve a ".." inside $HOME against the wrong parent
+		// before physicalRoot can evaluate the symlinks (D5).
+		sep := string(os.PathSeparator)
+		d = home + sep + ".local" + sep + "state" + sep + name
 	}
 	return physicalRoot(d)
 }
@@ -170,6 +233,14 @@ func physicalRoot(path string) (string, error) {
 		return "", err
 	}
 	for _, elem := range suffix {
+		// A ".." in the not-yet-created suffix would be resolved by the
+		// kernel against the symlink target at use time, so retargeting a
+		// symlink between a crash and a resume could move the root to a
+		// second store and publish twice (D5). Refuse it here, before any
+		// caller reserves a run directory.
+		if elem == ".." {
+			return "", fmt.Errorf("path %q has \"..\" in its unresolved suffix", path)
+		}
 		resolved += string(os.PathSeparator) + elem
 	}
 	return resolved, nil
