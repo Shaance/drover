@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
+
+	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 // answer answers one agent() invocation: from the journal when the key has
@@ -55,8 +57,11 @@ func (r *runner) answer(call Call) (json.RawMessage, bool, error) {
 // failed or unresolved: a Go error, a cancelled context or any other status
 // leaves the attempt open (no settle line) and stops the workflow.
 func (r *runner) dispatch(call Call) (json.RawMessage, bool, error) {
+	var sch *jsonschema.Schema
 	if call.Options.Schema != nil {
-		if _, err := r.vals.compile(call.Options.Schema); err != nil {
+		var err error
+		sch, err = r.vals.compile(call.Options.Schema)
+		if err != nil {
 			return nil, false, r.fail(fmt.Errorf("agent %s: schema does not compile: %s", call.Path, oneLine(err.Error())))
 		}
 	}
@@ -88,21 +93,21 @@ func (r *runner) dispatch(call Call) (json.RawMessage, bool, error) {
 	if !settleable(out.Status) {
 		return nil, false, r.fail(fmt.Errorf("agent %s: executor returned unknown status %q", call.Path, out.Status))
 	}
-	return r.finish(call, out)
+	return r.finish(call, out, sch)
 }
 
 // validated runs the schema check and the one correction. It returns the
 // final outcome and the value JSON; a non-nil error means the attempt stays
 // open (no settle line) and the workflow stops.
-func (r *runner) validated(call Call, out Outcome) (Outcome, json.RawMessage, error) {
+func (r *runner) validated(call Call, out Outcome, sch *jsonschema.Schema) (Outcome, json.RawMessage, error) {
 	if out.Status != StatusOK {
 		return out, nil, nil
 	}
-	if call.Options.Schema == nil {
+	if sch == nil {
 		v, _ := json.Marshal(out.Text) // no schema: the report text is the value
 		return out, v, nil
 	}
-	v, problem := r.checkReport(call, out.Text)
+	v, problem := checkReport(sch, out.Text)
 	if problem == "" {
 		return out, v, nil
 	}
@@ -125,7 +130,7 @@ func (r *runner) validated(call Call, out Outcome) (Outcome, json.RawMessage, er
 	}
 	// The corrective reply is validated on its own, not on the merged report:
 	// two incomplete turns must not combine into a valid answer.
-	if v, problem = r.checkReport(call, corr.Text); problem != "" {
+	if v, problem = checkReport(sch, corr.Text); problem != "" {
 		out.Status = StatusSchemaNull
 		out.Error = problem
 		return out, nil, nil
@@ -136,8 +141,8 @@ func (r *runner) validated(call Call, out Outcome) (Outcome, json.RawMessage, er
 // checkReport validates the report's last fenced json block and checks the
 // value the way the script will read it (Starlark json.decode), so a value
 // the script cannot decode never settles ok.
-func (r *runner) checkReport(call Call, text string) (json.RawMessage, string) {
-	v, problem := r.vals.validateReport(call.Options.Schema, text)
+func checkReport(sch *jsonschema.Schema, text string) (json.RawMessage, string) {
+	v, problem := validateReport(sch, text)
 	if problem == "" {
 		if err := scriptDecode(v); err != nil {
 			problem = "value is not readable by the script: " + oneLine(err.Error())
@@ -151,8 +156,8 @@ func (r *runner) checkReport(call Call, text string) (json.RawMessage, string) {
 // starts while a write blocks. A report write failure leaves an ok or failed
 // attempt open (no settle line); an unresolved outcome still settles, because
 // rule 4 never re-dispatches it and the next Run must report it.
-func (r *runner) finish(call Call, out Outcome) (json.RawMessage, bool, error) {
-	out, value, err := r.validated(call, out)
+func (r *runner) finish(call Call, out Outcome, sch *jsonschema.Schema) (json.RawMessage, bool, error) {
+	out, value, err := r.validated(call, out, sch)
 	if err != nil {
 		return nil, false, r.fail(err)
 	}

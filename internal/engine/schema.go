@@ -83,9 +83,9 @@ func (v *validator) compile(schema json.RawMessage) (*jsonschema.Schema, error) 
 }
 
 // validateReport extracts the last fenced json block from report and
-// validates it against schema. It returns the block's JSON and a problem
-// description, empty when the block is valid.
-func (v *validator) validateReport(schema json.RawMessage, report string) (json.RawMessage, string) {
+// validates it against the compiled schema. It returns the block's JSON and
+// a problem description, empty when the block is valid.
+func validateReport(sch *jsonschema.Schema, report string) (json.RawMessage, string) {
 	block, ok := lastJSONBlock(report)
 	if !ok {
 		return nil, "report contains no complete fenced ```json block"
@@ -93,10 +93,6 @@ func (v *validator) validateReport(schema json.RawMessage, report string) (json.
 	inst, err := jsonschema.UnmarshalJSON(strings.NewReader(block))
 	if err != nil {
 		return nil, fmt.Sprintf("fenced json block is not valid JSON: %s", oneLine(err.Error()))
-	}
-	sch, err := v.compile(schema)
-	if err != nil {
-		return nil, fmt.Sprintf("schema does not compile: %s", oneLine(err.Error()))
 	}
 	if err := sch.Validate(inst); err != nil {
 		return nil, fmt.Sprintf("output does not match schema: %s", oneLine(err.Error()))
