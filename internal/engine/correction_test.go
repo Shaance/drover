@@ -2045,224 +2045,42 @@ def main():
 	}
 }
 
-// holdResolver resolves like fakeResolver but can hold one model's lookup
-// until the test releases it, parking that call before its key is computed.
-// The maps are written between runs only, never during one.
-type holdResolver struct {
-	profiles map[string]string
-	hold     map[string]chan struct{}
-}
-
-func (r *holdResolver) Resolve(model, effort string) (Route, error) {
-	if ch, ok := r.hold[model]; ok {
-		<-ch
-	}
-	return Route{Executor: "fake", Model: model, Effort: effort, Profile: r.profiles[model]}, nil
-}
-
-// sentinelExec delegates to the fake but answers one label with the test's
-// sentinel error, so a mixed failure has a primary cause the test can
-// classify with errors.Is. after runs once the labeled call's own Run has
-// returned, when set; returned closes just before the sentinel is returned.
-type sentinelExec struct {
-	*fakeExec
-	label    string
-	sentinel error
-	after    func()
-	returned chan struct{}
-}
-
-func (s *sentinelExec) Run(ctx context.Context, call Call) (Outcome, error) {
-	if call.Options.Label != s.label {
-		return s.fakeExec.Run(ctx, call)
-	}
-	out, err := s.fakeExec.Run(ctx, call)
-	if s.after != nil {
-		s.after()
-	}
-	if s.returned != nil {
-		close(s.returned)
-	}
-	if err != nil {
-		return out, err
-	}
-	return Outcome{}, s.sentinel
-}
-
 // H1: a primary error must not drop a known unresolved path from the run
-// error, and a primary-only stop must not gain one. In the mixed failure a
-// re-keys back to its unresolved key while its path's latest status is ok
-// (so the journal supplement cannot recover the path), b's unresolved
-// outcome opens the stop, c fails with a Go error, and a's held replay hit
-// lands last: stoppedHit must still contribute a's path.
+// error, and a primary-only stop must not gain one. The runner is driven
+// directly so the ordering is established by the calls, not by timing: an
+// end-to-end choreography cannot order a's terminal hit after the primary is
+// recorded, because nothing the engine emits after recording a primary is
+// observable mid-run.
 func TestMixedFailureKeepsUnresolvedPath(t *testing.T) {
 	sentinel := errors.New("sentinel failure of c")
+	newRunner := func() *runner {
+		return &runner{j: &journal{idx: index{latest: map[string]Status{}}}, resolved: map[string]bool{}}
+	}
 
 	t.Run("mixed failure keeps the unresolved path", func(t *testing.T) {
-		const (
-			pathA = "main/parallel0[0]/agent0"
-			pathB = "main/parallel0[1]/agent0"
-		)
-		script := `
-ma = "ma"
-mb = "mb"
-mc = "mc"
-def main():
-    return parallel([
-        lambda: agent("a", model=ma, label="a"),
-        lambda: agent("b", model=mb, label="b"),
-        lambda: agent("c", model=mc, label="c"),
-    ])
-`
-		resolver := &holdResolver{profiles: map[string]string{"ma": "U", "mb": "A", "mc": "A"}}
-		cfg := testConfig(t, &fakeExec{unresolvedFor: map[string]bool{"a": true}}, resolver)
-		// Run 1 (UAA): a settles unresolved under profile U.
-		if _, err := runScript(t, cfg, script, ""); err == nil {
-			t.Fatal("run 1: want the unresolved error")
-		}
-		// Run 2 (A for a): a re-keys and settles ok, so its path's latest
-		// status is ok while its U key stays unresolved in the journal. A
-		// fresh executor answers ok: the fake answers per label, and a's
-		// label must not stay unresolved under the new profile.
-		resolver.profiles["ma"] = "A"
-		cfg.Exec = &fakeExec{}
-		if _, err := runScript(t, cfg, script, ""); err != nil {
-			t.Fatalf("run 2: %v", err)
-		}
-		// Run 3 (UUE): a re-keys back to its unresolved key and is held at
-		// its model lookup; b re-keys and settles unresolved (the stop); c
-		// re-keys and fails with the sentinel (the primary).
-		resolver.profiles["ma"] = "U"
-		resolver.profiles["mb"] = "U"
-		resolver.profiles["mc"] = "E"
-		gateA := make(chan struct{})
-		resolver.hold = map[string]chan struct{}{"ma": gateA}
-		baseline, _ := pollJournal(cfg.RunDir)
-		cReturned := make(chan struct{})
-		fake := &fakeExec{unresolvedFor: map[string]bool{"b": true}}
-		// Admit b and c before either returns: each signals its entry and
-		// waits for the other's, so neither stop can refuse the other's
-		// dispatch at the gate.
-		bIn := make(chan struct{})
-		cIn := make(chan struct{})
-		fake.onRun = func(call Call) {
-			switch call.Options.Label {
-			case "b":
-				close(bIn)
-				select {
-				case <-cIn:
-				case <-time.After(5 * time.Second):
-					t.Error("c never entered Run")
-				}
-			case "c":
-				close(cIn)
-				select {
-				case <-bIn:
-				case <-time.After(5 * time.Second):
-					t.Error("b never entered Run")
-				}
-			}
-		}
-		cfg.Exec = &sentinelExec{
-			fakeExec: fake,
-			label:    "c",
-			sentinel: sentinel,
-			returned: cReturned,
-			after: func() {
-				// c fails only once b's unresolved settle is durable, so
-				// b's stop is registered before c's primary error.
-				deadline := time.Now().Add(5 * time.Second)
-				for time.Now().Before(deadline) {
-					if settles, _ := pollJournal(cfg.RunDir); settles > baseline {
-						return
-					}
-					time.Sleep(time.Millisecond)
-				}
-				t.Error("b's settle never became visible")
-			},
-		}
-		go func() {
-			select {
-			case <-cReturned:
-			case <-time.After(5 * time.Second):
-				t.Error("c never returned")
-			}
-			// Let c's failure land as the primary error before releasing
-			// a, so a's stopped replay hit faces the mixed failure.
-			time.Sleep(50 * time.Millisecond)
-			close(gateA)
-		}()
-		_, err := runScript(t, cfg, script, "")
-		if err == nil {
-			t.Fatal("want the mixed failure error")
+		r := newRunner()
+		r.addUnresolved("b")
+		r.stop(sentinel)
+		r.stoppedHit("a", StatusUnresolved)
+		err := r.stateErr()
+		if err == nil || !strings.Contains(err.Error(), "unresolved calls: a, b") {
+			t.Errorf("stateErr %v, want the exact sorted list %q", err, "unresolved calls: a, b")
 		}
 		if !errors.Is(err, sentinel) {
-			t.Errorf("error does not unwrap to c's sentinel: %v", err)
-		}
-		// The exact sorted list pins both presences (a and b) and the
-		// absence of c, whose path appears only in its own traceback.
-		want := "unresolved calls: " + pathA + ", " + pathB
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error does not list exactly %q: %v", want, err)
-		}
-		got := map[string]bool{}
-		for _, l := range fake.labels() {
-			got[l] = true
-		}
-		if len(got) != 2 || !got["b"] || !got["c"] {
-			t.Errorf("run 3 executor calls = %v, want exactly b and c (a replays)", fake.labels())
+			t.Errorf("stateErr does not unwrap to the primary sentinel: %v", err)
 		}
 	})
 
 	t.Run("primary-only stop lists no unresolved path", func(t *testing.T) {
-		// Control for the guard's other half: when no unresolved stop ever
-		// opened the list, a late terminal-unresolved replay hit must not
-		// create one.
-		const pathA = "main/parallel0[0]/agent0"
-		script := `
-ma = "ma"
-mc = "mc"
-def main():
-    return parallel([
-        lambda: agent("a", model=ma, label="a"),
-        lambda: agent("c", model=mc, label="c"),
-    ])
-`
-		resolver := &holdResolver{profiles: map[string]string{"ma": "U", "mc": "A"}}
-		cfg := testConfig(t, &fakeExec{unresolvedFor: map[string]bool{"a": true}}, resolver)
-		// Run 1: a settles unresolved under profile U.
-		if _, err := runScript(t, cfg, script, ""); err == nil {
-			t.Fatal("run 1: want the unresolved error")
-		}
-		// Run 2: c re-keys and fails with the sentinel; a is held and
-		// released only after c's failure landed, so its stopped replay hit
-		// faces a primary-only stop.
-		resolver.profiles["mc"] = "E"
-		gateA := make(chan struct{})
-		resolver.hold = map[string]chan struct{}{"ma": gateA}
-		cReturned := make(chan struct{})
-		cfg.Exec = &sentinelExec{fakeExec: &fakeExec{}, label: "c", sentinel: sentinel, returned: cReturned}
-		go func() {
-			select {
-			case <-cReturned:
-			case <-time.After(5 * time.Second):
-				t.Error("c never returned")
-			}
-			time.Sleep(50 * time.Millisecond)
-			close(gateA)
-		}()
-		_, err := runScript(t, cfg, script, "")
-		if err == nil {
-			t.Fatal("want c's error")
+		r := newRunner()
+		r.stop(sentinel)
+		r.stoppedHit("a", StatusUnresolved)
+		err := r.stateErr()
+		if err == nil || strings.Contains(err.Error(), "unresolved") {
+			t.Errorf("stateErr %v, want no unresolved paths", err)
 		}
 		if !errors.Is(err, sentinel) {
-			t.Errorf("error does not unwrap to c's sentinel: %v", err)
-		}
-		if strings.Contains(err.Error(), "unresolved calls") {
-			t.Errorf("primary-only stop lists unresolved paths: %v", err)
-		}
-		if strings.Contains(err.Error(), pathA) {
-			t.Errorf("primary-only stop lists a's path: %v", err)
+			t.Errorf("stateErr does not unwrap to the primary sentinel: %v", err)
 		}
 	})
 }
