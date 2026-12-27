@@ -14,8 +14,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// metaVersion is the meta.json format version this drover writes and
+// understands. readMeta fails closed on anything newer; an absent version
+// decodes as 0 (a v0 run) and stays resumable.
+const metaVersion = 1
+
 // meta is meta.json, the run's record: everything resume and status need.
 type meta struct {
+	Version        int             `json:"version,omitempty"`
 	RunID          string          `json:"run_id"`
 	Repo           string          `json:"repo"`
 	Pin            checkout.Pin    `json:"pin"`
@@ -28,6 +34,8 @@ type meta struct {
 	MaxCalls       int             `json:"max_calls"`
 	Cap            int             `json:"cap"`
 	Deadline       string          `json:"deadline"`
+	VerifyCap      int             `json:"verify_cap,omitempty"`
+	VerifyDeadline string          `json:"verify_deadline,omitempty"`
 	PGID           int             `json:"pgid"`
 	BootID         string          `json:"boot_id"`
 	Started        string          `json:"started"`
@@ -49,6 +57,9 @@ func readMeta(runDir string) (*meta, error) {
 	var m meta
 	if err := json.Unmarshal(data, &m); err != nil {
 		return nil, fmt.Errorf("meta.json: %w", err)
+	}
+	if m.Version > metaVersion {
+		return nil, fmt.Errorf("meta.json: version %d is newer than this drover understands (%d)", m.Version, metaVersion)
 	}
 	return &m, nil
 }

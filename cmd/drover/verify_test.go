@@ -1,0 +1,261 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Shaance/drover/internal/engine"
+	"github.com/Shaance/drover/internal/herdertest"
+)
+
+// TestMetaVersion: run writes meta.json version 1; a newer version fails
+// closed on resume and status; a v0 meta without any version still resumes.
+func TestMetaVersion(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	script := e.writeScript("one.star", oneAgentScript)
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1"); code != 0 {
+		t.Fatalf("run exit %d\n%s", code, stderr)
+	}
+	runDir := e.runDir()
+	m := e.readMeta(t, runDir)
+	if got := m["version"]; got != float64(1) {
+		t.Fatalf("meta.json version = %v, want 1", got)
+	}
+	mp := metaPath(runDir)
+	data, err := os.ReadFile(mp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A newer version refuses resume and status before anything else.
+	newer := bytes.Replace(data, []byte(`"version": 1`), []byte(`"version": 2`), 1)
+	if bytes.Equal(newer, data) {
+		t.Fatal(`"version": 1 not found in meta.json`)
+	}
+	if err := os.WriteFile(mp, newer, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"resume", e.runs()[0]}, {"status", e.runs()[0]}} {
+		_, stderr, code := e.run(args...)
+		if code != 1 || !strings.Contains(stderr, "version 2") {
+			t.Errorf("%v: exit %d stderr %q, want exit 1 naming version 2", args, code, stderr)
+		}
+	}
+	// A v0 meta without the version field stays resumable.
+	v0 := bytes.Replace(data, []byte("  \"version\": 1,\n"), nil, 1)
+	if bytes.Equal(v0, data) {
+		t.Fatal("version line not found in meta.json")
+	}
+	if err := os.WriteFile(mp, v0, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := e.run("resume", e.runs()[0]); code != 0 {
+		t.Errorf("v0 resume: exit %d, want 0\n%s", code, stderr)
+	}
+}
+
+// TestVerifyFlags: --verify-cap and --verify-deadline parse, validate, persist
+// into meta.json for resume, and appear in the run help.
+func TestVerifyFlags(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	script := e.writeScript("one.star", oneAgentScript)
+	for _, tc := range []struct{ name, flag, value string }{
+		{"cap zero", "--verify-cap", "0"},
+		{"cap negative", "--verify-cap", "-1"},
+		{"cap non-numeric", "--verify-cap", "many"},
+		{"deadline unparsable", "--verify-deadline", "soon"},
+		{"deadline zero", "--verify-deadline", "0s"},
+		{"deadline negative", "--verify-deadline", "-5m"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, code := e.run("run", script, "--repo", e.repo, tc.flag, tc.value)
+			if code != 2 {
+				t.Errorf("exit %d, want 2 (usage error)", code)
+			}
+		})
+	}
+	stdout, _, code := e.run("run", "--help")
+	if code != 0 || !strings.Contains(stdout, "--verify-cap") || !strings.Contains(stdout, "--verify-deadline") {
+		t.Errorf("run --help misses the verify flags: exit %d\n%s", code, stdout)
+	}
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1",
+		"--verify-cap", "3", "--verify-deadline", "5m"); code != 0 {
+		t.Fatalf("run exit %d\n%s", code, stderr)
+	}
+	m := e.readMeta(t, e.runDir())
+	if m["verify_cap"] != float64(3) || m["verify_deadline"] != "5m0s" {
+		t.Errorf("meta.json verify_cap %v verify_deadline %v, want 3 and 5m0s", m["verify_cap"], m["verify_deadline"])
+	}
+	// A corrupt stored verify_deadline refuses the resume like a bad deadline.
+	mp := metaPath(e.runDir())
+	data, err := os.ReadFile(mp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupt := bytes.Replace(data, []byte(`"verify_deadline": "5m0s"`), []byte(`"verify_deadline": "bogus"`), 1)
+	if bytes.Equal(corrupt, data) {
+		t.Fatal("verify_deadline not found in meta.json")
+	}
+	if err := os.WriteFile(mp, corrupt, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, code := e.run("resume", e.runs()[0])
+	if code != 1 || !strings.Contains(stderr, "bad verify_deadline") {
+		t.Errorf("resume: exit %d stderr %q, want exit 1 naming the bad verify_deadline", code, stderr)
+	}
+}
+
+// craftVerifyFailedJournal appends a direct dispatch + verify_failed settle
+// pair to the run's journal, as a crashed earlier invocation would have
+// written them.
+func craftVerifyFailedJournal(t *testing.T, runDir string) {
+	t.Helper()
+	key := strings.Repeat("a", 64)
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	checks := []any{map[string]any{"cmd": "make", "exit_code": 1, "passed": false}}
+	dispatch := map[string]any{
+		"type": "dispatch", "time": now, "key": key, "path": "main/implement0", "attempt": 1,
+		"route": map[string]any{"executor": "vibe", "model": "m1", "effort": "", "profile": ""},
+		"label": "p1", "kind": "direct",
+	}
+	receipt := map[string]any{
+		"status": "verify_failed", "run_id": "run-p1", "worktree": "/wt/p1",
+		"base_sha": strings.Repeat("1", 40), "scope_ok": true,
+		"checks": checks, "changed_files": []any{"a.go"}, "report_path": "", "error": "check failed",
+	}
+	settle := map[string]any{
+		"type": "settle", "time": now, "key": key, "path": "main/implement0", "attempt": 1,
+		"status": "verify_failed", "run_ref": "run-p1", "value": receipt, "report": "", "error": "check failed",
+		"worktree": "/wt/p1",
+		"verify":   map[string]any{"verdict": "fail", "scope_ok": true, "checks": checks, "changed_files": []any{"a.go"}},
+	}
+	var buf bytes.Buffer
+	for _, line := range []map[string]any{dispatch, settle} {
+		b, err := json.Marshal(line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf.Write(b)
+		buf.WriteByte('\n')
+	}
+	f, err := os.OpenFile(filepath.Join(runDir, "journal.jsonl"), os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(buf.Bytes()); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestExit3ReplayedVerifyFailed: a verify_failed that settled in an earlier
+// invocation still exits 3 on every later resume, with the terminal
+// non-retry guidance, and status renders it in text and --json.
+func TestExit3ReplayedVerifyFailed(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	script := e.writeScript("noop.star", "def main():\n    return 1\n")
+	if _, stderr, code := e.run("run", script, "--repo", e.repo); code != 0 {
+		t.Fatalf("run exit %d\n%s", code, stderr)
+	}
+	runID := e.runs()[0]
+	craftVerifyFailedJournal(t, e.runDir())
+	for i := 0; i < 2; i++ {
+		_, stderr, code := e.run("resume", runID)
+		if code != 3 {
+			t.Fatalf("resume %d: exit %d, want 3\n%s", i+1, code, stderr)
+		}
+		if !strings.Contains(stderr, "verify_failed") || !strings.Contains(stderr, "terminal verification failure") ||
+			!strings.Contains(stderr, "drover status "+runID) || !strings.Contains(stderr, "not retried on resume") {
+			t.Errorf("resume %d stderr %q, want the terminal verify_failed guidance", i+1, stderr)
+		}
+		if strings.Contains(stderr, "retries them") {
+			t.Errorf("resume %d stderr %q, must not give retry guidance for verify_failed", i+1, stderr)
+		}
+	}
+	// --json: counts, the call's state, label and worktree, and the action.
+	stdout, _, code := e.run("status", runID, "--json")
+	if code != 0 {
+		t.Fatalf("status --json exit %d", code)
+	}
+	var snap struct {
+		Counts struct {
+			VerifyFailed int `json:"verify_failed"`
+		} `json:"counts"`
+		Calls []struct {
+			State      string `json:"state"`
+			StateLabel string `json:"state_label"`
+			Worktree   string `json:"worktree"`
+		} `json:"calls"`
+		RecommendedAction string `json:"recommended_action"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &snap); err != nil {
+		t.Fatalf("status --json: %v\n%s", err, stdout)
+	}
+	if snap.Counts.VerifyFailed != 1 {
+		t.Errorf("counts.verify_failed = %d, want 1", snap.Counts.VerifyFailed)
+	}
+	if len(snap.Calls) != 1 || snap.Calls[0].State != "verify_failed" ||
+		snap.Calls[0].StateLabel != "verify failed (terminal)" || snap.Calls[0].Worktree != "/wt/p1" {
+		t.Errorf("calls %+v, want one verify_failed call labeled terminal with its worktree", snap.Calls)
+	}
+	if !strings.Contains(snap.RecommendedAction, "inspect failed verification worktree(s) (terminal; not retried on resume)") {
+		t.Errorf("recommended_action %q, want the terminal inspection guidance", snap.RecommendedAction)
+	}
+	// Human text: the ✗ glyph, the terminal label and the worktree.
+	stdout, _, code = e.run("status", runID)
+	if code != 0 {
+		t.Fatalf("status exit %d", code)
+	}
+	for _, want := range []string{"✗", "verify failed (terminal)", "/wt/p1", "1 verify failed"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("status text misses %q:\n%s", want, stdout)
+		}
+	}
+}
+
+// TestExitFailuresUnit pins the accounting split directly: failed counts only
+// what settled during this invocation, verify_failed counts even when it
+// settled earlier and was only replayed.
+func TestExitFailuresUnit(t *testing.T) {
+	vf := engine.CallState{Key: "k1", Path: "p1", Attempt: 1, Status: engine.StatusVerifyFailed}
+	failed, verifyFailed := exitFailures([]engine.CallState{vf}, []engine.CallState{vf})
+	if len(failed) != 0 || len(verifyFailed) != 1 || verifyFailed[0] != "p1" {
+		t.Errorf("replayed verify_failed: failed %v verifyFailed %v, want [] and [p1]", failed, verifyFailed)
+	}
+	f := engine.CallState{Key: "k2", Path: "p2", Attempt: 1, Status: engine.StatusFailed}
+	failed, verifyFailed = exitFailures(nil, []engine.CallState{f, vf})
+	if len(failed) != 1 || failed[0] != "p2" || len(verifyFailed) != 1 {
+		t.Errorf("fresh failed + replayed verify_failed: failed %v verifyFailed %v", failed, verifyFailed)
+	}
+	// A failed key already settled before this invocation does not count.
+	failed, _ = exitFailures([]engine.CallState{f}, []engine.CallState{f})
+	if len(failed) != 0 {
+		t.Errorf("previously settled failed: failed %v, want none", failed)
+	}
+}
+
+// TestImplementNeedsDirectExecutor: with a backend that has no RunDirect yet,
+// an implement() call fails cleanly before any herder dispatch.
+func TestImplementNeedsDirectExecutor(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	script := e.writeScript("impl.star", `def main():
+    return implement("do a thing", model="m", paths=["a"], checks=["make"])
+`)
+	_, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1")
+	if code != 1 {
+		t.Fatalf("exit %d, want 1\n%s", code, stderr)
+	}
+	if !strings.Contains(stderr, "does not support direct calls") {
+		t.Errorf("stderr %q, want the missing-RunDirect error", stderr)
+	}
+	if n := e.logCount("dispatch"); n != 0 {
+		t.Errorf("stub saw %d dispatches, want 0 (refused before any launch)", n)
+	}
+}

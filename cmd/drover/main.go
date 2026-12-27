@@ -68,6 +68,7 @@ func usage(w io.Writer) {
 	fmt.Fprint(w, `usage:
   drover run <script> [--args <json file>] [--repo <dir>] [--route <model>=<executor>:<model>]...
       [--max-calls N] [--cap N] [--deadline <duration>]
+      [--verify-cap N] [--verify-deadline <duration>]
   drover resume <run> [--route ...]... [--max-calls N]
   drover status <run> [--watch] [--all] [--json] [--interval <duration>]
   drover -h | --help | <command> --help
@@ -75,6 +76,8 @@ func usage(w io.Writer) {
 notes:
   --max-calls N caps dispatches across resumes (default 200; 0 means unlimited).
   --cap N runs at most N calls at once (1..16, default 4); further calls wait queued.
+  --verify-cap N runs at most N herder verify processes at once (default 1).
+  --verify-deadline <duration> bounds each herder verify (default 10m).
   Ctrl-C pauses the run (workers keep running); a second Ctrl-C exits at once.
   drover status <run> --watch follows a live run; --json prints a machine-readable snapshot.
 `)
@@ -84,11 +87,15 @@ func usageRun(w io.Writer) {
 	fmt.Fprint(w, `usage:
   drover run <script> [--args <json file>] [--repo <dir>] [--route <model>=<executor>:<model>]...
       [--max-calls N] [--cap N] [--deadline <duration>]
+      [--verify-cap N] [--verify-deadline <duration>]
 
 notes:
   --max-calls N caps dispatches across resumes (default 200; 0 means unlimited).
   --cap N runs at most N calls at once (1..16, default 4); further calls wait queued.
   --deadline <duration> bounds each call (default 30m).
+  --verify-cap N runs at most N herder verify processes at once (default 1).
+  --verify-deadline <duration> bounds each herder verify (default 10m); a timeout
+      settles the call verify_failed, which is terminal and not retried on resume.
   Ctrl-C pauses the run (workers keep running); a second Ctrl-C exits at once.
   drover status <run> --watch follows the run live; --json prints a snapshot.
 `)

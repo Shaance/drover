@@ -328,3 +328,36 @@ func Verify(ctx context.Context, repo string, want Pin) error {
 	}
 	return nil
 }
+
+// RequireCleanTracked refuses a checkout with uncommitted changes to tracked
+// files: direct worktrees are cut from the pinned HEAD, so dirty tracked
+// files would be silently omitted from a writer's worktree. Untracked files
+// are not checked here; the checkout pin already counts them. Read-only: the
+// diff runs against a scratch index, so the repo's index is never written.
+func RequireCleanTracked(ctx context.Context, repo string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	gitDir, err := gitOut(ctx, repo, nil, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return notWorkTree(repo, err)
+	}
+	env, cleanup, err := scratchIndex(strings.TrimSpace(gitDir))
+	if err != nil {
+		return fmt.Errorf("checkout %s: %w", repo, err)
+	}
+	defer cleanup()
+	cmd := gitCmd(ctx, repo, env, "diff", "--no-ext-diff", "--no-textconv", "--quiet", "HEAD", "--")
+	var errBuf bytes.Buffer
+	cmd.Stderr = &errBuf
+	err = cmd.Run()
+	var exitErr *exec.ExitError
+	switch {
+	case err == nil:
+		return nil
+	case errors.As(err, &exitErr) && exitErr.ExitCode() == 1:
+		return fmt.Errorf("checkout %s: tracked files have uncommitted changes; commit or stash them before a run with implement() calls", repo)
+	default:
+		return fmt.Errorf("checkout %s: git diff: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
+	}
+}

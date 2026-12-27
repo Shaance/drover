@@ -60,6 +60,8 @@ func footerLines(s *snapshot, o renderOpts) []string {
 		return []string{fmt.Sprintf("check interrupted launch: herder status %s · unresolved calls are not auto-retried on resume (inspect and start a new run or reroute)", s.firstUnresolvedRef())}
 	case s.orphaned:
 		return []string{fmt.Sprintf("run: drover resume %s (drover exited)", s.RunID)}
+	case s.Counts.VerifyFailed > 0 && s.Status != "running":
+		return []string{fmt.Sprintf("inspect the failed verification worktree(s) (terminal; not retried on resume): drover status %s", s.RunID)}
 	case s.Counts.Failed > 0 && s.Status != "running":
 		return []string{fmt.Sprintf("run: drover resume %s retries the failed calls", s.RunID)}
 	case s.Status == "interrupted":

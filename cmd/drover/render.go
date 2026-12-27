@@ -61,6 +61,9 @@ func headerLine(s *snapshot) string {
 	if s.Counts.Failed > 0 {
 		line += fmt.Sprintf(" · %d failed", s.Counts.Failed)
 	}
+	if s.Counts.VerifyFailed > 0 {
+		line += fmt.Sprintf(" · %d verify failed", s.Counts.VerifyFailed)
+	}
 	if s.Counts.Unresolved > 0 {
 		line += fmt.Sprintf(" · %d need check", s.Counts.Unresolved)
 	}
@@ -110,7 +113,7 @@ func rank(c *callView) int {
 	switch c.State {
 	case stUnresolved:
 		return 0
-	case stFailed:
+	case stFailed, stVerifyFailed:
 		return 1
 	case stCorrecting:
 		return 2
@@ -186,6 +189,16 @@ func renderCall(s *snapshot, c *callView, now time.Time) string {
 	case c.State == stFailed:
 		line := fmt.Sprintf("%s: failed (attempt %d, herder run %s) · %s",
 			c.Path, c.Attempt, c.HerderRunID, ageString(secs(c.ElapsedS)))
+		if c.Error != "" {
+			line += " · " + oneLine(c.Error, 100)
+		}
+		return line
+	case c.State == stVerifyFailed:
+		line := fmt.Sprintf("✗ %s: verify failed (terminal) (attempt %d, herder run %s) · %s",
+			c.Path, c.Attempt, c.HerderRunID, ageString(secs(c.ElapsedS)))
+		if c.Worktree != "" {
+			line += " · worktree " + c.Worktree
+		}
 		if c.Error != "" {
 			line += " · " + oneLine(c.Error, 100)
 		}

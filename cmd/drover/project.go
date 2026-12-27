@@ -16,6 +16,7 @@ func (s *snapshot) projectCall(cs engine.CallState, events []engine.ProgressEven
 		Path: cs.Path, Key: cs.Key, Label: cs.Label, Phase: cs.Phase,
 		Route:   routeView{cs.Route.Executor, cs.Route.Model, cs.Route.Effort},
 		Attempt: cs.Attempt, Error: cs.Error, Superseded: superseded, supersededBy: supersededBy,
+		Worktree:   cs.Worktree,
 		dispatched: cs.Dispatched, settled: cs.Settled,
 	}
 	if !cs.Dispatched.IsZero() {

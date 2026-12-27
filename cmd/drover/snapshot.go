@@ -11,13 +11,14 @@ import (
 )
 
 const (
-	stQueued     = "queued"
-	stRunning    = "running"
-	stCorrecting = "correcting"
-	stOK         = "ok"
-	stSchemaNull = "schema_null"
-	stFailed     = "failed"
-	stUnresolved = "unresolved"
+	stQueued       = "queued"
+	stRunning      = "running"
+	stCorrecting   = "correcting"
+	stOK           = "ok"
+	stSchemaNull   = "schema_null"
+	stFailed       = "failed"
+	stVerifyFailed = "verify_failed"
+	stUnresolved   = "unresolved"
 )
 
 // stateLabel is the plain-English rendering of a state for humans.
@@ -25,6 +26,8 @@ func stateLabel(state string) string {
 	switch state {
 	case stSchemaNull:
 		return "null after retry"
+	case stVerifyFailed:
+		return "verify failed (terminal)"
 	case stUnresolved:
 		return "needs check (interrupted launch)"
 	default:
@@ -53,6 +56,7 @@ type callView struct {
 	DispatchedAt string    `json:"dispatched_at,omitempty"`
 	SettledAt    string    `json:"settled_at,omitempty"`
 	HerderRunID  string    `json:"herder_run_id,omitempty"`
+	Worktree     string    `json:"worktree,omitempty"`
 	LastActivity string    `json:"last_activity,omitempty"`
 	QuietS       *float64  `json:"quiet_s,omitempty"`
 	Error        string    `json:"error,omitempty"`
@@ -79,13 +83,14 @@ type phaseView struct {
 }
 
 type countsView struct {
-	Queued     int `json:"queued"`
-	Running    int `json:"running"`
-	Correcting int `json:"correcting"`
-	OK         int `json:"ok"`
-	SchemaNull int `json:"schema_null"`
-	Failed     int `json:"failed"`
-	Unresolved int `json:"unresolved"`
+	Queued       int `json:"queued"`
+	Running      int `json:"running"`
+	Correcting   int `json:"correcting"`
+	OK           int `json:"ok"`
+	SchemaNull   int `json:"schema_null"`
+	Failed       int `json:"failed"`
+	VerifyFailed int `json:"verify_failed"`
+	Unresolved   int `json:"unresolved"`
 }
 
 type snapshot struct {

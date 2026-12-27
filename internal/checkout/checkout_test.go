@@ -641,3 +641,31 @@ func TestIsolateEnvDropsInheritedGitOverrides(t *testing.T) {
 	dir := newRepo(t)
 	mustRead(t, dir)
 }
+
+// TestRequireCleanTracked: a clean checkout passes, a modified or staged
+// tracked file is refused, and an untracked file alone is not (the pin
+// already counts untracked files; this check guards tracked content only).
+func TestRequireCleanTracked(t *testing.T) {
+	isolateEnv(t)
+	dir := newRepo(t)
+	ctx := context.Background()
+	if err := RequireCleanTracked(ctx, dir); err != nil {
+		t.Fatalf("clean checkout: %v", err)
+	}
+	writeFile(t, filepath.Join(dir, "untracked.txt"), "new\n")
+	if err := RequireCleanTracked(ctx, dir); err != nil {
+		t.Errorf("untracked file alone: %v, want nil (tracked files only)", err)
+	}
+	writeFile(t, filepath.Join(dir, "tracked.txt"), "changed\n")
+	if err := RequireCleanTracked(ctx, dir); err == nil || !strings.Contains(err.Error(), "uncommitted changes") {
+		t.Errorf("modified tracked file: err = %v, want an uncommitted-changes refusal", err)
+	}
+	git(t, dir, "add", "tracked.txt")
+	if err := RequireCleanTracked(ctx, dir); err == nil || !strings.Contains(err.Error(), "uncommitted changes") {
+		t.Errorf("staged tracked file: err = %v, want an uncommitted-changes refusal", err)
+	}
+	git(t, dir, "commit", "-q", "-m", "change")
+	if err := RequireCleanTracked(ctx, dir); err != nil {
+		t.Errorf("after commit: %v", err)
+	}
+}

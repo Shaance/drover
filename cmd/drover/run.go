@@ -43,7 +43,7 @@ func intFlag(vals map[string][]string, name string, def int) (int, error) {
 }
 
 func cmdRun(args []string, stdout, stderr io.Writer) int {
-	valueFlags := []string{"args", "repo", "route", "max-calls", "cap", "deadline"}
+	valueFlags := []string{"args", "repo", "route", "max-calls", "cap", "deadline", "verify-cap", "verify-deadline"}
 	if helpRequested(args, valueFlags) {
 		usageRun(stdout)
 		return 0
@@ -87,6 +87,22 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		}
 		if deadline <= 0 {
 			return fail(stderr, 2, "bad --deadline %q: must be positive", v)
+		}
+	}
+	verifyCap, err := intFlag(vals, "verify-cap", 1)
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
+	if verifyCap < 1 {
+		return fail(stderr, 2, "verify-cap %d out of range (must be at least 1)", verifyCap)
+	}
+	verifyDeadline := 10 * time.Minute
+	if v := first(vals, "verify-deadline"); v != "" {
+		if verifyDeadline, err = time.ParseDuration(v); err != nil {
+			return fail(stderr, 2, "bad --verify-deadline %q", v)
+		}
+		if verifyDeadline <= 0 {
+			return fail(stderr, 2, "bad --verify-deadline %q: must be positive", v)
 		}
 	}
 	repo := first(vals, "repo")
@@ -143,12 +159,14 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	defer lock.Close()
 	sum := sha256.Sum256(script)
 	m := &meta{
-		RunID: runID, Repo: repo, Pin: pin,
+		Version: metaVersion,
+		RunID:   runID, Repo: repo, Pin: pin,
 		ScriptName: filepath.Base(scriptPath), ScriptSHA256: hex.EncodeToString(sum[:]),
 		HerderBin: bin, HerderStateDir: herderDir,
 		Routes: table.Snapshot(), RouteFlags: vals["route"], MaxCalls: maxCalls, Cap: capN,
-		Deadline: deadline.String(),
-		Status:   "running",
+		Deadline:  deadline.String(),
+		VerifyCap: verifyCap, VerifyDeadline: verifyDeadline.String(),
+		Status: "running",
 	}
 	if err := atomicfile.Write(filepath.Join(runDir, "script"), script, 0o644); err != nil {
 		return fail(stderr, 1, "storing script: %v", err)
@@ -170,7 +188,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	// transitions. It only reads the run directory. The backend is built
 	// first so its InFlight callback is installed in the view before the
 	// view's goroutine starts.
-	backend, engCfg := engineFor(m, runDir, table, deadline)
+	backend, engCfg := engineFor(m, runDir, table, deadline, verifyDeadline)
 	view := newLiveView(stderr, runDir, runID, backend.InFlight)
 	defer view.Close()
 	engCfg.Progress = view
@@ -216,6 +234,21 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if deadline <= 0 {
 		return fail(stderr, 1, "meta.json: bad deadline %q: must be positive", m.Deadline)
 	}
+	// The stored verify settings are validated with the deadline, before
+	// anything else touches the run. An absent verify_deadline or verify_cap
+	// is a v0 run and takes the defaults.
+	verifyDeadline := 10 * time.Minute
+	if m.VerifyDeadline != "" {
+		if verifyDeadline, err = time.ParseDuration(m.VerifyDeadline); err != nil {
+			return fail(stderr, 1, "meta.json: bad verify_deadline %q: %v", m.VerifyDeadline, err)
+		}
+		if verifyDeadline <= 0 {
+			return fail(stderr, 1, "meta.json: bad verify_deadline %q: must be positive", m.VerifyDeadline)
+		}
+	}
+	if m.VerifyCap < 0 {
+		return fail(stderr, 1, "meta.json: bad verify_cap %d: must be at least 1", m.VerifyCap)
+	}
 	// The recorded store root is validated before anything else touches the
 	// run: every herder command sets HERDER_STATE_DIR to it, so a run without
 	// one is refused rather than silently defaulted to the ambient store.
@@ -256,8 +289,13 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, 2, "%v", err)
 	}
 	// Orphan handling (statechart rule 4): wait for the killed drover's
-	// herder mutators before replaying, then end its stale observers.
+	// herder mutators before replaying, then end its stale observers, then
+	// reap any verify process groups it left recorded (rule 5), so no
+	// replayed verify ever runs concurrently with a surviving orphan.
 	if err := handleOrphans(m, orphanBound, stderr); err != nil {
+		return fail(stderr, 1, "resume refused: %v", err)
+	}
+	if err := reapOrphanVerifies(runDir, stderr); err != nil {
 		return fail(stderr, 1, "resume refused: %v", err)
 	}
 	// The resume leads its own group and records it before the first dispatch.
@@ -271,7 +309,7 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if err := writeMeta(runDir, m); err != nil {
 		return fail(stderr, 1, "writing meta.json: %v", err)
 	}
-	backend, engCfg := engineFor(m, runDir, table, deadline)
+	backend, engCfg := engineFor(m, runDir, table, deadline, verifyDeadline)
 	view := newLiveView(stderr, runDir, m.RunID, backend.InFlight)
 	defer view.Close()
 	engCfg.Progress = view
@@ -282,14 +320,24 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 // installs the script-facing progress writer (the live view) into
 // engCfg.Progress once the view exists, so the backend's InFlight callback
 // can be passed to the view's constructor.
-func engineFor(m *meta, runDir string, table *routes.Table, deadline time.Duration) (*herder.Backend, engine.Config) {
+func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDeadline time.Duration) (*herder.Backend, engine.Config) {
+	verifyCap := m.VerifyCap
+	if verifyCap <= 0 {
+		verifyCap = 1
+	}
 	backend := herder.New(herder.Config{
 		Bin: m.HerderBin, Repo: m.Repo, StateDir: m.HerderStateDir, RunID: m.RunID, RunDir: runDir,
 		ExpectedHead: m.Pin.Head, Deadline: deadline,
+		VerifyDeadline: verifyDeadline, VerifyCap: verifyCap, BootID: m.BootID,
 	}, func(ctx context.Context) error { return checkout.Verify(ctx, m.Repo, m.Pin) })
 	cfg := engine.Config{
 		RunDir: runDir, WorkDir: m.Repo, Cap: m.Cap, MaxCalls: m.MaxCalls,
-		Exec: backend, Routes: table,
+		BaseSHA: m.Pin.Head, VerifyCap: verifyCap,
+		// CleanTracks refuses a dirty tracked main checkout, but only when a
+		// direct implement() call actually dispatches: review-only runs and
+		// fully replayed resumes keep allowing dirty working trees.
+		CleanTracks: func(ctx context.Context) error { return checkout.RequireCleanTracked(ctx, m.Repo) },
+		Exec:        backend, Routes: table,
 	}
 	return backend, cfg
 }
@@ -370,11 +418,17 @@ func execute(runDir string, m *meta, backend *herder.Backend, engCfg engine.Conf
 	}
 	// Exit 3: the workflow finished but a key settled failed during this
 	// invocation — a new key, an advanced attempt, or an attempt open at
-	// start. A key failed in an earlier invocation (a route change
-	// re-dispatches under a new key) is not retried and does not count.
-	if failed := failedDuring(before, after); len(failed) > 0 {
+	// start — or holds a terminal verify_failed, which counts even when it
+	// settled in an earlier invocation and this run only replayed it. A key
+	// failed in an earlier invocation (a route change re-dispatches under a
+	// new key) is not retried and does not count.
+	failed, verifyFailed := exitFailures(before, after)
+	if len(failed) > 0 || len(verifyFailed) > 0 {
 		for _, p := range failed {
 			fmt.Fprintf(stderr, "drover: %s settled failed; drover resume %s retries them\n", p, m.RunID)
+		}
+		for _, p := range verifyFailed {
+			fmt.Fprintf(stderr, "drover: %s settled verify_failed: terminal verification failure; inspect the worktree and run drover status %s (not retried on resume)\n", p, m.RunID)
 		}
 		if err := setStatus(runDir, m, "ok"); err != nil {
 			fmt.Fprintf(stderr, "drover: writing meta.json: %v\n", err)
@@ -408,6 +462,22 @@ func failedDuring(before, after []engine.CallState) []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+// exitFailures splits the finished run's per-key states into the paths that
+// settled failed during this invocation (a resume retries them) and the
+// paths holding a terminal verify_failed, which count even when they settled
+// in an earlier invocation and this run only replayed their receipts.
+func exitFailures(before, after []engine.CallState) (failed, verifyFailed []string) {
+	failed = failedDuring(before, after)
+	for _, cs := range after {
+		if cs.Status == engine.StatusVerifyFailed {
+			verifyFailed = append(verifyFailed, cs.Path)
+		}
+	}
+	slices.Sort(verifyFailed)
+	verifyFailed = slices.Compact(verifyFailed)
+	return failed, verifyFailed
 }
 
 func first(vals map[string][]string, key string) string {

@@ -108,3 +108,16 @@ func sameProcess(p proc.Process) bool {
 	}
 	return start.Equal(p.Start)
 }
+
+// reapOrphanVerifies ends the herder verify process groups a killed drover
+// left recorded under the run directory, so a resume never runs a verify
+// concurrently with a surviving orphan (statechart rule 5). The current boot
+// ID is the liveness bound: a verify recorded on an earlier boot cannot
+// still be alive, and the reaper drops its stale record.
+func reapOrphanVerifies(runDir string, stderr io.Writer) error {
+	boot, err := proc.BootID()
+	if err != nil {
+		return err
+	}
+	return herder.ReapOrphanVerifies(runDir, boot, stderr)
+}
