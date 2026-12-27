@@ -48,7 +48,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	pos, vals, err := parseFlags(args,
-		[]string{"args", "repo", "route", "max-calls", "cap", "deadline"}, []string{"route"})
+		[]string{"args", "repo", "route", "max-calls", "cap", "deadline"}, []string{"route"}, nil)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
@@ -165,8 +165,14 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	// The run ID is durable: print it before the script runs so an operator
 	// can resume after a crash without scanning the state directory.
 	fmt.Fprintf(stderr, "drover: run %s\n", runID)
-	backend, engCfg := engineFor(m, runDir, table, deadline, stderr)
-	return execute(runDir, m, backend, engCfg, script, argsJSON, stdout, stderr)
+	// The live stderr view shares the status renderer: a TTY gets an
+	// in-place progress block, a pipe gets verbatim lines plus timestamped
+	// transitions. It only reads the run directory.
+	view := newLiveView(stderr, runDir, runID)
+	defer view.Close()
+	backend, engCfg := engineFor(m, runDir, table, deadline, view)
+	view.inFlight = backend.InFlight
+	return execute(runDir, m, backend, engCfg, script, argsJSON, stdout, view)
 }
 
 func cmdResume(args []string, stdout, stderr io.Writer) int {
@@ -174,7 +180,7 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 		usageResume(stdout)
 		return 0
 	}
-	pos, vals, err := parseFlags(args, []string{"route", "max-calls"}, []string{"route"})
+	pos, vals, err := parseFlags(args, []string{"route", "max-calls"}, []string{"route"}, nil)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
@@ -262,18 +268,24 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if err := writeMeta(runDir, m); err != nil {
 		return fail(stderr, 1, "writing meta.json: %v", err)
 	}
-	backend, engCfg := engineFor(m, runDir, table, deadline, stderr)
-	return execute(runDir, m, backend, engCfg, script, argsJSON, stdout, stderr)
+	view := newLiveView(stderr, runDir, m.RunID)
+	defer view.Close()
+	backend, engCfg := engineFor(m, runDir, table, deadline, view)
+	view.inFlight = backend.InFlight
+	return execute(runDir, m, backend, engCfg, script, argsJSON, stdout, view)
 }
 
-func engineFor(m *meta, runDir string, table *routes.Table, deadline time.Duration, stderr io.Writer) (*herder.Backend, engine.Config) {
+// engineFor builds the herder backend and the engine config; prog carries the
+// script-facing progress lines (phase:, log:, print:) and, for run/resume,
+// the live view that renders them.
+func engineFor(m *meta, runDir string, table *routes.Table, deadline time.Duration, prog io.Writer) (*herder.Backend, engine.Config) {
 	backend := herder.New(herder.Config{
 		Bin: m.HerderBin, Repo: m.Repo, StateDir: m.HerderStateDir, RunID: m.RunID, RunDir: runDir,
 		ExpectedHead: m.Pin.Head, Deadline: deadline,
 	}, func(ctx context.Context) error { return checkout.Verify(ctx, m.Repo, m.Pin) })
 	cfg := engine.Config{
 		RunDir: runDir, WorkDir: m.Repo, Cap: m.Cap, MaxCalls: m.MaxCalls,
-		Exec: backend, Routes: table, Progress: stderr,
+		Exec: backend, Routes: table, Progress: prog,
 	}
 	return backend, cfg
 }

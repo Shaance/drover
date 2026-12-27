@@ -3,30 +3,31 @@ package main
 import (
 	"fmt"
 	"io"
-	"maps"
 	"os"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/Shaance/drover/internal/engine"
-	"github.com/Shaance/drover/internal/herder"
-	"github.com/Shaance/drover/internal/proc"
-	"github.com/Shaance/drover/internal/routes"
 )
 
 // stallAfter is how long a live run may go without a settlement before status
 // prints a stall line.
 const stallAfter = 20 * time.Minute
 
-// cmdStatus prints the run's per-call state, read-only: the journal is read
-// only through engine.ReadState and nothing is written.
+// cmdStatus prints one read-only frame of the run: the shared snapshot
+// rendered as text or --json, optionally followed live with --watch. Nothing
+// here writes to the run directory.
 func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	if helpRequested(args) {
 		usageStatus(stdout)
 		return 0
 	}
-	pos, _, err := parseFlags(args, nil, nil)
+	// -w is the shorthand for --watch; parseFlags only knows --flags.
+	for i, a := range args {
+		if a == "-w" {
+			args[i] = "--watch"
+		}
+	}
+	pos, vals, err := parseFlags(args, []string{"interval"}, nil, []string{"watch", "all", "json"})
 	if err != nil {
 		fmt.Fprintf(stderr, "drover: %v\n", err)
 		return 2
@@ -46,102 +47,35 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "drover: no such run %s\n", runID)
 		return 2
 	}
-	states, err := engine.ReadState(runDir)
+	interval := 2 * time.Second
+	if v := first(vals, "interval"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			fmt.Fprintf(stderr, "drover: bad --interval %q\n", v)
+			return 2
+		}
+		interval = d
+	}
+	watch := first(vals, "watch") == "true"
+	all := first(vals, "all") == "true"
+	jsonOut := first(vals, "json") == "true"
+	if watch {
+		return watchStatus(runDir, runID, interval, all, jsonOut, stdout, stderr)
+	}
+	s, err := buildSnapshot(runDir, runID, time.Now(), false)
 	if err != nil {
 		fmt.Fprintf(stderr, "drover: %v\n", err)
 		return 1
 	}
-	// The routes line is the latest invocation's recorded snapshot, never
-	// the current files: status resolves nothing itself. A run directory
-	// without meta.json (crash debris) simply has no routes line.
-	m, err := readMeta(runDir)
-	if err != nil && !os.IsNotExist(err) {
-		fmt.Fprintf(stderr, "drover: %v\n", err)
-		return 1
-	}
-	if err == nil {
-		if err := printRoutes(stdout, m); err != nil {
+	if jsonOut {
+		if err := writeJSON(stdout, s); err != nil {
 			fmt.Fprintf(stderr, "drover: %v\n", err)
 			return 1
 		}
-	}
-	if len(states) == 0 {
-		fmt.Fprintf(stdout, "%s: no calls journaled\n", runID)
 		return 0
 	}
-	now := time.Now()
-	// One headline per call path, from its latest attempt; a path whose route
-	// changed between invocations has several keys, and only the most recent
-	// activity is current. Superseded attempts that are not the headline stay
-	// visible as separate diagnostics with their request IDs.
-	byPath := map[string][]engine.CallState{}
-	for _, cs := range states {
-		byPath[cs.Path] = append(byPath[cs.Path], cs)
-	}
-	var lastSettle time.Time
-	var earliestOpen time.Time
-	for _, path := range slices.Sorted(maps.Keys(byPath)) {
-		group := byPath[path]
-		latest := group[0]
-		for _, cs := range group[1:] {
-			if laterAttempt(cs, latest) {
-				latest = cs
-			}
-		}
-		printCallState(stdout, runID, latest)
-		for _, cs := range group {
-			if cs.Key != latest.Key {
-				switch cs.Status {
-				case engine.StatusUnresolved:
-					fmt.Fprintf(stdout, "%s: unresolved (attempt %d, request ID %s, superseded by attempt %d)\n",
-						cs.Path, cs.Attempt, herder.RequestID(runID, cs.Key, cs.Attempt), latest.Attempt)
-				case "":
-					fmt.Fprintf(stdout, "%s: open attempt %d (request ID %s, superseded by attempt %d)\n",
-						cs.Path, cs.Attempt, herder.RequestID(runID, cs.Key, cs.Attempt), latest.Attempt)
-				}
-			}
-			if !cs.Settled.IsZero() && cs.Settled.After(lastSettle) {
-				lastSettle = cs.Settled
-			}
-			if cs.Status == "" && (earliestOpen.IsZero() || cs.Dispatched.Before(earliestOpen)) {
-				earliestOpen = cs.Dispatched
-			}
-		}
-	}
-	// The stall clock counts from the latest settle of any key — including a
-	// key whose newer attempt is open, whose Settled keeps the older settle —
-	// and from the earliest open dispatch when nothing ever settled. A fresh
-	// dispatch does not reset it.
-	stallFrom := lastSettle
-	if stallFrom.IsZero() {
-		stallFrom = earliestOpen
-	}
-	held, pid, err := proc.Probe(lockPath(runDir))
-	if err == nil && held && !stallFrom.IsZero() && now.Sub(stallFrom) > stallAfter {
-		fmt.Fprintf(stdout, "stalled: run is live (lock held by pid %d) but no call has settled for %s\n",
-			pid, ageString(now.Sub(stallFrom)))
-	}
+	fmt.Fprint(stdout, renderText(s, renderOpts{All: all}, time.Now()))
 	return 0
-}
-
-// printRoutes prints the recorded routes snapshot, one pair per model.
-func printRoutes(stdout io.Writer, m *meta) error {
-	if len(m.Routes) == 0 {
-		return nil
-	}
-	models, err := routes.ReadSnapshot(m.Routes)
-	if err != nil {
-		return fmt.Errorf("meta.json routes: %w", err)
-	}
-	var pairs []string
-	for name, e := range models {
-		pairs = append(pairs, name+"="+e.Executor+":"+e.Model)
-	}
-	slices.Sort(pairs)
-	if len(pairs) > 0 {
-		fmt.Fprintf(stdout, "routes: %s\n", strings.Join(pairs, " "))
-	}
-	return nil
 }
 
 // laterAttempt reports whether a is the more recent attempt than b: by
@@ -165,19 +99,6 @@ func laterAttempt(a, b engine.CallState) bool {
 		return a.Attempt > b.Attempt
 	}
 	return a.Key > b.Key
-}
-
-func printCallState(stdout io.Writer, runID string, cs engine.CallState) {
-	switch cs.Status {
-	case "":
-		fmt.Fprintf(stdout, "%s: open attempt %d (dispatched %s ago, request ID %s)\n",
-			cs.Path, cs.Attempt, ageString(time.Since(cs.Dispatched)), herder.RequestID(runID, cs.Key, cs.Attempt))
-	case engine.StatusUnresolved:
-		fmt.Fprintf(stdout, "%s: unresolved (attempt %d, request ID %s)\n",
-			cs.Path, cs.Attempt, herder.RequestID(runID, cs.Key, cs.Attempt))
-	default:
-		fmt.Fprintf(stdout, "%s: %s (attempt %d, herder run %s)\n", cs.Path, cs.Status, cs.Attempt, cs.RunRef)
-	}
 }
 
 // ageString renders a duration as a compact human age.

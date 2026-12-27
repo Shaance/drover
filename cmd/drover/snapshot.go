@@ -1,0 +1,210 @@
+package main
+
+import (
+	"maps"
+	"os"
+	"slices"
+	"time"
+
+	"github.com/Shaance/drover/internal/engine"
+	"github.com/Shaance/drover/internal/proc"
+)
+
+const (
+	stQueued     = "queued"
+	stRunning    = "running"
+	stCorrecting = "correcting"
+	stOK         = "ok"
+	stSchemaNull = "schema_null"
+	stFailed     = "failed"
+	stUnresolved = "unresolved"
+)
+
+// stateLabel is the plain-English rendering of a state for humans.
+func stateLabel(state string) string {
+	switch state {
+	case stSchemaNull:
+		return "null after retry"
+	case stUnresolved:
+		return "needs check (interrupted launch)"
+	default:
+		return state
+	}
+}
+
+type routeView struct {
+	Executor string `json:"executor"`
+	Model    string `json:"model"`
+	Effort   string `json:"effort"`
+}
+
+// callView is one call attempt: the headline attempt of a path, a superseded
+// diagnostic, or a queued call that has no journal line yet.
+type callView struct {
+	Path         string    `json:"path"`
+	Key          string    `json:"key"`
+	Label        string    `json:"label"`
+	Phase        string    `json:"phase"`
+	Route        routeView `json:"route"`
+	Attempt      int       `json:"attempt"`
+	State        string    `json:"state"`
+	StateLabel   string    `json:"state_label"`
+	ElapsedS     float64   `json:"elapsed_s"`
+	DispatchedAt string    `json:"dispatched_at,omitempty"`
+	SettledAt    string    `json:"settled_at,omitempty"`
+	HerderRunID  string    `json:"herder_run_id,omitempty"`
+	LastActivity string    `json:"last_activity,omitempty"`
+	QuietS       *float64  `json:"quiet_s,omitempty"`
+	Error        string    `json:"error,omitempty"`
+	Superseded   bool      `json:"superseded"`
+
+	reqID        string    // herder request ID, for open/unresolved rows
+	supersededBy int       // attempt that superseded this one
+	dispatched   time.Time // raw times, for refresh and sorting
+	settled      time.Time
+	queuedAt     time.Time
+	activityAt   time.Time // event stream mtime
+	noStream     bool      // executor records no event stream (claude)
+	noActivity   bool      // stream file not written yet
+}
+
+type phaseView struct {
+	Name     string  `json:"name"`
+	Done     int     `json:"done"`
+	Seen     int     `json:"seen"`
+	Failed   int     `json:"failed"`
+	Queued   int     `json:"queued"`
+	Complete bool    `json:"complete"`
+	WallS    float64 `json:"wall_s"`
+}
+
+type countsView struct {
+	Queued     int `json:"queued"`
+	Running    int `json:"running"`
+	Correcting int `json:"correcting"`
+	OK         int `json:"ok"`
+	SchemaNull int `json:"schema_null"`
+	Failed     int `json:"failed"`
+	Unresolved int `json:"unresolved"`
+}
+
+type snapshot struct {
+	RunID             string       `json:"run_id"`
+	Script            string       `json:"script"`
+	Status            string       `json:"status"`
+	Alive             bool         `json:"alive"`
+	PID               int          `json:"pid"`
+	ElapsedS          float64      `json:"elapsed_s"`
+	SlotsUsed         int          `json:"slots_used"`
+	SlotsCap          int          `json:"slots_cap"`
+	Counts            countsView   `json:"counts"`
+	Stalled           bool         `json:"stalled"`
+	StallAgeS         float64      `json:"stall_age_s,omitempty"`
+	RecommendedAction string       `json:"recommended_action"`
+	Routes            []string     `json:"routes"`
+	Phases            []*phaseView `json:"phases"`
+	Calls             []*callView  `json:"calls"`
+
+	hasMeta    bool
+	orphaned   bool
+	noCalls    bool
+	started    time.Time
+	stallFrom  time.Time
+	stallPID   int
+	herderDir  string
+	lastSettle time.Time
+}
+
+// buildSnapshot reads one frame of runDir. inProcess marks the caller as the
+// run's own drover process (the live run/resume view): the lock is then held
+// by definition, so no probe is needed.
+func buildSnapshot(runDir, runID string, now time.Time, inProcess bool) (*snapshot, error) {
+	s := &snapshot{RunID: runID, Status: "unknown"}
+	m, err := readMeta(runDir)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	s.hasMeta = err == nil
+	if s.hasMeta {
+		s.Script = m.ScriptName
+		if m.Status != "" {
+			s.Status = m.Status
+		}
+		s.SlotsCap = m.Cap
+		s.herderDir = m.HerderStateDir
+		s.Routes = routePairs(m)
+		if t, err := time.Parse(time.RFC3339Nano, m.Started); err == nil {
+			s.started = t
+		}
+	}
+	states, err := engine.ReadState(runDir)
+	if err != nil {
+		return nil, err
+	}
+	events, err := engine.ReadProgress(runDir)
+	if err != nil {
+		return nil, err
+	}
+	held, pid := false, 0
+	if inProcess {
+		held, pid = true, os.Getpid()
+	} else if h, p, err := proc.Probe(lockPath(runDir)); err == nil {
+		held, pid = h, p
+	}
+	s.Alive = held
+	s.PID = pid
+	s.orphaned = s.hasMeta && s.Status == "running" && !held
+
+	// Headline attempt per path, exactly the rule status has always used.
+	byPath := map[string][]engine.CallState{}
+	for _, cs := range states {
+		byPath[cs.Path] = append(byPath[cs.Path], cs)
+	}
+	journalKeys := map[string]bool{}
+	for _, cs := range states {
+		journalKeys[cs.Key] = true
+	}
+	for _, path := range slices.Sorted(maps.Keys(byPath)) {
+		group := byPath[path]
+		latest := group[0]
+		for _, cs := range group[1:] {
+			if laterAttempt(cs, latest) {
+				latest = cs
+			}
+		}
+		s.Calls = append(s.Calls, s.projectCall(latest, events, now, runID, false, 0))
+		for _, cs := range group {
+			if cs.Key == latest.Key {
+				continue
+			}
+			// Only open and unresolved superseded attempts stay visible as
+			// diagnostics; a superseded settle is history.
+			if cs.Status != "" && cs.Status != engine.StatusUnresolved {
+				continue
+			}
+			s.Calls = append(s.Calls, s.projectCall(cs, events, now, runID, true, latest.Attempt))
+		}
+	}
+	// Queued calls have no journal line yet: only progress.jsonl sees them.
+	// They are shown while the run is live or orphaned; once the run finished
+	// they were refused or never reached, and resume re-derives them.
+	queued := map[string]engine.ProgressEvent{}
+	for _, e := range events {
+		if e.Type == "queued" && !journalKeys[e.Key] {
+			queued[e.Key] = e
+		}
+	}
+	if !s.hasMeta || s.Status == "running" {
+		for _, e := range queued {
+			s.Calls = append(s.Calls, s.projectQueued(e, now))
+		}
+	}
+	s.noCalls = len(s.Calls) == 0
+	s.countAndGroup()
+	s.computeStall(states, held, pid, now)
+	s.ElapsedS = s.runElapsed(now)
+	s.RecommendedAction = s.recommend()
+	return s, nil
+}
+
+// projectCall builds the view of one journaled attempt.

@@ -109,12 +109,17 @@ notes:
 
 // parseFlags parses interspersed --flag value and --flag=value pairs and
 // positionals. valueFlags names the flags taking a value; repeatable names
-// those that may repeat. Unknown flags, missing or empty values, and repeated
-// single-valued flags are usage errors.
-func parseFlags(argv []string, valueFlags, repeatable []string) (pos []string, vals map[string][]string, err error) {
+// those that may repeat; boolFlags names the flags that take no value
+// (--flag means true, --flag=true|false also accepted). Unknown flags,
+// missing or empty values, and repeated single-valued flags are usage errors.
+func parseFlags(argv []string, valueFlags, repeatable, boolFlags []string) (pos []string, vals map[string][]string, err error) {
 	takes := map[string]bool{}
 	for _, f := range valueFlags {
 		takes[f] = true
+	}
+	bools := map[string]bool{}
+	for _, f := range boolFlags {
+		bools[f] = true
 	}
 	again := map[string]bool{}
 	for _, f := range repeatable {
@@ -128,6 +133,19 @@ func parseFlags(argv []string, valueFlags, repeatable []string) (pos []string, v
 			continue
 		}
 		name, value, hasValue := strings.Cut(strings.TrimPrefix(a, "--"), "=")
+		if bools[name] {
+			if !hasValue {
+				value = "true"
+			}
+			if value != "true" && value != "false" {
+				return nil, nil, fmt.Errorf("flag --%s wants true or false", name)
+			}
+			if len(vals[name]) > 0 && !again[name] {
+				return nil, nil, fmt.Errorf("flag --%s given more than once", name)
+			}
+			vals[name] = append(vals[name], value)
+			continue
+		}
 		if !takes[name] {
 			return nil, nil, fmt.Errorf("unknown flag --%s", name)
 		}
