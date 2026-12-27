@@ -1595,6 +1595,10 @@ func TestFreezeCycle(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run", "^TestFreezeCycle$", "--", "freeze-child", sc.name, t.TempDir())
+			// The race-built child would otherwise sleep atexit_sleep_ms
+			// (default 1s) before exiting; it has no goroutine left when it
+			// exits, so the sleep buys nothing here.
+			cmd.Env = append(os.Environ(), "GORACE="+strings.TrimSpace(os.Getenv("GORACE")+" atexit_sleep_ms=0"))
 			out, err := cmd.CombinedOutput()
 			if ctx.Err() == context.DeadlineExceeded {
 				t.Fatalf("child missed the 30s deadline\n%s", out)
