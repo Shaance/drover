@@ -132,7 +132,11 @@ func buildSnapshot(runDir, runID string, now time.Time, inProcess bool) (*snapsh
 		}
 		s.SlotsCap = m.Cap
 		s.herderDir = m.HerderStateDir
-		s.Routes = routePairs(m)
+		pairs, err := routePairs(m)
+		if err != nil {
+			return nil, err
+		}
+		s.Routes = pairs
 		if t, err := time.Parse(time.RFC3339Nano, m.Started); err == nil {
 			s.started = t
 		}
@@ -141,9 +145,12 @@ func buildSnapshot(runDir, runID string, now time.Time, inProcess bool) (*snapsh
 	if err != nil {
 		return nil, err
 	}
+	// Telemetry is supplementary: an unreadable progress.jsonl (permission
+	// error, a directory in its place) never hides the authoritative
+	// journal, it just leaves the queued/launched glosses empty.
 	events, err := engine.ReadProgress(runDir)
 	if err != nil {
-		return nil, err
+		events = nil
 	}
 	held, pid := false, 0
 	if inProcess {
@@ -187,9 +194,18 @@ func buildSnapshot(runDir, runID string, now time.Time, inProcess bool) (*snapsh
 	}
 	// Queued calls have no journal line yet: only progress.jsonl sees them.
 	// They are shown while the run is live or orphaned; once the run finished
-	// they were refused or never reached, and resume re-derives them.
+	// they were refused or never reached, and resume re-derives them. Only
+	// events since the latest invocation's "start" marker count: progress.jsonl
+	// appends across resumes, and an abandoned queued event from an earlier
+	// crashed or interrupted invocation must never be resurrected as active.
+	lastStart := -1
+	for i, e := range events {
+		if e.Type == "start" {
+			lastStart = i
+		}
+	}
 	queued := map[string]engine.ProgressEvent{}
-	for _, e := range events {
+	for _, e := range events[lastStart+1:] {
 		if e.Type == "queued" && !journalKeys[e.Key] {
 			queued[e.Key] = e
 		}

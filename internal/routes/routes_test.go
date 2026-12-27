@@ -202,10 +202,11 @@ func TestRelativeProfileResolvesAtLoad(t *testing.T) {
 	}
 }
 
-// A leading ~ is rejected: drover never expands it, and joining it against
-// the routes.toml directory would silently select a literal "~" directory.
+// A leading ~ is rejected in every form: drover never expands it, and
+// joining it against the routes.toml directory would silently select a
+// literal "~" or "~user" directory.
 func TestProfileTildeRejected(t *testing.T) {
-	for _, profile := range []string{"~", "~/prof"} {
+	for _, profile := range []string{"~", "~/prof", "~alice/prof"} {
 		path := writeFile(t, "routes.toml", "[models.\"m\"]\nexecutor = \"claude\"\nmodel = \"x\"\nprofile = \""+profile+"\"\n")
 		_, err := Load(Sources{RoutesPath: path})
 		var fe *FileError
@@ -262,6 +263,39 @@ func TestRelativeProfileSymlinkParent(t *testing.T) {
 	got = mustResolve(t, load(t, Sources{RoutesPath: write("routes2.toml", "linked/../prof2")}), "m", "").Profile
 	if want := cfg + "/linked/../prof2"; got != want {
 		t.Errorf("missing profile = %q, want the non-cleaned join %q", got, want)
+	}
+}
+
+// A plain relative profile (no ..) keeps the lexical absolute spelling even
+// when the routes.toml directory is reached through a symlink: physically
+// resolving it would rewrite the spelling (the way /var becomes
+// /private/var on macOS) and change every recorded call key, while the
+// kernel resolves the lexical path to the same directory.
+func TestRelativeProfileKeepsLexicalSpelling(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	if err := os.MkdirAll(filepath.Join(real, "prof"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	routesPath := filepath.Join(link, "routes.toml")
+	content := "[models.\"m\"]\nexecutor = \"claude\"\nmodel = \"x\"\nprofile = \"prof\"\n"
+	if err := os.WriteFile(routesPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := mustResolve(t, load(t, Sources{RoutesPath: routesPath}), "m", "").Profile
+	want := link + "/prof"
+	if got != want {
+		t.Errorf("profile = %q, want the lexical join %q (physical resolution would give %q)",
+			got, want, filepath.Join(real, "prof"))
+	}
+	// Sanity: the physical form really differs, so the assertion above
+	// distinguishes lexical from physical resolution on this platform.
+	if phys, err := filepath.EvalSymlinks(want); err != nil || phys == want {
+		t.Skipf("no symlink rewrite on this platform (phys=%q err=%v)", phys, err)
 	}
 }
 

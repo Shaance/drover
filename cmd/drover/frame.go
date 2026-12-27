@@ -57,7 +57,7 @@ func footerLines(s *snapshot, o renderOpts) []string {
 	}
 	switch {
 	case s.Counts.Unresolved > 0:
-		return []string{fmt.Sprintf("check: herder status %s · then: drover resume %s", s.firstUnresolvedRef(), s.RunID)}
+		return []string{fmt.Sprintf("check interrupted launch: herder status %s · unresolved calls are not auto-retried on resume (inspect and start a new run or reroute)", s.firstUnresolvedRef())}
 	case s.orphaned:
 		return []string{fmt.Sprintf("run: drover resume %s (drover exited)", s.RunID)}
 	case s.Counts.Failed > 0 && s.Status != "running":
@@ -123,6 +123,16 @@ func termHeight(f *os.File) int {
 		return int(ws.Row)
 	}
 	return 24
+}
+
+// termWidth returns the terminal's column count, 80 when unknown. Rendered
+// TTY lines are truncated to it so a line never wraps and breaks the
+// cursor-up repaint accounting, which counts newlines, not physical rows.
+func termWidth(f *os.File) int {
+	if ws, err := unix.IoctlGetWinsize(int(f.Fd()), unix.TIOCGWINSZ); err == nil && ws.Col > 0 {
+		return int(ws.Col)
+	}
+	return 80
 }
 
 // repaint replaces the previous frame (prev lines) with out in place: cursor

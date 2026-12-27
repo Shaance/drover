@@ -191,8 +191,8 @@ func renderCall(s *snapshot, c *callView, now time.Time) string {
 		}
 		return line
 	case c.State == stUnresolved:
-		return fmt.Sprintf("%s: unresolved (attempt %d, request ID %s) · needs check (interrupted launch); fix: drover resume %s",
-			c.Path, c.Attempt, c.reqID, s.RunID)
+		return fmt.Sprintf("%s: unresolved (attempt %d, request ID %s) · needs check (interrupted launch); not auto-retried on resume",
+			c.Path, c.Attempt, c.reqID)
 	default: // running or correcting: an open attempt
 		line := fmt.Sprintf("%s: open attempt %d (dispatched %s ago, request ID %s)",
 			c.Path, c.Attempt, ageString(now.Sub(c.dispatched)), c.reqID)

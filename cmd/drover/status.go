@@ -17,17 +17,21 @@ const stallAfter = 20 * time.Minute
 // rendered as text or --json, optionally followed live with --watch. Nothing
 // here writes to the run directory.
 func cmdStatus(args []string, stdout, stderr io.Writer) int {
-	if helpRequested(args) {
+	if helpRequested(args, []string{"interval"}) {
 		usageStatus(stdout)
 		return 0
 	}
-	// -w is the shorthand for --watch; parseFlags only knows --flags.
+	// -w is the shorthand for --watch; parseFlags only knows --flags. Copy
+	// args: the caller's slice must not be mutated.
+	argv := make([]string, len(args))
 	for i, a := range args {
 		if a == "-w" {
-			args[i] = "--watch"
+			argv[i] = "--watch"
+		} else {
+			argv[i] = a
 		}
 	}
-	pos, vals, err := parseFlags(args, []string{"interval"}, nil, []string{"watch", "all", "json"})
+	pos, vals, err := parseFlags(argv, []string{"interval"}, nil, []string{"watch", "all", "json"})
 	if err != nil {
 		fmt.Fprintf(stderr, "drover: %v\n", err)
 		return 2

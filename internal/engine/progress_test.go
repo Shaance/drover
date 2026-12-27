@@ -137,9 +137,10 @@ func TestReadStateOldJournal(t *testing.T) {
 	}
 }
 
-// TestProgressEvents: phase, queued and launched events land in
-// progress.jsonl in order, with the fields a viewer needs; the launched event
-// arrives through the executor's OnLaunched hook while the call is in flight.
+// TestProgressEvents: the invocation's start marker, then phase, queued and
+// launched events land in progress.jsonl in order, with the fields a viewer
+// needs; the launched event arrives through the executor's OnLaunched hook
+// while the call is in flight.
 func TestProgressEvents(t *testing.T) {
 	fake := &fakeExec{}
 	fake.onRun = func(call Call) {
@@ -165,18 +166,21 @@ func TestProgressEvents(t *testing.T) {
 	for _, e := range events {
 		types = append(types, e.Type)
 	}
-	if len(types) != 3 || types[0] != "phase" || types[1] != "queued" || types[2] != "launched" {
-		t.Fatalf("event types %v, want [phase queued launched]", types)
+	if len(types) != 4 || types[0] != "start" || types[1] != "phase" || types[2] != "queued" || types[3] != "launched" {
+		t.Fatalf("event types %v, want [start phase queued launched]", types)
 	}
-	if events[0].Title != "Review" || events[0].Time == "" {
-		t.Errorf("phase event %+v", events[0])
+	if events[0].Time == "" {
+		t.Errorf("start event %+v, want a time", events[0])
 	}
-	q := events[1]
+	if events[1].Title != "Review" || events[1].Time == "" {
+		t.Errorf("phase event %+v", events[1])
+	}
+	q := events[2]
 	if q.Path != "main/agent0" || q.Label != "x" || q.Phase != "Review" || q.Key == "" ||
 		q.Route == nil || q.Route.Executor != "fake" || q.Route.Model != "m" {
 		t.Errorf("queued event %+v", q)
 	}
-	l := events[2]
+	l := events[3]
 	if l.RunRef != "herder-run-1" || l.Attempt != 1 || l.Key != q.Key {
 		t.Errorf("launched event %+v", l)
 	}
@@ -208,6 +212,35 @@ func TestCorrectingEvent(t *testing.T) {
 	}
 	if correcting.Attempt != 1 || correcting.RunRef != "run-x" || correcting.Key == "" {
 		t.Errorf("correcting event %+v, want attempt 1 with the first turn's run ref", *correcting)
+	}
+}
+
+// TestStartMarkerPerInvocation: every Run appends a "start" marker to
+// progress.jsonl, so a viewer can scope queued events to the latest
+// invocation across resumes (the file appends; it is never truncated).
+func TestStartMarkerPerInvocation(t *testing.T) {
+	fake := &fakeExec{}
+	cfg := testConfig(t, fake, fakeResolver{})
+	script := `def main():
+    return agent("p", model="m", label="x")
+`
+	for i := 0; i < 2; i++ {
+		if _, err := runScript(t, cfg, script, ""); err != nil {
+			t.Fatalf("run %d: %v", i, err)
+		}
+	}
+	events, err := ReadProgress(cfg.RunDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	starts := 0
+	for _, e := range events {
+		if e.Type == "start" {
+			starts++
+		}
+	}
+	if starts != 2 {
+		t.Errorf("got %d start events across 2 runs, want 2 (one per invocation)", starts)
 	}
 }
 

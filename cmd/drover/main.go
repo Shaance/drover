@@ -42,13 +42,23 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 }
 
-// helpRequested reports whether args ask for usage: -h or --help anywhere.
-// Each subcommand checks this before flag parsing, so --help wins over every
-// other error and exits 0 with the usage on stdout.
-func helpRequested(args []string) bool {
-	for _, a := range args {
+// helpRequested reports whether args ask for usage: -h or --help anywhere
+// except as another flag's value (`--route --help` passes --help to --route,
+// it does not ask for help). Each subcommand checks this before flag parsing,
+// so --help wins over every other error and exits 0 with the usage on stdout.
+// valueFlags names the flags that consume the next argument.
+func helpRequested(args []string, valueFlags []string) bool {
+	takes := make(map[string]bool, len(valueFlags))
+	for _, f := range valueFlags {
+		takes[f] = true
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		if a == "-h" || a == "--help" {
 			return true
+		}
+		if name, _, hasValue := strings.Cut(strings.TrimPrefix(a, "--"), "="); strings.HasPrefix(a, "--") && !hasValue && takes[name] {
+			i++ // the next argument is this flag's value, not a help request
 		}
 	}
 	return false
@@ -78,7 +88,7 @@ func usageRun(w io.Writer) {
 notes:
   --max-calls N caps dispatches across resumes (default 200; 0 means unlimited).
   --cap N runs at most N calls at once (1..16, default 4); further calls wait queued.
-  --deadline <duration> bounds the run (default 30m).
+  --deadline <duration> bounds each call (default 30m).
   Ctrl-C pauses the run (workers keep running); a second Ctrl-C exits at once.
   drover status <run> --watch follows the run live; --json prints a snapshot.
 `)

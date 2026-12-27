@@ -157,7 +157,7 @@ func (t *Table) loadRoutes(path string) error {
 		m := doc.Models[name]
 		e := entry{source: "routes", executor: m.Executor, model: m.Model, profile: m.Profile, effortMap: m.Efforts}
 		if e.profile != "" && !filepath.IsAbs(e.profile) {
-			if e.profile == "~" || strings.HasPrefix(e.profile, "~/") {
+			if strings.HasPrefix(e.profile, "~") {
 				return &FileError{Path: path, Err: fmt.Errorf("models.%s: profile %q: tilde expansion is not supported; use an absolute path or a path relative to routes.toml", name, e.profile)}
 			}
 			// A relative profile resolves against the routes.toml directory, so
@@ -179,25 +179,28 @@ func (t *Table) loadRoutes(path string) error {
 // resolveProfile makes a relative profile absolute against the routes.toml
 // directory without lexical cleaning: filepath.Join and filepath.Abs clean
 // the result, and cleaning a symlink followed by .. selects a different
-// directory than the kernel resolves. The join keeps every component; an
-// existing path is evaluated to its physical form, and a path that does not
-// exist yet keeps the non-cleaned absolute join so the kernel still resolves
-// it the same way when the profile is used.
+// directory than the kernel resolves. The directory is taken with
+// filepath.Split, not filepath.Dir, because Dir cleans routesPath itself.
+// A profile without ".." keeps the lexical absolute spelling — the form
+// earlier versions recorded in run journals; physically resolving it would
+// rewrite spellings like /var to /private/var on macOS and change every
+// call key. Only a profile containing .. is evaluated physically, because
+// the kernel resolves .. against the symlink target while lexical cleaning
+// resolves it against the wrong parent; a path that does not exist yet
+// keeps the non-cleaned absolute join so the kernel still resolves it the
+// same way when the profile is used.
 func resolveProfile(routesPath, profile string) (string, error) {
-	dir := filepath.Dir(routesPath)
-	joined := dir + "/" + profile
-	switch dir {
-	case "/":
-		joined = dir + profile
-	case ".":
-		joined = profile
-	}
+	dir, _ := filepath.Split(routesPath)
+	joined := dir + profile
 	if !filepath.IsAbs(joined) {
 		cwd, err := os.Getwd()
 		if err != nil {
 			return "", err
 		}
 		joined = cwd + "/" + joined
+	}
+	if !strings.Contains(profile, "..") {
+		return joined, nil
 	}
 	if resolved, err := filepath.EvalSymlinks(joined); err == nil {
 		return resolved, nil

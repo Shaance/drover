@@ -2,6 +2,11 @@
 # councils, retrospectives, architecture spikes and Q&A across any mix of
 # Vibe/Codex/Claude harnesses, with no per-use boilerplate.
 #
+# artifact_dir must be ignored or excluded from git (for example
+# .vibe-council/ in .git/info/exclude): drover's checkout pin counts
+# untracked files that are not ignored, so artifacts written inside the
+# reviewed checkout would change the pin and stop the run.
+#
 # args: prompt (inline brief text) or brief_path (repo-relative path each
 # member reads in the checkout); at least one required, both may be given.
 # members: non-empty list of {model, effort, role, label?}; label defaults to
@@ -47,6 +52,7 @@ def main():
         fail("panel: args needs a non-empty members list")
     schema = args.get("schema")
     artifact_dir = args.get("artifact_dir") or ""
+    seen_artifacts = {}
     thunks = []
     meta = []
     for m in members:
@@ -54,6 +60,10 @@ def main():
             fail("panel: every member needs model, effort and role")
         label = m.get("label") or m["model"]
         artifact = artifact_dir + "/" + label + ".md" if artifact_dir else ""
+        if artifact:
+            if artifact in seen_artifacts:
+                fail("panel: duplicate artifact path " + artifact + "; give each member a distinct label")
+            seen_artifacts[artifact] = True
         thunks.append(member_thunk(member_prompt(m, brief), m["model"], m["effort"], schema, label, artifact))
         meta.append([m["model"], label, artifact])
     results = parallel(thunks)

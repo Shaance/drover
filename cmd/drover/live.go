@@ -27,14 +27,17 @@ type liveView struct {
 	done     chan struct{}
 	inFlight func() []string
 
-	seen      map[string]string // key -> last rendered state (plain mode)
+	seen      map[string]string // "key#attempt" -> last rendered state (plain mode)
 	openSince time.Time         // first moment a call was open (heartbeat)
 	lastBeat  time.Time
 }
 
-func newLiveView(w io.Writer, runDir, runID string) *liveView {
+// newLiveView starts the view's ticker goroutine. inFlight is installed
+// before the goroutine starts: assigning it afterwards would race with the
+// tick's read under v.mu.
+func newLiveView(w io.Writer, runDir, runID string, inFlight func() []string) *liveView {
 	v := &liveView{
-		w: w, runDir: runDir, runID: runID, tty: isTTY(w),
+		w: w, runDir: runDir, runID: runID, tty: isTTY(w), inFlight: inFlight,
 		stop: make(chan struct{}), done: make(chan struct{}),
 		seen: map[string]string{},
 	}
@@ -99,7 +102,11 @@ func (v *liveView) Close() {
 		if v.lines > 0 {
 			v.liftLocked()
 			if s, err := buildSnapshot(v.runDir, v.runID, now, true); err == nil {
-				fmt.Fprint(v.w, renderText(s, renderOpts{Run: true, InFlight: v.inFlightIDs()}, now))
+				opts := renderOpts{Run: true, InFlight: v.inFlightIDs()}
+				if f, ok := v.w.(*os.File); ok {
+					opts.Width = termWidth(f)
+				}
+				fmt.Fprint(v.w, renderText(s, opts, now))
 			}
 			v.lines = 0
 		}
@@ -128,13 +135,18 @@ func (v *liveView) liftLocked() {
 	}
 }
 
-// drawLocked repaints the block in place, bounded to the terminal height.
+// drawLocked repaints the block in place, bounded to the terminal height and
+// width so no line wraps and breaks the cursor-up accounting.
 func (v *liveView) drawLocked(now time.Time) {
 	s, err := buildSnapshot(v.runDir, v.runID, now, true)
 	if err != nil {
 		return // keep the last good frame; the next tick retries
 	}
-	out := renderText(s, renderOpts{Run: true, Watch: true, InFlight: v.inFlightIDs()}, now)
+	opts := renderOpts{Run: true, Watch: true, InFlight: v.inFlightIDs()}
+	if f, ok := v.w.(*os.File); ok {
+		opts.Width = termWidth(f)
+	}
+	out := renderText(s, opts, now)
 	if f, ok := v.w.(*os.File); ok {
 		out = boundFrame(out, termHeight(f)-1)
 	}
@@ -178,6 +190,11 @@ func (v *liveView) plainTickLocked(now time.Time) {
 	}
 }
 
+// seenKey keys the plain-mode seen map on (key, attempt): a resumed retry of
+// the same key is a new attempt and must emit its own dispatched/settled
+// transitions instead of being suppressed as an unchanged state.
+func seenKey(c *callView) string { return fmt.Sprintf("%s#%d", c.Key, c.Attempt) }
+
 // emitTransitionsLocked prints one timestamped line per call whose state
 // changed since the last report.
 func (v *liveView) emitTransitionsLocked(s *snapshot, now time.Time) {
@@ -186,11 +203,11 @@ func (v *liveView) emitTransitionsLocked(s *snapshot, now time.Time) {
 		if c.Superseded {
 			continue
 		}
-		prev, ok := v.seen[c.Key]
+		prev, ok := v.seen[seenKey(c)]
 		if ok && prev == c.State {
 			continue
 		}
-		v.seen[c.Key] = c.State
+		v.seen[seenKey(c)] = c.State
 		var line string
 		switch c.State {
 		case stRunning:
@@ -204,7 +221,7 @@ func (v *liveView) emitTransitionsLocked(s *snapshot, now time.Time) {
 		case stFailed:
 			line = fmt.Sprintf("%s ✗ %s failed %s", ts, c.Path, ageString(secs(c.ElapsedS)))
 		case stUnresolved:
-			line = fmt.Sprintf("%s ! %s needs check (interrupted launch); run: drover resume %s", ts, c.Path, v.runID)
+			line = fmt.Sprintf("%s ! %s needs check (interrupted launch); not auto-retried on resume", ts, c.Path)
 		default:
 			continue // queued: too noisy to log every wait
 		}

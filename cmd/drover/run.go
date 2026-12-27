@@ -43,12 +43,12 @@ func intFlag(vals map[string][]string, name string, def int) (int, error) {
 }
 
 func cmdRun(args []string, stdout, stderr io.Writer) int {
-	if helpRequested(args) {
+	valueFlags := []string{"args", "repo", "route", "max-calls", "cap", "deadline"}
+	if helpRequested(args, valueFlags) {
 		usageRun(stdout)
 		return 0
 	}
-	pos, vals, err := parseFlags(args,
-		[]string{"args", "repo", "route", "max-calls", "cap", "deadline"}, []string{"route"}, nil)
+	pos, vals, err := parseFlags(args, valueFlags, []string{"route"}, nil)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
@@ -167,20 +167,23 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stderr, "drover: run %s\n", runID)
 	// The live stderr view shares the status renderer: a TTY gets an
 	// in-place progress block, a pipe gets verbatim lines plus timestamped
-	// transitions. It only reads the run directory.
-	view := newLiveView(stderr, runDir, runID)
+	// transitions. It only reads the run directory. The backend is built
+	// first so its InFlight callback is installed in the view before the
+	// view's goroutine starts.
+	backend, engCfg := engineFor(m, runDir, table, deadline)
+	view := newLiveView(stderr, runDir, runID, backend.InFlight)
 	defer view.Close()
-	backend, engCfg := engineFor(m, runDir, table, deadline, view)
-	view.inFlight = backend.InFlight
+	engCfg.Progress = view
 	return execute(runDir, m, backend, engCfg, script, argsJSON, stdout, view)
 }
 
 func cmdResume(args []string, stdout, stderr io.Writer) int {
-	if helpRequested(args) {
+	valueFlags := []string{"route", "max-calls"}
+	if helpRequested(args, valueFlags) {
 		usageResume(stdout)
 		return 0
 	}
-	pos, vals, err := parseFlags(args, []string{"route", "max-calls"}, []string{"route"}, nil)
+	pos, vals, err := parseFlags(args, valueFlags, []string{"route"}, nil)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
@@ -268,24 +271,25 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if err := writeMeta(runDir, m); err != nil {
 		return fail(stderr, 1, "writing meta.json: %v", err)
 	}
-	view := newLiveView(stderr, runDir, m.RunID)
+	backend, engCfg := engineFor(m, runDir, table, deadline)
+	view := newLiveView(stderr, runDir, m.RunID, backend.InFlight)
 	defer view.Close()
-	backend, engCfg := engineFor(m, runDir, table, deadline, view)
-	view.inFlight = backend.InFlight
+	engCfg.Progress = view
 	return execute(runDir, m, backend, engCfg, script, argsJSON, stdout, view)
 }
 
-// engineFor builds the herder backend and the engine config; prog carries the
-// script-facing progress lines (phase:, log:, print:) and, for run/resume,
-// the live view that renders them.
-func engineFor(m *meta, runDir string, table *routes.Table, deadline time.Duration, prog io.Writer) (*herder.Backend, engine.Config) {
+// engineFor builds the herder backend and the engine config. The caller
+// installs the script-facing progress writer (the live view) into
+// engCfg.Progress once the view exists, so the backend's InFlight callback
+// can be passed to the view's constructor.
+func engineFor(m *meta, runDir string, table *routes.Table, deadline time.Duration) (*herder.Backend, engine.Config) {
 	backend := herder.New(herder.Config{
 		Bin: m.HerderBin, Repo: m.Repo, StateDir: m.HerderStateDir, RunID: m.RunID, RunDir: runDir,
 		ExpectedHead: m.Pin.Head, Deadline: deadline,
 	}, func(ctx context.Context) error { return checkout.Verify(ctx, m.Repo, m.Pin) })
 	cfg := engine.Config{
 		RunDir: runDir, WorkDir: m.Repo, Cap: m.Cap, MaxCalls: m.MaxCalls,
-		Exec: backend, Routes: table, Progress: prog,
+		Exec: backend, Routes: table,
 	}
 	return backend, cfg
 }
@@ -293,8 +297,13 @@ func engineFor(m *meta, runDir string, table *routes.Table, deadline time.Durati
 // execute runs the engine with signal handling: 0 with the result JSON on
 // stdout and in result.json, 3 when the workflow finished but calls settled
 // failed during this invocation, 1 on a workflow error, 130 on interrupt
-// after printing the in-flight herder runs.
-func execute(runDir string, m *meta, backend *herder.Backend, engCfg engine.Config, script, argsJSON []byte, stdout, stderr io.Writer) int {
+// after printing the in-flight herder runs. The live view is closed as soon
+// as the engine returns, before any final output: on a shared TTY the
+// deferred lift would otherwise erase the result printed below the block,
+// and in plain mode the flushed transitions must precede the drover: exit
+// summary. A closed view passes writes through to the underlying writer.
+func execute(runDir string, m *meta, backend *herder.Backend, engCfg engine.Config, script, argsJSON []byte, stdout io.Writer, view *liveView) int {
+	stderr := io.Writer(view)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sig := make(chan os.Signal, 2)
@@ -324,6 +333,8 @@ func execute(runDir string, m *meta, backend *herder.Backend, engCfg engine.Conf
 		return fail(stderr, 1, "reading journal: %v", err)
 	}
 	result, err := engine.Run(ctx, engCfg, script, m.ScriptName, argsJSON)
+	// Close the live view before any final output (see the doc comment).
+	view.Close()
 	if err != nil {
 		if ctx.Err() != nil {
 			// An interrupt landing after a real workflow error keeps its

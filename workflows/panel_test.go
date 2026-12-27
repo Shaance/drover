@@ -301,6 +301,41 @@ func TestPanelMissingBrief(t *testing.T) {
 	}
 }
 
+// TestPanelDuplicateArtifact: two members resolving to the same artifact
+// path fail before any dispatch — parallel publication would otherwise be
+// last-writer-wins on the shared file, and replay could republish both.
+func TestPanelDuplicateArtifact(t *testing.T) {
+	for _, tc := range []struct{ name, argsJSON, wantPath string }{
+		{"same label", `{
+			"prompt": "Decide.",
+			"artifact_dir": "panel-out",
+			"members": [
+				{"model": "opus", "effort": "max", "role": "Decider", "label": "dup"},
+				{"model": "astra", "effort": "high", "role": "Skeptic", "label": "dup"}
+			]
+		}`, "panel-out/dup.md"},
+		{"same model without labels", `{
+			"prompt": "Decide.",
+			"artifact_dir": "panel-out",
+			"members": [
+				{"model": "opus", "effort": "max", "role": "Decider"},
+				{"model": "opus", "effort": "high", "role": "Skeptic"}
+			]
+		}`, "panel-out/opus.md"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newScriptRun(t, "panel.star", tc.argsJSON, nil, nil, nil)
+			err := h.runErr()
+			if err == nil || !strings.Contains(err.Error(), "duplicate artifact path "+tc.wantPath) {
+				t.Errorf("err = %v, want the duplicate artifact failure naming %s", err, tc.wantPath)
+			}
+			if n := len(h.fake.calls); n != 0 {
+				t.Errorf("duplicate artifact dispatched %d calls, want 0 (rejected before parallel)", n)
+			}
+		})
+	}
+}
+
 // TestPanelReplay: two fresh runs and a resume of the first return identical
 // result bytes, and the resume makes zero executor calls.
 func TestPanelReplay(t *testing.T) {

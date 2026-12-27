@@ -61,7 +61,7 @@ func openRunner(ctx context.Context, cfg Config, capLimit int) (*runner, error) 
 	if w == nil {
 		w = io.Discard
 	}
-	return &runner{
+	r := &runner{
 		cfg:       cfg,
 		ctx:       ctx,
 		sem:       make(chan struct{}, capLimit),
@@ -70,7 +70,12 @@ func openRunner(ctx context.Context, cfg Config, capLimit int) (*runner, error) 
 		j:         j,
 		telemetry: newProgressLog(cfg.RunDir),
 		resolved:  map[string]bool{},
-	}, nil
+	}
+	// Telemetry: mark the invocation boundary. progress.jsonl appends across
+	// resumes, so a viewer uses the latest "start" to tell this invocation's
+	// queued events from an earlier invocation's abandoned ones.
+	r.telemetry.emit(ProgressEvent{Type: "start", Time: now()})
+	return r, nil
 }
 
 func (r *runner) close() error {

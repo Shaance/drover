@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 )
 
@@ -123,9 +122,10 @@ func TestWriteSymlinkParent(t *testing.T) {
 }
 
 // TestSyncWriteChmodBeforeSync: a pipe accepts writes but refuses both chmod
-// (EINVAL) and sync (EBADF), so the returned error names the first failing
-// step. With the mode set before the sync the chmod error surfaces; with the
-// order swapped the sync error would, and this test would fail.
+// and sync. On macOS both fail with EINVAL, so only the PathError's Op names
+// the first failing step: with the mode set before the sync the chmod error
+// surfaces; with the order swapped the sync error would, and this test would
+// fail.
 func TestSyncWriteChmodBeforeSync(t *testing.T) {
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -134,8 +134,9 @@ func TestSyncWriteChmodBeforeSync(t *testing.T) {
 	defer r.Close()
 	defer w.Close()
 	err = syncWrite(w, []byte("x"), 0o644)
-	if !errors.Is(err, syscall.EINVAL) {
-		t.Errorf("syncWrite on a pipe: err = %v, want the chmod EINVAL (mode set before the sync)", err)
+	var pe *os.PathError
+	if !errors.As(err, &pe) || pe.Op != "chmod" {
+		t.Errorf("syncWrite on a pipe: err = %v, want the chmod PathError (mode set before the sync)", err)
 	}
 }
 

@@ -191,7 +191,7 @@ func (s *snapshot) recommend() string {
 	switch {
 	case s.Counts.Unresolved > 0:
 		ref := s.firstUnresolvedRef()
-		return fmt.Sprintf("check interrupted launch: herder status %s, then run: drover resume %s (%d call(s) need check)", ref, s.RunID, s.Counts.Unresolved)
+		return fmt.Sprintf("check interrupted launch: herder status %s; unresolved calls are not auto-retried on resume (inspect and start a new run or reroute) (%d call(s) need check)", ref, s.Counts.Unresolved)
 	case s.orphaned:
 		return fmt.Sprintf("run: drover resume %s (drover exited; %d call(s) open)", s.RunID, open)
 	case s.Counts.Failed > 0 && s.Status != "running":
@@ -225,19 +225,22 @@ func (s *snapshot) firstUnresolvedRef() string {
 }
 
 // routePairs returns the recorded routes snapshot as sorted name=executor:model
-// pairs, the same pairs the routes: line has always printed.
-func routePairs(m *meta) []string {
+// pairs, the same pairs the routes: line has always printed. A corrupt
+// snapshot is an error, not an empty list: status has always exited 1 on
+// unreadable recorded routes, and silently dropping them would hide the
+// corruption.
+func routePairs(m *meta) ([]string, error) {
 	if len(m.Routes) == 0 {
-		return nil
+		return nil, nil
 	}
 	models, err := routes.ReadSnapshot(m.Routes)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("meta.json routes: %w", err)
 	}
 	var pairs []string
 	for name, e := range models {
 		pairs = append(pairs, name+"="+e.Executor+":"+e.Model)
 	}
 	slices.Sort(pairs)
-	return pairs
+	return pairs, nil
 }

@@ -243,6 +243,44 @@ func TestSwarmMissingModel(t *testing.T) {
 	}
 }
 
+// TestSwarmDuplicateArtifact: duplicate effective artifact destinations —
+// repeated ids under artifact_dir, identical explicit artifacts, or a
+// synthesizer destination overlapping a task — fail before any dispatch.
+func TestSwarmDuplicateArtifact(t *testing.T) {
+	for _, tc := range []struct{ name, argsJSON, want string }{
+		{"duplicate id with artifact_dir", `{
+			"default_model": "opus", "artifact_dir": "swarm-out",
+			"tasks": [
+				{"id": "t1", "prompt": "Audit A."},
+				{"id": "t1", "prompt": "Audit B."}
+			]
+		}`, "duplicate artifact path swarm-out/t1.md"},
+		{"duplicate explicit artifact", `{
+			"default_model": "opus",
+			"tasks": [
+				{"id": "t1", "prompt": "Audit A.", "artifact": "out/same.md"},
+				{"id": "t2", "prompt": "Audit B.", "artifact": "out/same.md"}
+			]
+		}`, "duplicate artifact path out/same.md"},
+		{"synthesizer collides with a task", `{
+			"default_model": "opus", "artifact_dir": "swarm-out",
+			"tasks": [{"id": "t1", "prompt": "Audit A."}],
+			"synthesizer": {"model": "astra", "effort": "max", "prompt": "Combine.", "artifact": "swarm-out/t1.md"}
+		}`, "synthesizer artifact swarm-out/t1.md collides with a task artifact"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newScriptRun(t, "swarm.star", tc.argsJSON, nil, nil, nil)
+			err := h.runErr()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err = %v, want it to contain %q", err, tc.want)
+			}
+			if n := len(h.fake.calls); n != 0 {
+				t.Errorf("duplicate artifact dispatched %d calls, want 0 (rejected before parallel)", n)
+			}
+		})
+	}
+}
+
 // TestSwarmReplay: two fresh runs and a resume of the first return identical
 // result bytes, and the resume makes zero executor calls.
 func TestSwarmReplay(t *testing.T) {
