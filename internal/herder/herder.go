@@ -136,6 +136,9 @@ func (b *Backend) Run(ctx context.Context, call engine.Call) (engine.Outcome, er
 		return *launch.failed, nil
 	}
 	b.register(launch.runID)
+	if call.OnLaunched != nil {
+		call.OnLaunched(launch.runID)
+	}
 	out, err := b.waitSettled(ctx, launch.runID, b.remaining(call), launch.replayed, launch.turn, call.Options.Schema != nil)
 	if err != nil {
 		// The attempt stays open; the possibly-live run stays registered.
@@ -168,6 +171,9 @@ func (b *Backend) Correct(ctx context.Context, call engine.Call, prev engine.Out
 	if launch.failed != nil {
 		b.unregister(prev.RunRef)
 		return *launch.failed, nil
+	}
+	if call.OnLaunched != nil {
+		call.OnLaunched(launch.runID)
 	}
 	out, err := b.waitSettled(ctx, launch.runID, 10*time.Minute, false, launch.turn, call.Options.Schema != nil)
 	if err != nil {
