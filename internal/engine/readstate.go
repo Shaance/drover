@@ -39,11 +39,7 @@ func ReadState(runDir string) ([]CallState, error) {
 	}
 	out := make([]CallState, 0, len(idx.keys))
 	for key, ks := range idx.keys {
-		cs, err := ks.callState(key)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, cs)
+		out = append(out, ks.callState(key))
 	}
 	slices.SortFunc(out, func(a, b CallState) int {
 		if c := strings.Compare(a.Path, b.Path); c != 0 {

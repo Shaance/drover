@@ -80,7 +80,7 @@ func (r *runner) close() error { return r.j.close() }
 // It returns the durable dispatch line's time: the journal's original time on
 // a re-attach, the just-written line's time on a fresh dispatch. A new dispatch
 // line beyond Config.MaxCalls is refused with a call-cap error.
-func (r *runner) gate(d *dispatchLine) (time.Time, error) {
+func (r *runner) gate(d *dispatchLine, t time.Time) (time.Time, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := r.ctx.Err(); err != nil {
@@ -94,7 +94,7 @@ func (r *runner) gate(d *dispatchLine) (time.Time, error) {
 		return time.Time{}, stoppedError{"workflow already stopping (unresolved call)"}
 	}
 	if ks, ok := r.j.idx.lookup(d.Key); ok && ks.disp.Attempt == d.Attempt {
-		return journalTime("dispatch", ks.disp.Time)
+		return ks.dispAt, nil
 	}
 	if r.cfg.MaxCalls > 0 && r.j.dispatchCount() >= r.cfg.MaxCalls {
 		return time.Time{}, fmt.Errorf("call cap of %d reached: refusing dispatch of %s attempt %d", r.cfg.MaxCalls, d.Path, d.Attempt)
@@ -102,7 +102,7 @@ func (r *runner) gate(d *dispatchLine) (time.Time, error) {
 	if err := r.j.appendDispatch(d); err != nil {
 		return time.Time{}, err
 	}
-	return journalTime("dispatch", d.Time)
+	return t, nil
 }
 
 func (r *runner) stop(err error) {

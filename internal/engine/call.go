@@ -3,6 +3,7 @@ package engine
 import (
 	"encoding/json"
 	"fmt"
+	"time"
 )
 
 // answer answers one agent() invocation: from the journal when the key has
@@ -65,11 +66,12 @@ func (r *runner) dispatch(call Call) (json.RawMessage, bool, error) {
 	case <-r.ctx.Done():
 		return nil, false, r.fail(r.ctx.Err())
 	}
+	t := time.Now().UTC().Round(0)
 	d := &dispatchLine{
-		Type: "dispatch", Time: now(), Key: call.Key, Path: call.Path,
+		Type: "dispatch", Time: t.Format(time.RFC3339Nano), Key: call.Key, Path: call.Path,
 		Attempt: call.Attempt, Route: routeOf(call.Route), Label: call.Options.Label,
 	}
-	dispatchedAt, err := r.gate(d)
+	dispatchedAt, err := r.gate(d, t)
 	if err != nil {
 		return nil, false, r.fail(err)
 	}

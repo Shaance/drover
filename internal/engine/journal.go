@@ -49,17 +49,20 @@ func routeOf(r Route) routeJSON {
 func journalTime(kind, value string) (time.Time, error) {
 	t, err := time.Parse(time.RFC3339Nano, value)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("journal: bad %s time %q: %w", kind, value, err)
+		return time.Time{}, fmt.Errorf("bad %s time %q: %w", kind, value, err)
 	}
 	return t, nil
 }
 
 // keyState is the loaded journal state for one call key: the latest dispatch
-// and settle lines. The dispatch is a value because a key exists only through
-// its first dispatch; the loader rejects a settle without one.
+// and settle lines with their times parsed at load. The dispatch is a value
+// because a key exists only through its first dispatch; the loader rejects a
+// settle without one.
 type keyState struct {
-	disp dispatchLine
-	sett *settleLine
+	disp   dispatchLine
+	sett   *settleLine
+	dispAt time.Time
+	settAt time.Time // zero when the key never settled
 }
 
 // settled: a settle line with no newer dispatch; the one rule replay and the
@@ -70,24 +73,21 @@ func (ks keyState) settled() bool {
 
 // callState projects the key's lines into the read-only view. Settled keeps
 // the latest settle time even while a newer attempt is open (stall clock).
-func (ks keyState) callState(key string) (CallState, error) {
+// The times were parsed at load, so the projection cannot fail.
+func (ks keyState) callState(key string) CallState {
 	cs := CallState{Key: key}
-	var err error
 	if ks.settled() {
 		cs.Path, cs.Attempt = ks.sett.Path, ks.sett.Attempt
 		cs.Status, cs.RunRef = ks.sett.Status, ks.sett.RunRef
-		cs.Settled, err = journalTime("settle", ks.sett.Time)
-		if err == nil {
-			cs.Dispatched, err = journalTime("dispatch", ks.disp.Time)
-		}
+		cs.Settled, cs.Dispatched = ks.settAt, ks.dispAt
 	} else {
 		cs.Path, cs.Attempt = ks.disp.Path, ks.disp.Attempt
-		cs.Dispatched, err = journalTime("dispatch", ks.disp.Time)
-		if err == nil && ks.sett != nil {
-			cs.Settled, err = journalTime("settle", ks.sett.Time)
+		cs.Dispatched = ks.dispAt
+		if ks.sett != nil {
+			cs.Settled = ks.settAt
 		}
 	}
-	return cs, err
+	return cs
 }
 
 // index is the journal's parsed content, built only by parseIndex.
@@ -98,12 +98,25 @@ type index struct {
 }
 
 // parseIndex parses the complete prefix of data and returns the index with
-// the prefix's length.
+// the prefix's length. The kept lines' times are parsed once here, so no
+// reader re-parses them; an unparsable time fails the load.
 func parseIndex(data []byte) (index, int64, error) {
 	idx := index{keys: map[string]keyState{}, latest: map[string]Status{}}
 	good := completePrefix(data)
 	if err := idx.load(data[:good]); err != nil {
 		return index{}, 0, err
+	}
+	for key, ks := range idx.keys {
+		var err error
+		if ks.dispAt, err = journalTime("dispatch", ks.disp.Time); err != nil {
+			return index{}, 0, fmt.Errorf("key %q: %w", key, err)
+		}
+		if ks.sett != nil {
+			if ks.settAt, err = journalTime("settle", ks.sett.Time); err != nil {
+				return index{}, 0, fmt.Errorf("key %q: %w", key, err)
+			}
+		}
+		idx.keys[key] = ks
 	}
 	return idx, good, nil
 }
