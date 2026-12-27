@@ -24,6 +24,9 @@ type dispatchLine struct {
 	// telemetry for the progress view: old journals decode it as "" and
 	// replay never reads it.
 	Phase string `json:"phase,omitempty"`
+	// Kind is the call kind ("direct" for implement()); empty for review
+	// calls, so v0 journals keep byte-identical dispatch lines.
+	Kind CallKind `json:"kind,omitempty"`
 }
 
 type settleLine struct {
@@ -37,6 +40,11 @@ type settleLine struct {
 	Value   json.RawMessage `json:"value"`
 	Report  string          `json:"report"`
 	Error   string          `json:"error"`
+	// Worktree and Verify are the direct-call settlement record: the managed
+	// worktree path and the verification receipt. Both are omitempty, so
+	// review settles keep their v0 bytes.
+	Worktree string         `json:"worktree,omitempty"`
+	Verify   *VerifyReceipt `json:"verify,omitempty"`
 }
 
 type routeJSON struct {
@@ -88,16 +96,18 @@ func (ks keyState) settled() bool {
 // the latest settle time even while a newer attempt is open (stall clock).
 // The times were parsed at load, so the projection cannot fail; settAt is
 // zero exactly when sett is nil (parseIndex sets them together), so both
-// times project unconditionally. Label, Phase and Route come from the latest
-// dispatch line, Error from the settle; all four are additive read-only
-// projections that replay never reads.
+// times project unconditionally. Label, Phase, Kind and Route come from the
+// latest dispatch line, Error, Worktree and Verify from the settle; all are
+// additive read-only projections that replay never reads.
 func (ks keyState) callState(key string) CallState {
 	cs := CallState{Key: key, Dispatched: ks.dispAt, Settled: ks.settAt,
-		Label: ks.disp.Label, Phase: ks.disp.Phase, Route: routeFromJSON(ks.disp.Route)}
+		Label: ks.disp.Label, Phase: ks.disp.Phase, Route: routeFromJSON(ks.disp.Route),
+		Kind: ks.disp.Kind}
 	if ks.settled() {
 		cs.Path, cs.Attempt = ks.sett.Path, ks.sett.Attempt
 		cs.Status, cs.RunRef = ks.sett.Status, ks.sett.RunRef
 		cs.Error = ks.sett.Error
+		cs.Worktree, cs.Verify = ks.sett.Worktree, ks.sett.Verify
 	} else {
 		cs.Path, cs.Attempt = ks.disp.Path, ks.disp.Attempt
 	}

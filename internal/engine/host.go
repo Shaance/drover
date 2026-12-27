@@ -31,6 +31,10 @@ type threadState struct {
 	phase     string // latest phase() title on this thread; child threads inherit it
 	counts    map[string]int
 	ancestors map[string]string // frame identity -> function name
+	// scope is the path-reservation scope of the enclosing parallel() frame,
+	// nil outside one; child threads inherit it, and each parallel() call
+	// gives its own children a fresh scope (see flow.go).
+	scope *pathScope
 }
 
 func newHost(r *runner, args json.RawMessage) *host {
@@ -44,10 +48,12 @@ func (h *host) newThread(parent *starlark.Thread, path string) *starlark.Thread 
 	t := &starlark.Thread{Name: path}
 	ancestors := map[string]string{}
 	var phase string
+	var scope *pathScope
 	if parent != nil {
 		t.Print = parent.Print
 		ps := ts(parent)
 		phase = ps.phase
+		scope = ps.scope
 		for k, v := range ps.ancestors {
 			ancestors[k] = v
 		}
@@ -55,7 +61,7 @@ func (h *host) newThread(parent *starlark.Thread, path string) *starlark.Thread 
 			ancestors[k] = v
 		}
 	}
-	t.SetLocal("state", &threadState{path: path, phase: phase, counts: map[string]int{}, ancestors: ancestors})
+	t.SetLocal("state", &threadState{path: path, phase: phase, counts: map[string]int{}, ancestors: ancestors, scope: scope})
 	t.SetMaxExecutionSteps(maxSteps)
 	t.OnMaxSteps = func(th *starlark.Thread) {
 		th.Cancel(fmt.Sprintf("step limit of %d exceeded", maxSteps))
@@ -103,12 +109,13 @@ func (h *host) predeclared() (starlark.StringDict, error) {
 	}
 	argsVal.Freeze() // shared with every script thread
 	return starlark.StringDict{
-		"agent":    starlark.NewBuiltin("agent", h.agent),
-		"parallel": starlark.NewBuiltin("parallel", h.parallel),
-		"pipeline": starlark.NewBuiltin("pipeline", h.pipeline),
-		"phase":    starlark.NewBuiltin("phase", h.phase),
-		"log":      starlark.NewBuiltin("log", h.log),
-		"args":     argsVal,
+		"agent":     starlark.NewBuiltin("agent", h.agent),
+		"implement": starlark.NewBuiltin("implement", h.implement),
+		"parallel":  starlark.NewBuiltin("parallel", h.parallel),
+		"pipeline":  starlark.NewBuiltin("pipeline", h.pipeline),
+		"phase":     starlark.NewBuiltin("phase", h.phase),
+		"log":       starlark.NewBuiltin("log", h.log),
+		"args":      argsVal,
 	}, nil
 }
 

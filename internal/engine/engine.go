@@ -216,7 +216,7 @@ func Run(ctx context.Context, cfg Config, script []byte, filename string, args j
 // isPredeclared reports the script surface names to the resolver.
 func isPredeclared(name string) bool {
 	switch name {
-	case "agent", "parallel", "pipeline", "phase", "log", "args":
+	case "agent", "implement", "parallel", "pipeline", "phase", "log", "args":
 		return true
 	}
 	return false

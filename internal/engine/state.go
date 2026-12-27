@@ -29,8 +29,13 @@ func (e unresolvedError) Error() string { return "call " + e.path + " settled un
 // settleable reports the outcome statuses the engine settles from. Anything
 // else (empty, schema_null, unknown) leaves the attempt open.
 func settleable(s Status) bool {
-	return s == StatusOK || s == StatusFailed || s == StatusUnresolved
+	return s == StatusOK || s == StatusFailed || s == StatusVerifyFailed || s == StatusUnresolved
 }
+
+// reviewSettleable is the outcome set an agent() call settles from: the
+// direct-only verify_failed status is refused on the review path, where no
+// verification ever ran.
+func reviewSettleable(s Status) bool { return settleable(s) && s != StatusVerifyFailed }
 
 // runner carries one Run invocation: the configuration, the cap semaphore,
 // the workflow stop state and the journal. mu guards the stop state; the
@@ -50,6 +55,12 @@ type runner struct {
 	primary    error
 	unresolved []string
 	resolved   map[string]bool // paths whose terminal replay hit returned a result this run
+
+	// cleanOnce/cleanErr latch the one CleanTracks check per invocation: it
+	// runs lazily on the first direct dispatch, so review-only runs and
+	// fully replayed resumes never touch the checkout.
+	cleanOnce sync.Once
+	cleanErr  error
 }
 
 func openRunner(ctx context.Context, cfg Config, capLimit int) (*runner, error) {

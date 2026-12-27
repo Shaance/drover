@@ -297,16 +297,19 @@ func runScript(t *testing.T, cfg Config, script, args string) (json.RawMessage, 
 // journalLine is the test view of one journal line, read by literal field
 // names.
 type journalLine struct {
-	Type    string          `json:"type"`
-	Time    string          `json:"time"`
-	Key     string          `json:"key"`
-	Path    string          `json:"path"`
-	Attempt int             `json:"attempt"`
-	Label   string          `json:"label"`
-	Status  Status          `json:"status"`
-	Value   json.RawMessage `json:"value"`
-	Report  string          `json:"report"`
-	Error   string          `json:"error"`
+	Type     string          `json:"type"`
+	Time     string          `json:"time"`
+	Key      string          `json:"key"`
+	Path     string          `json:"path"`
+	Attempt  int             `json:"attempt"`
+	Label    string          `json:"label"`
+	Kind     CallKind        `json:"kind"`
+	Status   Status          `json:"status"`
+	Value    json.RawMessage `json:"value"`
+	Report   string          `json:"report"`
+	Error    string          `json:"error"`
+	Worktree string          `json:"worktree"`
+	Verify   *VerifyReceipt  `json:"verify"`
 }
 
 func readJournal(t *testing.T, runDir string) []journalLine {

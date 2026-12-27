@@ -52,10 +52,11 @@ func (r *runner) answer(call Call) (json.RawMessage, bool, error) {
 	return r.dispatch(call)
 }
 
-// dispatch runs one attempt under the concurrency cap. Per the contract
-// amendment the engine settles only from an executor Outcome with status ok,
-// failed or unresolved: a Go error, a cancelled context or any other status
-// leaves the attempt open (no settle line) and stops the workflow.
+// dispatch runs one review attempt under the concurrency cap. Per the
+// contract amendment the engine settles only from an executor Outcome with
+// status ok, failed or unresolved: a Go error, a cancelled context or any
+// other status leaves the attempt open (no settle line) and stops the
+// workflow.
 func (r *runner) dispatch(call Call) (json.RawMessage, bool, error) {
 	var sch *jsonschema.Schema
 	if call.Options.Schema != nil {
@@ -65,31 +66,11 @@ func (r *runner) dispatch(call Call) (json.RawMessage, bool, error) {
 			return nil, false, r.fail(fmt.Errorf("agent %s: schema does not compile: %s", call.Path, oneLine(err.Error())))
 		}
 	}
-	// Telemetry: the call is queued until it holds a cap slot, so a viewer
-	// sees it now, before any journal line exists. Best-effort only.
-	r.telemetry.emit(ProgressEvent{Type: "queued", Time: now(), Key: call.Key, Path: call.Path,
-		Label: call.Options.Label, Phase: call.Options.Phase, Route: routeRef(call.Route)})
-	select {
-	case r.sem <- struct{}{}:
-		defer func() { <-r.sem }()
-	case <-r.ctx.Done():
-		return nil, false, r.fail(r.ctx.Err())
-	}
-	t := time.Now().UTC().Round(0)
-	d := &dispatchLine{
-		Type: "dispatch", Time: t.Format(time.RFC3339Nano), Key: call.Key, Path: call.Path,
-		Attempt: call.Attempt, Route: routeOf(call.Route), Label: call.Options.Label, Phase: call.Options.Phase,
-	}
-	dispatchedAt, err := r.gate(d, t)
+	call, release, err := r.startAttempt(call)
 	if err != nil {
-		return nil, false, r.fail(err)
+		return nil, false, err
 	}
-	call.DispatchedAt = dispatchedAt
-	// The executor reports the live backend run ID through this hook while
-	// the call is in flight (internal/herder wires the call in a follow-up).
-	call.OnLaunched = func(runRef string) {
-		r.telemetry.emit(ProgressEvent{Type: "launched", Time: now(), Key: call.Key, Attempt: call.Attempt, RunRef: runRef})
-	}
+	defer release()
 	out, err := r.cfg.Exec.Run(r.ctx, call)
 	if ctxErr := r.ctx.Err(); ctxErr != nil {
 		// Cancelled whatever the executor returned: the attempt's outcome is
@@ -99,10 +80,45 @@ func (r *runner) dispatch(call Call) (json.RawMessage, bool, error) {
 	if err != nil {
 		return nil, false, r.fail(fmt.Errorf("agent %s: executor: %w", call.Path, err))
 	}
-	if !settleable(out.Status) {
+	if !reviewSettleable(out.Status) {
 		return nil, false, r.fail(fmt.Errorf("agent %s: executor returned unknown status %q", call.Path, out.Status))
 	}
 	return r.finish(call, out, sch)
+}
+
+// startAttempt is the dispatch prologue shared by review and direct calls:
+// the queued telemetry, the cap slot, the journaled dispatch line through
+// the gate, and the launched hook. The returned Call carries DispatchedAt
+// and OnLaunched; the caller must invoke release when the attempt ends.
+func (r *runner) startAttempt(call Call) (Call, func(), error) {
+	// Telemetry: the call is queued until it holds a cap slot, so a viewer
+	// sees it now, before any journal line exists. Best-effort only.
+	r.telemetry.emit(ProgressEvent{Type: "queued", Time: now(), Key: call.Key, Path: call.Path,
+		Label: call.Options.Label, Phase: call.Options.Phase, Route: routeRef(call.Route)})
+	select {
+	case r.sem <- struct{}{}:
+	case <-r.ctx.Done():
+		return call, nil, r.fail(r.ctx.Err())
+	}
+	release := func() { <-r.sem }
+	t := time.Now().UTC().Round(0)
+	d := &dispatchLine{
+		Type: "dispatch", Time: t.Format(time.RFC3339Nano), Key: call.Key, Path: call.Path,
+		Attempt: call.Attempt, Route: routeOf(call.Route), Label: call.Options.Label, Phase: call.Options.Phase,
+		Kind: call.Kind,
+	}
+	dispatchedAt, err := r.gate(d, t)
+	if err != nil {
+		release()
+		return call, nil, r.fail(err)
+	}
+	call.DispatchedAt = dispatchedAt
+	// The executor reports the live backend run ID through this hook while
+	// the call is in flight (internal/herder wires the call in a follow-up).
+	call.OnLaunched = func(runRef string) {
+		r.telemetry.emit(ProgressEvent{Type: "launched", Time: now(), Key: call.Key, Attempt: call.Attempt, RunRef: runRef})
+	}
+	return call, release, nil
 }
 
 // validated runs the schema check and the one correction. It returns the
@@ -136,7 +152,7 @@ func (r *runner) validated(call Call, out Outcome, sch *jsonschema.Schema) (Outc
 	if err != nil {
 		return out, nil, fmt.Errorf("agent %s: correction: %w", call.Path, err)
 	}
-	if !settleable(corr.Status) {
+	if !reviewSettleable(corr.Status) {
 		return out, nil, fmt.Errorf("agent %s: correction returned unknown status %q", call.Path, corr.Status)
 	}
 	out = mergeOutcome(out, corr)

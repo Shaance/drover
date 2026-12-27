@@ -1,0 +1,475 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// fakeDirect is a fakeExec that also implements DirectExecutor: RunDirect
+// answers from canned per-label outcomes (or Go errors) and records the
+// direct calls separately from the review calls.
+type fakeDirect struct {
+	fakeExec
+	mu       sync.Mutex
+	directs  []Call
+	outcomes map[string]Outcome
+	errs     map[string]error
+}
+
+func (f *fakeDirect) RunDirect(_ context.Context, call Call) (Outcome, error) {
+	f.mu.Lock()
+	f.directs = append(f.directs, call)
+	out, ok := f.outcomes[call.Options.Label]
+	err := f.errs[call.Options.Label]
+	f.mu.Unlock()
+	if err != nil {
+		return Outcome{}, err
+	}
+	if !ok {
+		return Outcome{Status: StatusOK, RunRef: "run-" + call.Options.Label, Worktree: "/wt/" + call.Options.Label,
+			Verify: &VerifyReceipt{Verdict: "pass", ScopeOK: true}}, nil
+	}
+	return out, nil
+}
+
+func (f *fakeDirect) numDirects() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.directs)
+}
+
+func intPtr(n int) *int { return &n }
+
+// directConfig is a test config with the pinned base SHA implement() needs.
+func directConfig(t *testing.T, exec Executor, res Resolver) Config {
+	t.Helper()
+	cfg := testConfig(t, exec, res)
+	cfg.BaseSHA = strings.Repeat("1", 40)
+	return cfg
+}
+
+const twoImplementScript = `def main():
+    rs = parallel([
+        lambda: implement("do a", model="m", paths=["a"], checks=["make a"], label="a"),
+        lambda: implement("do b", model="m", paths=["b"], checks=["make b"], label="b"),
+    ])
+    return rs
+`
+
+// TestImplementParallelReceipts: two sibling implement() calls in one
+// parallel() both succeed and return the full uniform receipt dict,
+// including a nullable exit_code; the journal carries the additive
+// kind/worktree/verify fields and ReadState projects them.
+func TestImplementParallelReceipts(t *testing.T) {
+	fake := &fakeDirect{outcomes: map[string]Outcome{
+		"a": {Status: StatusOK, RunRef: "run-a", Worktree: "/wt/a", Verify: &VerifyReceipt{
+			Verdict: "pass", ScopeOK: true,
+			Checks:       []CheckResult{{Cmd: "make a", ExitCode: intPtr(0), Passed: true}},
+			ChangedFiles: []string{"a/x.go"},
+		}},
+		"b": {Status: StatusOK, RunRef: "run-b", Worktree: "/wt/b", Verify: &VerifyReceipt{
+			Verdict: "pass", ScopeOK: true,
+			Checks:       []CheckResult{{Cmd: "make b", ExitCode: nil, Passed: false}},
+			ChangedFiles: []string{"b/y.go"},
+		}},
+	}}
+	cfg := directConfig(t, fake, fakeResolver{})
+	result, err := runScript(t, cfg, twoImplementScript, "")
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	base := strings.Repeat("1", 40)
+	assertJSONEqual(t, "result", result, `[
+		{"status":"ok","run_id":"run-a","worktree":"/wt/a","base_sha":"`+base+`","scope_ok":true,
+		 "checks":[{"cmd":"make a","exit_code":0,"passed":true}],"changed_files":["a/x.go"],
+		 "report_path":"","error":""},
+		{"status":"ok","run_id":"run-b","worktree":"/wt/b","base_sha":"`+base+`","scope_ok":true,
+		 "checks":[{"cmd":"make b","exit_code":null,"passed":false}],"changed_files":["b/y.go"],
+		 "report_path":"","error":""}
+	]`)
+	if n := fake.numDirects(); n != 2 {
+		t.Fatalf("want 2 direct calls, got %d", n)
+	}
+	for _, c := range fake.directs {
+		if c.Kind != CallKindDirect || c.Direct == nil {
+			t.Errorf("call %s: kind %q direct %v, want a direct call", c.Path, c.Kind, c.Direct != nil)
+		}
+		if c.Direct.BaseSHA != base || c.Attempt != 1 || c.Reattached {
+			t.Errorf("call %s: base %q attempt %d reattached %v", c.Path, c.Direct.BaseSHA, c.Attempt, c.Reattached)
+		}
+	}
+	lines := readJournal(t, cfg.RunDir)
+	for _, d := range dispatchesOf(lines) {
+		if d.Kind != CallKindDirect {
+			t.Errorf("dispatch %s: kind %q, want direct", d.Path, d.Kind)
+		}
+	}
+	settles := settlesOf(lines)
+	if len(settles) != 2 || settles[0].Worktree == "" || settles[0].Verify == nil {
+		t.Errorf("settles %+v, want worktree and verify on each", settles)
+	}
+	states, err := ReadState(cfg.RunDir)
+	if err != nil {
+		t.Fatalf("ReadState: %v", err)
+	}
+	for _, cs := range states {
+		if cs.Kind != CallKindDirect || cs.Worktree == "" || cs.Verify == nil || cs.Status != StatusOK {
+			t.Errorf("state %+v, want kind direct with worktree, verify and ok", cs)
+		}
+	}
+}
+
+// TestImplementOverlapGuard: sibling implement() calls with pairwise
+// overlapping paths inside one parallel() are refused before the conflicting
+// sibling launches; allow_overlap=True permits the race; calls outside a
+// parallel() frame are not guarded.
+func TestImplementOverlapGuard(t *testing.T) {
+	t.Run("prefix overlap rejected", func(t *testing.T) {
+		script := `def main():
+    return parallel([
+        lambda: implement("do a", model="m", paths=["x"], checks=["c"], label="a"),
+        lambda: implement("do b", model="m", paths=["x/y"], checks=["c"], label="b"),
+    ])
+`
+		fake := &fakeDirect{}
+		cfg := directConfig(t, fake, fakeResolver{})
+		_, err := runScript(t, cfg, script, "")
+		if err == nil || !strings.Contains(err.Error(), "overlap") {
+			t.Fatalf("err = %v, want an overlap refusal", err)
+		}
+		if n := fake.numDirects(); n > 1 {
+			t.Errorf("conflicting sibling launched: %d direct calls, want at most 1", n)
+		}
+	})
+	t.Run("equal paths rejected", func(t *testing.T) {
+		script := `def main():
+    return parallel([
+        lambda: implement("do a", model="m", paths=["x"], checks=["c"], label="a"),
+        lambda: implement("do b", model="m", paths=["x"], checks=["c"], label="b"),
+    ])
+`
+		fake := &fakeDirect{}
+		cfg := directConfig(t, fake, fakeResolver{})
+		if _, err := runScript(t, cfg, script, ""); err == nil || !strings.Contains(err.Error(), "overlap") {
+			t.Fatalf("err = %v, want an overlap refusal", err)
+		}
+	})
+	t.Run("allow_overlap permits the race", func(t *testing.T) {
+		script := `def main():
+    return parallel([
+        lambda: implement("do a", model="m", paths=["x"], checks=["c"], label="a", allow_overlap=True),
+        lambda: implement("do b", model="m", paths=["x"], checks=["c"], label="b", allow_overlap=True),
+    ])
+`
+		fake := &fakeDirect{}
+		cfg := directConfig(t, fake, fakeResolver{})
+		if _, err := runScript(t, cfg, script, ""); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if n := fake.numDirects(); n != 2 {
+			t.Errorf("want 2 direct calls racing, got %d", n)
+		}
+	})
+	t.Run("sequential calls outside parallel are unguarded", func(t *testing.T) {
+		script := `def main():
+    a = implement("do a", model="m", paths=["x"], checks=["c"], label="a")
+    b = implement("do b", model="m", paths=["x/y"], checks=["c"], label="b")
+    return [a, b]
+`
+		fake := &fakeDirect{}
+		cfg := directConfig(t, fake, fakeResolver{})
+		if _, err := runScript(t, cfg, script, ""); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if n := fake.numDirects(); n != 2 {
+			t.Errorf("want 2 direct calls, got %d", n)
+		}
+	})
+}
+
+// TestImplementValidation: bad implement() arguments fail fast with zero
+// executor calls.
+func TestImplementValidation(t *testing.T) {
+	for _, tc := range []struct{ name, script, want string }{
+		{"empty prompt", `def main():
+    return implement("", model="m", paths=["a"], checks=["c"])
+`, "prompt"},
+		{"empty model", `def main():
+    return implement("p", model="", paths=["a"], checks=["c"])
+`, "model"},
+		{"missing paths", `def main():
+    return implement("p", model="m", checks=["c"])
+`, "paths"},
+		{"empty paths", `def main():
+    return implement("p", model="m", paths=[], checks=["c"])
+`, "paths"},
+		{"absolute path", `def main():
+    return implement("p", model="m", paths=["/a"], checks=["c"])
+`, "absolute"},
+		{"dotdot path", `def main():
+    return implement("p", model="m", paths=["a/../b"], checks=["c"])
+`, ".."},
+		{"empty segment", `def main():
+    return implement("p", model="m", paths=["a//b"], checks=["c"])
+`, "empty segment"},
+		{"missing checks", `def main():
+    return implement("p", model="m", paths=["a"])
+`, "checks"},
+		{"empty checks", `def main():
+    return implement("p", model="m", paths=["a"], checks=[])
+`, "checks"},
+		{"empty check", `def main():
+    return implement("p", model="m", paths=["a"], checks=[""])
+`, "checks[0]"},
+		{"empty ignore_globs entry", `def main():
+    return implement("p", model="m", paths=["a"], checks=["c"], ignore_globs=[""])
+`, "ignore_globs[0]"},
+		{"schema rejected", `def main():
+    return implement("p", model="m", paths=["a"], checks=["c"], schema={"type": "object"})
+`, "not supported by implement()"},
+		{"artifact rejected", `def main():
+    return implement("p", model="m", paths=["a"], checks=["c"], artifact="out.md")
+`, "not supported by implement()"},
+		{"unknown option", `def main():
+    return implement("p", model="m", paths=["a"], checks=["c"], bogus=1)
+`, "unknown option"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeDirect{}
+			cfg := directConfig(t, fake, fakeResolver{})
+			_, err := runScript(t, cfg, tc.script, "")
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want it to contain %q", err, tc.want)
+			}
+			if n := fake.numDirects(); n != 0 {
+				t.Errorf("validation failure dispatched %d direct calls, want 0", n)
+			}
+		})
+	}
+}
+
+// TestImplementCleanTracks: the CleanTracks check runs once, lazily on the
+// first direct dispatch: it refuses a dirty tracked checkout for implement()
+// while agent() ignores it, and a fully replayed resume never runs it.
+func TestImplementCleanTracks(t *testing.T) {
+	dirty := errors.New("dirty tracked checkout")
+	t.Run("implement refused, agent ignored", func(t *testing.T) {
+		var cleans int
+		fake := &fakeDirect{}
+		cfg := directConfig(t, fake, fakeResolver{})
+		cfg.CleanTracks = func(context.Context) error { cleans++; return dirty }
+		if _, err := runScript(t, cfg, `def main():
+    return implement("p", model="m", paths=["a"], checks=["c"], label="a")
+`, ""); err == nil || !strings.Contains(err.Error(), "dirty tracked checkout") {
+			t.Fatalf("err = %v, want the clean-tracks refusal", err)
+		}
+		if cleans != 1 {
+			t.Errorf("CleanTracks ran %d times, want 1", cleans)
+		}
+		if n := fake.numDirects(); n != 0 {
+			t.Errorf("refused run dispatched %d direct calls, want 0", n)
+		}
+		// A review-only run never consults CleanTracks.
+		cfg2 := directConfig(t, &fakeExec{}, fakeResolver{})
+		cfg2.CleanTracks = func(context.Context) error { cleans++; return dirty }
+		if _, err := runScript(t, cfg2, `def main():
+    return agent("p", model="m", label="r")
+`, ""); err != nil {
+			t.Fatalf("agent run: %v", err)
+		}
+		if cleans != 1 {
+			t.Errorf("agent() consulted CleanTracks: %d runs, want 1", cleans)
+		}
+	})
+	t.Run("once across sibling calls", func(t *testing.T) {
+		var cleans int
+		fake := &fakeDirect{}
+		cfg := directConfig(t, fake, fakeResolver{})
+		cfg.CleanTracks = func(context.Context) error { cleans++; return dirty }
+		_, _ = runScript(t, cfg, twoImplementScript, "")
+		if cleans != 1 {
+			t.Errorf("CleanTracks ran %d times for two calls, want 1", cleans)
+		}
+	})
+	t.Run("terminal replay never checks", func(t *testing.T) {
+		fake := &fakeDirect{}
+		cfg := directConfig(t, fake, fakeResolver{})
+		cfg.CleanTracks = func(context.Context) error { return nil }
+		script := `def main():
+    return implement("p", model="m", paths=["a"], checks=["c"], label="a")
+`
+		result1, err := runScript(t, cfg, script, "")
+		if err != nil {
+			t.Fatalf("run 1: %v", err)
+		}
+		var cleans int
+		cfg.CleanTracks = func(context.Context) error { cleans++; return dirty }
+		result2, err := runScript(t, cfg, script, "")
+		if err != nil {
+			t.Fatalf("resume: %v", err)
+		}
+		if cleans != 0 {
+			t.Errorf("replayed resume ran CleanTracks %d times, want 0", cleans)
+		}
+		if string(result1) != string(result2) {
+			t.Errorf("resume result differs: %s vs %s", result1, result2)
+		}
+	})
+}
+
+// TestImplementVerifyFailedTerminal: verify_failed settles with its worktree
+// and verify receipt, and a resume replays the identical receipt dict with
+// zero executor calls and no second dispatch line.
+func TestImplementVerifyFailedTerminal(t *testing.T) {
+	script := `def main():
+    return implement("p", model="m", paths=["a"], checks=["make"], label="a")
+`
+	fake1 := &fakeDirect{outcomes: map[string]Outcome{
+		"a": {Status: StatusVerifyFailed, RunRef: "run-a", Worktree: "/wt/a", Error: "check failed",
+			Verify: &VerifyReceipt{Verdict: "fail", ScopeOK: true,
+				Checks:       []CheckResult{{Cmd: "make", ExitCode: intPtr(1), Passed: false}},
+				ChangedFiles: []string{"a/x.go"}}},
+	}}
+	cfg := directConfig(t, fake1, fakeResolver{})
+	result1, err := runScript(t, cfg, script, "")
+	if err != nil {
+		t.Fatalf("run 1: %v", err)
+	}
+	assertJSONEqual(t, "run 1 result", result1, `{
+		"status":"verify_failed","run_id":"run-a","worktree":"/wt/a",
+		"base_sha":"`+strings.Repeat("1", 40)+`","scope_ok":true,
+		"checks":[{"cmd":"make","exit_code":1,"passed":false}],
+		"changed_files":["a/x.go"],"report_path":"","error":"check failed"}`)
+	settles := settlesOf(readJournal(t, cfg.RunDir))
+	if len(settles) != 1 || settles[0].Status != StatusVerifyFailed || settles[0].Worktree != "/wt/a" || settles[0].Verify == nil {
+		t.Fatalf("settles %+v, want one verify_failed settle with worktree and verify", settles)
+	}
+	fake2 := &fakeDirect{}
+	cfg.Exec = fake2
+	result2, err := runScript(t, cfg, script, "")
+	if err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if n := fake2.numDirects(); n != 0 {
+		t.Errorf("resume made %d direct calls, want 0 (terminal)", n)
+	}
+	if string(result1) != string(result2) {
+		t.Errorf("resume receipt differs:\n run1: %s\nresume: %s", result1, result2)
+	}
+	if n := len(dispatchesOf(readJournal(t, cfg.RunDir))); n != 1 {
+		t.Errorf("journal holds %d dispatch lines, want 1", n)
+	}
+}
+
+// TestImplementFailedRetried: a failed direct call returns its failed
+// receipt dict in the current run (never None) and is retried at attempt+1
+// on the next run.
+func TestImplementFailedRetried(t *testing.T) {
+	script := `def main():
+    return implement("p", model="m", paths=["a"], checks=["c"], label="a")
+`
+	fake1 := &fakeDirect{outcomes: map[string]Outcome{
+		"a": {Status: StatusFailed, RunRef: "run-a", Error: "launch failed"},
+	}}
+	cfg := directConfig(t, fake1, fakeResolver{})
+	result1, err := runScript(t, cfg, script, "")
+	if err != nil {
+		t.Fatalf("run 1: %v", err)
+	}
+	assertJSONEqual(t, "run 1 result", result1, `{
+		"status":"failed","run_id":"run-a","worktree":"",
+		"base_sha":"`+strings.Repeat("1", 40)+`","scope_ok":false,
+		"checks":[],"changed_files":[],"report_path":"","error":"launch failed"}`)
+	fake2 := &fakeDirect{}
+	cfg.Exec = fake2
+	result2, err := runScript(t, cfg, script, "")
+	if err != nil {
+		t.Fatalf("run 2: %v", err)
+	}
+	if n := fake2.numDirects(); n != 1 {
+		t.Fatalf("run 2: want 1 direct call, got %d", n)
+	}
+	if c := fake2.directs[0]; c.Attempt != 2 || c.Reattached {
+		t.Errorf("run 2 call: attempt %d reattached %v, want attempt 2 fresh", c.Attempt, c.Reattached)
+	}
+	var got struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(result2, &got); err != nil || got.Status != "ok" {
+		t.Errorf("run 2 result %s, want status ok", result2)
+	}
+}
+
+// TestImplementReattachOpenAttempt: a Go error mid-attempt leaves the
+// dispatch line open; the resume re-attaches with Reattached true and the
+// same attempt, writing no second dispatch line.
+func TestImplementReattachOpenAttempt(t *testing.T) {
+	script := `def main():
+    return implement("p", model="m", paths=["a"], checks=["c"], label="a")
+`
+	fake1 := &fakeDirect{errs: map[string]error{"a": errors.New("crash mid-attempt")}}
+	cfg := directConfig(t, fake1, fakeResolver{})
+	if _, err := runScript(t, cfg, script, ""); err == nil {
+		t.Fatal("run 1: want an error")
+	}
+	lines := readJournal(t, cfg.RunDir)
+	if len(dispatchesOf(lines)) != 1 || len(settlesOf(lines)) != 0 {
+		t.Fatalf("run 1 journal %+v, want one open dispatch", lines)
+	}
+	fake2 := &fakeDirect{}
+	cfg.Exec = fake2
+	if _, err := runScript(t, cfg, script, ""); err != nil {
+		t.Fatalf("run 2: %v", err)
+	}
+	if n := fake2.numDirects(); n != 1 {
+		t.Fatalf("run 2: want 1 direct call, got %d", n)
+	}
+	if c := fake2.directs[0]; !c.Reattached || c.Attempt != 1 {
+		t.Errorf("run 2 call: reattached %v attempt %d, want re-attached attempt 1", c.Reattached, c.Attempt)
+	}
+	if n := len(dispatchesOf(readJournal(t, cfg.RunDir))); n != 1 {
+		t.Errorf("journal holds %d dispatch lines, want 1 (no second line on re-attach)", n)
+	}
+}
+
+// TestImplementV0JournalCompat: review calls keep their v0 journal bytes
+// (no kind/worktree/verify fields) and replay identically, while direct
+// calls write the additive fields.
+func TestImplementV0JournalCompat(t *testing.T) {
+	script := `def main():
+    return agent("p", model="m", label="r")
+`
+	fake1 := &fakeExec{}
+	cfg := testConfig(t, fake1, fakeResolver{})
+	result1, err := runScript(t, cfg, script, "")
+	if err != nil {
+		t.Fatalf("run 1: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(cfg.RunDir, "journal.jsonl"))
+	if err != nil {
+		t.Fatalf("reading journal: %v", err)
+	}
+	for _, absent := range []string{`"kind"`, `"worktree"`, `"verify"`} {
+		if strings.Contains(string(data), absent) {
+			t.Errorf("v0 review journal contains %s: %s", absent, data)
+		}
+	}
+	fake2 := &fakeExec{}
+	cfg.Exec = fake2
+	result2, err := runScript(t, cfg, script, "")
+	if err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if n := fake2.numCalls(); n != 0 {
+		t.Errorf("resume made %d calls, want 0", n)
+	}
+	if string(result1) != string(result2) {
+		t.Errorf("resume result differs: %s vs %s", result1, result2)
+	}
+}

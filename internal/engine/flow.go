@@ -91,7 +91,13 @@ func (h *host) parallel(t *starlark.Thread, b *starlark.Builtin, args starlark.T
 		return nil, h.r.fail(err)
 	}
 	base := ts(t).next("parallel")
+	// Each parallel() frame gets its own path-reservation scope: sibling
+	// implement() calls inside it must keep disjoint paths unless one passes
+	// allow_overlap. Child threads inherit their parent's scope everywhere
+	// else (pipeline stages, nested flows), so the guard follows the frame.
+	scope := newPathScope()
 	res, err := h.fanout(t, base, thunks.Len(), func(i int, ct *starlark.Thread) (starlark.Value, error) {
+		ts(ct).scope = scope
 		return starlark.Call(ct, thunks.Index(i), nil, nil)
 	})
 	if err != nil {

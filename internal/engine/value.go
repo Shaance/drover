@@ -40,6 +40,30 @@ func callKey(path, prompt string, o Options, route Route) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// directCallKey is the call key for an implement() call: the hex sha256 over
+// the canonical JSON of the kind, call-tree path, prompt, resolved route,
+// pinned base SHA and the direct spec's paths, checks and ignore globs.
+// Label, phase and allow_overlap are deliberately excluded. The review
+// callKey above is untouched, so v0 keys stay byte-identical.
+func directCallKey(path, prompt string, route Route, d *DirectSpec) (string, error) {
+	material := struct {
+		Kind        CallKind  `json:"kind"`
+		Path        string    `json:"path"`
+		Prompt      string    `json:"prompt"`
+		Route       routeJSON `json:"route"`
+		BaseSHA     string    `json:"base_sha"`
+		Paths       []string  `json:"paths"`
+		Checks      []string  `json:"checks"`
+		IgnoreGlobs []string  `json:"ignore_globs,omitempty"`
+	}{CallKindDirect, path, prompt, routeOf(route), d.BaseSHA, d.Paths, d.Checks, d.IgnoreGlobs}
+	b, err := json.Marshal(material)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}
+
 // canonicalJSON re-encodes raw with sorted object keys and preserved number
 // literals, so equal schemas produce equal keys.
 func canonicalJSON(raw json.RawMessage) (json.RawMessage, error) {
