@@ -3,6 +3,7 @@ package workflows
 import (
 	"bytes"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -80,10 +81,16 @@ type shipRecheck struct {
 	Value json.RawMessage `json:"value"`
 }
 
+type shipOverlap struct {
+	Packets []string `json:"packets"`
+	Files   []string `json:"files"`
+}
+
 type shipResult struct {
-	Packets []shipPacket `json:"packets"`
-	Ready   []string     `json:"ready"`
-	Blocked []string     `json:"blocked"`
+	Packets  []shipPacket  `json:"packets"`
+	Ready    []string      `json:"ready"`
+	Blocked  []string      `json:"blocked"`
+	Overlaps []shipOverlap `json:"overlaps"`
 }
 
 func decodeShip(t *testing.T, result json.RawMessage) shipResult {
@@ -165,7 +172,7 @@ func TestShipCleanPass(t *testing.T) {
 		"p2": shipOk("run-p2", "/wt/p2", "b/y.go"),
 	}
 	reports := map[string]string{
-		"review-p1-astra": shipReviewReport("changes_requested", finding("F1", "P2", false, "a/x.go:10", "Unclear naming")),
+		"review-p1-astra": shipReviewReport("approve", finding("F1", "P2", false, "a/x.go:10", "Unclear naming")),
 		"review-p1-neon":  shipReviewReport("approve"),
 		"review-p2-astra": shipReviewReport("approve"),
 		"review-p2-neon":  shipReviewReport("approve", finding("F2", "P1", false, "b/y.go:5", "Minor style")),
@@ -183,7 +190,7 @@ func TestShipCleanPass(t *testing.T) {
 		p1.BacklogFindings[0].ID != "F1" || p1.BacklogFindings[0].Severity != "P2" || p1.BacklogFindings[0].Reviewer != "astra" {
 		t.Errorf("p1 %+v, want ready, unfixed, F1 in backlog", p1)
 	}
-	if len(p1.Reviews) != 2 || reviewVerdict(t, p1.Reviews[0].Value) != "changes_requested" || reviewVerdict(t, p1.Reviews[1].Value) != "approve" {
+	if len(p1.Reviews) != 2 || reviewVerdict(t, p1.Reviews[0].Value) != "approve" || reviewVerdict(t, p1.Reviews[1].Value) != "approve" {
 		t.Errorf("p1 reviews %+v, want both reviewer values recorded", p1.Reviews)
 	}
 	p2 := res.Packets[1]
@@ -317,7 +324,7 @@ func TestShipNonBlockingP1NoFix(t *testing.T) {
 		"fix-p1": shipOk("run-fix-p1", "/wt/p1-fix", "a/x.go"),
 	}
 	reports := map[string]string{
-		"review-p1-astra":  shipReviewReport("changes_requested", finding("F1", "P1", false, "a/x.go:9", "Style nit")),
+		"review-p1-astra":  shipReviewReport("approve", finding("F1", "P1", false, "a/x.go:9", "Style nit")),
 		"review-p1-neon":   shipReviewReport("approve", finding("F2", "P3", false, "a/x.go:12", "Typo")),
 		"recheck-p1-astra": recheckReport("approve"),
 	}
@@ -437,6 +444,17 @@ func TestShipUpfrontValidation(t *testing.T) {
 		{"equal paths overlap", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["x"], "checks": ["ca"]}, {"id": "p2", "prompt": "B.", "paths": ["x"], "checks": ["cb"]}], "review": {"members": [{"model": "astra"}]}}`, "overlaps packet p1"},
 		{"max_fix_rounds too high", `{` + valid + `, "max_fix_rounds": 2}`, "must be 0 or 1"},
 		{"max_fix_rounds negative", `{` + valid + `, "max_fix_rounds": -1}`, "must be 0 or 1"},
+		{"duplicate review models", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}], "review": {"members": [{"model": "astra", "label": "x"}, {"model": "astra", "label": "y"}]}}`, "duplicate review member model astra"},
+		{"duplicate review labels", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}], "review": {"members": [{"model": "astra", "label": "x"}, {"model": "neon", "label": "x"}]}}`, "duplicate review member label x"},
+		{"packet id with slash", `{"default_model": "opus", "packets": [{"id": "a/b", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}], "review": {"members": [{"model": "astra"}]}}`, "forbidden path character"},
+		{"packet id with dotdot", `{"default_model": "opus", "packets": [{"id": "x/../a", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}], "review": {"members": [{"model": "astra"}]}}`, "forbidden path character"},
+		{"review label with backslash", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}], "review": {"members": [{"model": "astra", "label": "a\\b"}]}}`, "forbidden path character"},
+		{"absolute path element", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["/a"], "checks": ["ca"]}], "review": {"members": [{"model": "astra"}]}}`, "is absolute"},
+		{"dotdot path element", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["a/../b"], "checks": ["ca"]}], "review": {"members": [{"model": "astra"}]}}`, "has a bad segment"},
+		{"empty path element", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": [""], "checks": ["ca"]}], "review": {"members": [{"model": "astra"}]}}`, "has an empty path"},
+		{"empty check entry", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": [""]}], "review": {"members": [{"model": "astra"}]}}`, "has an empty check"},
+		{"empty ignore_globs entry", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"], "ignore_globs": [""]}], "review": {"members": [{"model": "astra"}]}}`, "has an empty ignore_globs entry"},
+		{"invalid sibling never dispatches", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}, {"id": "p2", "prompt": "B.", "paths": ["/b"], "checks": ["cb"]}], "review": {"members": [{"model": "astra"}]}}`, "is absolute"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newDirectRun(t, "ship.star", tc.argsJSON, nil, nil, nil)
@@ -470,5 +488,147 @@ func TestShipReplay(t *testing.T) {
 	}
 	if !bytes.Equal(result1, result3) {
 		t.Errorf("resume result differs:\n run1: %s\nresume: %s", result1, result3)
+	}
+}
+
+// TestShipContradictoryClearance (C2): an explicit block or changes_requested
+// verdict must never mark a packet ready, even with empty findings, and an
+// approving recheck with non-empty unresolved must keep the packet blocked.
+func TestShipContradictoryClearance(t *testing.T) {
+	argsJSON := `{
+		"default_model": "opus",
+		"packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}],
+		"review": {"members": [{"model": "astra"}, {"model": "neon"}]}
+	}`
+	outcomes := map[string]engine.DirectOutcome{"p1": shipOk("run-p1", "/wt/p1", "a/x.go")}
+	t.Run("block verdict with empty findings", func(t *testing.T) {
+		reports := map[string]string{
+			"review-p1-astra": shipReviewReport("block"),
+			"review-p1-neon":  shipReviewReport("approve"),
+		}
+		h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
+		res := decodeShip(t, h.run())
+		if len(res.Ready) != 0 || strings.Join(res.Blocked, ",") != "p1" {
+			t.Errorf("ready %v blocked %v, want none and [p1]", res.Ready, res.Blocked)
+		}
+		if n := h.fake.numCalls(); n != 3 {
+			t.Errorf("want 1 implement + 2 review calls and no fix, got %d", n)
+		}
+	})
+	t.Run("changes_requested with only backlog findings", func(t *testing.T) {
+		reports := map[string]string{
+			"review-p1-astra": shipReviewReport("changes_requested", finding("F1", "P2", false, "a/x.go:10", "Naming")),
+			"review-p1-neon":  shipReviewReport("approve"),
+		}
+		h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
+		res := decodeShip(t, h.run())
+		if len(res.Ready) != 0 || strings.Join(res.Blocked, ",") != "p1" {
+			t.Errorf("ready %v blocked %v, want none and [p1]: not every reviewer approved", res.Ready, res.Blocked)
+		}
+	})
+	t.Run("approving recheck with unresolved", func(t *testing.T) {
+		argsJSON, outcomes, reports := shipFixScenario()
+		reports["recheck-p1-astra"] = recheckReport("approve", "F1")
+		reports["recheck-p1-neon"] = recheckReport("approve")
+		h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
+		res := decodeShip(t, h.run())
+		if len(res.Ready) != 0 || strings.Join(res.Blocked, ",") != "p1" {
+			t.Errorf("ready %v blocked %v, want none and [p1]: unresolved findings remain", res.Ready, res.Blocked)
+		}
+	})
+}
+
+// TestShipResumeStableCallPaths (C3): when packet 0's implement fails on run
+// 1 and packet 1 completes review/fix/recheck, a resume that lets packet 0
+// recover must replay packet 1's settled calls from the journal with zero
+// extra executor calls for packet 1: every stage keeps fixed per-packet slots.
+func TestShipResumeStableCallPaths(t *testing.T) {
+	argsJSON := `{
+		"default_model": "opus",
+		"packets": [
+			{"id": "p0", "prompt": "A.", "paths": ["a"], "checks": ["ca"]},
+			{"id": "p1", "prompt": "B.", "paths": ["b"], "checks": ["cb"]}
+		],
+		"review": {"members": [{"model": "astra"}, {"model": "neon"}]}
+	}`
+	outcomes := map[string]engine.DirectOutcome{
+		"p0":     engine.DirectFailed("", "run-p0", "/wt/p0", "writer crashed"),
+		"p1":     shipOk("run-p1", "/wt/p1", "b/y.go"),
+		"fix-p1": shipOk("run-fix-p1", "/wt/p1-fix", "b/y.go", "b/z.go"),
+	}
+	reports := map[string]string{
+		"review-p1-astra":  shipReviewReport("block", finding("F1", "P0", true, "b/y.go:1", "Bug")),
+		"review-p1-neon":   shipReviewReport("approve"),
+		"recheck-p1-astra": recheckReport("approve"),
+	}
+	h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
+	res1 := decodeShip(t, h.run())
+	if strings.Join(res1.Ready, ",") != "p1" || strings.Join(res1.Blocked, ",") != "p0" {
+		t.Fatalf("run 1: ready %v blocked %v, want [p1] and [p0]", res1.Ready, res1.Blocked)
+	}
+	if !res1.Packets[1].Fixed || len(res1.Packets[1].Rechecks) != 1 {
+		t.Fatalf("run 1: packet 1 %+v, want fixed with one recheck", res1.Packets[1])
+	}
+	// Packet 0 recovers on resume; packet 1 must replay from the journal.
+	outcomes["p0"] = shipOk("run-p0", "/wt/p0", "a/x.go")
+	reports["review-p0-astra"] = shipReviewReport("approve")
+	reports["review-p0-neon"] = shipReviewReport("approve")
+	res2 := decodeShip(t, h.resume())
+	if strings.Join(res2.Ready, ",") != "p0,p1" || len(res2.Blocked) != 0 {
+		t.Errorf("resume: ready %v blocked %v, want [p0 p1] and none", res2.Ready, res2.Blocked)
+	}
+	if !reflect.DeepEqual(res1.Packets[1], res2.Packets[1]) {
+		t.Errorf("resume changed packet 1's settled entry:\n run1: %+v\nresume: %+v", res1.Packets[1], res2.Packets[1])
+	}
+	for _, c := range h.fake.directs {
+		if strings.Contains(c.Label, "p1") {
+			t.Errorf("resume redispatched packet 1 direct call %s", c.Label)
+		}
+	}
+	for _, c := range h.fake.calls {
+		if strings.Contains(c.Options.Label, "p1") {
+			t.Errorf("resume redispatched packet 1 agent call %s", c.Options.Label)
+		}
+	}
+	if n := len(h.fake.directs); n != 1 {
+		t.Errorf("resume made %d direct calls, want exactly packet 0's implement retry", n)
+	}
+	if n := len(h.fake.calls); n != 2 {
+		t.Errorf("resume made %d agent calls, want exactly packet 0's two reviews", n)
+	}
+}
+
+// TestShipFinalReceiptOverlaps (C8): overlaps are computed from the final
+// receipts, so files introduced by a fix round are reported even when the
+// initial receipts shared nothing.
+func TestShipFinalReceiptOverlaps(t *testing.T) {
+	argsJSON := `{
+		"default_model": "opus",
+		"packets": [
+			{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]},
+			{"id": "p2", "prompt": "B.", "paths": ["b"], "checks": ["cb"]}
+		],
+		"review": {"members": [{"model": "astra"}, {"model": "neon"}]}
+	}`
+	outcomes := map[string]engine.DirectOutcome{
+		"p1":     shipOk("run-p1", "/wt/p1", "a/x.go"),
+		"p2":     shipOk("run-p2", "/wt/p2", "b/y.go", "shared.go"),
+		"fix-p1": shipOk("run-fix-p1", "/wt/p1-fix", "a/x.go", "shared.go"),
+	}
+	reports := map[string]string{
+		"review-p1-astra":  shipReviewReport("block", finding("F1", "P0", true, "a/x.go:1", "Bug")),
+		"review-p1-neon":   shipReviewReport("approve"),
+		"review-p2-astra":  shipReviewReport("approve"),
+		"review-p2-neon":   shipReviewReport("approve"),
+		"recheck-p1-astra": recheckReport("approve"),
+	}
+	h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
+	res := decodeShip(t, h.run())
+	if strings.Join(res.Ready, ",") != "p1,p2" || len(res.Blocked) != 0 {
+		t.Fatalf("ready %v blocked %v, want [p1 p2] and none", res.Ready, res.Blocked)
+	}
+	want := []shipOverlap{{Packets: []string{"p1", "p2"}, Files: []string{"shared.go"}}}
+	if !reflect.DeepEqual(res.Overlaps, want) {
+		t.Errorf("overlaps %+v, want %+v (from the final receipts)", res.Overlaps, want)
 	}
 }

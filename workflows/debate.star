@@ -47,6 +47,14 @@ def entry(model, label, artifact, value):
         "value": value,
     }
 
+# _check_name keeps labels out of artifact paths: filepath.Join cleans "/",
+# "\\", ".." and NUL away, so distinct raw labels could otherwise normalize to
+# the same destination file and overwrite review evidence.
+def _check_name(label):
+    for bad in ["/", "\\", "..", "\x00"]:
+        if bad in label:
+            fail("debate: member label " + label + " contains a forbidden path character")
+
 def thunk(prompt, model, effort, schema, label, artifact):
     return lambda: agent(prompt, model=model, effort=effort, schema=schema, label=label, artifact=artifact)
 
@@ -67,6 +75,7 @@ def main():
         if not m.get("model") or not m.get("role"):
             fail("debate: every member needs model and role")
         label = m.get("label") or m["model"]
+        _check_name(label)
         if label in labels:
             fail("debate: duplicate member label " + label)
         labels[label] = True

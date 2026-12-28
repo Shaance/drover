@@ -364,6 +364,8 @@ func TestRaceUpfrontValidation(t *testing.T) {
 		{"no judge", `{"prompt": "P.", "arms": [{"id": "a1", "model": "opus", "paths": ["x"], "checks": ["c"]}]}`, "needs a judge"},
 		{"judge without model", `{"prompt": "P.", "arms": [{"id": "a1", "model": "opus", "paths": ["x"], "checks": ["c"]}], "judge": {}}`, "needs a judge"},
 		{"duplicate arm ids", `{"prompt": "P.", "default_model": "opus", "paths": ["x"], "checks": ["c"], "arms": [{"id": "a1"}, {"id": "a1"}], "judge": {"model": "neon"}}`, "duplicate arm id a1"},
+		{"arm id with slash", `{"prompt": "P.", "default_model": "opus", "paths": ["x"], "checks": ["c"], "arms": [{"id": "a/1"}], "judge": {"model": "neon"}}`, "forbidden path character"},
+		{"arm id with dotdot", `{"prompt": "P.", "default_model": "opus", "paths": ["x"], "checks": ["c"], "arms": [{"id": "x/../a"}], "judge": {"model": "neon"}}`, "forbidden path character"},
 		{"arm without id", `{"prompt": "P.", "default_model": "opus", "paths": ["x"], "checks": ["c"], "arms": [{}], "judge": {"model": "neon"}}`, "every arm needs an id"},
 		{"arm without model", `{"prompt": "P.", "paths": ["x"], "checks": ["c"], "arms": [{"id": "a1"}], "judge": {"model": "neon"}}`, "has no model and no default_model"},
 		{"arm without paths", `{"prompt": "P.", "default_model": "opus", "checks": ["c"], "arms": [{"id": "a1"}], "judge": {"model": "neon"}}`, "non-empty paths list"},

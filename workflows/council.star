@@ -28,7 +28,7 @@
 # true; a non-bool fails upfront. artifact_dir: optional; when set, drover
 # saves <artifact_dir>/<model>.md per member, else no artifact option is
 # passed and entries record artifact: null. check_batch_size: optional
-# positive int, default 6. check_all_p1: optional bool; when true, P1
+# positive int <= 1000, default 6. check_all_p1: optional bool; when true, P1
 # findings with blocking=false are checked too (P2/P3 never are).
 #
 # Findings get workflow keys cid ("C1", "C2", ... in roster order); the
@@ -43,9 +43,13 @@
 # "refuted"; any "upheld", "unverifiable" or missing check keeps it blocking.
 # Output: per-finding checks[] (plus the old "check": checks[0] when exactly
 # one, else null), survives, gate ("block"/"backlog"/"refuted"), and a
-# top-level gate {status, blocking, backlog, refuted, unchecked} of cids;
-# status is "incomplete" when a member review is missing or a blocking check
-# failed, else "block" when any finding blocks, else "pass".
+# top-level gate {status, blocking, backlog, refuted, unchecked} of cids.
+# Each member entry records consistent: whether its reported verdict and
+# counts reconcile with its actual findings (a block or changes_requested
+# verdict with no P0/P1 finding, an approve with a P0 finding, or any count
+# mismatch records consistent: false). status is "incomplete" when a member
+# review is missing, contradictory, or a blocking check failed, else "block"
+# when any finding blocks, else "pass".
 REVIEW = {
     "type": "object",
     "properties": {
@@ -104,6 +108,18 @@ def pick_checker(roster, queues, author_family, exclude_family):
         if best == None or queues[m["model"]] < queues[best["model"]]:
             best = m
     return best
+def _consistent(r):
+    # A member's reported verdict and counts must reconcile with its actual
+    # findings; contradictory review output can never pass the gate (C1).
+    p0 = len([f for f in r["findings"] if f["severity"] == "P0"])
+    p1 = len([f for f in r["findings"] if f["severity"] == "P1"])
+    p2 = len([f for f in r["findings"] if f["severity"] == "P2"])
+    c = r["counts"]
+    if c["p0"] != p0 or c["p1"] != p1 or c["p2"] != p2:
+        return False
+    if r["verdict"] in ("block", "changes_requested") and p0 + p1 == 0:
+        return False
+    return not (r["verdict"] == "approve" and p0 > 0)
 def main():
     check = True if args.get("check") == None else args["check"]
     if type(check) != "bool":
@@ -111,8 +127,8 @@ def main():
     batch_size = args.get("check_batch_size")
     if batch_size == None:
         batch_size = 6
-    elif type(batch_size) != "int" or batch_size < 1:
-        fail("council: args.check_batch_size must be a positive integer")
+    elif type(batch_size) != "int" or batch_size < 1 or batch_size > 1000:
+        fail("council: args.check_batch_size must be a positive integer <= 1000")
     for key in ["target", "contract", "identity"]:
         if not args.get(key):
             fail("council: args needs a non-empty " + key)
@@ -143,9 +159,9 @@ def main():
     for i, m in enumerate(roster):
         r = reviews[i]
         if r == None:
-            member_entries.append({"model": m["model"], "status": "review_incomplete", "artifact": artifacts[i] or None})
+            member_entries.append({"model": m["model"], "status": "review_incomplete", "consistent": False, "artifact": artifacts[i] or None})
             continue
-        member_entries.append({"model": m["model"], "status": "ok", "verdict": r["verdict"], "counts": r["counts"], "artifact": artifacts[i] or None})
+        member_entries.append({"model": m["model"], "status": "ok", "verdict": r["verdict"], "counts": r["counts"], "consistent": _consistent(r), "artifact": artifacts[i] or None})
         for f in r["findings"]:
             findings.append({"author": m["model"], "id": f["id"], "cid": "C" + str(len(findings) + 1), "severity": f["severity"], "location": f["location"], "summary": f["summary"], "blocking": f["blocking"], "checks": [], "check": None, "survives": True, "gate": ""})
             fams.append(m["family"])
@@ -192,7 +208,7 @@ def main():
                 if cid not in dups and cid in by_cid:
                     by_cid[cid]["checks"].append({"by": batch_meta[j][0], "verdict": item["verdict"], "blocking": item["blocking"], "evidence": item["evidence"]})
     blocking, backlog, refuted, unchecked = [], [], [], []
-    incomplete = any([me["status"] != "ok" or me.get("verdict") == "review_incomplete" for me in member_entries])
+    incomplete = any([me["status"] != "ok" or me.get("verdict") == "review_incomplete" or not me["consistent"] for me in member_entries])
     for e in findings:
         checks = e["checks"]
         exp = expected.get(e["cid"], 0)

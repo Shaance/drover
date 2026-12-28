@@ -233,6 +233,8 @@ func TestDebateUpfrontValidation(t *testing.T) {
 		{"one member", `{"prompt": "P.", "members": [{"model": "opus", "role": "Proposer"}]}`, "at least 2 members"},
 		{"no members", `{"prompt": "P."}`, "at least 2 members"},
 		{"duplicate labels", `{"prompt": "P.", "members": [{"model": "opus", "role": "A", "label": "dup"}, {"model": "astra", "role": "B", "label": "dup"}]}`, "duplicate member label dup"},
+		{"member label with slash", `{"prompt": "P.", "members": [{"model": "opus", "role": "A", "label": "a/b"}, {"model": "astra", "role": "B"}]}`, "forbidden path character"},
+		{"member label with dotdot", `{"prompt": "P.", "members": [{"model": "opus", "role": "A", "label": "x/../a"}, {"model": "astra", "role": "B"}]}`, "forbidden path character"},
 		{"member without model", `{"prompt": "P.", "members": [{"role": "A"}, {"model": "astra", "role": "B"}]}`, "needs model and role"},
 		{"member without role", `{"prompt": "P.", "members": [{"model": "opus"}, {"model": "astra", "role": "B"}]}`, "needs model and role"},
 		{"synthesizer without model", `{"prompt": "P.", ` + twoMembers + `, "synthesizer": {"role": "Editor"}}`, "synthesizer needs a non-empty model"},

@@ -162,11 +162,12 @@ type findingEntry struct {
 }
 
 type memberEntry struct {
-	Model    string         `json:"model"`
-	Status   string         `json:"status"`
-	Verdict  string         `json:"verdict"`
-	Counts   map[string]int `json:"counts"`
-	Artifact *string        `json:"artifact"`
+	Model      string         `json:"model"`
+	Status     string         `json:"status"`
+	Verdict    string         `json:"verdict"`
+	Counts     map[string]int `json:"counts"`
+	Consistent bool           `json:"consistent"`
+	Artifact   *string        `json:"artifact"`
 }
 
 type gateInfo struct {
@@ -646,7 +647,7 @@ func TestCouncilBatchChunking(t *testing.T) {
 	if !slices.Equal(res.Gate.Blocking, []string{"C1", "C2", "C3", "C4", "C5"}) || res.Gate.Status != "block" {
 		t.Errorf("gate = %+v", res.Gate)
 	}
-	for _, bad := range []string{`0`, `-1`, `"2"`, `2.5`} {
+	for _, bad := range []string{`0`, `-1`, `"2"`, `2.5`, `1001`} {
 		t.Run("batch_size "+bad, func(t *testing.T) {
 			h := newHarness(t, argsJSON("src/a.go", `, "check_batch_size": `+bad, memberJSON("opus", "max", "Reviewer", "anthropic")), nil, nil, nil)
 			err := h.runErr()
@@ -930,7 +931,7 @@ func TestCouncilCorrections(t *testing.T) {
 		memberJSON("opus", "max", "Reviewer", "anthropic") + `, ` +
 		memberJSON("astra", "high", "Reviewer", "openai") + `], "check": false}`
 	opusInvalid := "Identity: " + testIdentity + "\nVerdict: approve\nCounts: P0=0, P1=0, P2=0\n\n```json\n{\"verdict\": \"approve\", \"counts\": {\"p0\": 0, \"p1\": 0, \"p2\": 0}, \"findings\": []\n```\n"
-	opusFix := "Corrected block, with the one nit I found.\n\n```json\n{\"verdict\": \"approve\", \"counts\": {\"p0\": 0, \"p1\": 0, \"p2\": 0}, \"findings\": [" + findingJSON("N1", "P2", "src/payments/ledger.go:200", "Comment drift", false) + "]}\n```\n"
+	opusFix := "Corrected block, with the one nit I found.\n\n```json\n{\"verdict\": \"approve\", \"counts\": {\"p0\": 0, \"p1\": 0, \"p2\": 1}, \"findings\": [" + findingJSON("N1", "P2", "src/payments/ledger.go:200", "Comment drift", false) + "]}\n```\n"
 	astraInvalid := "Identity: " + testIdentity + "\nVerdict: block\nCounts: P0=1, P1=0, P2=0\n\n```json\n{\"verdict\": \"block\", \"counts\": {\"p0\": 1, \"p1\": 0, \"p2\": 0,}, \"findings\": []}\n```\n"
 	astraFix := "I still cannot produce a valid block for this review.\n"
 	reports := map[string]string{"opus": opusInvalid, "astra": astraInvalid}
@@ -997,4 +998,56 @@ func TestCouncilValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCouncilContradictoryReview (C1): a member whose reported verdict and
+// counts contradict its actual findings records consistent: false and forces
+// the gate to incomplete, never pass.
+func TestCouncilContradictoryReview(t *testing.T) {
+	members := []string{
+		memberJSON("opus", "max", "Reviewer", "anthropic"),
+		memberJSON("astra", "high", "Reviewer", "openai"),
+	}
+	t.Run("block verdict with empty findings", func(t *testing.T) {
+		reports := map[string]string{
+			"opus":  reviewReport("block", 1, 0, 0),
+			"astra": reviewReport("approve", 0, 0, 0),
+		}
+		h := newHarness(t, argsJSON("src/a.go", `, "check": false`, members...), reports, nil, nil)
+		res := decodeResult(t, h.run())
+		if res.Gate.Status != "incomplete" {
+			t.Errorf("gate status %q, want incomplete", res.Gate.Status)
+		}
+		if res.Members[0].Consistent || !res.Members[1].Consistent {
+			t.Errorf("members %+v, want opus inconsistent and astra consistent", res.Members)
+		}
+	})
+	t.Run("count mismatch", func(t *testing.T) {
+		reports := map[string]string{
+			"opus":  reviewReport("approve", 0, 0, 0, findingJSON("F1", "P2", "src/a.go:1", "Nit", false)),
+			"astra": reviewReport("approve", 0, 0, 0),
+		}
+		h := newHarness(t, argsJSON("src/a.go", `, "check": false`, members...), reports, nil, nil)
+		res := decodeResult(t, h.run())
+		if res.Gate.Status != "incomplete" {
+			t.Errorf("gate status %q, want incomplete", res.Gate.Status)
+		}
+		if res.Members[0].Consistent {
+			t.Errorf("opus counts p2=0 against one P2 finding must be inconsistent: %+v", res.Members[0])
+		}
+	})
+	t.Run("approve with a P0 finding", func(t *testing.T) {
+		reports := map[string]string{
+			"opus":  reviewReport("approve", 1, 0, 0, findingJSON("F1", "P0", "src/a.go:1", "Critical", true)),
+			"astra": reviewReport("approve", 0, 0, 0),
+		}
+		h := newHarness(t, argsJSON("src/a.go", `, "check": false`, members...), reports, nil, nil)
+		res := decodeResult(t, h.run())
+		if res.Gate.Status != "incomplete" {
+			t.Errorf("gate status %q, want incomplete", res.Gate.Status)
+		}
+		if res.Members[0].Consistent {
+			t.Errorf("opus approve against a P0 finding must be inconsistent: %+v", res.Members[0])
+		}
+	})
 }

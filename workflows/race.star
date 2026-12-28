@@ -49,6 +49,14 @@ def _check_path(pid, p):
         if seg == "" or seg == "." or seg == "..":
             fail("race: arm " + pid + " path " + p + " has a bad segment " + seg)
 
+# _check_name keeps arm ids out of artifact paths and call labels: filepath.Join
+# cleans "/", "\\", ".." and NUL away, so distinct raw ids could otherwise
+# normalize to the same destination.
+def _check_name(aid):
+    for bad in ["/", "\\", "..", "\x00"]:
+        if bad in aid:
+            fail("race: arm id " + aid + " contains a forbidden path character")
+
 def _resolve_arms():
     prompt = args.get("prompt")
     if not prompt:
@@ -67,6 +75,7 @@ def _resolve_arms():
         aid = a.get("id")
         if not aid:
             fail("race: every arm needs an id")
+        _check_name(aid)
         if aid in seen:
             fail("race: duplicate arm id " + aid)
         seen[aid] = True
