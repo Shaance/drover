@@ -67,7 +67,7 @@ func helpRequested(args []string, valueFlags []string) bool {
 func usage(w io.Writer) {
 	fmt.Fprint(w, `usage:
   drover run <script> [--args <json file>] [--repo <dir>] [--route <model>=<executor>:<model>]...
-      [--max-calls N] [--cap N] [--deadline <duration>]
+      [--max-calls N] [--max-tokens N] [--max-usd F] [--cap N] [--deadline <duration>]
       [--verify-cap N] [--verify-deadline <duration>]
   drover resume <run> [--route ...]... [--max-calls N]
   drover status <run> [--watch] [--all] [--json] [--interval <duration>]
@@ -75,6 +75,10 @@ func usage(w io.Writer) {
 
 notes:
   --max-calls N caps dispatches across resumes (default 200; 0 means unlimited).
+  --max-tokens N stops new dispatches once N tokens are spent (0: unlimited);
+      fails closed when a settle reports no token usage.
+  --max-usd F stops new dispatches once $F is spent (0: unlimited); fails
+      closed when a settle reports no cost.
   --cap N runs at most N calls at once (1..16, default 4); further calls wait queued.
   --verify-cap N runs at most N herder verify processes at once (default 1).
   --verify-deadline <duration> bounds each herder verify (default 10m).
@@ -86,11 +90,16 @@ notes:
 func usageRun(w io.Writer) {
 	fmt.Fprint(w, `usage:
   drover run <script> [--args <json file>] [--repo <dir>] [--route <model>=<executor>:<model>]...
-      [--max-calls N] [--cap N] [--deadline <duration>]
+      [--max-calls N] [--max-tokens N] [--max-usd F] [--cap N] [--deadline <duration>]
       [--verify-cap N] [--verify-deadline <duration>]
 
 notes:
   --max-calls N caps dispatches across resumes (default 200; 0 means unlimited).
+  --max-tokens N stops new dispatches once N tokens are spent across resumes
+      (0: unlimited); fails closed when a settle reports no token usage.
+  --max-usd F stops new dispatches once $F is spent across resumes (0: unlimited);
+      fails closed when a settle reports no cost. Both budgets are recorded in
+      meta.json and replayed on resume.
   --cap N runs at most N calls at once (1..16, default 4); further calls wait queued.
   --deadline <duration> bounds each call (default 30m).
   --verify-cap N runs at most N herder verify processes at once (default 1).

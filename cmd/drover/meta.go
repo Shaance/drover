@@ -32,6 +32,8 @@ type meta struct {
 	Routes         json.RawMessage `json:"routes"`
 	RouteFlags     []string        `json:"route_flags"`
 	MaxCalls       int             `json:"max_calls"`
+	MaxTokens      int64           `json:"max_tokens,omitempty"`
+	MaxUSD         float64         `json:"max_usd,omitempty"`
 	Cap            int             `json:"cap"`
 	Deadline       string          `json:"deadline"`
 	VerifyCap      int             `json:"verify_cap,omitempty"`

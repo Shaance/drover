@@ -58,6 +58,9 @@ func headerLine(s *snapshot) string {
 		parts = append(parts, fmt.Sprintf("%d/%d slots", s.SlotsUsed, s.SlotsCap))
 	}
 	line := strings.Join(parts, " · ")
+	if s.TotalTokens != nil || s.TotalCostUSD != nil {
+		line += usageTotalsGloss(s)
+	}
 	if s.Counts.Failed > 0 {
 		line += fmt.Sprintf(" · %d failed", s.Counts.Failed)
 	}
@@ -71,6 +74,54 @@ func headerLine(s *snapshot) string {
 		line += fmt.Sprintf(" · orphaned (drover exited; run: drover resume %s)", s.RunID)
 	}
 	return line
+}
+
+// usageTotalsGloss renders the header's compact spend totals, e.g.
+// " · 1.4M tok · $12.25"; + marks a partial total (a lower bound).
+func usageTotalsGloss(s *snapshot) string {
+	plus := ""
+	if s.UsagePartial {
+		plus = "+"
+	}
+	var parts []string
+	if s.TotalTokens != nil {
+		parts = append(parts, compactTokens(*s.TotalTokens)+plus+" tok")
+	}
+	if s.TotalCostUSD != nil {
+		parts = append(parts, fmt.Sprintf("$%.2f%s", *s.TotalCostUSD, plus))
+	}
+	return " · " + strings.Join(parts, " · ")
+}
+
+// compactTokens renders a token count compactly: 950, 1.5k, 12.5k, 1.4M.
+func compactTokens(n int64) string {
+	switch {
+	case n >= 1_000_000:
+		return fmt.Sprintf("%.1fM", float64(n)/1_000_000)
+	case n >= 1_000:
+		return fmt.Sprintf("%.1fk", float64(n)/1_000)
+	default:
+		return fmt.Sprintf("%d", n)
+	}
+}
+
+// callUsageGloss renders one settled row's compact spend or unknown-usage
+// note; empty when the settle carried no usage, keeping old rows identical.
+func callUsageGloss(c *callView) string {
+	var parts []string
+	if c.Tokens != nil {
+		parts = append(parts, compactTokens(*c.Tokens)+" tok")
+	}
+	if c.CostUSD != nil {
+		parts = append(parts, fmt.Sprintf("$%.2f", *c.CostUSD))
+	}
+	if c.UsageUnknown != "" {
+		parts = append(parts, "usage unknown: "+oneLine(c.UsageUnknown, 60))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " · " + strings.Join(parts, " · ")
 }
 
 func renderPhases(b *strings.Builder, s *snapshot, o renderOpts, now time.Time) {
@@ -161,17 +212,17 @@ func renderCall(s *snapshot, c *callView, now time.Time) string {
 		return line + " · waiting for a slot"
 	case c.State == stOK:
 		return fmt.Sprintf("%s: ok (attempt %d, herder run %s) · %s",
-			c.Path, c.Attempt, c.HerderRunID, ageString(secs(c.ElapsedS)))
+			c.Path, c.Attempt, c.HerderRunID, ageString(secs(c.ElapsedS))) + callUsageGloss(c)
 	case c.State == stSchemaNull:
 		return fmt.Sprintf("%s: null after retry (attempt %d, herder run %s) · %s",
-			c.Path, c.Attempt, c.HerderRunID, ageString(secs(c.ElapsedS)))
+			c.Path, c.Attempt, c.HerderRunID, ageString(secs(c.ElapsedS))) + callUsageGloss(c)
 	case c.State == stFailed:
 		line := fmt.Sprintf("%s: failed (attempt %d, herder run %s) · %s",
 			c.Path, c.Attempt, c.HerderRunID, ageString(secs(c.ElapsedS)))
 		if c.Error != "" {
 			line += " · " + oneLine(c.Error, 100)
 		}
-		return line
+		return line + callUsageGloss(c)
 	case c.State == stVerifyFailed:
 		line := fmt.Sprintf("✗ %s: verify failed (terminal) (attempt %d, herder run %s) · %s",
 			c.Path, c.Attempt, c.HerderRunID, ageString(secs(c.ElapsedS)))
@@ -181,7 +232,7 @@ func renderCall(s *snapshot, c *callView, now time.Time) string {
 		if c.Error != "" {
 			line += " · " + oneLine(c.Error, 100)
 		}
-		return line
+		return line + callUsageGloss(c)
 	case c.State == stUnresolved:
 		return fmt.Sprintf("%s: unresolved (attempt %d, request ID %s) · needs check (interrupted launch); not auto-retried on resume",
 			c.Path, c.Attempt, c.reqID)

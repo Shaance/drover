@@ -62,7 +62,38 @@ func (s *snapshot) projectCall(cs engine.CallState, events []engine.ProgressEven
 	if c.State.isInFlight() {
 		s.readActivity(c, now)
 	}
+	// Project the settle's reported spend; no usage leaves every field zero.
+	if u := cs.Usage; u != nil {
+		c.EffectiveModel = u.EffectiveModel
+		if n, ok := u.TotalTokens(); ok {
+			c.Tokens = &n
+		}
+		if f, ok := u.KnownCostUSD(); ok {
+			c.CostUSD = &f
+		}
+		if c.Tokens == nil || c.CostUSD == nil {
+			c.UsageUnknown = usageUnknownText(u)
+		}
+	}
 	return c
+}
+
+// usageUnknownText names what a settle's usage does not report: the
+// reporter's own reason when it gave one, else which spend kind is missing.
+func usageUnknownText(u *engine.Usage) string {
+	if u.UnknownReason != "" {
+		return u.UnknownReason
+	}
+	_, tokOK := u.TotalTokens()
+	_, usdOK := u.KnownCostUSD()
+	switch {
+	case !tokOK && !usdOK:
+		return "tokens and cost not reported"
+	case !tokOK:
+		return "tokens not reported"
+	default:
+		return "cost not reported"
+	}
 }
 
 // callStateFromStatus maps a settled engine status to its callState. Open

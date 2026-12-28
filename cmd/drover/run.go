@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -42,6 +43,32 @@ func intFlag(vals map[string][]string, name string, def int) (int, error) {
 	return n, nil
 }
 
+// int64Flag is intFlag for 64-bit values.
+func int64Flag(vals map[string][]string, name string, def int64) (int64, error) {
+	v := first(vals, name)
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("bad --%s %q", name, v)
+	}
+	return n, nil
+}
+
+// usdFlag parses an optional non-negative finite dollar flag.
+func usdFlag(vals map[string][]string, name string, def float64) (float64, error) {
+	v := first(vals, name)
+	if v == "" {
+		return def, nil
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil || f < 0 || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, fmt.Errorf("bad --%s %q", name, v)
+	}
+	return f, nil
+}
+
 // positiveDuration parses raw as a positive duration for a CLI flag or a stored
 // meta.json field. An empty raw returns def; a zero def marks a required value,
 // so empty then fails parsing. stored selects the meta.json wording (which names
@@ -67,7 +94,7 @@ func positiveDuration(raw, label string, def time.Duration, stored bool) (time.D
 }
 
 func cmdRun(args []string, stdout, stderr io.Writer) int {
-	valueFlags := []string{"args", "repo", "route", "max-calls", "cap", "deadline", "verify-cap", "verify-deadline"}
+	valueFlags := []string{"args", "repo", "route", "max-calls", "max-tokens", "max-usd", "cap", "deadline", "verify-cap", "verify-deadline"}
 	if helpRequested(args, valueFlags) {
 		usageRun(stdout)
 		return 0
@@ -93,6 +120,14 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		argsJSON = json.RawMessage(data)
 	}
 	maxCalls, err := intFlag(vals, "max-calls", 200)
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
+	maxTokens, err := int64Flag(vals, "max-tokens", 0)
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
+	maxUSD, err := usdFlag(vals, "max-usd", 0)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
@@ -178,6 +213,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		ScriptName: filepath.Base(scriptPath), ScriptSHA256: hex.EncodeToString(sum[:]),
 		HerderBin: bin, HerderStateDir: herderDir,
 		Routes: table.Snapshot(), RouteFlags: vals["route"], MaxCalls: maxCalls, Cap: capN,
+		MaxTokens: maxTokens, MaxUSD: maxUSD,
 		Deadline:  deadline.String(),
 		VerifyCap: verifyCap, VerifyDeadline: verifyDeadline.String(),
 		Status: "running",
@@ -245,6 +281,14 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	}
 	if m.VerifyCap < 0 {
 		return fail(stderr, 1, "meta.json: bad verify_cap %d: must be at least 1", m.VerifyCap)
+	}
+	// Stored budgets are validated before anything else touches the run; an
+	// absent max_tokens / max_usd is a v0 run and decodes as 0: unlimited.
+	if m.MaxTokens < 0 {
+		return fail(stderr, 1, "meta.json: bad max_tokens %d: must be non-negative", m.MaxTokens)
+	}
+	if m.MaxUSD < 0 || math.IsNaN(m.MaxUSD) || math.IsInf(m.MaxUSD, 0) {
+		return fail(stderr, 1, "meta.json: bad max_usd %v: must be a non-negative finite number", m.MaxUSD)
 	}
 	// The recorded store root is validated before anything else touches the
 	// run: every herder command sets HERDER_STATE_DIR to it, so a run without
@@ -323,6 +367,7 @@ func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDead
 	}, func(ctx context.Context) error { return checkout.Verify(ctx, m.Repo, m.Pin) })
 	cfg := engine.Config{
 		RunDir: runDir, WorkDir: m.Repo, Cap: m.Cap, MaxCalls: m.MaxCalls,
+		MaxTokens: m.MaxTokens, MaxUSD: m.MaxUSD,
 		BaseSHA: m.Pin.Head,
 		// CleanTracks refuses a dirty tracked main checkout, but only when a
 		// direct implement() call actually dispatches: review-only runs and

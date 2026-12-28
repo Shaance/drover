@@ -120,6 +120,13 @@ type callView struct {
 	QuietS       *float64  `json:"quiet_s,omitempty"`
 	Error        string    `json:"error,omitempty"`
 	Superseded   bool      `json:"superseded"`
+	// Tokens, CostUSD, EffectiveModel and UsageUnknown project the settle
+	// line's reported spend; all omitempty, so runs without usage keep their
+	// snapshot bytes identical.
+	Tokens         *int64   `json:"tokens,omitempty"`
+	CostUSD        *float64 `json:"cost_usd,omitempty"`
+	EffectiveModel string   `json:"effective_model,omitempty"`
+	UsageUnknown   string   `json:"usage_unknown,omitempty"`
 
 	reqID        string    // herder request ID, for open/unresolved rows
 	supersededBy int       // attempt that superseded this one
@@ -166,6 +173,12 @@ type snapshot struct {
 	Routes            []string     `json:"routes"`
 	Phases            []*phaseView `json:"phases"`
 	Calls             []*callView  `json:"calls"`
+	// TotalTokens, TotalCostUSD and UsagePartial aggregate the spend of ALL
+	// journaled settles, superseded attempts included; all omitempty, so
+	// runs without usage keep their snapshot bytes identical.
+	TotalTokens  *int64   `json:"total_tokens,omitempty"`
+	TotalCostUSD *float64 `json:"total_cost_usd,omitempty"`
+	UsagePartial bool     `json:"usage_partial,omitempty"`
 
 	hasMeta    bool
 	started    time.Time
@@ -211,6 +224,13 @@ func buildSnapshot(runDir, runID string, now time.Time, inProcess bool) (*snapsh
 	if err != nil {
 		return nil, err
 	}
+	// Spend totals aggregate every journaled settle, superseded attempts
+	// included, so status shows the true total spend.
+	sum, err := engine.ReadUsageSummary(runDir)
+	if err != nil {
+		return nil, err
+	}
+	s.TotalTokens, s.TotalCostUSD, s.UsagePartial = sum.Tokens, sum.CostUSD, sum.Partial
 	// Telemetry is supplementary: an unreadable progress.jsonl (permission
 	// error, a directory in its place) never hides the authoritative
 	// journal, it just leaves the queued/launched glosses empty.
