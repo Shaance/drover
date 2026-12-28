@@ -3,6 +3,8 @@ package herder
 import (
 	"encoding/json"
 	"fmt"
+
+	"github.com/Shaance/drover/internal/engine"
 )
 
 // maxRequestID is herder's request ID limit in bytes.
@@ -94,10 +96,34 @@ type reportData struct {
 	ObservedAttempt int    `json:"observed_attempt"`
 	Run             struct {
 		Attempt int `json:"attempt"`
+		// AttemptUsage is Herder PR B's per-turn spend list; absent on
+		// Herder 0.14.0, where every decode stays nil.
+		AttemptUsage []attemptUsage `json:"attempt_usage,omitempty"`
 	} `json:"run"`
 	Report struct {
 		Content string `json:"content"`
 	} `json:"report"`
+}
+
+// attemptUsage is one data.run.attempt_usage entry (Herder PR B): the turn
+// number plus the spend a provider reported for it. The embedded Usage
+// flattens into the same JSON keys, pointers keeping a reported zero
+// distinct from an absent value.
+type attemptUsage struct {
+	Attempt int `json:"attempt"`
+	engine.Usage
+}
+
+// usageForTurn returns the entry naming turn as an engine.Usage, nil when
+// the reply carries no attempt_usage (Herder 0.14.0) or none for this turn.
+func usageForTurn(entries []attemptUsage, turn int) *engine.Usage {
+	for _, e := range entries {
+		if e.Attempt == turn {
+			u := e.Usage
+			return &u
+		}
+	}
+	return nil
 }
 
 // verifyCheck is one row of a stored verification's checks: herder writes the
@@ -131,13 +157,22 @@ type runView struct {
 	Attempt         int            `json:"attempt"`
 	RequestAttempts map[string]int `json:"request_attempts"`
 	Verifications   []verification `json:"verifications"`
+	// AttemptUsage is Herder PR B's per-turn spend list; absent on 0.14.0.
+	AttemptUsage []attemptUsage `json:"attempt_usage,omitempty"`
 }
 
 // runReply decodes a status or verify reply's data; Message carries a
-// rejection (herder renders Output::Rejection as data.message).
+// rejection (herder renders Output::Rejection as data.message). Verification
+// and ChangedFiles are Herder PR A's top-level data.verification and
+// data.changed_files on a verify reply; both are absent on Herder 0.14.0,
+// where the readers fall back to the run object and the local checkout.
+// ChangedFiles is a pointer so an explicit JSON [] stays distinct from an
+// absent field.
 type runReply struct {
-	Run     runView `json:"run"`
-	Message string  `json:"message"`
+	Run          runView       `json:"run"`
+	Message      string        `json:"message"`
+	Verification *verification `json:"verification,omitempty"`
+	ChangedFiles *[]string     `json:"changed_files,omitempty"`
 }
 
 // directStatusData decodes the pre-verify status reply of a direct call.

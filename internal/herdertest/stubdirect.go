@@ -150,8 +150,22 @@ func (s *stub) defaultVerify(runID string, haveRun bool) int {
 		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
 	})
 	// m was captured before the checks ran, so the envelope's
-	// observed_attempt cannot be advanced by a concurrent resume.
-	return s.printRunEnvelope(code == 0, runID, s.readState(runID), m.Attempt, nil)
+	// observed_attempt cannot be advanced by a concurrent resume. Herder PR
+	// A's top-level data.verification / data.changed_files ride along when
+	// the run record carries them (a rule set them); unset, the reply
+	// keeps the 0.14.0 shape.
+	data := s.runEnvelopeData(runID, s.readState(runID), m.Attempt, nil)
+	if m.Verification != nil {
+		data["verification"] = m.Verification
+	}
+	if m.ChangedFiles != nil {
+		data["changed_files"] = *m.ChangedFiles
+	}
+	printEnvelope(map[string]any{"ok": code == 0, "data": data, "error": nil})
+	if code == 0 {
+		return 0
+	}
+	return 1
 }
 
 // runCheck executes one verify check command in the worktree and returns its

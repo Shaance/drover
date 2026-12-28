@@ -62,6 +62,14 @@ type Rule struct {
 	// verify PGID-kill tests use it to prove -pgid kills grandchildren.
 	SpawnGrandchild   string `json:"spawn_grandchild,omitempty"`
 	GrandchildPIDFile string `json:"grandchild_pid_file,omitempty"`
+	// AttemptUsage (Herder PR B) and Verification / ChangedFiles (Herder PR
+	// A) rewrite the resolved run's record when the rule fires, so later
+	// replies carry data.run.attempt_usage and the verify reply carries
+	// top-level data.verification / data.changed_files. Unset fields leave
+	// the record untouched (the Herder 0.14.0 reply shape).
+	AttemptUsage []AttemptUsage    `json:"attempt_usage,omitempty"`
+	Verification *stubVerification `json:"verification,omitempty"`
+	ChangedFiles *[]string         `json:"changed_files,omitempty"`
 }
 
 // FileEdit is one file a dispatch rule writes into the managed worktree.
@@ -172,6 +180,25 @@ func SetRunReport(tb TB, stateDir, runID, report string) {
 		tb.Fatalf("setting stub run report: %v", err)
 	}
 }
+
+// AttemptUsage is one data.run.attempt_usage entry (Herder PR B), shaped
+// like engine.Usage plus the turn number.
+type AttemptUsage struct {
+	Attempt          int      `json:"attempt"`
+	EffectiveModel   string   `json:"effective_model,omitempty"`
+	InputTokens      *int64   `json:"input_tokens,omitempty"`
+	OutputTokens     *int64   `json:"output_tokens,omitempty"`
+	CacheReadTokens  *int64   `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens *int64   `json:"cache_write_tokens,omitempty"`
+	CostUSD          *float64 `json:"cost_usd,omitempty"`
+	Source           string   `json:"source,omitempty"`
+	UnknownReason    string   `json:"unknown_reason,omitempty"`
+}
+
+// Verification and Check alias the stub's stored verification row shapes so
+// tests can script Herder PR A's top-level data.verification.
+type Verification = stubVerification
+type Check = stubCheck
 
 // WriteScenario writes the scenario file to dir and returns its path; the
 // caller points DROVER_STUB_SCENARIO at it for the stub children it starts.

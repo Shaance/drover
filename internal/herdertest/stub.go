@@ -131,6 +131,14 @@ type runMeta struct {
 	WorktreeManaged bool     `json:"worktree_managed,omitempty"`
 	BaselineCommit  string   `json:"baseline_commit,omitempty"`
 	AuthorizedPaths []string `json:"authorized_paths,omitempty"`
+	// AttemptUsage (Herder PR B) is included as data.run.attempt_usage in
+	// every later reply for the run once a rule sets it.
+	AttemptUsage []AttemptUsage `json:"attempt_usage,omitempty"`
+	// Verification and ChangedFiles (Herder PR A) become the top-level
+	// data.verification / data.changed_files of verify replies once a rule
+	// sets them; unset means the 0.14.0 reply shape.
+	Verification *stubVerification `json:"verification,omitempty"`
+	ChangedFiles *[]string         `json:"changed_files,omitempty"`
 }
 
 type stub struct {
@@ -213,6 +221,23 @@ func (s *stub) run() int {
 		if rule.SetReport != "" {
 			s.writeFile(filepath.Join("runs", runID), "report.md", []byte(rule.SetReport))
 		}
+	}
+	if len(rule.AttemptUsage) > 0 || rule.Verification != nil || rule.ChangedFiles != nil {
+		if !haveRun {
+			printEnvelope(map[string]any{"ok": false, "data": nil, "error": "stub: rule needs a run but none resolves"})
+			return 91
+		}
+		s.mutateRunMeta(runID, func(m *runMeta) {
+			if len(rule.AttemptUsage) > 0 {
+				m.AttemptUsage = rule.AttemptUsage
+			}
+			if rule.Verification != nil {
+				m.Verification = rule.Verification
+			}
+			if rule.ChangedFiles != nil {
+				m.ChangedFiles = rule.ChangedFiles
+			}
+		})
 	}
 	if rule.Crash != 0 {
 		return rule.Crash
@@ -307,6 +332,9 @@ func (s *stub) runJSON(runID string) map[string]any {
 		ra = map[string]int{}
 	}
 	out := map[string]any{"id": runID, "name": m.Name, "attempt": m.Attempt, "request_attempts": ra}
+	if len(m.AttemptUsage) > 0 {
+		out["attempt_usage"] = m.AttemptUsage
+	}
 	if m.Mode == "direct" {
 		out["mode"] = m.Mode
 		out["repo"] = m.Repo
@@ -319,19 +347,24 @@ func (s *stub) runJSON(runID string) map[string]any {
 	return out
 }
 
-// printRunEnvelope prints the Output::Run reply envelope (data.run with the
+// runEnvelopeData builds the Output::Run reply data (data.run with the
 // observation, observed_attempt and report fields) that status, report, stop
-// and verify share, and returns the exit code: 0 when ok, else 1.
-// observedAttempt is the attempt the caller captured BEFORE reading the
-// report or running checks, so a concurrent resume between those operations
-// cannot attribute old evidence to a newer attempt.
-func (s *stub) printRunEnvelope(ok bool, runID, state string, observedAttempt int, report any) int {
-	printEnvelope(map[string]any{"ok": ok, "data": map[string]any{
+// and verify share. observedAttempt is the attempt the caller captured BEFORE
+// reading the report or running checks, so a concurrent resume between those
+// operations cannot attribute old evidence to a newer attempt.
+func (s *stub) runEnvelopeData(runID, state string, observedAttempt int, report any) map[string]any {
+	return map[string]any{
 		"run":              s.runJSON(runID),
 		"observation":      map[string]any{"state": state, "evidence": "stub"},
 		"observed_attempt": observedAttempt,
 		"report":           report,
-	}, "error": nil})
+	}
+}
+
+// printRunEnvelope prints the Output::Run reply envelope and returns the exit
+// code: 0 when ok, else 1.
+func (s *stub) printRunEnvelope(ok bool, runID, state string, observedAttempt int, report any) int {
+	printEnvelope(map[string]any{"ok": ok, "data": s.runEnvelopeData(runID, state, observedAttempt, report), "error": nil})
 	if ok {
 		return 0
 	}
@@ -632,6 +665,25 @@ func (s *stub) readMeta(runID string) runMeta {
 		_ = json.Unmarshal(data, &m)
 	}
 	return m
+}
+
+// mutateRunMeta reads, mutates and rewrites a run's meta.json; failures are
+// silent like the stub's other state writes, so a test fails loudly on the
+// missing field later.
+func (s *stub) mutateRunMeta(runID string, fn func(*runMeta)) {
+	path := filepath.Join(s.dir, "runs", runID, "meta.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var m runMeta
+	if json.Unmarshal(data, &m) != nil {
+		return
+	}
+	fn(&m)
+	if out, err := json.Marshal(m); err == nil {
+		_ = os.WriteFile(path, out, 0o644)
+	}
 }
 
 func (s *stub) readState(runID string) string {

@@ -135,7 +135,7 @@ func (b *Backend) Run(ctx context.Context, call engine.Call) (engine.Outcome, er
 		return engine.Outcome{}, err
 	}
 	if ok {
-		return engine.OK(rec.Text, rec.RunRef), nil
+		return engine.OK(rec.Text, rec.RunRef).WithUsage(rec.Usage), nil
 	}
 	briefPath, err := b.writeBrief(call)
 	if err != nil {

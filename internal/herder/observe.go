@@ -130,18 +130,18 @@ func (b *Backend) settledReport(ctx context.Context, runID, state string, turn i
 	if err := b.checkPin(ctx); err != nil {
 		return engine.Outcome{}, fmt.Errorf("checkout pin: %w", err)
 	}
-	text, has, err := b.readReport(ctx, runID, turn)
+	text, has, usage, err := b.readReport(ctx, runID, turn)
 	if err != nil {
 		return engine.Outcome{}, err
 	}
 	switch state {
 	case "finished":
 		if !has && !allowEmptyReport {
-			return engine.Failed("", runID, fmt.Sprintf("herder run %s finished with an empty report", runID)), nil
+			return engine.Failed("", runID, fmt.Sprintf("herder run %s finished with an empty report", runID)).WithUsage(usage), nil
 		}
-		return engine.OK(text, runID), nil
+		return engine.OK(text, runID).WithUsage(usage), nil
 	case "stopped", "failed":
-		return engine.Failed(text, runID, fmt.Sprintf("herder run %s settled %s", runID, state)), nil
+		return engine.Failed(text, runID, fmt.Sprintf("herder run %s settled %s", runID, state)).WithUsage(usage), nil
 	}
 	return engine.Outcome{}, fmt.Errorf("herder run %s settled in state %q; the attempt stays open", runID, state)
 }
@@ -150,17 +150,18 @@ func (b *Backend) settledReport(ctx context.Context, runID, state string, turn i
 // run.attempt, so both turn names must match — a stale observation would
 // return an earlier turn's report. has reports usable content: false when the
 // report is missing or its content is empty or whitespace-only, the exact
-// text still returned either way.
-func (b *Backend) readReport(ctx context.Context, runID string, turn int) (text string, has bool, err error) {
+// text still returned either way. usage is the turn's reported spend from the
+// reply's attempt_usage (Herder PR B), nil on Herder 0.14.0.
+func (b *Backend) readReport(ctx context.Context, runID string, turn int) (text string, has bool, usage *engine.Usage, err error) {
 	var r reportData
 	if err := b.observe(ctx, opReport, runID, &r); err != nil {
-		return "", false, err
+		return "", false, nil, err
 	}
 	if r.Outcome == "not_found" {
-		return "", false, fmt.Errorf("herder report %s: not_found", runID)
+		return "", false, nil, fmt.Errorf("herder report %s: not_found", runID)
 	}
 	if r.ObservedAttempt != turn || r.Run.Attempt != turn {
-		return "", false, fmt.Errorf("herder report %s observed turn %d (run attempt %d), want this attempt's turn %d; the attempt stays open", runID, r.ObservedAttempt, r.Run.Attempt, turn)
+		return "", false, nil, fmt.Errorf("herder report %s observed turn %d (run attempt %d), want this attempt's turn %d; the attempt stays open", runID, r.ObservedAttempt, r.Run.Attempt, turn)
 	}
-	return r.Report.Content, strings.TrimSpace(r.Report.Content) != "", nil
+	return r.Report.Content, strings.TrimSpace(r.Report.Content) != "", usageForTurn(r.Run.AttemptUsage, turn), nil
 }

@@ -43,11 +43,11 @@ func (b *Backend) RunDirect(ctx context.Context, call engine.DirectCall) (engine
 		return engine.DirectOutcome{}, err
 	}
 	if launch.failed != nil {
-		return engine.DirectFailed(out.Text, out.RunRef, "", out.Error), nil
+		return engine.DirectFailed(out.Text, out.RunRef, "", out.Error).WithUsage(out.Usage), nil
 	}
 	switch out.Status() {
 	case engine.StatusOK:
-		verified, err := b.verifyDirect(ctx, call, launch, out.Text)
+		verified, err := b.verifyDirect(ctx, call, launch, out.Text, out.Usage)
 		if err != nil {
 			return engine.DirectOutcome{}, err
 		}
@@ -67,7 +67,7 @@ func (b *Backend) RunDirect(ctx context.Context, call engine.DirectCall) (engine
 				worktree = st.Run.Repo
 			}
 		}
-		return engine.DirectFailed(out.Text, out.RunRef, worktree, out.Error), nil
+		return engine.DirectFailed(out.Text, out.RunRef, worktree, out.Error).WithUsage(out.Usage), nil
 	case engine.StatusUnresolved:
 		// An unresolved replay (rule 4) never published a run.
 		b.unregister(launch.runID)

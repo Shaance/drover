@@ -13,10 +13,12 @@ import (
 )
 
 // turn1Record is the first turn's saved outcome, written before the
-// corrective resume so a crash cannot lose it.
+// corrective resume so a crash cannot lose it. Usage rides along so a
+// replayed first turn still charges its spend; old records decode it nil.
 type turn1Record struct {
-	Text   string `json:"text"`
-	RunRef string `json:"run_ref"`
+	Text   string        `json:"text"`
+	RunRef string        `json:"run_ref"`
+	Usage  *engine.Usage `json:"usage,omitempty"`
 }
 
 func briefFile(runDir, key string, attempt int, suffix string) string {
@@ -184,7 +186,7 @@ func (b *Backend) writeDelta(call engine.Call, problem string) (string, error) {
 }
 
 func (b *Backend) writeTurn1(call engine.Call, prev engine.Outcome) error {
-	data, err := json.Marshal(turn1Record{Text: prev.Text, RunRef: prev.RunRef})
+	data, err := json.Marshal(turn1Record{Text: prev.Text, RunRef: prev.RunRef, Usage: prev.Usage})
 	if err != nil {
 		return err
 	}
