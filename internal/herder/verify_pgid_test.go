@@ -376,7 +376,7 @@ func TestReapOrphanVerifiesStaleRecordReusedPGID(t *testing.T) {
 // present leader decides ownership by its start time alone.
 func TestClassifyGroupLeaderlessPostWindow(t *testing.T) {
 	now := time.Now()
-	rec := pgidRecord{PGID: 4242, Started: now.Add(-time.Hour)}
+	rec := pgidRecord{PGID: 4242, Started: now.Add(-time.Hour), HerderRunID: "run-A"}
 	member := func(pid int, start time.Time, args ...string) proc.Process {
 		return proc.Process{PID: pid, PGID: 4242, Start: start, Args: args}
 	}
@@ -393,14 +393,42 @@ func TestClassifyGroupLeaderlessPostWindow(t *testing.T) {
 			[]proc.Process{member(4243, now.Add(-time.Hour), "sleep", "300")}, groupMatch},
 		{"leader post-window means reused PGID",
 			[]proc.Process{member(4242, now, "sleep", "300")}, groupUnrelated},
+		{"leader post-window running different herder verify is unrelated",
+			[]proc.Process{member(4242, now, "/usr/local/bin/herder", "--json", "verify", "run-B")}, groupUnrelated},
+		{"leader in-window running different herder verify is unrelated",
+			[]proc.Process{member(4242, now.Add(-time.Hour), "herder", "--json", "verify", "run-B")}, groupUnrelated},
 		{"leader in-window matches",
 			[]proc.Process{member(4242, now.Add(-time.Hour), "sleep", "300")}, groupMatch},
-		{"verify argv matches outright",
-			[]proc.Process{member(4243, now.Add(-2*time.Hour), "herder", "verify")}, groupMatch},
+		{"leaderless member with exact recorded herder run ID matches",
+			[]proc.Process{member(4243, now, "herder", "--json", "verify", "run-A")}, groupMatch},
+		{"leaderless member with generic verify argv and wrong run ID is inconclusive",
+			[]proc.Process{member(4243, now, "herder", "--json", "verify", "run-B")}, groupInconclusive},
 	}
 	for _, c := range cases {
 		if got := classifyGroup(c.procs, rec); got != c.want {
 			t.Errorf("%s: classifyGroup = %v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+// TestWaitGroupDeadLatchesFirstDeath pins F2b: once a group is observed dead,
+// waitGroupDeadWith returns true immediately without re-checking liveness, so
+// a rapid PGID reuse cannot make reapGroup send SIGKILL to the replacement.
+func TestWaitGroupDeadLatchesFirstDeath(t *testing.T) {
+	calls := 0
+	seq := []bool{true, false, true}
+	alive := func(int) bool {
+		i := calls
+		calls++
+		if i < len(seq) {
+			return seq[i]
+		}
+		return true
+	}
+	if !waitGroupDeadWith(4242, 200*time.Millisecond, alive) {
+		t.Fatal("waitGroupDeadWith returned false after observing group death")
+	}
+	if calls != 2 {
+		t.Fatalf("alive polled %d times, want 2 (stop immediately on first false)", calls)
 	}
 }

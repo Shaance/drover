@@ -73,11 +73,23 @@ func groupAlive(pgid int) bool {
 // waitGroupDead polls until process group pgid is empty or bound elapses and
 // reports whether the group is dead.
 func waitGroupDead(pgid int, bound time.Duration) bool {
+	return waitGroupDeadWith(pgid, bound, groupAlive)
+}
+
+// waitGroupDeadWith returns true on the first observed death without
+// re-checking liveness, so a PGID reused right after exit cannot trigger
+// a SIGKILL against the replacement group.
+func waitGroupDeadWith(pgid int, bound time.Duration, alive func(int) bool) bool {
 	deadline := time.Now().Add(bound)
-	for groupAlive(pgid) && time.Now().Before(deadline) {
+	for {
+		if !alive(pgid) {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	return !groupAlive(pgid)
 }
 
 // reapGroup signals -pgid (SIGTERM, grace, SIGKILL) and waits out the bound
@@ -92,11 +104,11 @@ func reapGroup(pgid int) bool {
 	return waitGroupDead(pgid, verifyTermGrace)
 }
 
-// looksLikeVerifyArgv reports whether argv is a herder verify invocation: the
-// herder binary (any path spelling) and the verify op both appear, in the
-// direct form or inside the gate wrapper's argv.
-func looksLikeVerifyArgv(args []string) bool {
-	herder, verify := false, false
+// looksLikeVerifyArgv reports whether argv is the recorded herder verify
+// invocation: the herder binary (any path spelling), the verify op, and (when
+// recorded) the exact HerderRunID all appear in argv.
+func looksLikeVerifyArgv(args []string, herderRunID string) bool {
+	herder, verify, runMatch := false, false, herderRunID == ""
 	for _, a := range args {
 		if path.Base(a) == "herder" {
 			herder = true
@@ -104,8 +116,11 @@ func looksLikeVerifyArgv(args []string) bool {
 		if a == "verify" {
 			verify = true
 		}
+		if herderRunID != "" && a == herderRunID {
+			runMatch = true
+		}
 	}
-	return herder && verify
+	return herder && verify && runMatch
 }
 
 // groupClass is the ownership verdict for one recorded verify group.
@@ -124,12 +139,13 @@ const (
 // classifyGroup verdicts a recorded group's live members. An empty listing
 // of a still-live group is inconclusive (a process-table read can silently
 // omit processes), while an empty listing of a dead group is safely
-// unrelated. A herder verify argv matches outright. A present group leader
-// decides by start time alone: inside [rec.Started-2s, rec.Started+15s] it is
-// the recorded verify, outside it the PGID was reused by an unrelated
-// process. Without a leader, members that all predate the window are
-// unrelated, any member inside it matches, and members that only postdate
-// it are inconclusive rather than signaled.
+// unrelated. A present group leader decides ownership: it must start within
+// [rec.Started-2s, rec.Started+15s], and if it carries a herder verify argv
+// for a different run ID it is unrelated. Without a leader, a member carrying
+// the exact recorded herder verify argv (started at/after rec.Started-2s)
+// matches, members that all predate the window are unrelated, any member
+// inside the window matches, and members that only postdate it are
+// inconclusive rather than signaled.
 func classifyGroup(procs []proc.Process, rec pgidRecord) groupClass {
 	if len(procs) == 0 {
 		if groupAlive(rec.PGID) {
@@ -137,30 +153,36 @@ func classifyGroup(procs []proc.Process, rec pgidRecord) groupClass {
 		}
 		return groupUnrelated
 	}
-	for _, p := range procs {
-		if looksLikeVerifyArgv(p.Args) {
-			return groupMatch
-		}
-	}
 	lo := rec.Started.Add(-2 * time.Second)
 	hi := rec.Started.Add(15 * time.Second)
 	inWindow := func(t time.Time) bool { return !t.Before(lo) && !t.After(hi) }
-	allPredate, anyInWindow := true, false
+	allPredate, anyInWindow, exactVerify := true, false, false
 	for _, p := range procs {
 		if p.PID == rec.PGID {
-			if inWindow(p.Start) {
-				return groupMatch
+			if !inWindow(p.Start) {
+				return groupUnrelated
 			}
-			return groupUnrelated
+			// A leader running `herder verify` for a different run ID is
+			// another verification, even inside a fast PGID reuse window.
+			if looksLikeVerifyArgv(p.Args, "") && !looksLikeVerifyArgv(p.Args, rec.HerderRunID) {
+				return groupUnrelated
+			}
+			return groupMatch
 		}
 		if !p.Start.Before(lo) {
 			allPredate = false
+			if rec.HerderRunID != "" && looksLikeVerifyArgv(p.Args, rec.HerderRunID) {
+				exactVerify = true
+			}
 		}
 		if inWindow(p.Start) {
 			anyInWindow = true
 		}
 	}
 	// The leader exited; judge by the remaining members.
+	if exactVerify {
+		return groupMatch
+	}
 	if allPredate {
 		return groupUnrelated
 	}
