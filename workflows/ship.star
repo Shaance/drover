@@ -182,7 +182,7 @@ def main():
     # Fix stage: one fixed slot per packet; only packets with blocking findings on an ok
     # initial receipt get a real fix call.
     fixes = [None] * n
-    fixable = [mfr == 1 and receipts[i]["status"] == "ok" and len(blocking[i]) > 0 for i in range(n)]
+    fixable = [mfr == 1 and receipts[i]["status"] == "ok" and len(missing[i]) == 0 and len(inconsistent[i]) == 0 and len(blocking[i]) > 0 for i in range(n)]
     if any(fixable):
         phase("fix")
         finputs = []
@@ -217,6 +217,8 @@ def main():
                 "Read-only recheck of packet " + p["id"] + " after its fix: edit no files.",
                 "Prior worktree: " + r["worktree"],
                 "Replacement worktree: " + fr["worktree"],
+                "Base: " + fr["base_sha"],
+                "Checks: " + ", ".join(p["checks"]),
                 "implement() worktrees hold uncommitted + untracked files, NOT commits: there is no R1_SHA..R2_SHA range to diff. Inspect the exact delta between the prior and replacement worktrees across the union of their changed files.",
                 "Prior worktree changed files: " + ", ".join(r["changed_files"]),
                 "Replacement worktree changed files: " + ", ".join(fr["changed_files"]),

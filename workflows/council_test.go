@@ -1165,6 +1165,16 @@ func TestCouncilCheckMode(t *testing.T) {
 			t.Errorf("conflicting args dispatched %d calls, want 0", n)
 		}
 	})
+	t.Run("check_mode null fails upfront", func(t *testing.T) {
+		h := newHarness(t, argsJSON("src/a.go", `, "check_mode": null`, members...), nil, nil, nil)
+		err := h.runErr()
+		if err == nil || !strings.Contains(err.Error(), "args.check_mode") {
+			t.Errorf("err = %v, want check_mode validation failure", err)
+		}
+		if n := len(h.fake.calls); n != 0 {
+			t.Errorf("null check_mode dispatched %d calls, want 0", n)
+		}
+	})
 	t.Run("check_false with check_mode off is accepted", func(t *testing.T) {
 		reports := map[string]string{
 			"opus":  reviewReport("approve", 0, 0, 0),

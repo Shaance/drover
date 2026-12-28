@@ -130,13 +130,14 @@ def main():
     check = True if args.get("check") == None else args["check"]
     if type(check) != "bool":
         fail("council: args.check must be a boolean")
-    check_mode = args.get("check_mode")
-    if check_mode == None:
+    if "check_mode" in args:
+        check_mode = args["check_mode"]
+        if check_mode not in ("all", "p0_only", "off"):
+            fail("council: args.check_mode must be one of \"all\", \"p0_only\", \"off\"")
+        if not check and check_mode != "off":
+            fail("council: args.check=false conflicts with check_mode=\"" + check_mode + "\"")
+    else:
         check_mode = "all" if check else "off"
-    elif check_mode not in ("all", "p0_only", "off"):
-        fail("council: args.check_mode must be one of \"all\", \"p0_only\", \"off\"")
-    elif not check and check_mode != "off":
-        fail("council: args.check=false conflicts with check_mode=\"" + check_mode + "\"")
     batch_size = args.get("check_batch_size")
     if batch_size == None:
         batch_size = 6

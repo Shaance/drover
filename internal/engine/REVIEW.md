@@ -29,6 +29,6 @@ Invariants for `internal/engine/`. Every change must preserve all of these.
   `(key, attempt)`, so spend is never double-counted.
 - [ ] Duplicate dispatch for an already-dispatched `(key, attempt)` is a no-op.
 
-## metaVersion gating
+## metaVersion gating (cmd/drover/meta.go boundary)
 - [ ] `readMeta` fails closed on `version` newer than `metaVersion`.
 - [ ] Stored `max_usd` literal is validated as written, not only decoded.

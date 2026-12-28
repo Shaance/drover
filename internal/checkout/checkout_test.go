@@ -26,7 +26,6 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "checkout TestMain:", err)
 		os.Exit(1)
 	}
-	defer os.RemoveAll(home)
 	for _, kv := range os.Environ() {
 		key, _, _ := strings.Cut(kv, "=")
 		if strings.HasPrefix(key, "GIT_") {
@@ -37,7 +36,9 @@ func TestMain(m *testing.M) {
 	os.Setenv("XDG_CONFIG_HOME", home)
 	os.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
 	os.Setenv("GIT_CONFIG_NOSYSTEM", "1")
-	os.Exit(m.Run())
+	code := m.Run()
+	_ = os.RemoveAll(home)
+	os.Exit(code)
 }
 
 // isolateEnv keeps the user's git config, HOME and any inherited GIT_*
