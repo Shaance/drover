@@ -1,16 +1,13 @@
 package herder
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"slices"
-	"strings"
 
+	"github.com/Shaance/drover/internal/checkout"
 	"github.com/Shaance/drover/internal/engine"
 )
 
@@ -125,13 +122,7 @@ func (b *Backend) verifyDirect(ctx context.Context, call engine.DirectCall, laun
 	if err := b.observe(ctx, opStatus, runID, &st); err != nil {
 		return engine.DirectOutcome{}, err
 	}
-	if st.Outcome == "not_found" || st.Run.ID == "" {
-		return engine.DirectOutcome{}, fmt.Errorf("herder status %s: no run in the reply before verify; the attempt stays open", runID)
-	}
-	if st.Run.Attempt != turn {
-		return engine.DirectOutcome{}, fmt.Errorf("herder status %s records run attempt %d, want this attempt's turn %d; the attempt stays open", runID, st.Run.Attempt, turn)
-	}
-	if err := b.checkSourceRepo(st.Run.SourceRepo); err != nil {
+	if err := b.checkDirectRun(opStatus, runID, st.Outcome, turn, st.Run, ""); err != nil {
 		return engine.DirectOutcome{}, err
 	}
 	worktree := ""
@@ -188,18 +179,12 @@ func (b *Backend) verifyDirect(ctx context.Context, call engine.DirectCall, laun
 	if derr := observerData(env, verr, "verify", runID, &reply); derr != nil {
 		return engine.DirectOutcome{}, derr
 	}
-	if reply.Run.ID == "" {
-		msg := reply.Message
-		if msg == "" {
-			msg = env.Error
-		}
-		return engine.DirectOutcome{}, fmt.Errorf("herder verify %s: no run in the reply: %s; the attempt stays open", runID, msg)
+	msg := reply.Message
+	if msg == "" {
+		msg = env.Error
 	}
-	if err := b.checkSourceRepo(reply.Run.SourceRepo); err != nil {
+	if err := b.checkDirectRun(opVerify, runID, "", turn, reply.Run, msg); err != nil {
 		return engine.DirectOutcome{}, err
-	}
-	if reply.Run.Attempt != turn {
-		return engine.DirectOutcome{}, fmt.Errorf("herder verify %s reply records run attempt %d, want this attempt's turn %d; the attempt stays open", runID, reply.Run.Attempt, turn)
 	}
 	if len(reply.Run.Verifications) <= prevCount {
 		return engine.DirectOutcome{}, fmt.Errorf("herder verify %s appended no fresh verification (have %d, want more than %d); the attempt stays open",
@@ -221,7 +206,7 @@ func (b *Backend) verifyDirect(ctx context.Context, call engine.DirectCall, laun
 // drift is a Go error, never a settled ok.
 func (b *Backend) settleVerified(ctx context.Context, call engine.DirectCall, runID, worktree, text string, v verification) (engine.DirectOutcome, error) {
 	receipt := receiptOf(v)
-	changed, err := b.changedFiles(ctx, worktree, call.Direct.BaseSHA())
+	changed, err := checkout.ChangedFiles(ctx, worktree, call.Direct.BaseSHA())
 	if err != nil {
 		return engine.DirectOutcome{}, err
 	}
@@ -252,6 +237,32 @@ func (b *Backend) checkSourceRepo(sourceRepo string) error {
 	return nil
 }
 
+// checkDirectRun validates a direct run's identity in a status or verify
+// reply: a run must come back, recorded against the configured source repo,
+// naming this attempt's turn. Any failure is a Go error that leaves the
+// attempt open. what is the reply's op (opStatus before the verify, opVerify
+// after) and selects the error wording; outcome is the status reply's
+// outcome, where not_found means no run came back; fallbackMsg is the verify
+// reply's rejection message, shown when the verify returns no run.
+func (b *Backend) checkDirectRun(what op, runID, outcome string, turn int, run runView, fallbackMsg string) error {
+	if outcome == "not_found" || run.ID == "" {
+		if what == opVerify {
+			return fmt.Errorf("herder verify %s: no run in the reply: %s; the attempt stays open", runID, fallbackMsg)
+		}
+		return fmt.Errorf("herder status %s: no run in the reply before verify; the attempt stays open", runID)
+	}
+	if err := b.checkSourceRepo(run.SourceRepo); err != nil {
+		return err
+	}
+	if run.Attempt != turn {
+		if what == opVerify {
+			return fmt.Errorf("herder verify %s reply records run attempt %d, want this attempt's turn %d; the attempt stays open", runID, run.Attempt, turn)
+		}
+		return fmt.Errorf("herder status %s records run attempt %d, want this attempt's turn %d; the attempt stays open", runID, run.Attempt, turn)
+	}
+	return nil
+}
+
 // samePhysicalPath reports whether a and b resolve to the same directory.
 func samePhysicalPath(a, b string) (bool, error) {
 	ra, err := filepath.EvalSymlinks(a)
@@ -271,53 +282,4 @@ func samePhysicalPath(a, b string) (bool, error) {
 		return false, err
 	}
 	return os.SameFile(fa, fb), nil
-}
-
-// changedFiles lists the worktree's changes against baseSHA, read-only:
-// tracked differences plus untracked files, deduplicated and sorted. Both
-// git listings are NUL-delimited (-z) and split on NUL without trimming, so
-// filenames with spaces, quoting-triggering bytes or leading/trailing
-// whitespace survive verbatim. An empty worktree (herder published no managed
-// worktree) lists nothing.
-func (b *Backend) changedFiles(ctx context.Context, worktree, baseSHA string) ([]string, error) {
-	if worktree == "" {
-		return nil, nil
-	}
-	seen := map[string]bool{}
-	var out []string
-	add := func(listing string) {
-		for _, p := range strings.Split(listing, "\x00") {
-			if p != "" && !seen[p] {
-				seen[p] = true
-				out = append(out, p)
-			}
-		}
-	}
-	diff, err := b.gitOut(ctx, worktree, "diff", "--name-only", "-z", "--no-ext-diff", "--no-renames", baseSHA, "--")
-	if err != nil {
-		return nil, err
-	}
-	add(diff)
-	others, err := b.gitOut(ctx, worktree, "ls-files", "--others", "--exclude-standard", "-z")
-	if err != nil {
-		return nil, err
-	}
-	add(others)
-	slices.Sort(out)
-	return out, nil
-}
-
-// gitOut runs one read-only git command in dir: no optional locks, no
-// fsmonitor hook, no external diff program.
-func (b *Backend) gitOut(ctx context.Context, dir string, args ...string) (string, error) {
-	argv := append([]string{"-C", dir, "-c", "core.fsmonitor=false"}, args...)
-	cmd := exec.CommandContext(ctx, "git", argv...)
-	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
-	var out, errBuf bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errBuf
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(errBuf.String()))
-	}
-	return out.String(), nil
 }

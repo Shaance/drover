@@ -829,3 +829,132 @@ func TestSplitRevParse(t *testing.T) {
 		}
 	}
 }
+
+// TestChangedFiles lists tracked modifications against the base plus
+// untracked files, deduplicated and sorted; an empty dir (no managed
+// worktree published) and a clean checkout list nothing.
+func TestChangedFiles(t *testing.T) {
+	isolateEnv(t)
+	dir := newRepo(t)
+	ctx := context.Background()
+	base := strings.TrimSpace(git(t, dir, "rev-parse", "HEAD"))
+
+	if got, err := ChangedFiles(ctx, "", base); err != nil || got != nil {
+		t.Errorf("empty dir: got %q, %v, want nil, nil", got, err)
+	}
+	if got, err := ChangedFiles(ctx, dir, base); err != nil || len(got) != 0 {
+		t.Errorf("clean checkout: got %q, %v, want no files", got, err)
+	}
+	writeFile(t, filepath.Join(dir, "tracked.txt"), "changed\n")
+	writeFile(t, filepath.Join(dir, "new.txt"), "new\n")
+	want := []string{"new.txt", "tracked.txt"}
+	if got, err := ChangedFiles(ctx, dir, base); err != nil || !slices.Equal(got, want) {
+		t.Errorf("changed checkout: got %q, %v, want %q", got, err, want)
+	}
+	// A path removed from the index but kept on disk can appear in both
+	// listings; it must still come back exactly once, sorted.
+	git(t, dir, "rm", "--cached", "-f", "-q", "tracked.txt")
+	got, err := ChangedFiles(ctx, dir, base)
+	if err != nil {
+		t.Fatalf("ChangedFiles: %v", err)
+	}
+	if !slices.IsSorted(got) {
+		t.Errorf("not sorted: %q", got)
+	}
+	count := 0
+	for _, p := range got {
+		if p == "tracked.txt" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Errorf("tracked.txt listed %d times in %q, want exactly once", count, got)
+	}
+}
+
+// TestChangedFilesVerbatimNames: the NUL-delimited listings preserve
+// filenames byte for byte — interior spaces, quoting-triggering bytes and
+// trailing whitespace all survive, where newline-delimited output plus
+// trimming corrupted them.
+func TestChangedFilesVerbatimNames(t *testing.T) {
+	isolateEnv(t)
+	dir := newRepo(t)
+	ctx := context.Background()
+	base := strings.TrimSpace(git(t, dir, "rev-parse", "HEAD"))
+	if err := os.MkdirAll(filepath.Join(dir, "src"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, "src", "my file.txt"), "a\n")
+	writeFile(t, filepath.Join(dir, "src", "quo\"te.txt"), "b\n")
+	writeFile(t, filepath.Join(dir, "src", "trailing "), "c\n")
+	writeFile(t, filepath.Join(dir, "tracked.txt"), "changed\n")
+	want := []string{"src/my file.txt", "src/quo\"te.txt", "src/trailing ", "tracked.txt"}
+	got, err := ChangedFiles(ctx, dir, base)
+	if err != nil {
+		t.Fatalf("ChangedFiles: %v", err)
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("changed files = %q, want %q verbatim", got, want)
+	}
+}
+
+// TestChangedFilesRunsNoConfiguredFilters: like Read, every git call carries
+// the filter overrides, so a repo-configured clean program never executes
+// even when an attribute applies the driver to a modified tracked file. The
+// .gitattributes stays untracked on purpose: git add of an attributes file
+// re-hashes the files whose attributes changed, running the driver outside
+// the code under test.
+func TestChangedFilesRunsNoConfiguredFilters(t *testing.T) {
+	isolateEnv(t)
+	dir := newRepo(t)
+	scratch := t.TempDir()
+	marker := filepath.Join(scratch, "filter_marker")
+	script := filepath.Join(scratch, "filter.sh")
+	writeFile(t, script, "#!/bin/sh\ntouch '"+marker+"'\ncat\n")
+	if err := os.Chmod(script, 0755); err != nil {
+		t.Fatal(err)
+	}
+	git(t, dir, "config", "filter.lfs.clean", script)
+	writeFile(t, filepath.Join(dir, ".gitattributes"), "*.txt filter=lfs\n")
+	base := strings.TrimSpace(git(t, dir, "rev-parse", "HEAD"))
+	writeFile(t, filepath.Join(dir, "tracked.txt"), "changed\n")
+	got, err := ChangedFiles(context.Background(), dir, base)
+	if err != nil {
+		t.Fatalf("ChangedFiles: %v", err)
+	}
+	want := []string{".gitattributes", "tracked.txt"}
+	if !slices.Equal(got, want) {
+		t.Errorf("changed files = %q, want %q", got, want)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("configured filter program ran: %s exists", marker)
+	}
+}
+
+// TestChangedFilesLeavesIndexUntouched: the listings run against a scratch
+// index, so a stat-cache refresh never writes the repo's index.
+func TestChangedFilesLeavesIndexUntouched(t *testing.T) {
+	isolateEnv(t)
+	dir := newRepo(t)
+	// Dirty the cached stat so an index refresh would want to write.
+	old := time.Unix(1500000000, 0)
+	if err := os.Chtimes(filepath.Join(dir, "tracked.txt"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	index := filepath.Join(dir, ".git", "index")
+	before, err := os.ReadFile(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := strings.TrimSpace(git(t, dir, "rev-parse", "HEAD"))
+	if _, err := ChangedFiles(context.Background(), dir, base); err != nil {
+		t.Fatalf("ChangedFiles: %v", err)
+	}
+	after, err := os.ReadFile(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Error("ChangedFiles changed .git/index bytes")
+	}
+}

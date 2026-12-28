@@ -92,16 +92,34 @@ func waitGroupDeadWith(pgid int, bound time.Duration, alive func(int) bool) bool
 	}
 }
 
+// reapGroupWith signals -pgid (SIGTERM, grace, SIGKILL) and waits out the
+// grace for the whole group to die, reporting whether it did. The first
+// observed death latches: once the group is observed dead it is never
+// re-checked and never SIGKILL'd, because the PGID may already have been
+// reused by an unrelated process. reap, when non-nil, collects a started
+// child leader's Wait result after the signals so the leader is always
+// reaped before return. The caller decides what a surviving group means; the
+// record must not come down while it lives.
+func reapGroupWith(pgid int, reap func()) bool {
+	syscall.Kill(-pgid, syscall.SIGTERM)
+	dead := waitGroupDead(pgid, verifyTermGrace)
+	if !dead {
+		syscall.Kill(-pgid, syscall.SIGKILL)
+	}
+	if reap != nil {
+		reap()
+	}
+	if !dead {
+		dead = waitGroupDead(pgid, verifyTermGrace)
+	}
+	return dead
+}
+
 // reapGroup signals -pgid (SIGTERM, grace, SIGKILL) and waits out the bound
 // for the group to die, reporting whether it did. The caller decides what a
 // surviving group means; the record must not come down while it lives.
 func reapGroup(pgid int) bool {
-	syscall.Kill(-pgid, syscall.SIGTERM)
-	if waitGroupDead(pgid, verifyTermGrace) {
-		return true
-	}
-	syscall.Kill(-pgid, syscall.SIGKILL)
-	return waitGroupDead(pgid, verifyTermGrace)
+	return reapGroupWith(pgid, nil)
 }
 
 // looksLikeVerifyArgv reports whether argv is the recorded herder verify
@@ -203,15 +221,54 @@ func readCapped(f *os.File, cap int64) (data []byte, overflow bool) {
 	return buf[:n], n > int(cap)
 }
 
-// runVerifyProcess runs one `herder --json verify` under the pre-exec sync
-// gate in its own process group, persisting the PGID record at recordPath
-// before releasing the gate. It returns the reply bytes; the error is nil on
-// exit 0, wraps errVerifyExit on a completed non-zero exit (reply still
-// decoded by the caller), errVerifyTimeout on deadline expiry with the parent
-// context alive, or the parent context's error on cancellation. stdout and
-// stderr go to temp files rather than pipes, so a grandchild inheriting them
-// can neither hold a pipe open past Wait nor race a buffer.
-func (b *Backend) runVerifyProcess(ctx context.Context, recordPath, herderRunID string, args ...string) ([]byte, error) {
+// verifyGate is one gated herder verify in flight: the started wrapper's
+// process group and Wait channel, the temp files capturing its stdout and
+// stderr, and the PGID record persisted before the gate was released.
+type verifyGate struct {
+	pgid       int
+	done       chan error
+	outFile    *os.File
+	errFile    *os.File
+	recordPath string
+	reaped     bool
+}
+
+// cleanup closes and removes the temp output files, tolerating the partial
+// setup of a failed start.
+func (g *verifyGate) cleanup() {
+	for _, f := range []*os.File{g.outFile, g.errFile} {
+		if f != nil {
+			f.Close()
+			os.Remove(f.Name())
+		}
+	}
+}
+
+// reap collects the child leader's Wait result exactly once.
+func (g *verifyGate) reap() {
+	if !g.reaped {
+		<-g.done
+		g.reaped = true
+	}
+}
+
+// failStart undoes a start whose record or magic byte never landed: it
+// closes the gate (the wrapper exits 1 on EOF without exec'ing), kills the
+// group, reaps the leader, and drops the record and the temp files.
+func (g *verifyGate) failStart(w *os.File, cause error) (*verifyGate, error) {
+	w.Close()
+	syscall.Kill(-g.pgid, syscall.SIGKILL)
+	g.reap()
+	os.Remove(g.recordPath)
+	g.cleanup()
+	return nil, cause
+}
+
+// startVerifyGate starts one `herder --json verify` under the pre-exec sync
+// gate in its own process group, persists the PGID record at recordPath, and
+// releases the gate with the magic line. Any failure after the start goes
+// through failStart.
+func (b *Backend) startVerifyGate(ctx context.Context, recordPath, herderRunID string, args ...string) (*verifyGate, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -221,137 +278,119 @@ func (b *Backend) runVerifyProcess(ctx context.Context, recordPath, herderRunID 
 	}
 	cmd := verifyGateCommand(r, b.cfg.Bin, args...)
 	cmd.Env = append(os.Environ(), "HERDER_STATE_DIR="+b.cfg.StateDir)
-	outFile, err := os.CreateTemp(b.cfg.RunDir, ".verify-out-")
-	if err != nil {
+	g := &verifyGate{done: make(chan error, 1), recordPath: recordPath}
+	if g.outFile, err = os.CreateTemp(b.cfg.RunDir, ".verify-out-"); err != nil {
 		r.Close()
 		w.Close()
 		return nil, fmt.Errorf("verify stdout file: %w", err)
 	}
-	defer outFile.Close()
-	errFile, err := os.CreateTemp(b.cfg.RunDir, ".verify-err-")
-	if err != nil {
+	if g.errFile, err = os.CreateTemp(b.cfg.RunDir, ".verify-err-"); err != nil {
 		r.Close()
 		w.Close()
-		os.Remove(outFile.Name())
+		g.cleanup()
 		return nil, fmt.Errorf("verify stderr file: %w", err)
 	}
-	defer errFile.Close()
-	defer os.Remove(outFile.Name())
-	defer os.Remove(errFile.Name())
-	cmd.Stdout = outFile
-	cmd.Stderr = errFile
+	cmd.Stdout = g.outFile
+	cmd.Stderr = g.errFile
 	if err := cmd.Start(); err != nil {
 		r.Close()
 		w.Close()
+		g.cleanup()
 		return nil, fmt.Errorf("starting herder verify: %w", err)
 	}
 	// The parent never reads the gate pipe; the wrapper holds the only read end.
 	r.Close()
-	pgid := cmd.Process.Pid
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	reaped := false
-	reap := func() {
-		if !reaped {
-			<-done
-			reaped = true
-		}
-	}
-	// failGate undoes a start whose record or magic byte never landed: close
-	// the gate (the wrapper exits 1 on EOF without exec'ing), kill the group,
-	// reap, and drop the record.
-	failGate := func(cause error) ([]byte, error) {
-		w.Close()
-		syscall.Kill(-pgid, syscall.SIGKILL)
-		reap()
-		os.Remove(recordPath)
-		return nil, cause
-	}
-	rec := pgidRecord{PGID: pgid, BootID: b.bootID, Started: time.Now().UTC(), RunID: b.cfg.RunID, HerderRunID: herderRunID}
+	g.pgid = cmd.Process.Pid
+	go func() { g.done <- cmd.Wait() }()
+	rec := pgidRecord{PGID: g.pgid, BootID: b.bootID, Started: time.Now().UTC(), RunID: b.cfg.RunID, HerderRunID: herderRunID}
 	data, err := json.Marshal(rec)
 	if err != nil {
-		return failGate(fmt.Errorf("verify pgid record: %w", err))
+		return g.failStart(w, fmt.Errorf("verify pgid record: %w", err))
 	}
 	if err := os.MkdirAll(filepath.Dir(recordPath), 0o755); err != nil {
-		return failGate(fmt.Errorf("verify pgid dir: %w", err))
+		return g.failStart(w, fmt.Errorf("verify pgid dir: %w", err))
 	}
 	if err := atomicfile.Write(recordPath, data, 0o644); err != nil {
-		return failGate(fmt.Errorf("persisting verify pgid record: %w", err))
+		return g.failStart(w, fmt.Errorf("persisting verify pgid record: %w", err))
 	}
 	if _, err := w.Write([]byte("G\n")); err != nil {
-		return failGate(fmt.Errorf("releasing verify gate: %w", err))
+		return g.failStart(w, fmt.Errorf("releasing verify gate: %w", err))
 	}
 	w.Close()
+	return g, nil
+}
 
+// finishVerify collects a completed verify: lingering background grandchildren
+// in the group are reaped and the group's death confirmed before the record
+// comes down, then the reply bytes are returned whatever the exit code. A
+// group that refuses to die keeps its record and returns an error so no
+// concurrent verify can start under a forgotten PGID.
+func (g *verifyGate) finishVerify(werr error) ([]byte, error) {
+	g.reaped = true // the caller already received the Wait result from done.
+	if groupAlive(g.pgid) && !reapGroup(g.pgid) {
+		return nil, fmt.Errorf("herder verify process group %d still alive after cleanup; the PGID record stays for the next resume", g.pgid)
+	}
+	os.Remove(g.recordPath)
+	out, overflow := readCapped(g.outFile, stdoutCap)
+	if overflow {
+		return out, fmt.Errorf("herder verify: stdout exceeded the %d-byte cap", stdoutCap)
+	}
+	if werr != nil {
+		stderr, _ := readCapped(g.errFile, stderrCap)
+		return out, fmt.Errorf("%w: %v: %s", errVerifyExit, werr, strings.TrimSpace(string(stderr)))
+	}
+	return out, nil
+}
+
+// killVerify handles deadline expiry or cancellation: the group is signaled
+// (SIGTERM, grace, SIGKILL) and confirmed dead before the record comes down,
+// and the child leader is reaped. It returns the parent context's error on
+// cancellation and errVerifyTimeout on deadline expiry. A group that refuses
+// to die keeps its record and returns an error refusing a concurrent verify.
+func (g *verifyGate) killVerify(ctx context.Context) ([]byte, error) {
+	if !reapGroupWith(g.pgid, g.reap) {
+		// The group refused to die: keep the record so the next resume
+		// reaps it before any new verify, and refuse to settle.
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("herder verify process group %d still alive after the deadline kill; the PGID record stays and refuses a concurrent verify", g.pgid)
+	}
+	os.Remove(g.recordPath)
+	if ctx.Err() != nil {
+		// Ctrl-C: the attempt stays open; the caller returns ctx.Err().
+		return nil, ctx.Err()
+	}
+	return nil, errVerifyTimeout
+}
+
+// runVerifyProcess runs one `herder --json verify` under the pre-exec sync
+// gate in its own process group, persisting the PGID record at recordPath
+// before releasing the gate. It returns the reply bytes; the error is nil on
+// exit 0, wraps errVerifyExit on a completed non-zero exit (reply still
+// decoded by the caller), errVerifyTimeout on deadline expiry with the parent
+// context alive, or the parent context's error on cancellation. stdout and
+// stderr go to temp files rather than pipes, so a grandchild inheriting them
+// can neither hold a pipe open past Wait nor race a buffer.
+func (b *Backend) runVerifyProcess(ctx context.Context, recordPath, herderRunID string, args ...string) ([]byte, error) {
+	g, err := b.startVerifyGate(ctx, recordPath, herderRunID, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer g.cleanup()
 	verifyCtx, cancel := context.WithTimeout(ctx, b.verifyDeadline())
 	defer cancel()
-	// finished collects a completed verify: lingering background grandchildren
-	// in the group are reaped and the group's death confirmed before the
-	// record comes down, then the reply bytes are returned whatever the exit
-	// code. A group that refuses to die keeps its record and returns an error
-	// so no concurrent verify can start under a forgotten PGID.
-	finished := func(werr error) ([]byte, error) {
-		reaped = true
-		if groupAlive(pgid) && !reapGroup(pgid) {
-			return nil, fmt.Errorf("herder verify process group %d still alive after cleanup; the PGID record stays for the next resume", pgid)
-		}
-		os.Remove(recordPath)
-		out, overflow := readCapped(outFile, stdoutCap)
-		if overflow {
-			return out, fmt.Errorf("herder verify: stdout exceeded the %d-byte cap", stdoutCap)
-		}
-		if werr != nil {
-			stderr, _ := readCapped(errFile, stderrCap)
-			return out, fmt.Errorf("%w: %v: %s", errVerifyExit, werr, strings.TrimSpace(string(stderr)))
-		}
-		return out, nil
-	}
 	select {
-	case werr := <-done:
-		return finished(werr)
+	case werr := <-g.done:
+		return g.finishVerify(werr)
 	case <-verifyCtx.Done():
 		// A process that already exited wins over the deadline.
 		select {
-		case werr := <-done:
-			return finished(werr)
+		case werr := <-g.done:
+			return g.finishVerify(werr)
 		default:
 		}
-		syscall.Kill(-pgid, syscall.SIGTERM)
-		// Grace: wait for the whole group (grandchildren included) to exit.
-		// alive latches the last observation: once the group is observed
-		// dead it is never re-checked and never SIGKILL'd, because the PGID
-		// may already have been reused by an unrelated process.
-		alive := groupAlive(pgid)
-		grace := time.Now().Add(verifyTermGrace)
-		for alive && time.Now().Before(grace) {
-			if !reaped {
-				select {
-				case <-done:
-					reaped = true
-				default:
-				}
-			}
-			time.Sleep(5 * time.Millisecond)
-			alive = groupAlive(pgid)
-		}
-		if alive {
-			syscall.Kill(-pgid, syscall.SIGKILL)
-		}
-		reap()
-		if alive && !waitGroupDead(pgid, verifyTermGrace) {
-			// The group refused to die: keep the record so the next resume
-			// reaps it before any new verify, and refuse to settle.
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, fmt.Errorf("herder verify process group %d still alive after the deadline kill; the PGID record stays and refuses a concurrent verify", pgid)
-		}
-		os.Remove(recordPath)
-		if ctx.Err() != nil {
-			// Ctrl-C: the attempt stays open; the caller returns ctx.Err().
-			return nil, ctx.Err()
-		}
-		return nil, errVerifyTimeout
+		return g.killVerify(ctx)
 	}
 }
 
