@@ -415,24 +415,43 @@ func (s *stub) blockOnFifo(path string) error {
 	}
 }
 
+// defaultWait answers `herder wait` the way real herder 0.14.0 does: the
+// attempt and timed_out fields are derived from the --repo scope
+// (wait.rs:400-405, output.rs:86-87, render.rs:47-50) and omitted when
+// unscoped, and a missing run answers the structured not_found only when
+// scoped — unscoped, Store::resolve fails with data null and its error text.
+// A drover regression that drops --repo from a direct wait therefore fails
+// the turn check (attempt decodes as 0) instead of settling silently.
 func (s *stub) defaultWait(runID string, haveRun bool) int {
+	scoped := s.inv.flags["repo"] != ""
 	if !haveRun {
-		printEnvelope(map[string]any{"ok": false, "data": map[string]any{"outcome": "not_found"}, "error": nil})
+		if scoped {
+			printEnvelope(map[string]any{"ok": false, "data": map[string]any{"outcome": "not_found"}, "error": nil})
+		} else {
+			printEnvelope(map[string]any{"ok": false, "data": nil, "error": "run " + runID + ": 0 matches"})
+		}
 		return 1
 	}
 	st := s.readState(runID)
-	entry := map[string]any{"id": runID, "name": s.readMeta(runID).Name, "state": st, "attempt": s.readMeta(runID).Attempt,
+	entry := map[string]any{"id": runID, "name": s.readMeta(runID).Name, "state": st,
 		"report_path": filepath.Join(s.dir, "runs", runID, "report.md")}
+	if scoped {
+		entry["attempt"] = s.readMeta(runID).Attempt
+	}
 	settled := st == "finished" || st == "failed" || st == "stopped" || st == "blocked"
 	if !settled {
-		printEnvelope(map[string]any{"ok": false, "data": map[string]any{
-			"runs": []any{entry}, "message": "wait timed out", "timed_out": true,
-		}, "error": nil})
+		data := map[string]any{"runs": []any{entry}, "message": "wait timed out"}
+		if scoped {
+			data["timed_out"] = true
+		}
+		printEnvelope(map[string]any{"ok": false, "data": data, "error": nil})
 		return 1
 	}
-	printEnvelope(map[string]any{"ok": st == "finished", "data": map[string]any{
-		"runs": []any{entry}, "timed_out": false,
-	}, "error": nil})
+	data := map[string]any{"runs": []any{entry}}
+	if scoped {
+		data["timed_out"] = false
+	}
+	printEnvelope(map[string]any{"ok": st == "finished", "data": data, "error": nil})
 	if st == "finished" {
 		return 0
 	}

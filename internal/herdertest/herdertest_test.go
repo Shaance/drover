@@ -326,3 +326,76 @@ func TestMain(m *testing.M) {
 	herdertest.RemoveBuildDirs()
 	os.Exit(code)
 }
+
+// TestStubWaitScopeFidelity pins the stub's wait to real herder 0.14.0: the
+// attempt and timed_out fields exist only on a --repo-scoped wait, and a
+// missing run answers the structured not_found only when scoped — unscoped,
+// Store::resolve fails with data null and its error text. A drover regression
+// that drops --repo from a direct wait therefore fails loudly instead of
+// settling on stub-only fields.
+func TestStubWaitScopeFidelity(t *testing.T) {
+	stateDir := t.TempDir()
+	brief := writeBrief(t, t.TempDir(), "b.md", "brief")
+	out, _ := runStub(t, stateDir, "", "--json", "dispatch", "--repo", "/repo", "--brief", brief,
+		"--executor", "vibe", "--model", "m", "--request-id", "r:1")
+	runID := envelopeData(t, out)["run_id"].(string)
+	herdertest.SetRunState(t, stateDir, runID, "finished")
+
+	// Scoped wait: attempt and timed_out present.
+	out = mustStub(t, stateDir, 0, "--json", "wait", runID, "--repo", "/repo", "--timeout", "5")
+	var scoped struct {
+		Data struct {
+			Runs     []map[string]any `json:"runs"`
+			TimedOut *bool            `json:"timed_out"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &scoped); err != nil {
+		t.Fatalf("scoped wait envelope: %v", err)
+	}
+	if len(scoped.Data.Runs) != 1 || scoped.Data.Runs[0]["attempt"] != float64(1) {
+		t.Errorf("scoped wait runs = %v, want one entry with attempt 1", scoped.Data.Runs)
+	}
+	if scoped.Data.TimedOut == nil || *scoped.Data.TimedOut {
+		t.Errorf("scoped wait timed_out = %v, want present and false", scoped.Data.TimedOut)
+	}
+
+	// Unscoped wait on the same run: both fields omitted, like wait.rs derives
+	// them from the repo scope only.
+	out = mustStub(t, stateDir, 0, "--json", "wait", runID, "--timeout", "5")
+	var unscoped struct {
+		Data struct {
+			Runs     []map[string]any `json:"runs"`
+			TimedOut *bool            `json:"timed_out"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &unscoped); err != nil {
+		t.Fatalf("unscoped wait envelope: %v", err)
+	}
+	if len(unscoped.Data.Runs) != 1 {
+		t.Fatalf("unscoped wait runs = %v, want one entry", unscoped.Data.Runs)
+	}
+	if _, present := unscoped.Data.Runs[0]["attempt"]; present {
+		t.Errorf("unscoped wait carries attempt %v; real herder omits it", unscoped.Data.Runs[0]["attempt"])
+	}
+	if unscoped.Data.TimedOut != nil {
+		t.Errorf("unscoped wait carries timed_out %v; real herder omits it", *unscoped.Data.TimedOut)
+	}
+
+	// Missing run: scoped answers not_found, unscoped answers data null with
+	// the resolve error text.
+	out, code := runStub(t, stateDir, "", "--json", "wait", "stub-9999", "--repo", "/repo", "--timeout", "5")
+	if code != 1 || envelopeData(t, out)["outcome"] != "not_found" {
+		t.Errorf("scoped missing wait: exit %d out %s, want not_found", code, out)
+	}
+	out, code = runStub(t, stateDir, "", "--json", "wait", "stub-9999", "--timeout", "5")
+	var missing struct {
+		Data  json.RawMessage `json:"data"`
+		Error string          `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &missing); err != nil {
+		t.Fatalf("unscoped missing wait envelope: %v", err)
+	}
+	if code != 1 || string(missing.Data) != "null" || !strings.Contains(missing.Error, "stub-9999") {
+		t.Errorf("unscoped missing wait: exit %d data %s error %q, want exit 1, data null, error naming the run", code, missing.Data, missing.Error)
+	}
+}

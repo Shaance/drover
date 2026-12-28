@@ -60,6 +60,9 @@ func (b *Backend) RunDirect(ctx context.Context, call engine.Call) (engine.Outco
 	if call.Route.Effort != "" {
 		args = append(args, "--effort", call.Route.Effort)
 	}
+	if call.Route.Profile != "" {
+		args = append(args, "--profile", call.Route.Profile)
+	}
 	for _, p := range call.Direct.Paths {
 		args = append(args, "--path", p)
 	}
@@ -77,18 +80,31 @@ func (b *Backend) RunDirect(ctx context.Context, call engine.Call) (engine.Outco
 	if call.OnLaunched != nil {
 		call.OnLaunched(launch.runID)
 	}
-	// Direct observations carry no --repo: the run ID is exact and the
-	// source_repo check on the status and verify replies fails closed.
-	out, err := b.waitSettled(ctx, launch.runID, b.remaining(call), launch.replayed, launch.turn, waitOpts{direct: true})
+	// Direct observations carry --repo like every other call: real herder
+	// 0.14.0 only includes attempt and timed_out in a scoped wait and only
+	// answers the structured not_found on a scoped missing run, so an
+	// unscoped direct wait can never settle (rule 4 wedges on resume).
+	out, err := b.waitSettled(ctx, launch.runID, b.remaining(call), launch.replayed, launch.turn, waitOpts{direct: true, repo: b.cfg.Repo})
 	if err != nil {
 		// The attempt stays open; the possibly-live run stays registered.
 		return engine.Outcome{}, err
 	}
 	if out.Status != engine.StatusOK {
-		// A stopped or failed writer settles failed with no worktree; an
-		// unresolved replay keeps rule 4.
 		b.unregister(launch.runID)
-		out.Worktree = ""
+		if out.Status == engine.StatusFailed {
+			// A stopped or failed writer keeps the managed worktree herder
+			// published at launch: best-effort status read so operators can
+			// inspect it or herder clean it. Any lookup or validation
+			// failure leaves the worktree empty; an unresolved replay
+			// (rule 4) never published a run and keeps it empty too.
+			var st directStatusData
+			if err := b.observe(ctx, opStatus, launch.runID, &st); err == nil &&
+				st.Run.ID == launch.runID && st.Run.WorktreeManaged && st.Run.Repo != "" {
+				if err := b.checkSourceRepo(st.Run.SourceRepo); err == nil {
+					out.Worktree = st.Run.Repo
+				}
+			}
+		}
 		return out, nil
 	}
 	out, err = b.verifyDirect(ctx, call, launch, out.Text)

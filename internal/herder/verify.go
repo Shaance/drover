@@ -68,6 +68,33 @@ func matchVerification(vs []verification, turn int, checks []string) (verificati
 	return verification{}, false
 }
 
+// reusableVerification reports whether a stored verification may certify this
+// call on a re-attached attempt: the entry names this turn, carries exactly
+// the two built-in rows plus this call's user checks in order, holds a valid
+// verdict, and the managed worktree it verified still exists on disk. Anything
+// else falls through to a fresh verify rather than combining a historical
+// verdict with a different deliverable.
+func reusableVerification(vs []verification, turn int, checks []string, worktree string) (verification, bool) {
+	v, ok := matchVerification(vs, turn, checks)
+	if !ok {
+		return verification{}, false
+	}
+	if len(v.Checks) != 2+len(checks) {
+		return verification{}, false
+	}
+	if v.Verdict != "pass" && v.Verdict != "fail" {
+		return verification{}, false
+	}
+	if worktree == "" {
+		return verification{}, false
+	}
+	fi, err := os.Stat(worktree)
+	if err != nil || !fi.IsDir() {
+		return verification{}, false
+	}
+	return v, true
+}
+
 // receiptOf builds the engine receipt from a stored verification.
 func receiptOf(v verification) *engine.VerifyReceipt {
 	r := &engine.VerifyReceipt{Verdict: v.Verdict, ScopeOK: scopeOK(v)}
@@ -95,11 +122,14 @@ func (b *Backend) verifyDirect(ctx context.Context, call engine.Call, launch lau
 		return engine.Outcome{}, ctx.Err()
 	}
 	var st directStatusData
-	if err := b.observeScoped(ctx, "", opStatus, runID, &st); err != nil {
+	if err := b.observe(ctx, opStatus, runID, &st); err != nil {
 		return engine.Outcome{}, err
 	}
 	if st.Outcome == "not_found" || st.Run.ID == "" {
 		return engine.Outcome{}, fmt.Errorf("herder status %s: no run in the reply before verify; the attempt stays open", runID)
+	}
+	if st.Run.Attempt != turn {
+		return engine.Outcome{}, fmt.Errorf("herder status %s records run attempt %d, want this attempt's turn %d; the attempt stays open", runID, st.Run.Attempt, turn)
 	}
 	if err := b.checkSourceRepo(st.Run.SourceRepo); err != nil {
 		return engine.Outcome{}, err
@@ -111,11 +141,11 @@ func (b *Backend) verifyDirect(ctx context.Context, call engine.Call, launch lau
 	prevCount := len(st.Run.Verifications)
 	// Pre-verify reuse: a prior invocation may have crashed after herder
 	// appended this attempt's verification and before drover settled. The
-	// entry is accepted only on a re-attached attempt with matching turn and
-	// exact check commands, and still passes through settleVerified's pin
-	// check before any settle.
+	// entry is accepted only on a re-attached attempt whose turn, check
+	// commands, verdict shape and still-present managed worktree all match,
+	// and still passes through settleVerified's pin check before any settle.
 	if call.Reattached {
-		if v, ok := matchVerification(st.Run.Verifications, turn, call.Direct.Checks); ok {
+		if v, ok := reusableVerification(st.Run.Verifications, turn, call.Direct.Checks, worktree); ok {
 			return b.settleVerified(ctx, call, runID, worktree, text, v)
 		}
 	}
@@ -168,6 +198,9 @@ func (b *Backend) verifyDirect(ctx context.Context, call engine.Call, launch lau
 	}
 	if err := b.checkSourceRepo(reply.Run.SourceRepo); err != nil {
 		return engine.Outcome{}, err
+	}
+	if reply.Run.Attempt != turn {
+		return engine.Outcome{}, fmt.Errorf("herder verify %s reply records run attempt %d, want this attempt's turn %d; the attempt stays open", runID, reply.Run.Attempt, turn)
 	}
 	if len(reply.Run.Verifications) <= prevCount {
 		return engine.Outcome{}, fmt.Errorf("herder verify %s appended no fresh verification (have %d, want more than %d); the attempt stays open",
@@ -245,8 +278,11 @@ func samePhysicalPath(a, b string) (bool, error) {
 }
 
 // changedFiles lists the worktree's changes against baseSHA, read-only:
-// tracked differences plus untracked files, deduplicated and sorted. An
-// empty worktree (herder published no managed worktree) lists nothing.
+// tracked differences plus untracked files, deduplicated and sorted. Both
+// git listings are NUL-delimited (-z) and split on NUL without trimming, so
+// filenames with spaces, quoting-triggering bytes or leading/trailing
+// whitespace survive verbatim. An empty worktree (herder published no managed
+// worktree) lists nothing.
 func (b *Backend) changedFiles(ctx context.Context, worktree, baseSHA string) ([]string, error) {
 	if worktree == "" {
 		return nil, nil
@@ -254,20 +290,19 @@ func (b *Backend) changedFiles(ctx context.Context, worktree, baseSHA string) ([
 	seen := map[string]bool{}
 	var out []string
 	add := func(listing string) {
-		for _, ln := range strings.Split(listing, "\n") {
-			ln = strings.TrimSpace(ln)
-			if ln != "" && !seen[ln] {
-				seen[ln] = true
-				out = append(out, ln)
+		for _, p := range strings.Split(listing, "\x00") {
+			if p != "" && !seen[p] {
+				seen[p] = true
+				out = append(out, p)
 			}
 		}
 	}
-	diff, err := b.gitOut(ctx, worktree, "diff", "--name-only", "--no-ext-diff", "--no-renames", baseSHA, "--")
+	diff, err := b.gitOut(ctx, worktree, "diff", "--name-only", "-z", "--no-ext-diff", "--no-renames", baseSHA, "--")
 	if err != nil {
 		return nil, err
 	}
 	add(diff)
-	others, err := b.gitOut(ctx, worktree, "ls-files", "--others", "--exclude-standard")
+	others, err := b.gitOut(ctx, worktree, "ls-files", "--others", "--exclude-standard", "-z")
 	if err != nil {
 		return nil, err
 	}

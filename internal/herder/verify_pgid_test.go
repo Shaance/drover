@@ -182,3 +182,48 @@ func TestReapOrphanVerifies(t *testing.T) {
 		t.Errorf("missing dir: %v", err)
 	}
 }
+
+// TestReapOrphanVerifiesIdentityMismatch proves the resume-time identity
+// check: a live group on this boot whose members predate the record's start
+// and carry no herder verify argv is an unrelated reused process group — its
+// stale record is logged and removed without signaling anything.
+func TestReapOrphanVerifiesIdentityMismatch(t *testing.T) {
+	old := verifyTermGrace
+	verifyTermGrace = 100 * time.Millisecond
+	defer func() { verifyTermGrace = old }()
+	runDir := t.TempDir()
+	dir := VerifyPGIDDir(runDir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pgid, sleepPID, done := readyGroup(t, filepath.Join(runDir, "stranger.ready"))
+	defer func() {
+		syscall.Kill(-pgid, syscall.SIGKILL)
+		<-done
+	}()
+	// The record's start time matches no member: every process in the group
+	// began over an hour before the recorded verify supposedly started.
+	rec := pgidRecord{PGID: pgid, BootID: "boot1", Started: time.Now().Add(time.Hour), RunID: "run1", HerderRunID: "stub-0001"}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(dir, "stranger-1.json"), data, 0o644)
+
+	var stderr bytes.Buffer
+	if err := ReapOrphanVerifies(runDir, "boot1", &stderr); err != nil {
+		t.Fatalf("ReapOrphanVerifies: %v", err)
+	}
+	if !groupAlive(pgid) {
+		t.Errorf("unrelated group %d was signaled; the identity check failed", pgid)
+	}
+	if err := syscall.Kill(sleepPID, 0); err != nil {
+		t.Errorf("unrelated group member %d was signaled: %v", sleepPID, err)
+	}
+	if !strings.Contains(stderr.String(), "without signaling") {
+		t.Errorf("stderr = %q, want the stale-record line", stderr.String())
+	}
+	if ents, err := os.ReadDir(dir); err != nil || len(ents) != 0 {
+		t.Errorf("stale record not removed: %v, %v", ents, err)
+	}
+}

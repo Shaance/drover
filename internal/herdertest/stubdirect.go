@@ -185,16 +185,18 @@ func runCheck(dir, command string) (*int, string) {
 // (tracked differences against the baseline plus untracked files, minus
 // ignored untracked artifacts) must all sit under an allowed path prefix, and
 // a non-empty path list requires at least one change — the two invariants
-// herder's scope_check enforces (verify.rs).
+// herder's scope_check enforces (verify.rs). Both listings are NUL-delimited
+// like herder's own dirty_paths (verify.rs uses -z), so filenames with spaces
+// or quoting-triggering bytes reach the prefix check verbatim.
 func (s *stub) scopeCheck(m runMeta, paths, ignores []string) (int, string) {
 	if m.BaselineCommit == "" {
 		return 1, "no dispatch baseline; scope cannot be verified"
 	}
-	tracked, err := stubGit(m.Repo, "diff", "--name-only", "--no-renames", m.BaselineCommit, "--")
+	tracked, err := stubGit(m.Repo, "diff", "--name-only", "--no-renames", "-z", m.BaselineCommit, "--")
 	if err != nil {
 		return 1, "scope: " + err.Error()
 	}
-	untracked, err := stubGit(m.Repo, "ls-files", "--others", "--exclude-standard")
+	untracked, err := stubGit(m.Repo, "ls-files", "--others", "--exclude-standard", "-z")
 	if err != nil {
 		return 1, "scope: " + err.Error()
 	}
@@ -279,11 +281,14 @@ func stubGit(dir string, args ...string) (string, error) {
 	return string(out), nil
 }
 
+// linesOf splits a NUL-delimited git listing into its paths, verbatim: no
+// trimming, so leading/trailing whitespace and quoting-triggering bytes in
+// filenames survive (herder's verify.rs reads the same -z listings).
 func linesOf(s string) []string {
 	var out []string
-	for _, ln := range strings.Split(s, "\n") {
-		if ln = strings.TrimSpace(ln); ln != "" {
-			out = append(out, ln)
+	for _, p := range strings.Split(s, "\x00") {
+		if p != "" {
+			out = append(out, p)
 		}
 	}
 	return out

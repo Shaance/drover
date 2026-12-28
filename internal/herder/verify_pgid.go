@@ -8,12 +8,14 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/Shaance/drover/internal/atomicfile"
+	"github.com/Shaance/drover/internal/proc"
 )
 
 // VerifyPGIDDir returns the directory holding active verify process-group
@@ -68,12 +70,60 @@ func groupAlive(pgid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
-// waitGroupDead polls until process group pgid is empty or bound elapses.
-func waitGroupDead(pgid int, bound time.Duration) {
+// waitGroupDead polls until process group pgid is empty or bound elapses and
+// reports whether the group is dead.
+func waitGroupDead(pgid int, bound time.Duration) bool {
 	deadline := time.Now().Add(bound)
 	for groupAlive(pgid) && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
+	return !groupAlive(pgid)
+}
+
+// reapGroup signals -pgid (SIGTERM, grace, SIGKILL) and waits out the bound
+// for the group to die, reporting whether it did. The caller decides what a
+// surviving group means; the record must not come down while it lives.
+func reapGroup(pgid int) bool {
+	syscall.Kill(-pgid, syscall.SIGTERM)
+	if waitGroupDead(pgid, verifyTermGrace) {
+		return true
+	}
+	syscall.Kill(-pgid, syscall.SIGKILL)
+	return waitGroupDead(pgid, verifyTermGrace)
+}
+
+// looksLikeVerifyArgv reports whether argv is a herder verify invocation: the
+// herder binary (any path spelling) and the verify op both appear, in the
+// direct form or inside the gate wrapper's argv.
+func looksLikeVerifyArgv(args []string) bool {
+	herder, verify := false, false
+	for _, a := range args {
+		if path.Base(a) == "herder" {
+			herder = true
+		}
+		if a == "verify" {
+			verify = true
+		}
+	}
+	return herder && verify
+}
+
+// verifyGroupMatch reports whether at least one live member of the recorded
+// group can still be the verify the record describes: a herder verify process
+// in argv, or a process started at/after the record's start (minus clock
+// slack), which covers the verify's own grandchildren. A group whose members
+// all predate the record and carry no verify argv is an unrelated reused
+// process group and must never be signaled.
+func verifyGroupMatch(procs []proc.Process, rec pgidRecord) bool {
+	for _, p := range procs {
+		if looksLikeVerifyArgv(p.Args) {
+			return true
+		}
+		if !p.Start.Before(rec.Started.Add(-2 * time.Second)) {
+			return true
+		}
+	}
+	return false
 }
 
 // readCapped reads up to cap bytes from f's current offset; overflow reports
@@ -169,10 +219,16 @@ func (b *Backend) runVerifyProcess(ctx context.Context, recordPath, herderRunID 
 
 	verifyCtx, cancel := context.WithTimeout(ctx, b.verifyDeadline())
 	defer cancel()
-	// finished collects a completed verify: the record comes down and the
-	// reply bytes are returned whatever the exit code.
+	// finished collects a completed verify: lingering background grandchildren
+	// in the group are reaped and the group's death confirmed before the
+	// record comes down, then the reply bytes are returned whatever the exit
+	// code. A group that refuses to die keeps its record and returns an error
+	// so no concurrent verify can start under a forgotten PGID.
 	finished := func(werr error) ([]byte, error) {
 		reaped = true
+		if groupAlive(pgid) && !reapGroup(pgid) {
+			return nil, fmt.Errorf("herder verify process group %d still alive after cleanup; the PGID record stays for the next resume", pgid)
+		}
 		os.Remove(recordPath)
 		out, overflow := readCapped(outFile, stdoutCap)
 		if overflow {
@@ -209,7 +265,14 @@ func (b *Backend) runVerifyProcess(ctx context.Context, recordPath, herderRunID 
 		}
 		syscall.Kill(-pgid, syscall.SIGKILL)
 		reap()
-		waitGroupDead(pgid, verifyTermGrace)
+		if !waitGroupDead(pgid, verifyTermGrace) {
+			// The group refused to die: keep the record so the next resume
+			// reaps it before any new verify, and refuse to settle.
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("herder verify process group %d still alive after the deadline kill; the PGID record stays and refuses a concurrent verify", pgid)
+		}
 		os.Remove(recordPath)
 		if ctx.Err() != nil {
 			// Ctrl-C: the attempt stays open; the caller returns ctx.Err().
@@ -221,10 +284,15 @@ func (b *Backend) runVerifyProcess(ctx context.Context, recordPath, herderRunID 
 
 // ReapOrphanVerifies terminates any surviving herder verify process groups
 // recorded from a killed drover invocation on the same boot: for each record
-// with a matching bootID whose PGID is still alive it logs one line, sends
-// SIGTERM, waits out the grace, sends SIGKILL, waits for the group to exit,
-// and removes the record. Records from dead PGIDs, older boots or unreadable
-// files are deleted without signaling anything.
+// with a matching bootID whose PGID is still alive it verifies group ownership
+// (a member must look like the recorded verify or postdate its start), logs
+// one line, sends SIGTERM, waits out the grace, sends SIGKILL, and removes the
+// record only once the group is confirmed dead. A live group that fails the
+// identity check is an unrelated reused process group: its stale record is
+// logged and removed without signaling anything. A group that refuses to die
+// keeps its record and returns an error refusing a concurrent verify. Records
+// from dead PGIDs, older boots or unreadable files are deleted without
+// signaling anything.
 func ReapOrphanVerifies(runDir, bootID string, stderr io.Writer) error {
 	dir := VerifyPGIDDir(runDir)
 	ents, err := os.ReadDir(dir)
@@ -252,12 +320,19 @@ func ReapOrphanVerifies(runDir, bootID string, stderr io.Writer) error {
 			os.Remove(path)
 			continue
 		}
+		procs, err := proc.Group(rec.PGID)
+		if err != nil || !verifyGroupMatch(procs, rec) {
+			fmt.Fprintf(stderr, "drover: verify PGID %d (run %s, herder run %s, started %s) no longer matches a herder verify process; removing the stale record without signaling\n",
+				rec.PGID, rec.RunID, rec.HerderRunID, rec.Started.Format(time.RFC3339))
+			os.Remove(path)
+			continue
+		}
 		fmt.Fprintf(stderr, "drover: reaping orphan herder verify process group %d (run %s, herder run %s, started %s)\n",
 			rec.PGID, rec.RunID, rec.HerderRunID, rec.Started.Format(time.RFC3339))
-		syscall.Kill(-rec.PGID, syscall.SIGTERM)
-		waitGroupDead(rec.PGID, verifyTermGrace)
-		syscall.Kill(-rec.PGID, syscall.SIGKILL)
-		waitGroupDead(rec.PGID, verifyTermGrace)
+		if !reapGroup(rec.PGID) {
+			return fmt.Errorf("reap orphan verifies: process group %d (run %s, herder run %s) still alive after SIGKILL; keeping the record and refusing a concurrent verify",
+				rec.PGID, rec.RunID, rec.HerderRunID)
+		}
 		os.Remove(path)
 	}
 	return nil

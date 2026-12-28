@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -239,7 +240,7 @@ func TestRunDirectHappyPath(t *testing.T) {
 		t.Errorf("changed_files = %v, want [src/new.txt]", out.Verify.ChangedFiles)
 	}
 	// The argv contract, read back from the stub log.
-	var dispatch, verify, wait *herdertest.LogEntry
+	var dispatch, verify, wait, status, report *herdertest.LogEntry
 	for _, e := range herdertest.ReadLog(t, stateDir) {
 		e := e
 		switch e.Command() {
@@ -249,10 +250,14 @@ func TestRunDirectHappyPath(t *testing.T) {
 			verify = &e
 		case "wait":
 			wait = &e
+		case "status":
+			status = &e
+		case "report":
+			report = &e
 		}
 	}
-	if dispatch == nil || verify == nil || wait == nil {
-		t.Fatalf("log missing dispatch, wait or verify: %v", logCommands(t, stateDir))
+	if dispatch == nil || verify == nil || wait == nil || status == nil || report == nil {
+		t.Fatalf("log missing dispatch, wait, status, report or verify: %v", logCommands(t, stateDir))
 	}
 	if got := dispatch.Flag("mode"); got != "direct" {
 		t.Errorf("dispatch --mode = %q, want direct", got)
@@ -278,8 +283,13 @@ func TestRunDirectHappyPath(t *testing.T) {
 	if got := verify.Flag("check"); got != "true" {
 		t.Errorf("verify --check = %q, want true", got)
 	}
-	if got := wait.Flag("repo"); got != "" {
-		t.Errorf("direct wait carried --repo %q, want none (source_repo is validated from the reply)", got)
+	// Real herder 0.14.0 only includes attempt/timed_out in a scoped wait and
+	// only answers the structured not_found on a scoped missing run, so every
+	// direct observation carries --repo; verify alone omits it.
+	for name, e := range map[string]*herdertest.LogEntry{"wait": wait, "status": status, "report": report} {
+		if got := e.Flag("repo"); got != repo {
+			t.Errorf("direct %s carried --repo %q, want %s (unscoped waits cannot settle against real herder)", name, got, repo)
+		}
 	}
 	// The brief on disk is the rendered 8-block contract.
 	briefPath := filepath.Join(runDir, "briefs", key16(testKey)+"-1.md")
@@ -576,5 +586,243 @@ func TestRunDirectPreVerifyReuse(t *testing.T) {
 	}
 	if n := countCommands(t, stateDir, "dispatch"); n != 2 {
 		t.Errorf("dispatch ran %d times, want 2 (the re-attach replays)", n)
+	}
+}
+
+// TestRunDirectProfileDispatch pins the direct dispatch argv contract for a
+// configured route profile: --profile rides along exactly like review
+// dispatch, so Claude profile routing and gateway isolation apply to
+// implement() calls too.
+func TestRunDirectProfileDispatch(t *testing.T) {
+	repo, head := newDirectRepo(t)
+	b, stateDir, _ := newDirectBackend(t, repo, head, directHappyScenario(), nil, 0)
+	call := directCall(head, 1, "true")
+	call.Route.Profile = "claude-prod"
+	out, err := b.RunDirect(context.Background(), call)
+	if err != nil {
+		t.Fatalf("RunDirect: %v", err)
+	}
+	if out.Status != engine.StatusOK {
+		t.Fatalf("status = %s, want ok (error %q)", out.Status, out.Error)
+	}
+	var dispatch *herdertest.LogEntry
+	for _, e := range herdertest.ReadLog(t, stateDir) {
+		e := e
+		if e.Command() == "dispatch" {
+			dispatch = &e
+		}
+	}
+	if dispatch == nil {
+		t.Fatal("no dispatch in the stub log")
+	}
+	if got := dispatch.Flag("profile"); got != "claude-prod" {
+		t.Errorf("dispatch --profile = %q, want claude-prod", got)
+	}
+}
+
+// TestRunDirectFailedKeepsWorktree: a stopped writer settles failed but keeps
+// the managed worktree herder published at launch, so operators can inspect
+// it or herder clean it; the worktree is validated against the source repo.
+func TestRunDirectFailedKeepsWorktree(t *testing.T) {
+	repo, head := newDirectRepo(t)
+	sc := herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "dispatch", WorktreeEdits: []herdertest.FileEdit{{Path: "src/new.txt", Content: "hello\n"}}},
+		{Cmd: "wait", SetState: "stopped"},
+	}}
+	b, stateDir, _ := newDirectBackend(t, repo, head, sc, nil, 0)
+	out, err := b.RunDirect(context.Background(), directCall(head, 1, "true"))
+	if err != nil {
+		t.Fatalf("RunDirect: %v", err)
+	}
+	if out.Status != engine.StatusFailed {
+		t.Fatalf("status = %s, want failed", out.Status)
+	}
+	if out.RunRef == "" {
+		t.Fatal("run ref is empty on a stopped writer")
+	}
+	want := filepath.Join(stateDir, "worktrees", out.RunRef)
+	if out.Worktree != want {
+		t.Errorf("worktree = %q, want the published managed worktree %q", out.Worktree, want)
+	}
+}
+
+// TestRunDirectChangedFilesVerbatim: changed_files preserves git filenames
+// byte for byte — interior spaces, trailing whitespace and quoting-triggering
+// bytes all survive the NUL-delimited listings, where newline-delimited
+// output plus trimming corrupted them.
+func TestRunDirectChangedFilesVerbatim(t *testing.T) {
+	repo, head := newDirectRepo(t)
+	sc := directHappyScenario(
+		herdertest.FileEdit{Path: "src/my file.txt", Content: "a\n"},
+		herdertest.FileEdit{Path: "src/quo\"te.txt", Content: "b\n"},
+		herdertest.FileEdit{Path: "src/trailing ", Content: "c\n"},
+	)
+	b, _, _ := newDirectBackend(t, repo, head, sc, nil, 0)
+	out, err := b.RunDirect(context.Background(), directCall(head, 1, "true"))
+	if err != nil {
+		t.Fatalf("RunDirect: %v", err)
+	}
+	if out.Status != engine.StatusOK {
+		t.Fatalf("status = %s, want ok (error %q)", out.Status, out.Error)
+	}
+	want := []string{"src/my file.txt", "src/quo\"te.txt", "src/trailing "}
+	if !slices.Equal(out.Verify.ChangedFiles, want) {
+		t.Errorf("changed_files = %q, want %q verbatim", out.Verify.ChangedFiles, want)
+	}
+}
+
+// TestRunDirectPreVerifyStatusTurnMismatch: a pre-verify status reply whose
+// run already advanced past this attempt's turn is rejected; the attempt
+// stays open instead of verifying a stale turn's worktree.
+func TestRunDirectPreVerifyStatusTurnMismatch(t *testing.T) {
+	repo, head := newDirectRepo(t)
+	stale := fmt.Sprintf(`{"ok": true, "data": {"run": {"id": "{{run_id}}", "attempt": 2, "source_repo": %q}, "observation": {"state": "finished"}}}`, repo)
+	sc := herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "dispatch", WorktreeEdits: []herdertest.FileEdit{{Path: "src/new.txt", Content: "hello\n"}}},
+		{Cmd: "wait", SetState: "finished"},
+		{Cmd: "status", Envelope: json.RawMessage(stale)},
+	}}
+	b, stateDir, _ := newDirectBackend(t, repo, head, sc, nil, 0)
+	_, err := b.RunDirect(context.Background(), directCall(head, 1, "true"))
+	if err == nil || !strings.Contains(err.Error(), "records run attempt 2") {
+		t.Fatalf("err = %v, want the advanced-turn rejection", err)
+	}
+	if n := countCommands(t, stateDir, "verify"); n != 0 {
+		t.Errorf("verify ran %d times on a stale turn, want 0", n)
+	}
+}
+
+// TestRunDirectVerifyReplyTurnMismatch: a fresh verify reply whose run attempt
+// advanced past this call's turn is rejected even when the appended
+// verification entry itself names the right turn and commands.
+func TestRunDirectVerifyReplyTurnMismatch(t *testing.T) {
+	repo, head := newDirectRepo(t)
+	advanced := fmt.Sprintf(`{"ok": true, "data": {"run": {"id": "{{run_id}}", "attempt": 2, "source_repo": %q, "verifications": [{"verdict": "pass", "attempt": 1, "checks": [{"command": "baseline scope", "exit_code": 0}, {"command": "collect_evidence.sh", "exit_code": 0}, {"command": "true", "exit_code": 0}]}]}, "observation": {"state": "finished"}}}`, repo)
+	sc := herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "dispatch", WorktreeEdits: []herdertest.FileEdit{{Path: "src/new.txt", Content: "hello\n"}}},
+		{Cmd: "wait", SetState: "finished"},
+		{Cmd: "verify", Envelope: json.RawMessage(advanced)},
+	}}
+	b, stateDir, _ := newDirectBackend(t, repo, head, sc, nil, 0)
+	_, err := b.RunDirect(context.Background(), directCall(head, 1, "true"))
+	if err == nil || !strings.Contains(err.Error(), "reply records run attempt 2") {
+		t.Fatalf("err = %v, want the advanced-turn rejection", err)
+	}
+	if n := countCommands(t, stateDir, "verify"); n != 1 {
+		t.Errorf("verify ran %d times, want 1", n)
+	}
+}
+
+// TestRunDirectReuseRejectsStrippedBuiltins: a stored verification whose
+// built-in scope and collector rows are missing cannot be reused on re-attach
+// even when its user commands match — the reuse path demands the exact row
+// shape, so the call re-verifies fresh instead of settling from ambiguous
+// evidence.
+func TestRunDirectReuseRejectsStrippedBuiltins(t *testing.T) {
+	repo, head := newDirectRepo(t)
+	stateDir, runDir := t.TempDir(), t.TempDir()
+	sc := directHappyScenario()
+	drift := errors.New("drift")
+	checkPin := func(context.Context) error {
+		if logHasCommand(stateDir, "verify") {
+			return drift
+		}
+		return nil
+	}
+	b1 := newDirectBackendAt(t, repo, head, runDir, stateDir, sc, checkPin, 0)
+	call := directCall(head, 1, "true")
+	if _, err := b1.RunDirect(context.Background(), call); !errors.Is(err, drift) {
+		t.Fatalf("phase 1 err = %v, want the drift error", err)
+	}
+	// Rewrite the stored entry without its built-in rows, as an operator's
+	// hand-edited or foreign-produced history would look.
+	runIDs := herdertest.RunIDs(t, stateDir)
+	if len(runIDs) != 1 {
+		t.Fatalf("stub runs = %v, want 1", runIDs)
+	}
+	stripped := `[{"verdict": "pass", "attempt": 1, "timestamp": "2026-01-01T00:00:00Z", "checks": [{"command": "true", "exit_code": 0, "output": ""}]}]`
+	if err := os.WriteFile(filepath.Join(stateDir, "runs", runIDs[0], "verifications.json"), []byte(stripped), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Phase 2: re-attach with a healthy pin. The stripped entry is refused and
+	// a fresh verify runs and settles ok.
+	b2 := newDirectBackendAt(t, repo, head, runDir, stateDir, sc, nil, 0)
+	call.Reattached = true
+	out, err := b2.RunDirect(context.Background(), call)
+	if err != nil {
+		t.Fatalf("phase 2 RunDirect: %v", err)
+	}
+	if out.Status != engine.StatusOK {
+		t.Fatalf("phase 2 status = %s, want ok from a fresh verify (error %q)", out.Status, out.Error)
+	}
+	if n := countCommands(t, stateDir, "verify"); n != 2 {
+		t.Errorf("verify ran %d times, want 2 (the stripped entry is not reused)", n)
+	}
+}
+
+// TestReusableVerification pins the pre-verify reuse predicate directly: turn,
+// exact row shape, valid verdict, matching checks and a worktree that still
+// exists on disk are all required.
+func TestReusableVerification(t *testing.T) {
+	dir := t.TempDir()
+	zero := 0
+	row := func(cmd string) verifyCheck { return verifyCheck{Command: cmd, ExitCode: &zero} }
+	good := verification{Verdict: "pass", Attempt: 1, Checks: []verifyCheck{
+		row("baseline scope"), row("collect_evidence.sh"), row("true"),
+	}}
+	checks := []string{"true"}
+	if _, ok := reusableVerification([]verification{good}, 1, checks, dir); !ok {
+		t.Error("valid entry with a live worktree was refused")
+	}
+	for name, tc := range map[string]struct {
+		vs       []verification
+		turn     int
+		checks   []string
+		worktree string
+	}{
+		"missing worktree":   {[]verification{good}, 1, checks, filepath.Join(dir, "gone")},
+		"unmanaged worktree": {[]verification{good}, 1, checks, ""},
+		"wrong turn":         {[]verification{good}, 2, checks, dir},
+		"wrong checks":       {[]verification{good}, 1, []string{"false"}, dir},
+		"stripped built-ins": {[]verification{{Verdict: "pass", Attempt: 1, Checks: []verifyCheck{row("true")}}}, 1, checks, dir},
+		"extra row":          {[]verification{{Verdict: "pass", Attempt: 1, Checks: []verifyCheck{row("baseline scope"), row("collect_evidence.sh"), row("true"), row("extra")}}}, 1, checks, dir},
+		"bad verdict":        {[]verification{{Verdict: "garbage", Attempt: 1, Checks: good.Checks}}, 1, checks, dir},
+	} {
+		if _, ok := reusableVerification(tc.vs, tc.turn, tc.checks, tc.worktree); ok {
+			t.Errorf("%s: reuse accepted, want refused", name)
+		}
+	}
+}
+
+// TestRunDirectVerifyReapsGrandchildOnExit: a check that leaves a background
+// grandchild in the verify process group must not outlive the verify — the
+// normal-exit path reaps the group and confirms its death before the PGID
+// record comes down.
+func TestRunDirectVerifyReapsGrandchildOnExit(t *testing.T) {
+	repo, head := newDirectRepo(t)
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "grandchild.pid")
+	sc := herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "dispatch", WorktreeEdits: []herdertest.FileEdit{{Path: "src/new.txt", Content: "hello\n"}}},
+		{Cmd: "wait", SetState: "finished"},
+		{Cmd: "verify", SpawnGrandchild: "sleep 300", GrandchildPIDFile: pidFile},
+	}}
+	old := verifyTermGrace
+	verifyTermGrace = 100 * time.Millisecond
+	defer func() { verifyTermGrace = old }()
+	b, _, runDir := newDirectBackend(t, repo, head, sc, nil, 0)
+	out, err := b.RunDirect(context.Background(), directCall(head, 1, "true"))
+	if err != nil {
+		t.Fatalf("RunDirect: %v", err)
+	}
+	if out.Status != engine.StatusOK {
+		t.Fatalf("status = %s, want ok (error %q)", out.Status, out.Error)
+	}
+	pid := readPID(t, pidFile)
+	if !waitDead(pid) {
+		t.Errorf("grandchild %d still alive after the verify exited; the group was not reaped", pid)
+	}
+	if ents, err := os.ReadDir(VerifyPGIDDir(runDir)); err == nil && len(ents) > 0 {
+		t.Errorf("verify-pgids still holds %d records after the verify", len(ents))
 	}
 }
