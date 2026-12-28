@@ -16,8 +16,19 @@ import (
 
 // metaVersion is the meta.json format version this drover writes and
 // understands. readMeta fails closed on anything newer; an absent version
-// decodes as 0 (a v0 run) and stays resumable.
-const metaVersion = 1
+// decodes as 0 (a v0 run) and stays resumable. Version 2 marks runs carrying
+// F1 budgets, so a pre-F1 drover (version 1) refuses to resume them instead
+// of silently stripping the limits.
+const metaVersion = 2
+
+// metaVersionFor returns the version a run writes: 2 when F1 budgets are
+// set, 1 — byte-identical to pre-F1 — when both are zero.
+func metaVersionFor(maxTokens int64, maxUSD float64) int {
+	if maxTokens > 0 || maxUSD > 0 {
+		return metaVersion
+	}
+	return 1
+}
 
 // meta is meta.json, the run's record: everything resume and status need.
 type meta struct {
@@ -59,6 +70,20 @@ func readMeta(runDir string) (*meta, error) {
 	var m meta
 	if err := json.Unmarshal(data, &m); err != nil {
 		return nil, fmt.Errorf("meta.json: %w", err)
+	}
+	// The stored max_usd literal is validated as written, not only as
+	// decoded: a hand-edited nonzero literal that underflows to zero (or a
+	// negative zero) would silently mean "unlimited" on resume.
+	var raw struct {
+		MaxUSD json.RawMessage `json:"max_usd"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, fmt.Errorf("meta.json: %w", err)
+	}
+	if len(raw.MaxUSD) > 0 {
+		if _, ok := parseUSDLiteral(string(raw.MaxUSD)); !ok {
+			return nil, fmt.Errorf("meta.json: bad max_usd %s: must be a non-negative finite number within the supported range, and a nonzero literal must not underflow to zero", raw.MaxUSD)
+		}
 	}
 	if m.Version > metaVersion {
 		return nil, fmt.Errorf("meta.json: version %d is newer than this drover understands (%d)", m.Version, metaVersion)

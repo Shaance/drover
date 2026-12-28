@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -29,6 +30,10 @@ func TestCLIBudgetFlagValidation(t *testing.T) {
 		{"NaN max-usd", []string{"run", script, "--repo", e.repo, "--max-usd", "NaN"}},
 		{"Inf max-usd", []string{"run", script, "--repo", e.repo, "--max-usd", "+Inf"}},
 		{"unparsable max-usd", []string{"run", script, "--repo", e.repo, "--max-usd", "abc"}},
+		{"underflow max-usd", []string{"run", script, "--repo", e.repo, "--max-usd", "1e-350"}},
+		{"negative underflow max-usd", []string{"run", script, "--repo", e.repo, "--max-usd", "-1e-350"}},
+		{"negative zero max-usd", []string{"run", script, "--repo", e.repo, "--max-usd", "-0"}},
+		{"above ceiling max-usd", []string{"run", script, "--repo", e.repo, "--max-usd", "9.0000001e9"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, code := e.run(tc.args...)
@@ -39,6 +44,53 @@ func TestCLIBudgetFlagValidation(t *testing.T) {
 	}
 	if runs := e.runs(); len(runs) != 0 {
 		t.Errorf("runs %v, want none created before the usage error", runs)
+	}
+}
+
+// TestCLIUSDZeroLiteralAccepted: a literal that actually denotes zero is a
+// valid unlimited budget; only nonzero literals that underflow to zero are
+// refused.
+func TestCLIUSDZeroLiteralAccepted(t *testing.T) {
+	for _, lit := range []string{"0", "0.0", "0e5", ".0"} {
+		t.Run(lit, func(t *testing.T) {
+			e := newCLIEnv(t, herdertest.Scenario{})
+			script := e.writeScript("one.star", `def main():
+    return 1
+`)
+			if _, stderr, code := e.run("run", script, "--repo", e.repo, "--max-usd", lit); code != 0 {
+				t.Errorf("--max-usd %s: exit %d, want 0\n%s", lit, code, stderr)
+			}
+		})
+	}
+}
+
+// TestCLIResumeUnderflowBudgetMeta: a hand-edited stored max_usd whose
+// nonzero literal underflows to zero refuses the resume right after
+// meta.json is read, instead of silently meaning unlimited.
+func TestCLIResumeUnderflowBudgetMeta(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	script := e.writeScript("one.star", `def main():
+    return 1
+`)
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--max-usd", "5"); code != 0 {
+		t.Fatalf("run: exit %d\n%s", code, stderr)
+	}
+	runDir := e.runDir()
+	mp := filepath.Join(runDir, "meta.json")
+	data, err := os.ReadFile(mp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	underflow := bytes.Replace(data, []byte(`"max_usd": 5`), []byte(`"max_usd": 1e-350`), 1)
+	if bytes.Equal(underflow, data) {
+		t.Fatal(`"max_usd": 5 not found in meta.json`)
+	}
+	if err := os.WriteFile(mp, underflow, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, code := e.run("resume", e.runs()[0])
+	if code != 1 || !strings.Contains(stderr, "bad max_usd") {
+		t.Errorf("resume: exit %d stderr %q, want exit 1 naming bad max_usd", code, stderr)
 	}
 }
 
@@ -188,8 +240,8 @@ func TestStatusUsageTotals(t *testing.T) {
 		if s.TotalCostUSD == nil || *s.TotalCostUSD != 12.25 {
 			t.Errorf("TotalCostUSD = %v, want 12.25", s.TotalCostUSD)
 		}
-		if s.UsagePartial {
-			t.Errorf("UsagePartial = true, want false: every settle reported fully")
+		if s.TokensPartial || s.CostPartial {
+			t.Errorf("partial markers = %v/%v, want false: every settle reported fully", s.TokensPartial, s.CostPartial)
 		}
 		out := renderText(s, renderOpts{}, at.Add(time.Minute))
 		header := strings.SplitN(out, "\n", 2)[0]
@@ -211,8 +263,8 @@ func TestStatusUsageTotals(t *testing.T) {
 			settle("k2", "main/agent1", 1, "ok", `,"usage":{"unknown_reason":"cli omitted usage"}`),
 		)
 		s := rulesBuild(t, runDir, runID, at.Add(time.Minute), false)
-		if !s.UsagePartial {
-			t.Errorf("UsagePartial = false, want true: one settle's spend is unknown")
+		if !s.TokensPartial || !s.CostPartial {
+			t.Errorf("partial markers = %v/%v, want both true: one settle's spend is unknown", s.TokensPartial, s.CostPartial)
 		}
 		if s.TotalTokens == nil || *s.TotalTokens != 1000 {
 			t.Errorf("TotalTokens = %v, want 1000 known", s.TotalTokens)
@@ -226,6 +278,39 @@ func TestStatusUsageTotals(t *testing.T) {
 			t.Errorf("rows lack the unknown-usage gloss:\n%s", out)
 		}
 	})
+	t.Run("mixed executors mark only the partial dimension", func(t *testing.T) {
+		runDir := t.TempDir()
+		const runID = "20260102-030405-dd44"
+		rulesMeta(t, runDir, runID, "ok", at, "")
+		rulesJournal(t, runDir,
+			rulesDispatch("k1", "main/agent0", 1, at, ""),
+			settle("k1", "main/agent0", 1, "ok", usageJSON(1000, 1.5)), // tokens and cost reported
+			rulesDispatch("k2", "main/agent1", 1, at, ""),
+			// A silent-cost executor: tokens reported, no cost_usd.
+			settle("k2", "main/agent1", 1, "ok", `,"usage":{"effective_model":"m","input_tokens":500,"output_tokens":0}`),
+		)
+		s := rulesBuild(t, runDir, runID, at.Add(time.Minute), false)
+		if s.TokensPartial {
+			t.Errorf("TokensPartial = true, want false: every settle reported tokens")
+		}
+		if !s.CostPartial {
+			t.Errorf("CostPartial = false, want true: one settle reported no cost")
+		}
+		if s.TotalTokens == nil || *s.TotalTokens != 1500 {
+			t.Errorf("TotalTokens = %v, want 1500", s.TotalTokens)
+		}
+		if s.TotalCostUSD == nil || *s.TotalCostUSD != 1.5 {
+			t.Errorf("TotalCostUSD = %v, want 1.5", s.TotalCostUSD)
+		}
+		out := renderText(s, renderOpts{}, at.Add(time.Minute))
+		header := strings.SplitN(out, "\n", 2)[0]
+		if !strings.Contains(header, "1.5k tok · $1.50+") {
+			t.Errorf("header %q, want exact tokens with a partial cost: 1.5k tok · $1.50+", header)
+		}
+		if strings.Contains(header, "1.5k+ tok") {
+			t.Errorf("header %q falsely marks the exact token total partial", header)
+		}
+	})
 	t.Run("no usage renders byte-identical", func(t *testing.T) {
 		runDir := t.TempDir()
 		const runID = "20260102-030405-cc33"
@@ -235,8 +320,8 @@ func TestStatusUsageTotals(t *testing.T) {
 			rulesSettle("k1", "main/agent0", 1, at, "ok", "run-k1"),
 		)
 		s := rulesBuild(t, runDir, runID, at.Add(time.Minute), false)
-		if s.TotalTokens != nil || s.TotalCostUSD != nil || s.UsagePartial {
-			t.Errorf("totals = %v / %v / %v, want all zero", s.TotalTokens, s.TotalCostUSD, s.UsagePartial)
+		if s.TotalTokens != nil || s.TotalCostUSD != nil || s.TokensPartial || s.CostPartial {
+			t.Errorf("totals = %v / %v / %v / %v, want all zero", s.TotalTokens, s.TotalCostUSD, s.TokensPartial, s.CostPartial)
 		}
 		out := renderText(s, renderOpts{}, at.Add(time.Minute))
 		if strings.Contains(out, "tok") || strings.Contains(out, "$") {
@@ -247,7 +332,7 @@ func TestStatusUsageTotals(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, key := range []string{"total_tokens", "total_cost_usd", "usage_partial", "tokens", "cost_usd", "usage_unknown"} {
+		for _, key := range []string{"total_tokens", "total_cost_usd", "tokens_partial", "cost_partial", "tokens", "cost_usd", "usage_unknown"} {
 			if strings.Contains(string(data), `"`+key+`"`) {
 				t.Errorf("usage-free snapshot carries %q: %s", key, data)
 			}

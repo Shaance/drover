@@ -29,25 +29,23 @@ type CallState struct {
 	Usage *Usage
 }
 
-// ReadState returns the journal's per-key state, sorted by Path then Key. It
-// is read-only: it never creates, truncates or writes the journal, and on a
-// journal with a torn tail (crash debris after the last newline) it returns
-// the complete prefix and leaves the file's bytes unchanged. A missing
-// journal reads as empty. A malformed complete line is an error. Decoding
-// goes through the same parseIndex and per-key projection as the writer, so
-// the read-only view cannot diverge from the writer's replay.
-func ReadState(runDir string) ([]CallState, error) {
+// readIndex loads the journal's complete prefix once; a missing journal
+// reads as empty. Shared by the read-only views so one read cannot skew
+// against another.
+func readIndex(runDir string) (index, error) {
 	data, err := os.ReadFile(journalPath(runDir))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
+	if err != nil && !os.IsNotExist(err) {
+		return index{}, err
 	}
-	idx, _, err := parseIndex(data)
+	idx, _, err := parseIndex(data) // nil data parses as an empty journal
 	if err != nil {
-		return nil, fmt.Errorf("journal: %w", err)
+		return index{}, fmt.Errorf("journal: %w", err)
 	}
+	return idx, nil
+}
+
+// projectStates projects the index's per-key state, sorted by Path then Key.
+func projectStates(idx *index) []CallState {
 	out := make([]CallState, 0, len(idx.keys))
 	for key, ks := range idx.keys {
 		out = append(out, ks.callState(key))
@@ -58,48 +56,67 @@ func ReadState(runDir string) ([]CallState, error) {
 		}
 		return strings.Compare(a.Key, b.Key)
 	})
-	return out, nil
+	return out
+}
+
+// ReadState returns the journal's per-key state, sorted by Path then Key. It
+// is read-only: it never creates, truncates or writes the journal, and on a
+// journal with a torn tail (crash debris after the last newline) it returns
+// the complete prefix and leaves the file's bytes unchanged. A missing
+// journal reads as empty. A malformed complete line is an error. Decoding
+// goes through the same parseIndex and per-key projection as the writer, so
+// the read-only view cannot diverge from the writer's replay.
+func ReadState(runDir string) ([]CallState, error) {
+	states, _, err := ReadStateAndUsage(runDir)
+	return states, err
 }
 
 // UsageSummary is the run's total spend over ALL journaled settle lines,
-// superseded attempts included, for the read-only status view.
+// superseded attempts included, plus the open attempts' durable turn_usage
+// lines, for the read-only status view.
 type UsageSummary struct {
 	Present bool     // some settle line carried a usage field
 	Tokens  *int64   // sum of known token totals; nil when none are known
 	CostUSD *float64 // sum of known costs; nil when none are known
-	Partial bool     // a rendered figure is only a lower bound
+	// TokensPartial and CostPartial mark the dimension whose rendered figure
+	// is only a lower bound, tracked separately so an exact total never
+	// carries the other dimension's marker.
+	TokensPartial bool
+	CostPartial   bool
 }
 
 // summary projects the tally; a run without any usage field projects the
-// zero summary, so old runs render byte-identical. Partial marks a rendered
-// figure that is only a lower bound.
+// zero summary, so old runs render byte-identical.
 func (t usageTally) summary() UsageSummary {
 	var s UsageSummary
 	s.Present = t.present
-	s.Partial = t.present && (t.knownTokens && t.unknownToken != "" || t.knownUSD && t.unknownUSD != "")
 	if t.knownTokens {
 		s.Tokens = &t.tokens
+		s.TokensPartial = t.tokenOverflow || t.unknownToken != ""
 	}
 	if t.knownUSD {
-		s.CostUSD = &t.usd
+		c := float64(t.usdNanos) / usdScale
+		s.CostUSD = &c
+		s.CostPartial = t.usdOverflow || t.unknownUSD != ""
 	}
 	return s
+}
+
+// ReadStateAndUsage returns the journal's per-key state and total spend from
+// ONE read of journal.jsonl, so a snapshot's calls and totals come from the
+// same frame. Read-only like ReadState.
+func ReadStateAndUsage(runDir string) ([]CallState, UsageSummary, error) {
+	idx, err := readIndex(runDir)
+	if err != nil {
+		return nil, UsageSummary{}, err
+	}
+	return projectStates(&idx), idx.effectiveUsage().summary(), nil
 }
 
 // ReadUsageSummary returns the run's total spend over ALL journaled settle
 // lines, superseded attempts included, so status shows true total spend, not
 // just the headline attempts ReadState projects. Read-only like ReadState.
 func ReadUsageSummary(runDir string) (UsageSummary, error) {
-	data, err := os.ReadFile(journalPath(runDir))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return UsageSummary{}, nil
-		}
-		return UsageSummary{}, err
-	}
-	idx, _, err := parseIndex(data)
-	if err != nil {
-		return UsageSummary{}, fmt.Errorf("journal: %w", err)
-	}
-	return idx.usage.summary(), nil
+	_, sum, err := ReadStateAndUsage(runDir)
+	return sum, err
 }

@@ -44,6 +44,12 @@ type runner struct {
 	primary    error
 	unresolved []string
 	resolved   map[string]bool // paths whose terminal replay hit returned a result this run
+	// pendingUsage reserves the in-flight first-turn spend of attempts whose
+	// corrective turn was admitted and is awaiting/running, keyed by call
+	// key+attempt, until the settle line records the merged usage. Guarded by
+	// mu and consulted by every budget admission, so parallel siblings cannot
+	// all pass against the same unreserved balance.
+	pendingUsage map[attemptID]*Usage
 
 	// cleanOnce/cleanErr latch the one CleanTracks check per invocation: it
 	// runs lazily on the first direct dispatch, so review-only runs and
@@ -112,14 +118,88 @@ func (r *runner) gate(d *dispatchLine, t time.Time) (time.Time, error) {
 	// Budget gate: a set budget stops new dispatches before they launch,
 	// fail-closed on unknown prior spend. Like the call cap, a re-attached
 	// open attempt writes no line and is not re-charged here. The violation
-	// is a workflow stop (r.fail at the caller), never a call failure.
-	if err := r.j.usageTally().check(r.cfg.MaxTokens, r.cfg.MaxUSD); err != nil {
+	// is a workflow stop (r.fail at the caller), never a call failure. The
+	// tally read and the dispatch append share this mu hold with every settle
+	// append (see appendSettle), so no settlement can interleave between them;
+	// in-flight corrective reservations count too.
+	tal := r.j.usageTally()
+	for _, p := range r.pendingUsage {
+		tal.add(p)
+	}
+	if err := tal.check(r.cfg.MaxTokens, r.cfg.MaxUSD); err != nil {
 		return time.Time{}, fmt.Errorf("%s: refusing dispatch of %s attempt %d", err, d.Path, d.Attempt)
 	}
 	if err := r.j.appendDispatch(d); err != nil {
 		return time.Time{}, err
 	}
 	return t, nil
+}
+
+// admitCorrection runs the shared stop and budget decision for a corrective
+// turn, entirely under r.mu: r.stopped first, then settled spend + in-flight
+// reservations + this turn's first-turn spend against the budgets. Admission
+// reserves the first-turn spend in r.pendingUsage until the settle line
+// records the merged usage (cleared in appendSettle); refusal durably
+// journals it as a turn_usage line first, so it survives resume. An attempt
+// whose spend is already durable is neither charged nor reserved again. A
+// run without budgets admits freely.
+func (r *runner) admitCorrection(key, path string, attempt int, u *Usage) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped {
+		if r.primary != nil {
+			return stoppedError{fmt.Sprintf("agent %s: workflow already stopping: %s", path, errText(r.primary))}
+		}
+		return stoppedError{fmt.Sprintf("agent %s: workflow already stopping (unresolved call)", path)}
+	}
+	if r.cfg.MaxTokens <= 0 && r.cfg.MaxUSD <= 0 {
+		return nil
+	}
+	id := attemptID{key, attempt}
+	t, durable := r.j.admissionTally(id)
+	for pid, p := range r.pendingUsage {
+		if pid != id {
+			t.add(p)
+		}
+	}
+	if !durable {
+		t.add(u)
+	}
+	if err := t.check(r.cfg.MaxTokens, r.cfg.MaxUSD); err != nil {
+		if !durable {
+			// Refused: make the first turn's spend durable before the stop.
+			if aerr := r.j.appendTurnUsage(&turnUsageLine{Type: "turn_usage", Time: now(), Key: key, Path: path, Attempt: attempt, Usage: u}); aerr != nil {
+				return fmt.Errorf("agent %s: journaling turn usage: %w", path, aerr)
+			}
+		}
+		return fmt.Errorf("agent %s: %s: refusing the corrective turn", path, err)
+	}
+	if !durable {
+		if r.pendingUsage == nil {
+			r.pendingUsage = map[attemptID]*Usage{}
+		}
+		r.pendingUsage[id] = u
+	}
+	return nil
+}
+
+// appendTurnUsage durably journals one attempt's first-turn spend under
+// r.mu, for collecting a corrective turn already launched before an
+// interruption; the journal no-ops when the spend is already durable.
+func (r *runner) appendTurnUsage(key, path string, attempt int, u *Usage) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.j.appendTurnUsage(&turnUsageLine{Type: "turn_usage", Time: now(), Key: key, Path: path, Attempt: attempt, Usage: u})
+}
+
+// appendSettle appends the settle line under r.mu — the lock every budget
+// admission holds — so the accounting is atomic against them, and clears the
+// attempt's in-flight reservation exactly when the merged usage is recorded.
+func (r *runner) appendSettle(h *attemptHeader, s *settleLine) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.pendingUsage, attemptID{h.Key, h.Attempt})
+	return r.j.appendSettle(s)
 }
 
 func (r *runner) stop(err error) {

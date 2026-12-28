@@ -173,12 +173,15 @@ type snapshot struct {
 	Routes            []string     `json:"routes"`
 	Phases            []*phaseView `json:"phases"`
 	Calls             []*callView  `json:"calls"`
-	// TotalTokens, TotalCostUSD and UsagePartial aggregate the spend of ALL
-	// journaled settles, superseded attempts included; all omitempty, so
-	// runs without usage keep their snapshot bytes identical.
-	TotalTokens  *int64   `json:"total_tokens,omitempty"`
-	TotalCostUSD *float64 `json:"total_cost_usd,omitempty"`
-	UsagePartial bool     `json:"usage_partial,omitempty"`
+	// TotalTokens, TotalCostUSD, TokensPartial and CostPartial aggregate the
+	// spend of ALL journaled settles plus open attempts' durable turn_usage
+	// lines, superseded attempts included; all omitempty, so runs without
+	// usage keep their snapshot bytes identical. The partial markers are per
+	// dimension: an exact token total never carries a cost partiality marker.
+	TotalTokens   *int64   `json:"total_tokens,omitempty"`
+	TotalCostUSD  *float64 `json:"total_cost_usd,omitempty"`
+	TokensPartial bool     `json:"tokens_partial,omitempty"`
+	CostPartial   bool     `json:"cost_partial,omitempty"`
 
 	hasMeta    bool
 	started    time.Time
@@ -220,17 +223,16 @@ func buildSnapshot(runDir, runID string, now time.Time, inProcess bool) (*snapsh
 			s.started = t
 		}
 	}
-	states, err := engine.ReadState(runDir)
+	// One read of journal.jsonl for both the per-key states and the spend
+	// totals, so calls and totals come from the same frame; the totals
+	// aggregate every journaled settle plus open attempts' durable
+	// turn_usage lines, superseded attempts included.
+	states, sum, err := engine.ReadStateAndUsage(runDir)
 	if err != nil {
 		return nil, err
 	}
-	// Spend totals aggregate every journaled settle, superseded attempts
-	// included, so status shows the true total spend.
-	sum, err := engine.ReadUsageSummary(runDir)
-	if err != nil {
-		return nil, err
-	}
-	s.TotalTokens, s.TotalCostUSD, s.UsagePartial = sum.Tokens, sum.CostUSD, sum.Partial
+	s.TotalTokens, s.TotalCostUSD = sum.Tokens, sum.CostUSD
+	s.TokensPartial, s.CostPartial = sum.TokensPartial, sum.CostPartial
 	// Telemetry is supplementary: an unreadable progress.jsonl (permission
 	// error, a directory in its place) never hides the authoritative
 	// journal, it just leaves the queued/launched glosses empty.

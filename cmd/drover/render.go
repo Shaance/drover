@@ -77,17 +77,22 @@ func headerLine(s *snapshot) string {
 }
 
 // usageTotalsGloss renders the header's compact spend totals, e.g.
-// " · 1.4M tok · $12.25"; + marks a partial total (a lower bound).
+// " · 1.4M tok · $12.25"; + marks the dimension whose total is only a lower
+// bound, tracked per dimension so an exact figure never carries one.
 func usageTotalsGloss(s *snapshot) string {
-	plus := ""
-	if s.UsagePartial {
-		plus = "+"
-	}
 	var parts []string
 	if s.TotalTokens != nil {
+		plus := ""
+		if s.TokensPartial {
+			plus = "+"
+		}
 		parts = append(parts, compactTokens(*s.TotalTokens)+plus+" tok")
 	}
 	if s.TotalCostUSD != nil {
+		plus := ""
+		if s.CostPartial {
+			plus = "+"
+		}
 		parts = append(parts, fmt.Sprintf("$%.2f%s", *s.TotalCostUSD, plus))
 	}
 	return " · " + strings.Join(parts, " · ")

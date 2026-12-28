@@ -112,10 +112,12 @@ notes:
 
 func usageResume(w io.Writer) {
 	fmt.Fprint(w, `usage:
-  drover resume <run> [--route ...]... [--max-calls N]
+  drover resume <run> [--route ...]... [--max-calls N] [--max-tokens N] [--max-usd F]
 
 notes:
   --max-calls N caps dispatches across resumes (default: the run's recorded value; 0 means unlimited).
+  --max-tokens N and --max-usd F override the run's recorded budgets (default: the recorded values;
+      0 means unlimited); the override persists in meta.json.
   Resume replays settled calls and re-attaches open attempts; failed calls retry once.
   Ctrl-C pauses the run (workers keep running); a second Ctrl-C exits at once.
 `)

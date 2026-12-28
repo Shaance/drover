@@ -2,6 +2,31 @@ package engine
 
 import "math"
 
+// usdScale is the nano-dollar scale: USD amounts are accounted as exact
+// int64 nano-dollars (9 decimal places), so decimal limits like $0.70 +
+// $0.10 == $0.80 compare exactly, never through binary float drift.
+const usdScale = 1_000_000_000
+
+// maxUSDNanos is the largest accountable amount: $9 billion in nanos.
+const maxUSDNanos int64 = 9_000_000_000_000_000_000
+
+// MaxUSDCeiling is the largest USD budget or cost the accounting represents;
+// larger amounts fail closed at every boundary.
+const MaxUSDCeiling = 9e9
+
+// usdToNanos converts a USD amount to exact nano-dollars; non-finite,
+// negative, or above-ceiling amounts are invalid (fail closed).
+func usdToNanos(v float64) (int64, bool) {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > MaxUSDCeiling {
+		return 0, false
+	}
+	n := math.Round(v * usdScale)
+	if n < 0 || n > float64(maxUSDNanos) {
+		return 0, false
+	}
+	return int64(n), true
+}
+
 // Usage is the resource spend one attempt reported, as the executor's CLI
 // reported it. Pointer fields keep a reported zero (Mistral-hosted
 // cost_usd: 0.0) distinct from an absent value (nil): a zero is known
@@ -31,25 +56,48 @@ func (u *Usage) TotalTokens() (int64, bool) {
 	return in + out, true
 }
 
-// KnownCostUSD returns the cost and true exactly when it was reported,
-// finite, non-negative, and the usage is not marked unknown.
-func (u *Usage) KnownCostUSD() (float64, bool) {
+// KnownCostNanos returns the cost in exact nano-dollars and true exactly
+// when it was reported, convertible, and the usage is not marked unknown.
+func (u *Usage) KnownCostNanos() (int64, bool) {
 	if u == nil || u.UnknownReason != "" || u.CostUSD == nil {
 		return 0, false
 	}
-	c := *u.CostUSD
-	if math.IsNaN(c) || math.IsInf(c, 0) || c < 0 {
+	return usdToNanos(*u.CostUSD)
+}
+
+// KnownCostUSD returns the cost and true exactly when it was reported and
+// valid within the nano-dollar range.
+func (u *Usage) KnownCostUSD() (float64, bool) {
+	n, ok := u.KnownCostNanos()
+	if !ok {
 		return 0, false
 	}
-	return c, true
+	return float64(n) / usdScale, true
+}
+
+// sanitizeUsage returns u safe to journal: a non-finite cost (NaN/Inf, only
+// constructible programmatically — JSON cannot carry one) is dropped so
+// json.Marshal of a settle line never fails; the tally fails closed on the
+// missing cost. Anything else is returned unchanged.
+func sanitizeUsage(u *Usage) *Usage {
+	if u == nil || u.CostUSD == nil {
+		return u
+	}
+	c := *u.CostUSD
+	if math.IsNaN(c) || math.IsInf(c, 0) {
+		s := *u
+		s.CostUSD = nil
+		return &s
+	}
+	return u
 }
 
 // MergeUsage merges a first attempt's usage with its corrective turn's into
 // the settle line's total: tokens and cost sum (a field stays nil when either
-// side lacks it), the latest non-empty model and source win, and the result
-// is unknown when either side is absent or unknown — a partially reported
-// total is not a known total. Two absent sides merge to nil, so runs without
-// usage keep their journals byte-identical.
+// side lacks it or the sum is invalid), the latest non-empty model and source
+// win, and the result is unknown when either side is absent or unknown — a
+// partially reported total is not a known total. Two absent sides merge to
+// nil, so runs without usage keep their journals byte-identical.
 func MergeUsage(a, b *Usage) *Usage {
 	if a == nil && b == nil {
 		return nil
@@ -78,29 +126,42 @@ func MergeUsage(a, b *Usage) *Usage {
 	m.OutputTokens = sumInt64(a, b, func(u *Usage) *int64 { return u.OutputTokens })
 	m.CacheReadTokens = sumInt64(a, b, func(u *Usage) *int64 { return u.CacheReadTokens })
 	m.CacheWriteTokens = sumInt64(a, b, func(u *Usage) *int64 { return u.CacheWriteTokens })
-	m.CostUSD = sumFloat64(a, b)
+	m.CostUSD = sumCostUSD(a, b)
 	return m
 }
 
 // sumInt64 sums one token field over both usages; nil when either side lacks
-// it or the sum would overflow int64 (an unknown total, not a wrapped one).
+// it, is negative, or the sum would overflow int64 — an unknown total, never
+// a laundered or wrapped one.
 func sumInt64(a, b *Usage, field func(*Usage) *int64) *int64 {
 	if a == nil || b == nil {
 		return nil
 	}
 	x, y := field(a), field(b)
-	if x == nil || y == nil || *x > math.MaxInt64-*y {
+	if x == nil || y == nil || *x < 0 || *y < 0 || *x > math.MaxInt64-*y {
 		return nil
 	}
 	n := *x + *y
 	return &n
 }
 
-// sumFloat64 sums the cost over both usages; nil when either side lacks it.
-func sumFloat64(a, b *Usage) *float64 {
+// sumCostUSD sums the cost over both usages in exact nano-dollars; nil when
+// either side is invalid or the nano sum overflows int64.
+func sumCostUSD(a, b *Usage) *float64 {
 	if a == nil || b == nil || a.CostUSD == nil || b.CostUSD == nil {
 		return nil
 	}
-	c := *a.CostUSD + *b.CostUSD
+	x, ok := usdToNanos(*a.CostUSD)
+	if !ok {
+		return nil
+	}
+	y, ok := usdToNanos(*b.CostUSD)
+	if !ok {
+		return nil
+	}
+	if x > math.MaxInt64-y {
+		return nil
+	}
+	c := float64(x+y) / usdScale
 	return &c
 }

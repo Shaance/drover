@@ -187,18 +187,21 @@ func (r *runner) validated(call Call, out Outcome, sch *jsonschema.Schema) (Outc
 	if ctxErr := r.ctx.Err(); ctxErr != nil {
 		return out, nil, ctxErr
 	}
-	// Budget gate before the corrective turn: the first turn's spend is known
-	// but not yet journaled, so the check charges it on top of a COPY of the
-	// tally — the settle line later charges the merged total exactly once. A
-	// violation is a workflow stop, never a call failure; the attempt stays open.
-	if r.cfg.MaxTokens > 0 || r.cfg.MaxUSD > 0 {
-		r.mu.Lock()
-		t := r.j.usageTally()
-		r.mu.Unlock()
-		t.add(out.Usage)
-		if err := t.check(r.cfg.MaxTokens, r.cfg.MaxUSD); err != nil {
-			return out, nil, fmt.Errorf("agent %s: %s: refusing the corrective turn", call.Path, err)
+	if out.AlreadyCorrecting {
+		// Collection of a corrective turn the executor already launched
+		// before an interruption (its saved turn-1 record): never budget-
+		// gated — the turn-2 spend is already incurred. On a budgeted run
+		// the first turn's spend is made durable while it collects; the
+		// settle line later replaces that placeholder with the merged total.
+		if r.cfg.MaxTokens > 0 || r.cfg.MaxUSD > 0 {
+			if err := r.appendTurnUsage(call.Key, call.Path, call.Attempt, out.Usage); err != nil {
+				return out, nil, r.fail(fmt.Errorf("agent %s: journaling turn usage: %w", call.Path, err))
+			}
 		}
+	} else if err := r.admitCorrection(call.Key, call.Path, call.Attempt, out.Usage); err != nil {
+		// A refused correction is a workflow stop, never a call failure;
+		// the attempt stays open and its first-turn spend is already durable.
+		return out, nil, err
 	}
 	// Telemetry: the attempt enters its corrective turn, so a viewer shows
 	// it as correcting until the settle line lands.
@@ -310,7 +313,7 @@ func (r *runner) persistSettle(h *attemptHeader, out settleOutcome, line func(*s
 	if ctxErr := r.ctx.Err(); ctxErr != nil {
 		return nil, r.fail(ctxErr)
 	}
-	if err := r.j.appendSettle(s); err != nil {
+	if err := r.appendSettle(h, s); err != nil {
 		return nil, r.fail(fmt.Errorf("journaling settle for %s: %w", h.Path, err))
 	}
 	if post != nil {

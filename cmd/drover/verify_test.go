@@ -13,8 +13,10 @@ import (
 	"github.com/Shaance/drover/internal/herdertest"
 )
 
-// TestMetaVersion: run writes meta.json version 1; a newer version fails
-// closed on resume and status; a v0 meta without any version still resumes.
+// TestMetaVersion: an unbudgeted run writes meta.json version 1 (byte-identical
+// to pre-F1); a budgeted run writes version 2, which a pre-F1 drover (version 1)
+// refuses; a newer version fails closed on resume and status; a v0 meta without
+// any version still resumes.
 func TestMetaVersion(t *testing.T) {
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	script := e.writeScript("one.star", oneAgentScript)
@@ -24,7 +26,7 @@ func TestMetaVersion(t *testing.T) {
 	runDir := e.runDir()
 	m := e.readMeta(t, runDir)
 	if got := m["version"]; got != float64(1) {
-		t.Fatalf("meta.json version = %v, want 1", got)
+		t.Fatalf("unbudgeted meta.json version = %v, want 1", got)
 	}
 	mp := metaPath(runDir)
 	data, err := os.ReadFile(mp)
@@ -32,7 +34,7 @@ func TestMetaVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A newer version refuses resume and status before anything else.
-	newer := bytes.Replace(data, []byte(`"version": 1`), []byte(`"version": 2`), 1)
+	newer := bytes.Replace(data, []byte(`"version": 1`), []byte(`"version": 3`), 1)
 	if bytes.Equal(newer, data) {
 		t.Fatal(`"version": 1 not found in meta.json`)
 	}
@@ -41,8 +43,8 @@ func TestMetaVersion(t *testing.T) {
 	}
 	for _, args := range [][]string{{"resume", e.runs()[0]}, {"status", e.runs()[0]}} {
 		_, stderr, code := e.run(args...)
-		if code != 1 || !strings.Contains(stderr, "version 2") {
-			t.Errorf("%v: exit %d stderr %q, want exit 1 naming version 2", args, code, stderr)
+		if code != 1 || !strings.Contains(stderr, "version 3") {
+			t.Errorf("%v: exit %d stderr %q, want exit 1 naming version 3", args, code, stderr)
 		}
 	}
 	// A v0 meta without the version field stays resumable.
@@ -55,6 +57,42 @@ func TestMetaVersion(t *testing.T) {
 	}
 	if _, stderr, code := e.run("resume", e.runs()[0]); code != 0 {
 		t.Errorf("v0 resume: exit %d, want 0\n%s", code, stderr)
+	}
+}
+
+// TestMetaVersionBudgeted: a run with F1 budgets writes meta.json version 2 —
+// the version a pre-F1 drover (which understands only version 1) refuses —
+// while an unbudgeted run keeps version 1; resuming with a budget override
+// upgrades a version-1 meta to version 2.
+func TestMetaVersionBudgeted(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	script := e.writeScript("one.star", oneAgentScript)
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--max-tokens", "1000"); code != 0 {
+		t.Fatalf("budgeted run exit %d\n%s", code, stderr)
+	}
+	m := e.readMeta(t, e.runDir())
+	if got := m["version"]; got != float64(2) {
+		t.Fatalf("budgeted meta.json version = %v, want 2 (a pre-F1 drover refuses it)", got)
+	}
+	// Resume without overrides keeps version 2; a version-1 run gaining a
+	// budget override on resume is upgraded to version 2.
+	e2 := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	script2 := e2.writeScript("one.star", oneAgentScript)
+	if _, stderr, code := e2.run("run", script2, "--repo", e2.repo, "--route", "m=vibe:m1"); code != 0 {
+		t.Fatalf("run exit %d\n%s", code, stderr)
+	}
+	if got := e2.readMeta(t, e2.runDir())["version"]; got != float64(1) {
+		t.Fatalf("unbudgeted meta.json version = %v, want 1", got)
+	}
+	if _, stderr, code := e2.run("resume", e2.runs()[0], "--max-usd", "5"); code != 0 {
+		t.Fatalf("resume with --max-usd exit %d\n%s", code, stderr)
+	}
+	m2 := e2.readMeta(t, e2.runDir())
+	if got := m2["version"]; got != float64(2) {
+		t.Errorf("resumed-with-budget meta.json version = %v, want 2", got)
+	}
+	if got := m2["max_usd"]; got != float64(5) {
+		t.Errorf("resumed max_usd = %v, want 5", got)
 	}
 }
 

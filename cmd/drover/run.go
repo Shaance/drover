@@ -12,8 +12,10 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -56,14 +58,36 @@ func int64Flag(vals map[string][]string, name string, def int64) (int64, error) 
 	return n, nil
 }
 
+// zeroUSDLiteral matches a literal that actually denotes zero, so a nonzero
+// literal that underflows to zero (1e-350) stays distinguishable from a real
+// zero budget.
+var zeroUSDLiteral = regexp.MustCompile(`^[+]?(0+(\.0*)?|\.0+)([eE][+-]?[0-9]+)?$`)
+
+// parseUSDLiteral parses and validates a USD budget literal (a --max-usd
+// flag value or a stored meta.json max_usd token): finite, non-negative —
+// Signbit also rejects negative zero (-0, -1e-350) — within the nano-dollar
+// ceiling, and when it parses to zero, actually denoting zero. A nonzero
+// literal that underflows to zero would silently mean "unlimited".
+func parseUSDLiteral(lit string) (float64, bool) {
+	s := strings.TrimSpace(lit)
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || math.Signbit(v) || v > engine.MaxUSDCeiling {
+		return 0, false
+	}
+	if v == 0 && !zeroUSDLiteral.MatchString(s) {
+		return 0, false
+	}
+	return v, true
+}
+
 // usdFlag parses an optional non-negative finite dollar flag.
 func usdFlag(vals map[string][]string, name string, def float64) (float64, error) {
 	v := first(vals, name)
 	if v == "" {
 		return def, nil
 	}
-	f, err := strconv.ParseFloat(v, 64)
-	if err != nil || f < 0 || math.IsNaN(f) || math.IsInf(f, 0) {
+	f, ok := parseUSDLiteral(v)
+	if !ok {
 		return 0, fmt.Errorf("bad --%s %q", name, v)
 	}
 	return f, nil
@@ -208,7 +232,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	defer lock.Close()
 	sum := sha256.Sum256(script)
 	m := &meta{
-		Version: metaVersion,
+		Version: metaVersionFor(maxTokens, maxUSD),
 		RunID:   runID, Repo: repo, Pin: pin,
 		ScriptName: filepath.Base(scriptPath), ScriptSHA256: hex.EncodeToString(sum[:]),
 		HerderBin: bin, HerderStateDir: herderDir,
@@ -237,7 +261,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 }
 
 func cmdResume(args []string, stdout, stderr io.Writer) int {
-	valueFlags := []string{"route", "max-calls"}
+	valueFlags := []string{"route", "max-calls", "max-tokens", "max-usd"}
 	if helpRequested(args, valueFlags) {
 		usageResume(stdout)
 		return 0
@@ -329,6 +353,16 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
+	// Budget overrides ride like --max-calls: absent flags keep the stored
+	// values, a passed flag replaces them and persists on the meta write.
+	maxTokens, err := int64Flag(vals, "max-tokens", m.MaxTokens)
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
+	maxUSD, err := usdFlag(vals, "max-usd", m.MaxUSD)
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
 	// Orphan handling (statechart rule 4): wait for the killed drover's
 	// herder mutators before replaying, then end its stale observers, then
 	// reap any verify process groups it left recorded (rule 5), so no
@@ -344,6 +378,13 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, 1, "%v", err)
 	}
 	m.MaxCalls = maxCalls
+	m.MaxTokens = maxTokens
+	m.MaxUSD = maxUSD
+	if m.MaxTokens > 0 || m.MaxUSD > 0 {
+		// A run carrying F1 budgets writes version 2, so a pre-F1 drover
+		// refuses to resume it rather than stripping the limits.
+		m.Version = metaVersion
+	}
 	m.RouteFlags = flags
 	m.Routes = table.Snapshot()
 	m.Status = "running"

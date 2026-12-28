@@ -277,7 +277,7 @@ func TestBudgetChargesFailedRetry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadUsageSummary: %v", err)
 	}
-	if !sum.Present || sum.Partial || sum.Tokens == nil || *sum.Tokens != 120 {
+	if !sum.Present || sum.TokensPartial || sum.Tokens == nil || *sum.Tokens != 120 {
 		t.Errorf("summary = %+v, want present, complete, 120 tokens", sum)
 	}
 }
@@ -360,7 +360,7 @@ func TestUsageJournalCompat(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ReadUsageSummary: %v", err)
 		}
-		if sum.Present || sum.Tokens != nil || sum.CostUSD != nil || sum.Partial {
+		if sum.Present || sum.Tokens != nil || sum.CostUSD != nil || sum.TokensPartial || sum.CostPartial {
 			t.Errorf("summary = %+v, want the zero summary", sum)
 		}
 	})
@@ -391,7 +391,7 @@ func TestUsageJournalCompat(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ReadUsageSummary: %v", err)
 		}
-		if !sum.Present || sum.Partial || sum.Tokens == nil || *sum.Tokens != 10 ||
+		if !sum.Present || sum.TokensPartial || sum.CostPartial || sum.Tokens == nil || *sum.Tokens != 10 ||
 			sum.CostUSD == nil || *sum.CostUSD != 0.25 {
 			t.Errorf("summary = %+v, want present complete 10 tokens $0.25", sum)
 		}

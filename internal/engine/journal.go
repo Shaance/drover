@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -48,6 +49,26 @@ type settleLine struct {
 	// Usage is the attempt's reported spend. omitempty, so settles without
 	// usage keep their v0 bytes.
 	Usage *Usage `json:"usage,omitempty"`
+}
+
+// turnUsageLine durably records one attempt's first-turn spend when its
+// corrective turn was refused or is being collected after an interruption.
+// Replay ignores it for per-key state; only the usage tally sums it, and a
+// settle line for the same (key, attempt) replaces it, so the spend is never
+// double-counted. Additive: journals without one keep their exact bytes.
+type turnUsageLine struct {
+	Type    string `json:"type"`
+	Time    string `json:"time"`
+	Key     string `json:"key"`
+	Path    string `json:"path"`
+	Attempt int    `json:"attempt"`
+	Usage   *Usage `json:"usage,omitempty"`
+}
+
+// attemptID identifies one call attempt for the usage ledgers.
+type attemptID struct {
+	key     string
+	attempt int
 }
 
 type routeJSON struct {
@@ -122,13 +143,26 @@ type index struct {
 	// earlier attempts of a retried key: a failed attempt's tokens were spent
 	// all the same, and the budgets and the status totals count them.
 	usage usageTally
+	// turnUsage holds the durable first-turn spend of open attempts (one
+	// entry per key+attempt); a settle for the same attempt deletes its entry.
+	turnUsage map[attemptID]turnUsageLine
+}
+
+// effectiveUsage returns the tally over all settle lines plus the open
+// attempts' durable turn_usage lines.
+func (idx *index) effectiveUsage() usageTally {
+	t := idx.usage
+	for _, l := range idx.turnUsage {
+		t.add(l.Usage)
+	}
+	return t
 }
 
 // parseIndex parses the complete prefix of data and returns the index with
 // the prefix's length. The kept lines' times are parsed once here, so no
 // reader re-parses them; an unparsable time fails the load.
 func parseIndex(data []byte) (index, int64, error) {
-	idx := index{keys: map[string]keyState{}, latest: map[string]Status{}}
+	idx := index{keys: map[string]keyState{}, latest: map[string]Status{}, turnUsage: map[attemptID]turnUsageLine{}}
 	good := completePrefix(data)
 	if err := idx.load(data[:good]); err != nil {
 		return index{}, 0, err
@@ -258,7 +292,24 @@ func (idx *index) loadLine(ln []byte) error {
 		}
 		ks.sett = &s
 		idx.latest[s.Path] = s.Status
+		delete(idx.turnUsage, attemptID{s.Key, s.Attempt}) // the settle replaces its turn_usage
 		idx.usage.add(s.Usage)
+	case "turn_usage":
+		var t turnUsageLine
+		if err := json.Unmarshal(ln, &t); err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("turn_usage with no dispatch for key %q", head.Key)
+		}
+		if ks.disp.Attempt != t.Attempt {
+			return fmt.Errorf("turn_usage attempt %d does not match the latest dispatch attempt %d", t.Attempt, ks.disp.Attempt)
+		}
+		// Redundant once the attempt settled: the settle accounts the spend.
+		if ks.settled() && ks.sett.Attempt == t.Attempt {
+			break
+		}
+		idx.turnUsage[attemptID{t.Key, t.Attempt}] = t
 	default:
 		return fmt.Errorf("unknown line type %q", head.Type)
 	}
@@ -288,6 +339,7 @@ func (j *journal) appendDispatch(d *dispatchLine) error {
 }
 
 func (j *journal) appendSettle(s *settleLine) error {
+	s.Usage = sanitizeUsage(s.Usage)
 	b, err := json.Marshal(s)
 	if err != nil {
 		return err
@@ -298,8 +350,45 @@ func (j *journal) appendSettle(s *settleLine) error {
 		return err
 	}
 	j.idx.latest[s.Path] = s.Status
+	delete(j.idx.turnUsage, attemptID{s.Key, s.Attempt}) // the settle replaces its turn_usage
 	j.idx.usage.add(s.Usage)
 	return nil
+}
+
+// appendTurnUsage durably records one attempt's first-turn spend; a line
+// already present for the same (key, attempt), or a settle that already
+// accounts the attempt, makes it a no-op, so the spend is never
+// double-counted or duplicated across resumes.
+func (j *journal) appendTurnUsage(l *turnUsageLine) error {
+	l.Usage = sanitizeUsage(l.Usage)
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	id := attemptID{l.Key, l.Attempt}
+	if _, ok := j.idx.turnUsage[id]; ok {
+		return nil
+	}
+	if ks, ok := j.idx.keys[l.Key]; ok && ks.settled() && ks.sett.Attempt == l.Attempt {
+		return nil
+	}
+	b, err := json.Marshal(l)
+	if err != nil {
+		return err
+	}
+	if err := j.appendLine(b); err != nil {
+		return err
+	}
+	j.idx.turnUsage[id] = *l
+	return nil
+}
+
+// admissionTally returns the effective spend tally and whether a durable
+// turn_usage line already exists for the attempt. Callers hold runner.mu
+// first (lock order: runner.mu, then journal.mu).
+func (j *journal) admissionTally(id attemptID) (usageTally, bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	_, durable := j.idx.turnUsage[id]
+	return j.idx.effectiveUsage(), durable
 }
 
 // appendLine writes one marshaled line and fsyncs it; the caller holds j.mu.
@@ -329,26 +418,31 @@ func (j *journal) dispatchCount() int {
 	return j.idx.dispCount
 }
 
-// usageTally returns a copy of the accumulated spend over all settle lines,
-// loaded plus appended. Callers hold runner.mu first (lock order: runner.mu,
-// then journal.mu).
+// usageTally returns a copy of the accumulated spend over all settle lines
+// plus the open attempts' durable turn_usage lines, loaded plus appended.
+// Callers hold runner.mu first (lock order: runner.mu, then journal.mu).
 func (j *journal) usageTally() usageTally {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	return j.idx.usage
+	return j.idx.effectiveUsage()
 }
 
 // usageTally accumulates spend over every journaled settle line, superseded
-// attempts of a retried key included: a failed attempt's tokens were spent
-// all the same. The zero tally is a run with no settles yet.
+// attempts included. USD is accounted in exact integer nano-dollars, so
+// decimal limits compare exactly. The zero tally is a run with no settles.
 type usageTally struct {
-	tokens       int64
-	usd          float64
-	knownTokens  bool
-	knownUSD     bool
-	unknownToken string
-	unknownUSD   string
-	present      bool // some settle line carried a usage field
+	tokens      int64
+	usdNanos    int64
+	knownTokens bool
+	knownUSD    bool
+	// tokenOverflow/usdOverflow latch irreversibly when an aggregate addition
+	// would overflow int64: the budgets then fail closed forever and the
+	// summary never presents a wrapped or non-finite number.
+	tokenOverflow bool
+	usdOverflow   bool
+	unknownToken  string
+	unknownUSD    string
+	present       bool // some settle line carried a usage field
 }
 
 // add charges one settle line's usage; a line without usage marks both
@@ -362,14 +456,28 @@ func (t *usageTally) add(u *Usage) {
 		t.present = true
 	}
 	if n, ok := u.TotalTokens(); ok {
-		t.tokens += n
-		t.knownTokens = true
+		if n > math.MaxInt64-t.tokens {
+			t.tokenOverflow = true
+			if t.unknownToken == "" {
+				t.unknownToken = "token total overflow"
+			}
+		} else {
+			t.tokens += n
+			t.knownTokens = true
+		}
 	} else if t.unknownToken == "" {
 		t.unknownToken = unknownReason(u, "tokens")
 	}
-	if c, ok := u.KnownCostUSD(); ok {
-		t.usd += c
-		t.knownUSD = true
+	if c, ok := u.KnownCostNanos(); ok {
+		if c > math.MaxInt64-t.usdNanos {
+			t.usdOverflow = true
+			if t.unknownUSD == "" {
+				t.unknownUSD = "cost total overflow"
+			}
+		} else {
+			t.usdNanos += c
+			t.knownUSD = true
+		}
 	} else if t.unknownUSD == "" {
 		t.unknownUSD = unknownReason(u, "cost")
 	}
@@ -385,10 +493,11 @@ func unknownReason(u *Usage, what string) string {
 
 // check returns the budget violation for one more dispatch, nil when it may
 // proceed. A zero budget is unlimited; a set budget fails closed on unknown
-// prior spend and stops at the budget, not past it.
+// prior spend and stops at the budget, not past it. The USD comparison is in
+// exact nano-dollars, so decimal limits hold across orderings.
 func (t usageTally) check(maxTokens int64, maxUSD float64) error {
 	if maxTokens > 0 {
-		if t.unknownToken != "" {
+		if t.tokenOverflow || t.unknownToken != "" {
 			return fmt.Errorf("budget error: prior token usage unknown (%s); fail closed on --max-tokens %d", t.unknownToken, maxTokens)
 		}
 		if t.tokens >= maxTokens {
@@ -396,11 +505,15 @@ func (t usageTally) check(maxTokens int64, maxUSD float64) error {
 		}
 	}
 	if maxUSD > 0 {
-		if t.unknownUSD != "" {
+		if t.usdOverflow || t.unknownUSD != "" {
 			return fmt.Errorf("budget error: prior cost usage unknown (%s); fail closed on --max-usd %g", t.unknownUSD, maxUSD)
 		}
-		if t.usd >= maxUSD {
-			return fmt.Errorf("budget exceeded: $%.4f spent reach --max-usd %g", t.usd, maxUSD)
+		maxNanos, ok := usdToNanos(maxUSD)
+		if !ok {
+			return fmt.Errorf("budget error: --max-usd %g is outside the supported range; fail closed", maxUSD)
+		}
+		if t.usdNanos >= maxNanos {
+			return fmt.Errorf("budget exceeded: $%.4f spent reach --max-usd %g", float64(t.usdNanos)/usdScale, maxUSD)
 		}
 	}
 	return nil

@@ -312,8 +312,8 @@ func checkConfig(cfg Config) (int, error) {
 	if cfg.MaxTokens < 0 {
 		return 0, fmt.Errorf("max tokens %d out of range (0 means no budget)", cfg.MaxTokens)
 	}
-	if cfg.MaxUSD < 0 || math.IsNaN(cfg.MaxUSD) || math.IsInf(cfg.MaxUSD, 0) {
-		return 0, fmt.Errorf("max usd %v out of range (0 means no budget)", cfg.MaxUSD)
+	if cfg.MaxUSD < 0 || math.IsNaN(cfg.MaxUSD) || math.IsInf(cfg.MaxUSD, 0) || cfg.MaxUSD > MaxUSDCeiling {
+		return 0, fmt.Errorf("max usd %v out of range (0 means no budget, max %g)", cfg.MaxUSD, MaxUSDCeiling)
 	}
 	if cfg.RunDir == "" || cfg.WorkDir == "" {
 		return 0, fmt.Errorf("RunDir and WorkDir are required")

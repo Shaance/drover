@@ -129,13 +129,17 @@ const maxRetries = 3
 func (b *Backend) Run(ctx context.Context, call engine.Call) (engine.Outcome, error) {
 	// A turn-1 record means the corrective resume may already have been sent
 	// (it is written before the send): saved bytes win, and herder's report
-	// returns only the latest turn.
+	// returns only the latest turn. The outcome is marked AlreadyCorrecting
+	// so the engine collects the corrective turn without a fresh budget
+	// admission — the turn-2 spend is already incurred.
 	rec, ok, err := b.readTurn1(call)
 	if err != nil {
 		return engine.Outcome{}, err
 	}
 	if ok {
-		return engine.OK(rec.Text, rec.RunRef).WithUsage(rec.Usage), nil
+		out := engine.OK(rec.Text, rec.RunRef).WithUsage(rec.Usage)
+		out.AlreadyCorrecting = true
+		return out, nil
 	}
 	briefPath, err := b.writeBrief(call)
 	if err != nil {

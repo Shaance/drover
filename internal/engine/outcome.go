@@ -23,6 +23,11 @@ type Outcome struct {
 	// Usage is the attempt's reported spend, nil when the executor reported
 	// none. Constructors leave it nil; backends attach it with WithUsage.
 	Usage *Usage
+	// AlreadyCorrecting reports that the executor already launched this
+	// attempt's corrective turn before an interruption (herder's saved
+	// turn-1 record). The engine then collects the corrective turn without a
+	// fresh budget admission: the turn-2 spend is already incurred.
+	AlreadyCorrecting bool
 }
 
 // Status is the outcome's settle status; "" on the zero Outcome.

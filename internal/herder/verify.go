@@ -139,7 +139,14 @@ func (b *Backend) verifyDirect(ctx context.Context, call engine.DirectCall, laun
 	// and still passes through settleVerified's pin check before any settle.
 	if call.Reattached {
 		if v, ok := reusableVerification(st.Run.Verifications, turn, call.Direct.Checks(), worktree); ok {
-			return b.settleVerified(ctx, call, runID, worktree, text, v, writerUsage, nil)
+			// Prefer the status reply's own attempt usage (PR B), matching
+			// the fresh-verify path; fall back to the writer's report-time
+			// spend when the reply carries none (Herder 0.14.0).
+			usage := usageForTurn(st.Run.AttemptUsage, turn)
+			if usage == nil {
+				usage = writerUsage
+			}
+			return b.settleVerified(ctx, call, runID, worktree, text, v, usage, nil)
 		}
 	}
 	verifyArgs := []string{runID}
@@ -189,10 +196,16 @@ func (b *Backend) verifyDirect(ctx context.Context, call engine.DirectCall, laun
 		return engine.DirectOutcome{}, err
 	}
 	// Herder PR A carries the fresh verification as top-level data.verification;
-	// prefer it when it names this turn, validating the same row shape the
-	// scanned path checks. Herder 0.14.0 omits it and the scan below answers.
+	// prefer it, validating the same row shape the scanned path checks.
+	// Herder 0.14.0 omits it and the scan below answers. PR #60's
+	// VerifySummary always serializes attempt, so a top-level verification
+	// naming a different turn is an explicit mismatch: fail closed
+	// immediately instead of falling through to the scan.
 	var v verification
-	if reply.Verification != nil && reply.Verification.Attempt == turn {
+	if reply.Verification != nil {
+		if reply.Verification.Attempt != turn {
+			return engine.DirectOutcome{}, fmt.Errorf("herder verify %s returned a verification for attempt %d, want this attempt's turn %d; the attempt stays open", runID, reply.Verification.Attempt, turn)
+		}
 		v = *reply.Verification
 	} else {
 		if len(reply.Run.Verifications) <= prevCount {

@@ -58,16 +58,22 @@ func (b *Backend) RunDirect(ctx context.Context, call engine.DirectCall) (engine
 		// A stopped or failed writer keeps the managed worktree herder
 		// published at launch: best-effort status read so operators can
 		// inspect it or herder clean it. Any lookup or validation
-		// failure leaves the worktree empty.
+		// failure leaves the worktree empty. The same reply's attempt
+		// usage (PR B) rescues the spend when the report omitted it.
 		worktree := ""
+		usage := out.Usage
 		var st directStatusData
-		if err := b.observe(ctx, opStatus, launch.runID, &st); err == nil &&
-			st.Run.ID == launch.runID && st.Run.WorktreeManaged && st.Run.Repo != "" {
-			if err := b.checkSourceRepo(st.Run.SourceRepo); err == nil {
-				worktree = st.Run.Repo
+		if err := b.observe(ctx, opStatus, launch.runID, &st); err == nil && st.Run.ID == launch.runID {
+			if st.Run.WorktreeManaged && st.Run.Repo != "" {
+				if err := b.checkSourceRepo(st.Run.SourceRepo); err == nil {
+					worktree = st.Run.Repo
+				}
+			}
+			if usage == nil {
+				usage = usageForTurn(st.Run.AttemptUsage, launch.turn)
 			}
 		}
-		return engine.DirectFailed(out.Text, out.RunRef, worktree, out.Error).WithUsage(out.Usage), nil
+		return engine.DirectFailed(out.Text, out.RunRef, worktree, out.Error).WithUsage(usage), nil
 	case engine.StatusUnresolved:
 		// An unresolved replay (rule 4) never published a run.
 		b.unregister(launch.runID)
