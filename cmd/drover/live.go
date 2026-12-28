@@ -27,8 +27,8 @@ type liveView struct {
 	done     chan struct{}
 	inFlight func() []string
 
-	seen      map[string]string // "key#attempt" -> last rendered state (plain mode)
-	openSince time.Time         // first moment a call was open (heartbeat)
+	seen      map[string]callState // "key#attempt" -> last rendered state (plain mode)
+	openSince time.Time            // first moment a call was open (heartbeat)
 	lastBeat  time.Time
 }
 
@@ -39,7 +39,7 @@ func newLiveView(w io.Writer, runDir, runID string, inFlight func() []string) *l
 	v := &liveView{
 		w: w, runDir: runDir, runID: runID, tty: isTTY(w), inFlight: inFlight,
 		stop: make(chan struct{}), done: make(chan struct{}),
-		seen: map[string]string{},
+		seen: map[string]callState{},
 	}
 	go v.loop()
 	return v
@@ -168,7 +168,7 @@ func (v *liveView) plainTickLocked(now time.Time) {
 		if c.Superseded {
 			continue
 		}
-		if c.State == stRunning || c.State == stCorrecting || c.State == stQueued {
+		if c.State.isOpen() {
 			open++
 			if oldest == nil || c.ElapsedS > oldest.ElapsedS {
 				oldest = c
@@ -224,8 +224,8 @@ func (v *liveView) emitTransitionsLocked(s *snapshot, now time.Time) {
 			line = fmt.Sprintf("%s ✗ %s verify failed (terminal) %s", ts, c.Path, ageString(secs(c.ElapsedS)))
 		case stUnresolved:
 			line = fmt.Sprintf("%s ! %s needs check (interrupted launch); not auto-retried on resume", ts, c.Path)
-		default:
-			continue // queued: too noisy to log every wait
+		case stQueued:
+			continue // too noisy to log every wait
 		}
 		if c.HerderRunID != "" && (c.State == stOK || c.State == stSchemaNull || c.State == stFailed || c.State == stVerifyFailed) {
 			line += " (herder run " + c.HerderRunID + ")"

@@ -34,11 +34,11 @@ func writeRunMeta(t *testing.T, runDir, runID, status string) *meta {
 // a genuine state change within one attempt still emits.
 func TestLiveViewSeenKeyAttempt(t *testing.T) {
 	now := time.Now()
-	mkSnap := func(attempt int, state string) *snapshot {
+	mkSnap := func(attempt int, state callState) *snapshot {
 		return &snapshot{Calls: []*callView{{Path: "main/agent0", Key: "k1", Attempt: attempt, State: state}}}
 	}
 	newView := func(buf *bytes.Buffer) *liveView {
-		return &liveView{w: buf, runID: "r1", seen: map[string]string{}}
+		return &liveView{w: buf, runID: "r1", seen: map[string]callState{}}
 	}
 
 	var buf bytes.Buffer
@@ -93,7 +93,7 @@ func TestLiveViewConcurrentTickWriteClose(t *testing.T) {
 	v := &liveView{
 		w: f, runDir: runDir, runID: "r1", tty: true,
 		stop: make(chan struct{}), done: make(chan struct{}),
-		seen:     map[string]string{},
+		seen:     map[string]callState{},
 		inFlight: func() []string { return []string{"herder-1"} },
 	}
 	go v.loop()
@@ -134,7 +134,7 @@ func TestLiveViewDrawTruncatesToTermWidth(t *testing.T) {
 	}
 	defer f.Close()
 	// A regular file is not a TTY, so termWidth falls back to 80.
-	v := &liveView{w: f, runDir: runDir, runID: "r1", tty: true, seen: map[string]string{}, inFlight: func() []string { return nil }}
+	v := &liveView{w: f, runDir: runDir, runID: "r1", tty: true, seen: map[string]callState{}, inFlight: func() []string { return nil }}
 	v.drawLocked(time.Now())
 	data, err := os.ReadFile(f.Name())
 	if err != nil {
@@ -400,7 +400,7 @@ func TestSnapshotStaleQueuedAfterStart(t *testing.T) {
 // may recommend plain resume as the fix.
 func TestUnresolvedRecommendationWording(t *testing.T) {
 	c := &callView{Path: "main/agent0", Key: "k1", Attempt: 1, State: stUnresolved, HerderRunID: "hr1", reqID: "req1"}
-	s := &snapshot{RunID: "r1", Status: "running", hasMeta: true, Calls: []*callView{c}}
+	s := &snapshot{RunID: "r1", Status: "running", Alive: true, hasMeta: true, Calls: []*callView{c}}
 	s.Counts.Unresolved = 1
 
 	action := s.recommend()

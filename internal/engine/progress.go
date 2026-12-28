@@ -6,13 +6,24 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
-// ProgressEvent is one line of <RunDir>/progress.jsonl: non-authoritative UI
-// telemetry for the live progress view. Replay never reads this file — the
-// journal stays the only authority — so a lost or torn event can never change
-// what a run does, only what a viewer shows.
-type ProgressEvent struct {
+// ProgressEventType is the kind of one progress.jsonl line.
+type ProgressEventType string
+
+const (
+	ProgressStart      ProgressEventType = "start"
+	ProgressPhase      ProgressEventType = "phase"
+	ProgressQueued     ProgressEventType = "queued"
+	ProgressLaunched   ProgressEventType = "launched"
+	ProgressCorrecting ProgressEventType = "correcting"
+)
+
+// progressLine is the JSON wire format of one progress.jsonl line. Field
+// names, order and omitempty tags are the persisted contract: progress.jsonl
+// bytes must not change by a single byte.
+type progressLine struct {
 	Type    string     `json:"type"`
 	Time    string     `json:"time"`
 	Title   string     `json:"title,omitempty"`   // phase
@@ -23,6 +34,25 @@ type ProgressEvent struct {
 	Route   *routeJSON `json:"route,omitempty"`   // queued
 	Attempt int        `json:"attempt,omitempty"` // launched, correcting
 	RunRef  string     `json:"run_ref,omitempty"` // launched, correcting
+}
+
+// ProgressEvent is one line of <RunDir>/progress.jsonl: non-authoritative UI
+// telemetry for the live progress view. Replay never reads this file — the
+// journal stays the only authority — so a lost or torn event can never change
+// what a run does, only what a viewer shows. Time is parsed once at
+// ReadProgress (zero when missing or unparseable) and Route is a value, so
+// readers never re-parse a timestamp or guard a nil pointer.
+type ProgressEvent struct {
+	Type    ProgressEventType
+	Time    time.Time
+	Title   string // phase
+	Key     string // queued, launched, correcting
+	Path    string // queued
+	Label   string // queued
+	Phase   string // queued
+	Route   Route  // queued
+	Attempt int    // launched, correcting
+	RunRef  string // launched, correcting
 }
 
 func progressPath(runDir string) string { return filepath.Join(runDir, "progress.jsonl") }
@@ -39,9 +69,9 @@ type progressLog struct {
 
 func newProgressLog(runDir string) *progressLog { return &progressLog{path: progressPath(runDir)} }
 
-// emit appends one event line, ignoring every error.
-func (p *progressLog) emit(e ProgressEvent) {
-	b, err := json.Marshal(e)
+// emitLine appends one event line, ignoring every error.
+func (p *progressLog) emitLine(ln progressLine) {
+	b, err := json.Marshal(ln)
 	if err != nil {
 		return
 	}
@@ -65,6 +95,36 @@ func (p *progressLog) emit(e ProgressEvent) {
 	_, _ = p.f.Write(append(b, '\n'))
 }
 
+// emitStart marks one Run invocation: progress.jsonl appends across resumes,
+// so a viewer uses the latest "start" to tell this invocation's queued events
+// from an earlier invocation's abandoned ones.
+func (p *progressLog) emitStart() {
+	p.emitLine(progressLine{Type: string(ProgressStart), Time: now()})
+}
+
+// emitPhase records a phase() title.
+func (p *progressLog) emitPhase(title string) {
+	p.emitLine(progressLine{Type: string(ProgressPhase), Time: now(), Title: title})
+}
+
+// emitQueued records a call waiting for a cap slot, before any journal line
+// exists. The route rides along so a viewer can show where the call will run.
+func (p *progressLog) emitQueued(key, path, label, phase string, route Route) {
+	rj := routeOf(route)
+	p.emitLine(progressLine{Type: string(ProgressQueued), Time: now(), Key: key, Path: path,
+		Label: label, Phase: phase, Route: &rj})
+}
+
+// emitLaunched records the executor's live backend run ID for an attempt.
+func (p *progressLog) emitLaunched(key string, attempt int, runRef string) {
+	p.emitLine(progressLine{Type: string(ProgressLaunched), Time: now(), Key: key, Attempt: attempt, RunRef: runRef})
+}
+
+// emitCorrecting records an attempt entering its corrective turn.
+func (p *progressLog) emitCorrecting(key string, attempt int, runRef string) {
+	p.emitLine(progressLine{Type: string(ProgressCorrecting), Time: now(), Key: key, Attempt: attempt, RunRef: runRef})
+}
+
 func (p *progressLog) close() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -75,8 +135,9 @@ func (p *progressLog) close() {
 }
 
 // ReadProgress returns the run's progress events, read-only. A missing file
-// reads as empty; torn or malformed lines are skipped so a partial telemetry
-// write never breaks a viewer. It never creates, truncates or writes the file.
+// reads as empty; torn, malformed or unknown-type lines are skipped so a
+// partial telemetry write never breaks a viewer. It never creates, truncates
+// or writes the file.
 func ReadProgress(runDir string) ([]ProgressEvent, error) {
 	data, err := os.ReadFile(progressPath(runDir))
 	if err != nil {
@@ -90,9 +151,32 @@ func ReadProgress(runDir string) ([]ProgressEvent, error) {
 		if len(bytes.TrimSpace(ln)) == 0 {
 			continue
 		}
-		var e ProgressEvent
-		if err := json.Unmarshal(ln, &e); err != nil || e.Type == "" {
+		var pl progressLine
+		if err := json.Unmarshal(ln, &pl); err != nil {
 			continue
+		}
+		e := ProgressEvent{
+			Type:    ProgressEventType(pl.Type),
+			Title:   pl.Title,
+			Key:     pl.Key,
+			Path:    pl.Path,
+			Label:   pl.Label,
+			Phase:   pl.Phase,
+			Attempt: pl.Attempt,
+			RunRef:  pl.RunRef,
+		}
+		switch e.Type {
+		case ProgressStart, ProgressPhase, ProgressQueued, ProgressLaunched, ProgressCorrecting:
+		default:
+			continue // unknown event type
+		}
+		if pl.Time != "" {
+			if t, err := time.Parse(time.RFC3339Nano, pl.Time); err == nil {
+				e.Time = t
+			}
+		}
+		if pl.Route != nil {
+			e.Route = routeFromJSON(*pl.Route)
 		}
 		out = append(out, e)
 	}

@@ -11,20 +11,28 @@ import (
 	"github.com/Shaance/drover/internal/proc"
 )
 
+// callState is the closed set of call states a snapshot can show. The
+// underlying string is the wire format in --json; the typed constants make
+// arbitrary states unrepresentable and catch-all switch defaults useless.
+type callState string
+
 const (
-	stQueued       = "queued"
-	stRunning      = "running"
-	stCorrecting   = "correcting"
-	stOK           = "ok"
-	stSchemaNull   = "schema_null"
-	stFailed       = "failed"
-	stVerifyFailed = "verify_failed"
-	stUnresolved   = "unresolved"
+	stQueued       callState = "queued"
+	stRunning      callState = "running"
+	stCorrecting   callState = "correcting"
+	stOK           callState = "ok"
+	stSchemaNull   callState = "schema_null"
+	stFailed       callState = "failed"
+	stVerifyFailed callState = "verify_failed"
+	stUnresolved   callState = "unresolved"
 )
 
-// stateLabel is the plain-English rendering of a state for humans.
-func stateLabel(state string) string {
-	switch state {
+// allCallStates lists every callState for table-completeness testing.
+var allCallStates = []callState{stQueued, stRunning, stCorrecting, stOK, stSchemaNull, stFailed, stVerifyFailed, stUnresolved}
+
+// label is the plain-English rendering of a state for humans.
+func (s callState) label() string {
+	switch s {
 	case stSchemaNull:
 		return "null after retry"
 	case stVerifyFailed:
@@ -32,20 +40,54 @@ func stateLabel(state string) string {
 	case stUnresolved:
 		return "needs check (interrupted launch)"
 	default:
-		return state
+		return string(s)
 	}
 }
 
-// isTerminalState reports the closed set of settled call states; queued,
-// running and correcting are open. A key's Settled time keeps a prior
-// attempt's settle while a newer attempt is open, so only terminal states
-// may contribute their settle to durations.
-func isTerminalState(state string) bool {
-	switch state {
-	case stOK, stSchemaNull, stFailed, stVerifyFailed, stUnresolved:
-		return true
+// isInFlight reports whether the call is actively running or correcting.
+func (s callState) isInFlight() bool {
+	return s == stRunning || s == stCorrecting
+}
+
+// isOpen reports whether the call has not settled yet: queued, running or
+// correcting.
+func (s callState) isOpen() bool {
+	return s == stQueued || s == stRunning || s == stCorrecting
+}
+
+// isSettled reports the closed set of settled call states. A key's Settled
+// time keeps a prior attempt's settle while a newer attempt is open, so only
+// settled states may contribute their settle to durations.
+func (s callState) isSettled() bool {
+	return !s.isOpen()
+}
+
+// isSuccess reports whether the call settled with a usable result: ok or
+// null after retry.
+func (s callState) isSuccess() bool {
+	return s == stOK || s == stSchemaNull
+}
+
+// rank orders rows within a phase: needs-check and failed first, then
+// correcting, running (oldest first), queued, and settled ok last.
+func (s callState) rank() int {
+	switch s {
+	case stUnresolved:
+		return 0
+	case stFailed, stVerifyFailed:
+		return 1
+	case stCorrecting:
+		return 2
+	case stRunning:
+		return 3
+	case stQueued:
+		return 4
+	case stOK:
+		return 5
+	case stSchemaNull:
+		return 6
 	}
-	return false
+	return 6 // unreachable for allCallStates
 }
 
 type routeView struct {
@@ -63,7 +105,7 @@ type callView struct {
 	Phase        string    `json:"phase"`
 	Route        routeView `json:"route"`
 	Attempt      int       `json:"attempt"`
-	State        string    `json:"state"`
+	State        callState `json:"state"`
 	StateLabel   string    `json:"state_label"`
 	ElapsedS     float64   `json:"elapsed_s"`
 	DispatchedAt string    `json:"dispatched_at,omitempty"`
@@ -77,12 +119,10 @@ type callView struct {
 
 	reqID        string    // herder request ID, for open/unresolved rows
 	supersededBy int       // attempt that superseded this one
-	dispatched   time.Time // raw times, for refresh and sorting
+	startedAt    time.Time // dispatch or queue time, for refresh and sorting
 	settled      time.Time
-	queuedAt     time.Time
-	activityAt   time.Time // event stream mtime
+	activityAt   time.Time // event stream mtime; zero means no output yet
 	noStream     bool      // executor records no event stream (claude)
-	noActivity   bool      // stream file not written yet
 }
 
 type phaseView struct {
@@ -124,13 +164,17 @@ type snapshot struct {
 	Calls             []*callView  `json:"calls"`
 
 	hasMeta    bool
-	orphaned   bool
-	noCalls    bool
 	started    time.Time
 	stallFrom  time.Time
-	stallPID   int
 	herderDir  string
 	lastSettle time.Time
+}
+
+// isOrphaned reports whether the run's drover process exited while the run
+// was still marked running: meta.json exists, the status is "running", and
+// the lock is not held.
+func (s *snapshot) isOrphaned() bool {
+	return s.hasMeta && s.Status == "running" && !s.Alive
 }
 
 // buildSnapshot reads one frame of runDir. inProcess marks the caller as the
@@ -178,7 +222,6 @@ func buildSnapshot(runDir, runID string, now time.Time, inProcess bool) (*snapsh
 	}
 	s.Alive = held
 	s.PID = pid
-	s.orphaned = s.hasMeta && s.Status == "running" && !held
 
 	// Headline attempt per path, exactly the rule status has always used.
 	byPath := map[string][]engine.CallState{}
@@ -220,7 +263,7 @@ func buildSnapshot(runDir, runID string, now time.Time, inProcess bool) (*snapsh
 	// crashed or interrupted invocation must never be resurrected as active.
 	lastStart := -1
 	for i, e := range events {
-		if e.Type == "start" {
+		if e.Type == engine.ProgressStart {
 			lastStart = i
 		}
 	}
@@ -232,7 +275,7 @@ func buildSnapshot(runDir, runID string, now time.Time, inProcess bool) (*snapsh
 		// lands — never as two non-superseded rows. Deduplicating queued
 		// events by path as well preserves the one-headline-per-path rule
 		// when telemetry emits multiple queued keys for one unjournaled path.
-		if e.Type == "queued" && !journalKeys[e.Key] && !journalPaths[e.Path] {
+		if e.Type == engine.ProgressQueued && !journalKeys[e.Key] && !journalPaths[e.Path] {
 			slot := e.Path
 			if slot == "" {
 				slot = e.Key
@@ -255,9 +298,8 @@ func buildSnapshot(runDir, runID string, now time.Time, inProcess bool) (*snapsh
 			s.Calls = append(s.Calls, s.projectQueued(e, now))
 		}
 	}
-	s.noCalls = len(s.Calls) == 0
 	s.countAndGroup()
-	s.computeStall(states, held, pid, now)
+	s.computeStall(states, now)
 	s.ElapsedS = s.runElapsed(now)
 	s.RecommendedAction = s.recommend()
 	return s, nil

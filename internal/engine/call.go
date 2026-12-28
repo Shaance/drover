@@ -140,8 +140,7 @@ func (r *runner) dispatchReview(h *attemptHeader, prompt string, opts Options) (
 func (r *runner) startAttempt(h *attemptHeader) (func(), error) {
 	// Telemetry: the call is queued until it holds a cap slot, so a viewer
 	// sees it now, before any journal line exists. Best-effort only.
-	r.telemetry.emit(ProgressEvent{Type: "queued", Time: now(), Key: h.Key, Path: h.Path,
-		Label: h.Label, Phase: h.Phase, Route: routeRef(h.Route)})
+	r.telemetry.emitQueued(h.Key, h.Path, h.Label, h.Phase, h.Route)
 	select {
 	case r.sem <- struct{}{}:
 	case <-r.ctx.Done():
@@ -163,7 +162,7 @@ func (r *runner) startAttempt(h *attemptHeader) (func(), error) {
 	// The executor reports the live backend run ID through this hook while
 	// the call is in flight (internal/herder wires the call in a follow-up).
 	h.OnLaunched = func(runRef string) {
-		r.telemetry.emit(ProgressEvent{Type: "launched", Time: now(), Key: h.Key, Attempt: h.Attempt, RunRef: runRef})
+		r.telemetry.emitLaunched(h.Key, h.Attempt, runRef)
 	}
 	return release, nil
 }
@@ -188,9 +187,9 @@ func (r *runner) validated(call Call, out Outcome, sch *jsonschema.Schema) (Outc
 	}
 	// Telemetry: the attempt enters its corrective turn, so a viewer shows
 	// it as correcting until the settle line lands.
-	r.telemetry.emit(ProgressEvent{Type: "correcting", Time: now(), Key: call.Key, Attempt: call.Attempt, RunRef: out.RunRef})
+	r.telemetry.emitCorrecting(call.Key, call.Attempt, out.RunRef)
 	call.OnLaunched = func(runRef string) {
-		r.telemetry.emit(ProgressEvent{Type: "launched", Time: now(), Key: call.Key, Attempt: call.Attempt, RunRef: runRef})
+		r.telemetry.emitLaunched(call.Key, call.Attempt, runRef)
 	}
 	corr, err := r.cfg.Exec.Correct(r.ctx, call, out, problem)
 	if ctxErr := r.ctx.Err(); ctxErr != nil {

@@ -86,7 +86,7 @@ func (h *host) phase(t *starlark.Thread, b *starlark.Builtin, args starlark.Tupl
 	}
 	ts(t).phase = title
 	h.r.prog.Printf("phase: %s\n", title)
-	h.r.telemetry.emit(ProgressEvent{Type: "phase", Time: now(), Title: title})
+	h.r.telemetry.emitPhase(title)
 	return starlark.None, nil
 }
 

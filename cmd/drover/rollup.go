@@ -79,10 +79,7 @@ func (s *snapshot) countAndGroup() {
 		p.Complete = phaseComplete(calls)
 		var minStart, maxEnd time.Time
 		for _, c := range calls {
-			start := c.dispatched
-			if start.IsZero() {
-				start = c.queuedAt
-			}
+			start := c.startedAt
 			if !start.IsZero() && (minStart.IsZero() || start.Before(minStart)) {
 				minStart = start
 			}
@@ -90,7 +87,7 @@ func (s *snapshot) countAndGroup() {
 			// a key's Settled keeps a prior attempt's settle while a newer
 			// attempt is open (the stall clock needs it), and that prior
 			// settle must never enter the phase wall time.
-			if isTerminalState(c.State) && !c.settled.IsZero() && c.settled.After(maxEnd) {
+			if c.State.isSettled() && !c.settled.IsZero() && c.settled.After(maxEnd) {
 				maxEnd = c.settled
 			}
 		}
@@ -106,9 +103,7 @@ func phaseComplete(calls []*callView) bool {
 		return false
 	}
 	for _, c := range calls {
-		switch c.State {
-		case stOK, stSchemaNull:
-		default:
+		if !c.State.isSuccess() {
 			return false
 		}
 	}
@@ -118,10 +113,7 @@ func phaseComplete(calls []*callView) bool {
 func firstActivity(calls []*callView) time.Time {
 	var t time.Time
 	for _, c := range calls {
-		start := c.dispatched
-		if start.IsZero() {
-			start = c.queuedAt
-		}
+		start := c.startedAt
 		if !start.IsZero() && (t.IsZero() || start.Before(t)) {
 			t = start
 		}
@@ -132,7 +124,7 @@ func firstActivity(calls []*callView) time.Time {
 // computeStall keeps the run-level stall clock exactly as status has always
 // computed it: from the latest settle of any key (or the earliest open
 // dispatch when nothing ever settled), never from a fresh dispatch.
-func (s *snapshot) computeStall(states []engine.CallState, held bool, pid int, now time.Time) {
+func (s *snapshot) computeStall(states []engine.CallState, now time.Time) {
 	var earliestOpen time.Time
 	for _, cs := range states {
 		if !cs.Settled.IsZero() && cs.Settled.After(s.lastSettle) {
@@ -146,8 +138,7 @@ func (s *snapshot) computeStall(states []engine.CallState, held bool, pid int, n
 	if s.stallFrom.IsZero() {
 		s.stallFrom = earliestOpen
 	}
-	s.stallPID = pid
-	s.Stalled = held && !s.stallFrom.IsZero() && now.Sub(s.stallFrom) > stallAfter
+	s.Stalled = s.Alive && !s.stallFrom.IsZero() && now.Sub(s.stallFrom) > stallAfter
 	if s.Stalled {
 		s.StallAgeS = round1(now.Sub(s.stallFrom).Seconds())
 	}
@@ -178,8 +169,8 @@ func (s *snapshot) runElapsed(now time.Time) float64 {
 func (s *snapshot) firstDispatch() time.Time {
 	var t time.Time
 	for _, c := range s.Calls {
-		if !c.dispatched.IsZero() && (t.IsZero() || c.dispatched.Before(t)) {
-			t = c.dispatched
+		if c.State != stQueued && !c.startedAt.IsZero() && (t.IsZero() || c.startedAt.Before(t)) {
+			t = c.startedAt
 		}
 	}
 	return t
@@ -232,7 +223,7 @@ func (s *snapshot) action() runAction {
 	switch {
 	case s.Counts.Unresolved > 0:
 		return actCheckUnresolved
-	case s.orphaned:
+	case s.isOrphaned():
 		return actResumeOrphaned
 	case !s.hasMeta && s.Status == "unknown" && (open > 0 || s.Counts.Failed > 0 || s.Counts.VerifyFailed > 0):
 		// Crash debris without meta.json: resume refuses at readMeta, so

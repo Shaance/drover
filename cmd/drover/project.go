@@ -18,8 +18,8 @@ func (s *snapshot) projectCall(cs engine.CallState, events []engine.ProgressEven
 		Path: cs.Path, Key: cs.Key, Label: cs.Label, Phase: cs.Phase,
 		Route:   routeView{cs.Route.Executor, cs.Route.Model, cs.Route.Effort},
 		Attempt: cs.Attempt, Error: cs.Error, Superseded: superseded, supersededBy: supersededBy,
-		Worktree:   cs.Worktree,
-		dispatched: cs.Dispatched, settled: cs.Settled,
+		Worktree:  cs.Worktree,
+		startedAt: cs.Dispatched, settled: cs.Settled,
 	}
 	if !cs.Dispatched.IsZero() {
 		c.DispatchedAt = cs.Dispatched.UTC().Format(time.RFC3339Nano)
@@ -29,7 +29,7 @@ func (s *snapshot) projectCall(cs engine.CallState, events []engine.ProgressEven
 	}
 	switch {
 	case cs.Status != "":
-		c.State = string(cs.Status)
+		c.State = callStateFromStatus(cs.Status)
 		c.HerderRunID = cs.RunRef
 	case superseded:
 		// An open superseded attempt reads as interrupted work; the
@@ -42,40 +42,56 @@ func (s *snapshot) projectCall(cs engine.CallState, events []engine.ProgressEven
 				continue
 			}
 			switch e.Type {
-			case "correcting":
+			case engine.ProgressCorrecting:
 				c.State = stCorrecting
 				if e.RunRef != "" {
 					c.HerderRunID = e.RunRef
 				}
-			case "launched":
+			case engine.ProgressLaunched:
 				if e.RunRef != "" {
 					c.HerderRunID = e.RunRef
 				}
 			}
 		}
 	}
-	if c.State == stRunning || c.State == stCorrecting || c.State == stUnresolved {
+	if c.State.isInFlight() || c.State == stUnresolved {
 		c.reqID = herder.RequestID(runID, cs.Key, cs.Attempt)
 	}
-	c.StateLabel = stateLabel(c.State)
+	c.StateLabel = c.State.label()
 	c.ElapsedS = callElapsed(c, now)
-	if c.State == stRunning || c.State == stCorrecting {
+	if c.State.isInFlight() {
 		s.readActivity(c, now)
 	}
 	return c
+}
+
+// callStateFromStatus maps a settled engine status to its callState. Open
+// attempts (empty status) never reach this function; the caller sets
+// stRunning/stCorrecting directly.
+func callStateFromStatus(st engine.Status) callState {
+	switch st {
+	case engine.StatusOK:
+		return stOK
+	case engine.StatusSchemaNull:
+		return stSchemaNull
+	case engine.StatusFailed:
+		return stFailed
+	case engine.StatusVerifyFailed:
+		return stVerifyFailed
+	case engine.StatusUnresolved:
+		return stUnresolved
+	}
+	return stRunning
 }
 
 // projectQueued builds the view of a call that only progress.jsonl knows.
 func (s *snapshot) projectQueued(e engine.ProgressEvent, now time.Time) *callView {
 	c := &callView{
 		Path: e.Path, Key: e.Key, Label: e.Label, Phase: e.Phase,
-		Attempt: e.Attempt, State: stQueued, StateLabel: stateLabel(stQueued),
-	}
-	if e.Route != nil {
-		c.Route = routeView{e.Route.Executor, e.Route.Model, e.Route.Effort}
-	}
-	if t, err := time.Parse(time.RFC3339Nano, e.Time); err == nil {
-		c.queuedAt = t
+		Route:      routeView{e.Route.Executor, e.Route.Model, e.Route.Effort},
+		State:      stQueued,
+		StateLabel: stQueued.label(),
+		startedAt:  e.Time,
 	}
 	c.ElapsedS = callElapsed(c, now)
 	return c
@@ -84,15 +100,12 @@ func (s *snapshot) projectQueued(e engine.ProgressEvent, now time.Time) *callVie
 // callElapsed is the call's duration: frozen at settle, counting up while
 // open, from the queue time while queued.
 func callElapsed(c *callView, now time.Time) float64 {
-	start := c.dispatched
-	if c.State == stQueued {
-		start = c.queuedAt
-	}
+	start := c.startedAt
 	if start.IsZero() {
 		return 0
 	}
 	end := now
-	if !c.settled.IsZero() && c.State != stQueued && c.State != stRunning && c.State != stCorrecting {
+	if !c.settled.IsZero() && c.State.isSettled() {
 		end = c.settled
 	}
 	return round1(end.Sub(start).Seconds())
@@ -122,13 +135,11 @@ func (s *snapshot) readActivity(c *callView, now time.Time) {
 	path := filepath.Join(s.herderDir, "runs", c.HerderRunID, "events.jsonl")
 	f, err := os.Open(path)
 	if err != nil {
-		c.noActivity = true
 		return
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil || st.IsDir() {
-		c.noActivity = true
 		return
 	}
 	c.activityAt = st.ModTime()

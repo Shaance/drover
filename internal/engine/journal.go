@@ -62,11 +62,6 @@ func routeFromJSON(r routeJSON) Route {
 	return Route{r.Executor, r.Model, r.Effort, r.Profile}
 }
 
-func routeRef(r Route) *routeJSON {
-	rj := routeOf(r)
-	return &rj
-}
-
 func journalTime(kind, value string) (time.Time, error) {
 	t, err := time.Parse(time.RFC3339Nano, value)
 	if err != nil {

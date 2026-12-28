@@ -74,7 +74,7 @@ func openRunner(ctx context.Context, cfg Config, capLimit int) (*runner, error) 
 	// Telemetry: mark the invocation boundary. progress.jsonl appends across
 	// resumes, so a viewer uses the latest "start" to tell this invocation's
 	// queued events from an earlier invocation's abandoned ones.
-	r.telemetry.emit(ProgressEvent{Type: "start", Time: now()})
+	r.telemetry.emitStart()
 	return r, nil
 }
 

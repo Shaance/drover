@@ -164,20 +164,20 @@ func TestProgressEvents(t *testing.T) {
 	}
 	var types []string
 	for _, e := range events {
-		types = append(types, e.Type)
+		types = append(types, string(e.Type))
 	}
 	if len(types) != 4 || types[0] != "start" || types[1] != "phase" || types[2] != "queued" || types[3] != "launched" {
 		t.Fatalf("event types %v, want [start phase queued launched]", types)
 	}
-	if events[0].Time == "" {
+	if events[0].Time.IsZero() {
 		t.Errorf("start event %+v, want a time", events[0])
 	}
-	if events[1].Title != "Review" || events[1].Time == "" {
+	if events[1].Title != "Review" || events[1].Time.IsZero() {
 		t.Errorf("phase event %+v", events[1])
 	}
 	q := events[2]
 	if q.Path != "main/agent0" || q.Label != "x" || q.Phase != "Review" || q.Key == "" ||
-		q.Route == nil || q.Route.Executor != "fake" || q.Route.Model != "m" {
+		q.Route.Executor != "fake" || q.Route.Model != "m" {
 		t.Errorf("queued event %+v", q)
 	}
 	l := events[3]

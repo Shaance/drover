@@ -401,7 +401,7 @@ func TestRulesRecommendTable(t *testing.T) {
 		{"unresolved", &snapshot{RunID: "r1", Status: "running", hasMeta: true,
 			Counts: countsView{Unresolved: 1}, Calls: []*callView{{Path: "p", State: stUnresolved, HerderRunID: "hr1"}}},
 			[]string{"herder status hr1", "not auto-retried"}, []string{"drover resume"}},
-		{"orphaned", &snapshot{RunID: "r1", Status: "running", hasMeta: true, orphaned: true,
+		{"orphaned", &snapshot{RunID: "r1", Status: "running", hasMeta: true,
 			Counts: countsView{Running: 1}}, []string{"drover resume r1", "drover exited"}, nil},
 		{"verify only finished", &snapshot{RunID: "r1", Status: "ok", hasMeta: true,
 			Counts: countsView{VerifyFailed: 1}}, []string{"inspect failed verification worktree(s)"}, []string{"drover resume"}},
@@ -446,7 +446,7 @@ func TestRulesRecommendTable(t *testing.T) {
 func TestRulesD13VerifyFailedTransition(t *testing.T) {
 	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 	var buf bytes.Buffer
-	v := &liveView{w: &buf, seen: map[string]string{}}
+	v := &liveView{w: &buf, seen: map[string]callState{}}
 	c := &callView{Path: "main/a0", Key: "k0", Attempt: 1, State: stVerifyFailed,
 		HerderRunID: "hr1", ElapsedS: 5}
 	v.emitTransitionsLocked(&snapshot{Calls: []*callView{c}}, now)
@@ -700,8 +700,8 @@ func TestRulesQueuedDistinctPathsSharedEmptyKey(t *testing.T) {
 }
 
 // TestRulesEventsDirectoryNoActivity pins the judge finding: if events.jsonl
-// is a directory rather than a regular file, readActivity marks noActivity and
-// leaves QuietS nil instead of reporting the directory's mtime as quiet_s.
+// is a directory rather than a regular file, readActivity leaves activityAt
+// zero and QuietS nil instead of reporting the directory's mtime as quiet_s.
 func TestRulesEventsDirectoryNoActivity(t *testing.T) {
 	dir := t.TempDir()
 	runDir := filepath.Join(dir, "run")
@@ -717,7 +717,40 @@ func TestRulesEventsDirectoryNoActivity(t *testing.T) {
 		rulesLaunched(now.Add(-4*time.Minute), "k1", 1, "hr1"),
 	)
 	s := rulesBuild(t, runDir, "r1", now, true)
-	if len(s.Calls) != 1 || !s.Calls[0].noActivity || s.Calls[0].QuietS != nil {
-		t.Fatalf("got calls=%+v, want noActivity=true and QuietS=nil for directory events.jsonl", s.Calls)
+	if len(s.Calls) != 1 || !s.Calls[0].activityAt.IsZero() || s.Calls[0].QuietS != nil {
+		t.Fatalf("got calls=%+v, want activityAt zero and QuietS=nil for directory events.jsonl", s.Calls)
+	}
+}
+
+// TestCallStateExhaustive: every callState has a non-empty label, a defined
+// rank, non-empty renderCall output, and explicit handling in countAndGroup.
+// Adding a 9th state to allCallStates without handling it everywhere must
+// fail here.
+func TestCallStateExhaustive(t *testing.T) {
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	for _, state := range allCallStates {
+		if state.label() == "" {
+			t.Errorf("state %q has empty label()", state)
+		}
+		if r := state.rank(); r < 0 || r > 6 {
+			t.Errorf("state %q rank() = %d, want 0..6", state, r)
+		}
+		c := &callView{Path: "p", Key: "k", Attempt: 1, State: state, StateLabel: state.label()}
+		if out := renderCall(&snapshot{}, c, now); out == "" {
+			t.Errorf("state %q renders empty renderCall output", state)
+		}
+	}
+	// countAndGroup handles every state explicitly: one call per state
+	// increments exactly its own counter, so the total equals the state count.
+	s := &snapshot{}
+	for _, state := range allCallStates {
+		s.Calls = append(s.Calls, &callView{Path: "p-" + string(state), State: state})
+	}
+	s.countAndGroup()
+	total := s.Counts.Queued + s.Counts.Running + s.Counts.Correcting +
+		s.Counts.OK + s.Counts.SchemaNull + s.Counts.Failed +
+		s.Counts.VerifyFailed + s.Counts.Unresolved
+	if total != len(allCallStates) {
+		t.Errorf("countAndGroup counted %d calls, want %d (one per state)", total, len(allCallStates))
 	}
 }

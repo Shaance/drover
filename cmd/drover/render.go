@@ -28,14 +28,14 @@ func renderText(s *snapshot, o renderOpts, now time.Time) string {
 	if len(s.Routes) > 0 {
 		b.WriteString("routes: " + strings.Join(s.Routes, " ") + "\n")
 	}
-	if s.noCalls {
+	if len(s.Calls) == 0 {
 		b.WriteString(s.RunID + ": no calls journaled\n")
 	} else {
 		renderPhases(&b, s, o, now)
 	}
 	if s.Stalled {
 		fmt.Fprintf(&b, "stalled: run is live (lock held by pid %d) but no call has settled for %s\n",
-			s.stallPID, ageString(now.Sub(s.stallFrom)))
+			s.PID, ageString(now.Sub(s.stallFrom)))
 	}
 	for _, ln := range footerLines(s, o) {
 		b.WriteString(ln + "\n")
@@ -67,7 +67,7 @@ func headerLine(s *snapshot) string {
 	if s.Counts.Unresolved > 0 {
 		line += fmt.Sprintf(" · %d need check", s.Counts.Unresolved)
 	}
-	if s.orphaned {
+	if s.isOrphaned() {
 		line += fmt.Sprintf(" · orphaned (drover exited; run: drover resume %s)", s.RunID)
 	}
 	return line
@@ -107,45 +107,24 @@ func renderPhases(b *strings.Builder, s *snapshot, o renderOpts, now time.Time) 
 	}
 }
 
-// rank orders rows within a phase: needs-check and failed first, then
-// correcting, running (oldest first), queued, and settled ok last.
-func rank(c *callView) int {
-	switch c.State {
-	case stUnresolved:
-		return 0
-	case stFailed, stVerifyFailed:
-		return 1
-	case stCorrecting:
-		return 2
-	case stRunning:
-		return 3
-	case stQueued:
-		return 4
-	case stOK:
-		return 5
-	default:
-		return 6
-	}
-}
-
 // maxRowsPerPhase caps a phase's rows in the live repaint; urgent rows
 // (rank < 4) always show, the rest collapse into one summary line.
 const maxRowsPerPhase = 12
 
 func renderRows(b *strings.Builder, s *snapshot, calls []*callView, diags map[string][]*callView, o renderOpts, now time.Time) {
 	slices.SortStableFunc(calls, func(a, b *callView) int {
-		if ra, rb := rank(a), rank(b); ra != rb {
+		if ra, rb := a.State.rank(), b.State.rank(); ra != rb {
 			return ra - rb
 		}
 		if a.State == stRunning && b.State == stRunning {
-			return a.dispatched.Compare(b.dispatched)
+			return a.startedAt.Compare(b.startedAt)
 		}
 		return strings.Compare(a.Path, b.Path)
 	})
 	emitted := 0
 	var overflow []*callView
 	for _, c := range calls {
-		if o.Watch && emitted >= maxRowsPerPhase && rank(c) >= 4 {
+		if o.Watch && emitted >= maxRowsPerPhase && c.State.rank() >= 4 {
 			overflow = append(overflow, c)
 			continue
 		}
@@ -206,9 +185,9 @@ func renderCall(s *snapshot, c *callView, now time.Time) string {
 	case c.State == stUnresolved:
 		return fmt.Sprintf("%s: unresolved (attempt %d, request ID %s) · needs check (interrupted launch); not auto-retried on resume",
 			c.Path, c.Attempt, c.reqID)
-	default: // running or correcting: an open attempt
+	case c.State.isInFlight(): // running or correcting: an open attempt
 		line := fmt.Sprintf("%s: open attempt %d (dispatched %s ago, request ID %s)",
-			c.Path, c.Attempt, ageString(now.Sub(c.dispatched)), c.reqID)
+			c.Path, c.Attempt, ageString(now.Sub(c.startedAt)), c.reqID)
 		if c.State == stCorrecting {
 			line += " · correcting (schema fix)"
 		} else {
@@ -222,6 +201,7 @@ func renderCall(s *snapshot, c *callView, now time.Time) string {
 		}
 		return line
 	}
+	return "" // unreachable: every callState has an explicit case above
 }
 
 // activityGloss is the live-activity column: the last event kind and its age,
@@ -234,7 +214,7 @@ func activityGloss(c *callView, now time.Time) string {
 	if c.HerderRunID == "" {
 		return ""
 	}
-	if c.noActivity || c.activityAt.IsZero() {
+	if c.activityAt.IsZero() {
 		return "no output yet"
 	}
 	age := now.Sub(c.activityAt)
