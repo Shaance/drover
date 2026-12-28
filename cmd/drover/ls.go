@@ -18,10 +18,10 @@ import (
 // errNoLiveRuns: resolveRun found no <run> argument and no live run anywhere.
 var errNoLiveRuns = errors.New("no live runs anywhere; pass a run ID explicitly (drover ls lists runs)")
 
-// validRunID rejects run IDs that could escape the runs directory: empty, a
+// validateRunDir rejects run IDs that could escape the runs directory: empty, a
 // separator or ".." inside, or a symlink under runsDir (Lstat never follows it).
-func validRunID(runsDir, id string) error {
-	if id == "" || id == "." || strings.ContainsAny(id, `/\`) || strings.Contains(id, "..") {
+func validateRunDir(runsDir, id string) error {
+	if !validRunID(id) || strings.Contains(id, "..") {
 		return fmt.Errorf("invalid run ID %q", id)
 	}
 	fi, err := os.Lstat(filepath.Join(runsDir, id))
@@ -122,9 +122,9 @@ type resolvedRun struct{ id, dir, repo string }
 // wins; else one live run globally wins and its repo is returned for display;
 // more than one in the winning scope refuses with the candidates; none
 // anywhere returns errNoLiveRuns.
-func resolveRun(runArg, repoFlag, stateDir string) (resolvedRun, error) {
-	if runArg != "" {
-		if err := validRunID(runsDir(stateDir), runArg); err != nil {
+func resolveRun(runArg string, hasArg bool, repoFlag, stateDir string) (resolvedRun, error) {
+	if hasArg {
+		if err := validateRunDir(runsDir(stateDir), runArg); err != nil {
 			return resolvedRun{}, err
 		}
 		runDir := runDirPath(stateDir, runArg)

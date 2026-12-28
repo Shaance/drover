@@ -66,7 +66,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	all := first(vals, "all") == "true"
 	jsonOut := first(vals, "json") == "true"
 	verbose := first(vals, "verbose") == "true"
-	res, err := resolveRun(runArg, "", stateDir)
+	res, err := resolveRun(runArg, len(pos) == 1, "", stateDir)
 	if err != nil {
 		if errors.Is(err, errNoLiveRuns) && !watch && !jsonOut {
 			return showRecentRuns(stateDir, stdout, stderr)

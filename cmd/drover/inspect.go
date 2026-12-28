@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Shaance/drover/internal/checkout"
 	"github.com/Shaance/drover/internal/proc"
 )
 
@@ -22,7 +24,7 @@ func inspectRun(pos []string, stateDir string, stderr io.Writer) (resolvedRun, *
 	if len(pos) == 1 {
 		runArg = pos[0]
 	}
-	res, err := resolveRun(runArg, "", stateDir)
+	res, err := resolveRun(runArg, len(pos) == 1, "", stateDir)
 	if err != nil {
 		return resolvedRun{}, nil, fail(stderr, 2, "%v", err)
 	}
@@ -37,9 +39,7 @@ func inspectRun(pos []string, stateDir string, stderr io.Writer) (resolvedRun, *
 }
 
 // cmdResult prints a finished run's persisted result.json: exact stored bytes
-// plus a trailing newline. A run still marked running (lock held or meta status
-// "running", including an in-flight resume) is refused, so a stale result
-// never masquerades as current.
+// plus a trailing newline, only for meta status "ok" with a free lock.
 func cmdResult(args []string, stdout, stderr io.Writer) int {
 	if helpRequested(args, nil) {
 		usageResult(stdout)
@@ -61,8 +61,11 @@ func cmdResult(args []string, stdout, stderr io.Writer) int {
 		return code
 	}
 	held, _, _ := proc.Probe(lockPath(res.dir))
-	if held || m.Status == "running" {
-		return fail(stderr, 1, "run %s is still running; drover result shows finished runs only (drover status %s)", res.id, res.id)
+	if held || m.Status != "ok" {
+		if held || m.Status == "running" {
+			return fail(stderr, 1, "run %s is still running; drover result shows finished runs only (drover status %s)", res.id, res.id)
+		}
+		return fail(stderr, 1, "run %s has status %q; drover result shows finished (ok) runs only, never a stale result.json (drover status %s)", res.id, m.Status, res.id)
 	}
 	data, err := os.ReadFile(filepath.Join(res.dir, "result.json"))
 	if err != nil {
@@ -175,9 +178,9 @@ func resolveCall(s *snapshot, sel string) (*callView, error) {
 	return nil, fmt.Errorf("no call matches %q (by herder run ID, path or label)", sel)
 }
 
-// herderData runs one read-only herder command against the run's recorded store
-// (HERDER_STATE_DIR overrides any ambient value) and returns the reply's data.
-func herderData(m *meta, op, runID string, extra ...string) (json.RawMessage, error) {
+// herderData runs a read-only herder command against the run's recorded store
+// (HERDER_STATE_DIR set) and returns data; a report rejection's data.report.message returns with nil error.
+func herderData(m *meta, op, runID string, extra ...string) (json.RawMessage, string, error) {
 	args := append([]string{"--json", op, runID, "--repo", m.Repo}, extra...)
 	cmd := exec.Command(m.HerderBin, args...)
 	cmd.Env = append(os.Environ(), "HERDER_STATE_DIR="+m.HerderStateDir)
@@ -190,15 +193,20 @@ func herderData(m *meta, op, runID string, extra ...string) (json.RawMessage, er
 		Error string          `json:"error"`
 	}
 	if err := json.Unmarshal(out.Bytes(), &env); err != nil {
-		return nil, fmt.Errorf("herder %s %s: unreadable reply: %v", op, runID, err)
+		return nil, "", fmt.Errorf("herder %s %s: unreadable reply: %v", op, runID, err)
 	}
 	if runErr != nil || !env.OK {
+		var d map[string]json.RawMessage
+		var rep map[string]string
+		if op == "report" && json.Unmarshal(env.Data, &d) == nil && json.Unmarshal(d["report"], &rep) == nil && rep["message"] != "" {
+			return nil, rep["message"], nil
+		}
 		if env.Error == "" {
 			env.Error = fmt.Sprintf("%v: %s", runErr, strings.TrimSpace(errBuf.String()))
 		}
-		return nil, fmt.Errorf("herder %s %s: %s", op, runID, env.Error)
+		return nil, "", fmt.Errorf("herder %s %s: %s", op, runID, env.Error)
 	}
-	return env.Data, nil
+	return env.Data, "", nil
 }
 
 // settledReport returns the bytes of the report file the settle line of the
@@ -222,7 +230,14 @@ func settledReport(runDir string, c *callView) []byte {
 	if rel == "" {
 		return nil
 	}
-	data, _ = os.ReadFile(filepath.Join(runDir, filepath.FromSlash(rel)))
+	clean := filepath.Clean(filepath.FromSlash(rel))
+	if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return nil
+	}
+	if fi, err := os.Lstat(filepath.Join(runDir, clean)); err != nil || !fi.Mode().IsRegular() {
+		return nil
+	}
+	data, _ = os.ReadFile(filepath.Join(runDir, clean))
 	return data
 }
 
@@ -244,7 +259,7 @@ func logsCall(runDir string, m *meta, c *callView, mode string, tail int, stdout
 	if mode == "report" {
 		op, extra = "report", nil
 	}
-	data, err := herderData(m, op, c.HerderRunID, extra...)
+	data, repMsg, err := herderData(m, op, c.HerderRunID, extra...)
 	if err != nil {
 		return fail(stderr, 1, "%v", err)
 	}
@@ -255,7 +270,11 @@ func logsCall(runDir string, m *meta, c *callView, mode string, tail int, stdout
 			} `json:"report"`
 		}
 		if json.Unmarshal(data, &d) != nil || d.Report == nil || d.Report.Content == "" {
-			fmt.Fprintf(stdout, "no report recorded for call %s (herder run %s) yet\n", c.Path, c.HerderRunID)
+			msg := fmt.Sprintf("no report recorded for call %s (herder run %s) yet", c.Path, c.HerderRunID)
+			if repMsg != "" {
+				msg = fmt.Sprintf("call %s (herder run %s): %s", c.Path, c.HerderRunID, repMsg)
+			}
+			fmt.Fprintln(stdout, msg)
 			return 0
 		}
 		fmt.Fprintln(stdout, d.Report.Content)
@@ -276,21 +295,24 @@ func logsCall(runDir string, m *meta, c *callView, mode string, tail int, stdout
 	return 0
 }
 
-// logsDiff prints the call's worktree diff against the run's pinned HEAD: the
-// tracked diff plus every untracked file with its contents, so new files are
-// never silently omitted. The worktree comes from the settled call's recorded
-// path, or — for an in-flight call — from the herder run's run.json, accepted
-// only when worktree_managed is true; meta.Repo is never substituted.
+// logsDiff prints the call's worktree diff against the run's pinned HEAD:
+// tracked diff plus every untracked file. The worktree comes from the settled
+// call's recorded path, or — in flight — from run.json when worktree_managed
+// and source_repo matches meta.Repo canonically.
 func logsDiff(m *meta, c *callView, stdout, stderr io.Writer) int {
 	wt, state := c.Worktree, "recorded at settle"
 	if wt == "" && c.HerderRunID != "" && m.HerderStateDir != "" {
 		if data, err := os.ReadFile(filepath.Join(m.HerderStateDir, "runs", c.HerderRunID, "run.json")); err == nil {
 			var rj struct {
 				Repo            string `json:"repo"`
+				SourceRepo      string `json:"source_repo"`
 				WorktreeManaged bool   `json:"worktree_managed"`
 			}
-			if json.Unmarshal(data, &rj) == nil && rj.WorktreeManaged && rj.Repo != "" {
-				wt, state = rj.Repo, "live (herder run.json, worktree_managed)"
+			want, werr := canonicalRepo(m.Repo)
+			if json.Unmarshal(data, &rj) == nil && rj.WorktreeManaged && rj.Repo != "" && rj.SourceRepo != "" && werr == nil {
+				if got, gerr := canonicalRepo(rj.SourceRepo); gerr == nil && got == want {
+					wt, state = rj.Repo, "live (herder run.json, worktree_managed)"
+				}
 			}
 		}
 	}
@@ -299,7 +321,7 @@ func logsDiff(m *meta, c *callView, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "call %s · worktree %s (%s)\n", c.Path, wt, state)
 	fmt.Fprintf(stdout, "tracked diff vs %s:\n", m.Pin.Head)
-	diff, err := gitReadOnly(wt, "diff", "--no-ext-diff", "--no-textconv", "--no-color", m.Pin.Head, "--")
+	diff, err := checkout.DiffTracked(context.Background(), wt, m.Pin.Head)
 	if err != nil {
 		return fail(stderr, 1, "%v", err)
 	}
@@ -321,10 +343,33 @@ func logsDiff(m *meta, c *callView, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "untracked files (%d):\n", len(untracked))
 	for _, p := range untracked {
 		fmt.Fprintf(stdout, "--- %s ---\n", p)
-		if data, err := os.ReadFile(filepath.Join(wt, filepath.FromSlash(p))); err != nil {
+		full := filepath.Join(wt, filepath.FromSlash(p))
+		info, err := os.Lstat(full)
+		if err != nil {
+			fmt.Fprintf(stdout, "(unreadable: %v)\n", err)
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if target, rerr := os.Readlink(full); rerr != nil {
+				fmt.Fprintf(stdout, "(unreadable symlink: %v)\n", rerr)
+			} else {
+				fmt.Fprintf(stdout, "symlink -> %s\n", target)
+			}
+		} else if !info.Mode().IsRegular() {
+			fmt.Fprintf(stdout, "(%s; skipped)\n", info.Mode())
+		} else if f, err := os.Open(full); err != nil {
 			fmt.Fprintf(stdout, "(unreadable: %v)\n", err)
 		} else {
-			writeBytesLine(stdout, data)
+			buf, _ := io.ReadAll(io.LimitReader(f, 64*1024))
+			f.Close()
+			if bytes.IndexByte(buf, 0) >= 0 {
+				fmt.Fprintf(stdout, "<binary file, %d bytes>\n", info.Size())
+			} else {
+				writeBytesLine(stdout, buf)
+				if info.Size() > 64*1024 {
+					fmt.Fprintf(stdout, "(truncated at 64 KiB of %d bytes)\n", info.Size())
+				}
+			}
 		}
 	}
 	return 0
@@ -366,8 +411,8 @@ func usageResult(w io.Writer) {
 
 notes:
   Prints the finished run's stored result.json bytes plus a trailing newline.
-  [run] may be omitted when exactly one run is live. A run still running is
-  refused (exit 1) so a stale result never masquerades as current.
+  [run] may be omitted when exactly one run is live. Only status-ok runs are
+  shown; any other status is refused (exit 1), never a stale result.json.
 `)
 }
 

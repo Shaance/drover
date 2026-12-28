@@ -431,6 +431,24 @@ func RequireCleanTracked(ctx context.Context, repo string) error {
 	return nil
 }
 
+// DiffTracked returns the tracked diff of repo's worktree against base, read-only.
+func DiffTracked(ctx context.Context, repo, base string) ([]byte, error) {
+	ro, err := openReadOnly(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	defer ro.cleanup()
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repo, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"},
+		slices.Concat(ro.fa, []string{"diff", "--no-ext-diff", "--no-textconv", "--no-color", base, "--"})...)...)
+	cmd.Env = append(append(slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "GIT_") }), "GIT_OPTIONAL_LOCKS=0"), ro.env...)
+	var out, errBuf bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errBuf
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("checkout %s: git diff: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
+	}
+	return out.Bytes(), nil
+}
+
 // ChangedFiles lists the worktree's changes against baseSHA, read-only:
 // tracked differences plus untracked files, deduplicated and sorted. Both
 // git listings are NUL-delimited (-z) and split on NUL without trimming, so

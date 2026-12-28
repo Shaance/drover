@@ -64,12 +64,12 @@ func obsSettle(key, path, tm string, attempt int, status, runRef, extra string) 
 func TestValidRunID(t *testing.T) {
 	dir := t.TempDir()
 	for _, id := range []string{"", ".", "..", "a/b", `a\b`, "a..b", "x/../y"} {
-		if err := validRunID(dir, id); err == nil {
-			t.Errorf("validRunID(%q) = nil, want an error", id)
+		if err := validateRunDir(dir, id); err == nil {
+			t.Errorf("validateRunDir(%q) = nil, want an error", id)
 		}
 	}
-	if err := validRunID(dir, "20261226-183000-a3f7"); err != nil {
-		t.Errorf("validRunID(good) = %v", err)
+	if err := validateRunDir(dir, "20261226-183000-a3f7"); err != nil {
+		t.Errorf("validateRunDir(good) = %v", err)
 	}
 	// A symlinked run directory is refused even though it resolves inside.
 	real := filepath.Join(dir, "real")
@@ -77,8 +77,8 @@ func TestValidRunID(t *testing.T) {
 	if err := os.Symlink(real, filepath.Join(dir, "link")); err != nil {
 		t.Skipf("symlink: %v", err)
 	}
-	if err := validRunID(dir, "link"); err == nil {
-		t.Errorf("validRunID(symlink) = nil, want a refusal")
+	if err := validateRunDir(dir, "link"); err == nil {
+		t.Errorf("validateRunDir(symlink) = nil, want a refusal")
 	}
 }
 
@@ -189,6 +189,24 @@ func TestLSListsRuns(t *testing.T) {
 }
 
 // ---- resolveRun matrix ----
+
+func TestStatusExplicitEmptyRunArgExits2(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	now := time.Now().UTC()
+	craftRun(t, e, "run-d", &meta{Status: "ok", Repo: "/other/repo", Started: now.Add(-time.Minute).UTC().Format(time.RFC3339Nano)})
+	// No live runs: a no-arg status prints the recent-runs table (exit 0),
+	// but an explicit empty <run> must fail exit 2, never auto-select.
+	if _, _, code := e.run("status"); code != 0 {
+		t.Fatalf("no-arg status exit %d, want 0 (recent-runs table)", code)
+	}
+	_, stderr, code := e.run("status", "")
+	if code != 2 {
+		t.Errorf("status \"\" exit %d, want 2 (stderr %q)", code, stderr)
+	}
+	if _, _, code := e.run("result", ""); code != 2 {
+		t.Errorf("result \"\" exit %d, want 2", code)
+	}
+}
 
 func TestResolveRunMatrix(t *testing.T) {
 	now := time.Now().UTC()
@@ -428,14 +446,31 @@ func TestResultRefusesInFlightResume(t *testing.T) {
 	if m := e.readMeta(t, runDir); m["status"] != "error" {
 		t.Errorf("meta status %v, want error", m["status"])
 	}
-	// The failed resume must not leave the stale result masquerading as current.
+	// The failed resume must not leave the stale result masquerading as current:
+	// status "error" is refused up front, whatever result.json remains.
 	_, stderr, code = e.run("result", runID)
-	if code != 1 || !strings.Contains(stderr, "no result.json") {
-		t.Errorf("result after failed resume: exit %d stderr %q, want the missing-result refusal", code, stderr)
+	if code != 1 || !strings.Contains(stderr, `has status "error"`) {
+		t.Errorf("result after failed resume: exit %d stderr %q, want the error-status refusal", code, stderr)
 	}
 }
 
 // ---- drover logs ----
+
+func TestResultRefusesErrorStatusWithLeftoverResult(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	runDir := craftRun(t, e, "run-err", &meta{Status: "error"})
+	mustWrite(t, filepath.Join(runDir, "result.json"), []byte("STALE RESULT\n"))
+	stdout, stderr, code := e.run("result", "run-err")
+	if code != 1 {
+		t.Errorf("result exit %d, want 1 for a non-ok status", code)
+	}
+	if !strings.Contains(stderr, `has status "error"`) {
+		t.Errorf("stderr %q, want the run status named", stderr)
+	}
+	if strings.Contains(stdout, "STALE RESULT") {
+		t.Errorf("stdout leaked the stale result.json:\n%s", stdout)
+	}
+}
 
 func TestLogsRefusesAmbiguousLabel(t *testing.T) {
 	e := newCLIEnv(t, herdertest.Scenario{})
@@ -552,6 +587,20 @@ func TestLogsReport(t *testing.T) {
 			t.Errorf("exit %d stdout %q", code, stdout)
 		}
 	})
+	t.Run("ok:false no report yet surfaces the herder message", func(t *testing.T) {
+		exit1 := 1
+		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
+			{Cmd: "report", Envelope: json.RawMessage(`{"ok":false,"data":{"report":{"message":"no report yet"}},"error":null}`), Exit: &exit1},
+		}})
+		craftRun(t, e, "run-nr", &meta{Status: "ok"},
+			obsDispatch("k1", "main/agent0", "rev", now, 1),
+			obsSettle("k1", "main/agent0", now, 1, "ok", "h1", ""),
+		)
+		stdout, stderr, code := e.run("logs", "run-nr", "--call", "rev", "--report")
+		if code != 0 || !strings.Contains(stdout, "no report yet") {
+			t.Errorf("exit %d stdout %q stderr %q, want a clean no-report-yet message", code, stdout, stderr)
+		}
+	})
 }
 
 func TestLogsDiffUntracked(t *testing.T) {
@@ -584,25 +633,66 @@ func TestLogsDiffUntracked(t *testing.T) {
 
 	t.Run("in-flight worktree from run.json only when managed", func(t *testing.T) {
 		e := newCLIEnv(t, herdertest.Scenario{})
-		runDir := craftRun(t, e, "run-live-diff", &meta{Status: "running", Pin: checkout.Pin{Head: head}},
+		canon, err := canonicalRepo(e.repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runDir := craftRun(t, e, "run-live-diff", &meta{Status: "running", Repo: canon, Pin: checkout.Pin{Head: head}},
 			obsDispatch("k1", "main/implement0", "impl", now, 1),
 		)
 		mustWrite(t, filepath.Join(runDir, "progress.jsonl"), []byte(
 			fmt.Sprintf("{\"type\":\"launched\",\"time\":%q,\"key\":\"k1\",\"attempt\":1,\"run_ref\":\"h9\"}\n", now)))
 		runJSON := filepath.Join(e.herderDir, "runs", "h9", "run.json")
 		mustMkdir(t, filepath.Dir(runJSON))
-		mustWrite(t, runJSON, []byte(fmt.Sprintf(`{"repo":%q,"worktree_managed":true}`, wt)))
+		mustWrite(t, runJSON, []byte(fmt.Sprintf(`{"repo":%q,"source_repo":%q,"worktree_managed":true}`, wt, e.repo)))
 		stdout, _, code := e.run("logs", "run-live-diff", "--call", "impl", "--diff")
 		if code != 0 || !strings.Contains(stdout, "live (herder run.json") || !strings.Contains(stdout, "brand new") {
 			t.Errorf("in-flight --diff exit %d stdout\n%s", code, stdout)
 		}
 		// Unmanaged run.json is refused: meta.Repo is never substituted.
-		mustWrite(t, runJSON, []byte(fmt.Sprintf(`{"repo":%q,"worktree_managed":false}`, wt)))
+		mustWrite(t, runJSON, []byte(fmt.Sprintf(`{"repo":%q,"source_repo":%q,"worktree_managed":false}`, wt, e.repo)))
 		_, stderr, code := e.run("logs", "run-live-diff", "--call", "impl", "--diff")
 		if code != 1 || !strings.Contains(stderr, "no worktree") {
 			t.Errorf("unmanaged --diff exit %d stderr %q", code, stderr)
 		}
+		// A source_repo outside this run's own repo is refused too.
+		mustWrite(t, runJSON, []byte(fmt.Sprintf(`{"repo":%q,"source_repo":%q,"worktree_managed":true}`, wt, t.TempDir())))
+		_, stderr, code = e.run("logs", "run-live-diff", "--call", "impl", "--diff")
+		if code != 1 || !strings.Contains(stderr, "no worktree") {
+			t.Errorf("foreign source_repo --diff exit %d stderr %q", code, stderr)
+		}
 	})
+}
+
+// ---- drover logs --diff untracked symlink ----
+
+func TestLogsDiffUntrackedSymlink(t *testing.T) {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	wt := filepath.Join(t.TempDir(), "wt")
+	mustMkdir(t, wt)
+	initRepo(t, wt)
+	head := strings.TrimSpace(git(t, wt, "rev-parse", "HEAD"))
+	// An untracked symlink whose target lives outside the worktree.
+	secret := filepath.Join(t.TempDir(), "secret.txt")
+	mustWrite(t, secret, []byte("TOP SECRET\n"))
+	if err := os.Symlink(secret, filepath.Join(wt, "link.txt")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	e := newCLIEnv(t, herdertest.Scenario{})
+	craftRun(t, e, "run-sym", &meta{Status: "ok", Pin: checkout.Pin{Head: head}},
+		obsDispatch("k1", "main/implement0", "impl", now, 1),
+		obsSettle("k1", "main/implement0", now, 1, "ok", "h1", `,"worktree":`+fmt.Sprintf("%q", wt)),
+	)
+	stdout, stderr, code := e.run("logs", "run-sym", "--call", "impl", "--diff")
+	if code != 0 {
+		t.Fatalf("logs --diff exit %d\n%s", code, stderr)
+	}
+	if !strings.Contains(stdout, "symlink -> "+secret) {
+		t.Errorf("stdout missing the symlink target line:\n%s", stdout)
+	}
+	if strings.Contains(stdout, "TOP SECRET") {
+		t.Errorf("stdout read through the symlink and leaked the target:\n%s", stdout)
+	}
 }
 
 // ---- status --json request_id ----

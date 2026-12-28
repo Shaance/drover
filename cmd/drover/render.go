@@ -320,8 +320,8 @@ func renderCallCompact(c *callView, now time.Time, dup bool) string {
 		name = c.Path
 	} else if dup {
 		p := c.Path
-		if len(p) > 48 {
-			p = "…" + p[len(p)-47:]
+		if r := []rune(p); len(r) > 48 {
+			p = "…" + string(r[len(r)-47:])
 		}
 		name += " (" + p + ")"
 	}
@@ -333,6 +333,12 @@ func renderCallCompact(c *callView, now time.Time, dup bool) string {
 		return fmt.Sprintf("%s %s  %s · attempt %d · request ID %s", g, name, c.State.label(), c.Attempt, c.reqID)
 	}
 	line := fmt.Sprintf("%s %s  %s · %s", g, name, c.State.label(), ageString(secs(c.ElapsedS)))
+	if c.State == stVerifyFailed && c.Worktree != "" {
+		line += " · worktree " + oneLine(c.Worktree, 60)
+	}
+	if (c.State == stFailed || c.State == stVerifyFailed) && c.Error != "" {
+		line += " · " + oneLine(c.Error, 60)
+	}
 	if c.State.isInFlight() {
 		if act := activityGloss(c, now); act != "" {
 			line += " · " + act
