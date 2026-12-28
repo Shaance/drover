@@ -257,7 +257,9 @@ func (b *Backend) settleVerified(ctx context.Context, call engine.DirectCall, ru
 	}
 	if changed != nil && v.Verdict == "pass" && receipt.ScopeOK && worktree != "" && len(receipt.ChangedFiles) > 0 {
 		live, err := checkout.LandChangedFiles(ctx, worktree, call.Direct.BaseSHA())
-		if err == nil && slices.Equal(live, receipt.ChangedFiles) {
+		expected := slices.Clone(receipt.ChangedFiles)
+		slices.Sort(expected)
+		if err == nil && slices.Equal(live, expected) {
 			if tree, _, err := checkout.Snapshot(ctx, checkout.LandPacket{
 				ID: runID, Worktree: worktree, BaseSHA: call.Direct.BaseSHA(), ChangedFiles: receipt.ChangedFiles,
 			}); err == nil {

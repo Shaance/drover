@@ -288,20 +288,32 @@ func RefIsSymbolicAlias(ctx context.Context, repo, branch string) (bool, error) 
 }
 
 // canonicalBranch returns the exact-case name of branch as it exists in
-// refs/heads, or "" when no case-variant exists. On case-insensitive
-// filesystems a case-only variant resolves to the same ref.
+// refs/heads, or "" when no matching branch exists. Exact match wins first;
+// case-insensitive fallback applies only when core.ignorecase is true.
 func canonicalBranch(ctx context.Context, repo, branch string) (string, error) {
 	out, err := landGitOut(ctx, repo, nil, "for-each-ref", "--format=%(refname:short)", "refs/heads")
 	if err != nil {
 		return "", fmt.Errorf("checkout %s: %w", repo, err)
 	}
-	for _, name := range strings.Split(out, "\n") {
+	names := strings.Split(out, "\n")
+	for _, name := range names {
+		if name = strings.TrimSpace(name); name == branch && name != "" {
+			return name, nil
+		}
+	}
+	ic, _ := landGitOut(ctx, repo, nil, "config", "--bool", "core.ignorecase")
+	if strings.TrimSpace(ic) != "true" {
+		return "", nil
+	}
+	for _, name := range names {
 		if name = strings.TrimSpace(name); name != "" && strings.EqualFold(name, branch) {
 			return name, nil
 		}
 	}
 	return "", nil
-} // CheckRefFormat validates branch via git check-ref-format --branch. The
+}
+
+// CheckRefFormat validates branch via git check-ref-format --branch. The
 // normalized output must equal the input exactly, rejecting @{-1} and
 // repo-relative expansions.
 func CheckRefFormat(ctx context.Context, repo, branch string) error {
@@ -515,10 +527,12 @@ func RevalidateTarget(ctx context.Context, repo, ref, expectedHead, expectedBran
 		if curBranch != expectedBranch {
 			return fmt.Errorf("checked-out branch changed from %q to %q during verification; refusing", expectedBranch, curBranch)
 		}
-		if alias, err := RefIsSymbolicAlias(ctx, repo, curBranch); err != nil {
-			return err
-		} else if alias {
-			return fmt.Errorf("checked-out branch %s became a symbolic-ref alias during verification; refusing", curBranch)
+		if curBranch != "" {
+			if alias, err := RefIsSymbolicAlias(ctx, repo, curBranch); err != nil {
+				return err
+			} else if alias {
+				return fmt.Errorf("checked-out branch %s became a symbolic-ref alias during verification; refusing", curBranch)
+			}
 		}
 		if err := RequireCleanTracked(ctx, repo); err != nil {
 			return fmt.Errorf("target checkout is no longer clean: %w", err)
@@ -536,7 +550,10 @@ func RevalidateTarget(ctx context.Context, repo, ref, expectedHead, expectedBran
 	} else if alias {
 		return fmt.Errorf("branch %s became a symbolic-ref alias during verification; refusing", branch)
 	}
-	if curBranch != "" && curBranch != branch {
+	if curBranch != "" {
+		if curBranch == branch {
+			return fmt.Errorf("branch %s is now the checked-out branch %q; refusing", branch, curBranch)
+		}
 		cc, err := canonicalBranch(ctx, repo, curBranch)
 		if err != nil {
 			return err

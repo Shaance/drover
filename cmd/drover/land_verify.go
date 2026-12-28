@@ -93,8 +93,15 @@ func runLandCheck(ctx context.Context, dir, command string) error {
 	case <-ctx.Done():
 		pgid := cmd.Process.Pid
 		syscall.Kill(-pgid, syscall.SIGTERM)
+		deadline := time.Now().Add(landTermGrace)
 		select {
 		case <-done:
+			for time.Now().Before(deadline) && syscall.Kill(-pgid, 0) == nil {
+				time.Sleep(25 * time.Millisecond)
+			}
+			if syscall.Kill(-pgid, 0) == nil {
+				syscall.Kill(-pgid, syscall.SIGKILL)
+			}
 		case <-time.After(landTermGrace):
 			syscall.Kill(-pgid, syscall.SIGKILL)
 			<-done
@@ -209,7 +216,7 @@ func cleanLanded(ctx context.Context, m *meta, base string, sel []landPacket, st
 // HerderRunID; never an empty-key summary row). Uncommitted mode: the live
 // index tree matching TreeOID means MaterializeUncommitted completed. Any
 // resolution or drop persists landed.json immediately, before selectPackets.
-func reconcilePending(ctx context.Context, m *meta, runDir string, landed []landedRecord, stderr io.Writer) ([]landedRecord, error) {
+func reconcilePending(ctx context.Context, m *meta, runDir string, landed []landedRecord, dryRun bool, stderr io.Writer) ([]landedRecord, error) {
 	out := make([]landedRecord, 0, len(landed))
 	modified := false
 	for _, r := range landed {
@@ -253,7 +260,7 @@ func reconcilePending(ctx context.Context, m *meta, runDir string, landed []land
 				Commit: commit, TargetRef: r.TargetRef, LandedAt: r.LandedAt, Status: "landed", TreeOID: r.TreeOID})
 		}
 	}
-	if modified {
+	if modified && !dryRun {
 		if err := writeLanded(runDir, out); err != nil {
 			return nil, fmt.Errorf("writing reconciled landed.json: %w", err)
 		}
