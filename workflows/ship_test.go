@@ -24,8 +24,8 @@ func finding(id, severity string, blocking bool, location, summary string) map[s
 	return map[string]any{"id": id, "severity": severity, "blocking": blocking, "location": location, "summary": summary}
 }
 
-// reviewReport builds a schema-valid review reply carrying the findings.
-func reviewReport(verdict string, findings ...map[string]any) string {
+// shipReviewReport builds a schema-valid review reply carrying the findings.
+func shipReviewReport(verdict string, findings ...map[string]any) string {
 	if findings == nil {
 		findings = []map[string]any{}
 	}
@@ -132,10 +132,10 @@ func shipFixScenario() (string, map[string]engine.DirectOutcome, map[string]stri
 		"fix-p1": shipOk("run-fix-p1", "/wt/p1-fix", "a/x.go", "a/y.go"),
 	}
 	reports := map[string]string{
-		"review-p1-astra": reviewReport("block",
+		"review-p1-astra": shipReviewReport("block",
 			finding("F1", "P0", false, "a/x.go:42", "Fee applied twice"),
 			finding("F2", "P1", false, "a/x.go:87", "Missing refund path")),
-		"review-p1-neon": reviewReport("changes_requested",
+		"review-p1-neon": shipReviewReport("changes_requested",
 			finding("F3", "P1", true, "a/x.go:50", "Race on counter")),
 		"recheck-p1-astra": recheckReport("approve"),
 		"recheck-p1-neon":  recheckReport("approve"),
@@ -165,10 +165,10 @@ func TestShipCleanPass(t *testing.T) {
 		"p2": shipOk("run-p2", "/wt/p2", "b/y.go"),
 	}
 	reports := map[string]string{
-		"review-p1-astra": reviewReport("changes_requested", finding("F1", "P2", false, "a/x.go:10", "Unclear naming")),
-		"review-p1-neon":  reviewReport("approve"),
-		"review-p2-astra": reviewReport("approve"),
-		"review-p2-neon":  reviewReport("approve", finding("F2", "P1", false, "b/y.go:5", "Minor style")),
+		"review-p1-astra": shipReviewReport("changes_requested", finding("F1", "P2", false, "a/x.go:10", "Unclear naming")),
+		"review-p1-neon":  shipReviewReport("approve"),
+		"review-p2-astra": shipReviewReport("approve"),
+		"review-p2-neon":  shipReviewReport("approve", finding("F2", "P1", false, "b/y.go:5", "Minor style")),
 	}
 	h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
 	res := decodeShip(t, h.run())
@@ -317,8 +317,8 @@ func TestShipNonBlockingP1NoFix(t *testing.T) {
 		"fix-p1": shipOk("run-fix-p1", "/wt/p1-fix", "a/x.go"),
 	}
 	reports := map[string]string{
-		"review-p1-astra":  reviewReport("changes_requested", finding("F1", "P1", false, "a/x.go:9", "Style nit")),
-		"review-p1-neon":   reviewReport("approve", finding("F2", "P3", false, "a/x.go:12", "Typo")),
+		"review-p1-astra":  shipReviewReport("changes_requested", finding("F1", "P1", false, "a/x.go:9", "Style nit")),
+		"review-p1-neon":   shipReviewReport("approve", finding("F2", "P3", false, "a/x.go:12", "Typo")),
 		"recheck-p1-astra": recheckReport("approve"),
 	}
 	h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
