@@ -778,3 +778,54 @@ func TestRequireCleanTrackedFilterArgsInArgvNotEnv(t *testing.T) {
 		t.Errorf("saw %d rev-parse and %d diff invocations, want at least one of each", revParse, diffs)
 	}
 }
+
+// TestReadSeparateGitDirWithNewline is the F3 regression test: a checkout
+// whose separate git directory path embeds a newline must still pin. The
+// batched rev-parse output is split at the last newline after stripping only
+// the single trailing one, so the directory bytes survive intact; splitting
+// on every newline rejects the repo as unexpected output.
+func TestReadSeparateGitDirWithNewline(t *testing.T) {
+	isolateEnv(t)
+	dir := t.TempDir()
+	gitDir := filepath.Join(t.TempDir(), "sep\ngitdir")
+	git(t, dir, "init", "-q", "-b", "main", "--separate-git-dir", gitDir)
+	git(t, dir, "config", "user.name", "Test")
+	git(t, dir, "config", "user.email", "test@example.com")
+	writeFile(t, filepath.Join(dir, "tracked.txt"), "hello\n")
+	git(t, dir, "add", "tracked.txt")
+	git(t, dir, "commit", "-q", "-m", "initial")
+
+	pin := mustRead(t, dir)
+	if want := strings.TrimSpace(git(t, dir, "rev-parse", "HEAD")); pin.Head != want {
+		t.Errorf("Head = %q, want %q", pin.Head, want)
+	}
+	if pin.Changes != emptySHA256 {
+		t.Errorf("clean Changes = %q, want sha256 of the empty stream", pin.Changes)
+	}
+	writeFile(t, filepath.Join(dir, "tracked.txt"), "edited\n")
+	if p := mustRead(t, dir); p.Head != pin.Head || p.Changes == pin.Changes {
+		t.Errorf("tracked edit: pin = %+v, want same Head and different Changes", p)
+	}
+}
+
+// TestSplitRevParse pins the helper's edge cases: embedded newlines in the
+// git directory, a CRLF separator, and output with no separator at all.
+func TestSplitRevParse(t *testing.T) {
+	cases := []struct {
+		out  string
+		dir  string
+		head string
+		ok   bool
+	}{
+		{"/tmp/repo/.git\n0123456789abcdef\n", "/tmp/repo/.git", "0123456789abcdef", true},
+		{"/tmp/sep\ngitdir\n0123456789abcdef\n", "/tmp/sep\ngitdir", "0123456789abcdef", true},
+		{"/tmp/repo/.git\r\n0123456789abcdef\r\n", "/tmp/repo/.git", "0123456789abcdef", true},
+		{"0123456789abcdef\n", "", "", false},
+	}
+	for _, c := range cases {
+		dir, head, ok := splitRevParse(c.out)
+		if dir != c.dir || head != c.head || ok != c.ok {
+			t.Errorf("splitRevParse(%q) = %q, %q, %v; want %q, %q, %v", c.out, dir, head, ok, c.dir, c.head, c.ok)
+		}
+	}
+}

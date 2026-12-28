@@ -198,6 +198,22 @@ func notWorkTree(repo string, err error) error {
 	return err
 }
 
+// splitRevParse splits the batched output of
+// `git rev-parse --absolute-git-dir --verify HEAD` into the git directory and
+// the verified rev. Only the single trailing newline is stripped and the
+// split happens at the LAST remaining newline, so a separate git directory
+// whose path embeds a newline keeps its exact bytes. A CRLF separator is
+// tolerated. ok is false when no separator newline remains.
+func splitRevParse(out string) (dir, head string, ok bool) {
+	out = strings.TrimSuffix(out, "\n")
+	out = strings.TrimSuffix(out, "\r")
+	i := strings.LastIndexByte(out, '\n')
+	if i < 0 {
+		return "", "", false
+	}
+	return strings.TrimSuffix(out[:i], "\r"), out[i+1:], true
+}
+
 // Read pins the checkout at repo: it never writes to the repo, never runs
 // configured programs (external diff, textconv, fsmonitor, clean/process
 // filters), and refuses tracked paths using a configured driver.
@@ -237,11 +253,11 @@ func Read(ctx context.Context, repo string) (Pin, error) {
 	if err != nil {
 		return Pin{}, notWorkTree(repo, err)
 	}
-	parts := strings.Split(strings.TrimSpace(rev), "\n")
-	if len(parts) != 2 {
+	gitDir, head, ok := splitRevParse(rev)
+	if !ok {
 		return Pin{}, fmt.Errorf("checkout %s: unexpected rev-parse output %q", repo, rev)
 	}
-	env, cleanup, err := scratchIndex(parts[0])
+	env, cleanup, err := scratchIndex(gitDir)
 	if err != nil {
 		return Pin{}, fmt.Errorf("checkout %s: %w", repo, err)
 	}
@@ -251,7 +267,7 @@ func Read(ctx context.Context, repo string) (Pin, error) {
 			return Pin{}, err
 		}
 	}
-	pin := Pin{Head: parts[1]}
+	pin := Pin{Head: head}
 
 	h := sha256.New()
 	// The diff streams straight into the hash; it is never buffered whole.

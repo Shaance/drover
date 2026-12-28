@@ -149,7 +149,9 @@ func (s *stub) defaultVerify(runID string, haveRun bool) int {
 		Verdict: verdict, Checks: rows, Attempt: m.Attempt,
 		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
 	})
-	return s.printRunEnvelope(code == 0, runID, s.readState(runID), nil)
+	// m was captured before the checks ran, so the envelope's
+	// observed_attempt cannot be advanced by a concurrent resume.
+	return s.printRunEnvelope(code == 0, runID, s.readState(runID), m.Attempt, nil)
 }
 
 // runCheck executes one verify check command in the worktree and returns its

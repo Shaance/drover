@@ -108,22 +108,66 @@ func looksLikeVerifyArgv(args []string) bool {
 	return herder && verify
 }
 
-// verifyGroupMatch reports whether at least one live member of the recorded
-// group can still be the verify the record describes: a herder verify process
-// in argv, or a process started at/after the record's start (minus clock
-// slack), which covers the verify's own grandchildren. A group whose members
-// all predate the record and carry no verify argv is an unrelated reused
-// process group and must never be signaled.
-func verifyGroupMatch(procs []proc.Process, rec pgidRecord) bool {
+// groupClass is the ownership verdict for one recorded verify group.
+type groupClass int
+
+const (
+	// groupMatch: a live member can still be the recorded verify.
+	groupMatch groupClass = iota
+	// groupUnrelated: the group is provably not the recorded verify (dead,
+	// or a reused PGID whose leader's start time excludes the record).
+	groupUnrelated
+	// groupInconclusive: the listing proves neither; fail closed.
+	groupInconclusive
+)
+
+// classifyGroup verdicts a recorded group's live members. An empty listing
+// of a still-live group is inconclusive (a process-table read can silently
+// omit processes), while an empty listing of a dead group is safely
+// unrelated. A herder verify argv matches outright. A present group leader
+// decides by start time alone: inside [rec.Started-2s, rec.Started+15s] it is
+// the recorded verify, outside it the PGID was reused by an unrelated
+// process. Without a leader, members that all predate the window are
+// unrelated, any member inside it matches, and members that only postdate
+// it are inconclusive rather than signaled.
+func classifyGroup(procs []proc.Process, rec pgidRecord) groupClass {
+	if len(procs) == 0 {
+		if groupAlive(rec.PGID) {
+			return groupInconclusive
+		}
+		return groupUnrelated
+	}
 	for _, p := range procs {
 		if looksLikeVerifyArgv(p.Args) {
-			return true
-		}
-		if !p.Start.Before(rec.Started.Add(-2 * time.Second)) {
-			return true
+			return groupMatch
 		}
 	}
-	return false
+	lo := rec.Started.Add(-2 * time.Second)
+	hi := rec.Started.Add(15 * time.Second)
+	inWindow := func(t time.Time) bool { return !t.Before(lo) && !t.After(hi) }
+	allPredate, anyInWindow := true, false
+	for _, p := range procs {
+		if p.PID == rec.PGID {
+			if inWindow(p.Start) {
+				return groupMatch
+			}
+			return groupUnrelated
+		}
+		if !p.Start.Before(lo) {
+			allPredate = false
+		}
+		if inWindow(p.Start) {
+			anyInWindow = true
+		}
+	}
+	// The leader exited; judge by the remaining members.
+	if allPredate {
+		return groupUnrelated
+	}
+	if anyInWindow {
+		return groupMatch
+	}
+	return groupInconclusive
 }
 
 // readCapped reads up to cap bytes from f's current offset; overflow reports
@@ -252,8 +296,12 @@ func (b *Backend) runVerifyProcess(ctx context.Context, recordPath, herderRunID 
 		}
 		syscall.Kill(-pgid, syscall.SIGTERM)
 		// Grace: wait for the whole group (grandchildren included) to exit.
+		// alive latches the last observation: once the group is observed
+		// dead it is never re-checked and never SIGKILL'd, because the PGID
+		// may already have been reused by an unrelated process.
+		alive := groupAlive(pgid)
 		grace := time.Now().Add(verifyTermGrace)
-		for groupAlive(pgid) && time.Now().Before(grace) {
+		for alive && time.Now().Before(grace) {
 			if !reaped {
 				select {
 				case <-done:
@@ -262,14 +310,13 @@ func (b *Backend) runVerifyProcess(ctx context.Context, recordPath, herderRunID 
 				}
 			}
 			time.Sleep(5 * time.Millisecond)
+			alive = groupAlive(pgid)
 		}
-		// SIGKILL only a group still alive: signaling a dead PGID can hit
-		// an unrelated process that already reused it.
-		if groupAlive(pgid) {
+		if alive {
 			syscall.Kill(-pgid, syscall.SIGKILL)
 		}
 		reap()
-		if !waitGroupDead(pgid, verifyTermGrace) {
+		if alive && !waitGroupDead(pgid, verifyTermGrace) {
 			// The group refused to die: keep the record so the next resume
 			// reaps it before any new verify, and refuse to settle.
 			if ctx.Err() != nil {
@@ -288,22 +335,24 @@ func (b *Backend) runVerifyProcess(ctx context.Context, recordPath, herderRunID 
 
 // ReapOrphanVerifies terminates any surviving herder verify process groups
 // recorded from a killed drover invocation on the same boot: for each record
-// with a matching bootID whose PGID is still alive it verifies group ownership
-// (a member must look like the recorded verify or postdate its start), logs
-// one line, sends SIGTERM, waits out the grace, sends SIGKILL, and removes the
-// record only once the group is confirmed dead. A live group that fails the
-// identity check is an unrelated reused process group: its stale record is
-// logged and removed without signaling anything. A group that refuses to die
-// keeps its record and returns an error refusing a concurrent verify, and so
-// does a process-table read error, which cannot prove the recorded verify is
-// gone. Records from dead PGIDs, older boots or unreadable files are deleted
-// without signaling anything.
+// with a matching bootID whose PGID is still alive it classifies group
+// ownership (a herder verify argv, or the group leader's start time inside
+// the record's window), logs one line, sends SIGTERM, waits out the grace,
+// sends SIGKILL, and removes the record only once the group is confirmed
+// dead. A live group provably unrelated to the record (a reused PGID) has
+// its stale record logged and removed without signaling anything. A group
+// whose ownership is inconclusive, one that refuses to die, and a
+// process-table read error all keep the record and return an error refusing
+// a concurrent verify, because none of them can prove the recorded verify
+// is gone. Records from dead PGIDs, older boots or unreadable files are
+// deleted without signaling anything.
 func ReapOrphanVerifies(runDir, bootID string, stderr io.Writer) error {
 	return reapOrphanVerifies(runDir, bootID, stderr, proc.Group)
 }
 
 // reapOrphanVerifies is ReapOrphanVerifies with the process-group lister
-// injected, so the fail-closed read-error path is exercisable in a test.
+// injected, so the fail-closed read-error and inconclusive-listing paths are
+// exercisable in a test.
 func reapOrphanVerifies(runDir, bootID string, stderr io.Writer, groupOf func(int) ([]proc.Process, error)) error {
 	dir := VerifyPGIDDir(runDir)
 	ents, err := os.ReadDir(dir)
@@ -339,7 +388,16 @@ func reapOrphanVerifies(runDir, bootID string, stderr io.Writer, groupOf func(in
 			return fmt.Errorf("reap orphan verifies: reading process group %d (run %s, herder run %s): %w; keeping the record and refusing a concurrent verify",
 				rec.PGID, rec.RunID, rec.HerderRunID, err)
 		}
-		if !verifyGroupMatch(procs, rec) {
+		switch classifyGroup(procs, rec) {
+		case groupInconclusive:
+			// Fail closed: the listing can neither prove the recorded
+			// verify gone nor identify the live group as unrelated (an
+			// empty listing of a still-live group, or leaderless members
+			// that only postdate the record). The record stays, nothing
+			// is signaled, and the error refuses a concurrent verify.
+			return fmt.Errorf("reap orphan verifies: process group %d (run %s, herder run %s) is still alive but its ownership is inconclusive; keeping the record and refusing a concurrent verify",
+				rec.PGID, rec.RunID, rec.HerderRunID)
+		case groupUnrelated:
 			fmt.Fprintf(stderr, "drover: verify PGID %d (run %s, herder run %s, started %s) no longer matches a herder verify process; removing the stale record without signaling\n",
 				rec.PGID, rec.RunID, rec.HerderRunID, rec.Started.Format(time.RFC3339))
 			os.Remove(path)

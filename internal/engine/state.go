@@ -168,18 +168,21 @@ func (r *runner) markResolved(path string) {
 // stoppedHit records a terminal hit for the diagnostic when a sibling stopped
 // the run first. A primary error does not close the unresolved list, and only
 // an unresolved stop opens it. A terminal result hit (ok, schema_null or
-// verify_failed) marks the path resolved, so a stale unresolved journal line
-// for the same path is not reported.
+// verify_failed) marks the path resolved unconditionally, even before any
+// unresolved sibling has opened the list, so the diagnostic never depends on
+// sibling completion order; the unresolved append keeps its guard.
 func (r *runner) stoppedHit(path string, status Status) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if status == StatusOK || status == StatusSchemaNull || status == StatusVerifyFailed {
+		r.resolved[path] = true
+		return
+	}
 	if len(r.unresolved) == 0 {
 		return
 	}
 	if status == StatusUnresolved {
 		r.unresolved = append(r.unresolved, path)
-	} else if status == StatusOK || status == StatusSchemaNull || status == StatusVerifyFailed {
-		r.resolved[path] = true
 	}
 }
 

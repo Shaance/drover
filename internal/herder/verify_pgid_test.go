@@ -275,3 +275,132 @@ func TestReapOrphanVerifiesGroupReadErrorFailsClosed(t *testing.T) {
 		t.Errorf("stderr = %q, want no stale-record line on a read error", stderr.String())
 	}
 }
+
+// TestReapOrphanVerifiesEmptyListingFailsClosed is the F1 regression test: an
+// empty process-group listing of a STILL-live group (a read can silently omit
+// processes) is inconclusive, not an identity mismatch. The record stays, the
+// group is never signaled, and the returned error refuses a concurrent verify.
+func TestReapOrphanVerifiesEmptyListingFailsClosed(t *testing.T) {
+	runDir := t.TempDir()
+	dir := VerifyPGIDDir(runDir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pgid, sleepPID, done := readyGroup(t, filepath.Join(runDir, "live.ready"))
+	defer func() {
+		syscall.Kill(-pgid, syscall.SIGKILL)
+		<-done
+	}()
+	rec := pgidRecord{PGID: pgid, BootID: "boot1", Started: time.Now(), RunID: "run1", HerderRunID: "stub-0001"}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recordPath := filepath.Join(dir, "live-1.json")
+	mustWrite(t, recordPath, data, 0o644)
+
+	var stderr bytes.Buffer
+	err = reapOrphanVerifies(runDir, "boot1", &stderr, func(int) ([]proc.Process, error) {
+		return nil, nil
+	})
+	if err == nil {
+		t.Fatal("err = nil, want an inconclusive-listing error refusing a concurrent verify")
+	}
+	if !strings.Contains(err.Error(), "inconclusive") {
+		t.Errorf("err = %v, want it to name the inconclusive ownership", err)
+	}
+	if _, serr := os.Stat(recordPath); serr != nil {
+		t.Errorf("record removed on an inconclusive listing: %v", serr)
+	}
+	if !groupAlive(pgid) {
+		t.Errorf("group %d was signaled on an inconclusive listing", pgid)
+	}
+	if err := syscall.Kill(sleepPID, 0); err != nil {
+		t.Errorf("group member %d was signaled: %v", sleepPID, err)
+	}
+	if strings.Contains(stderr.String(), "without signaling") {
+		t.Errorf("stderr = %q, want no stale-record line on an inconclusive listing", stderr.String())
+	}
+}
+
+// TestReapOrphanVerifiesStaleRecordReusedPGID is the F2 regression test: a
+// stale record that PREDATES a live unrelated group (ordinary PGID reuse: the
+// recorded verify died long ago and the kernel handed its PGID to a new
+// process) must not cause the unrelated group to be signaled. The group
+// leader's start time postdates the record's window, so the record is removed
+// without signaling anything.
+func TestReapOrphanVerifiesStaleRecordReusedPGID(t *testing.T) {
+	old := verifyTermGrace
+	verifyTermGrace = 100 * time.Millisecond
+	defer func() { verifyTermGrace = old }()
+	runDir := t.TempDir()
+	dir := VerifyPGIDDir(runDir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pgid, sleepPID, done := readyGroup(t, filepath.Join(runDir, "stranger.ready"))
+	defer func() {
+		syscall.Kill(-pgid, syscall.SIGKILL)
+		<-done
+	}()
+	// The record is an hour OLDER than the group: the recorded verify is
+	// long dead and the PGID has been reused by this unrelated group.
+	rec := pgidRecord{PGID: pgid, BootID: "boot1", Started: time.Now().Add(-time.Hour), RunID: "run1", HerderRunID: "stub-0001"}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(dir, "stale-1.json"), data, 0o644)
+
+	var stderr bytes.Buffer
+	if err := ReapOrphanVerifies(runDir, "boot1", &stderr); err != nil {
+		t.Fatalf("ReapOrphanVerifies: %v", err)
+	}
+	if !groupAlive(pgid) {
+		t.Errorf("unrelated reused group %d was signaled; the ownership check failed", pgid)
+	}
+	if err := syscall.Kill(sleepPID, 0); err != nil {
+		t.Errorf("unrelated group member %d was signaled: %v", sleepPID, err)
+	}
+	if !strings.Contains(stderr.String(), "without signaling") {
+		t.Errorf("stderr = %q, want the stale-record line", stderr.String())
+	}
+	if ents, err := os.ReadDir(dir); err != nil || len(ents) != 0 {
+		t.Errorf("stale record not removed: %v, %v", ents, err)
+	}
+}
+
+// TestClassifyGroupLeaderlessPostWindow pins the classifier's fail-closed
+// edge: with no group leader left and no verify argv, members that only
+// postdate the record's window are inconclusive (never signaled), while a
+// present leader decides ownership by its start time alone.
+func TestClassifyGroupLeaderlessPostWindow(t *testing.T) {
+	now := time.Now()
+	rec := pgidRecord{PGID: 4242, Started: now.Add(-time.Hour)}
+	member := func(pid int, start time.Time, args ...string) proc.Process {
+		return proc.Process{PID: pid, PGID: 4242, Start: start, Args: args}
+	}
+	cases := []struct {
+		name  string
+		procs []proc.Process
+		want  groupClass
+	}{
+		{"leaderless post-window members are inconclusive",
+			[]proc.Process{member(4243, now, "sleep", "300")}, groupInconclusive},
+		{"leaderless all-predate members are unrelated",
+			[]proc.Process{member(4243, now.Add(-2*time.Hour), "sleep", "300")}, groupUnrelated},
+		{"leaderless in-window member matches",
+			[]proc.Process{member(4243, now.Add(-time.Hour), "sleep", "300")}, groupMatch},
+		{"leader post-window means reused PGID",
+			[]proc.Process{member(4242, now, "sleep", "300")}, groupUnrelated},
+		{"leader in-window matches",
+			[]proc.Process{member(4242, now.Add(-time.Hour), "sleep", "300")}, groupMatch},
+		{"verify argv matches outright",
+			[]proc.Process{member(4243, now.Add(-2*time.Hour), "herder", "verify")}, groupMatch},
+	}
+	for _, c := range cases {
+		if got := classifyGroup(c.procs, rec); got != c.want {
+			t.Errorf("%s: classifyGroup = %v, want %v", c.name, got, c.want)
+		}
+	}
+}

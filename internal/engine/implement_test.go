@@ -635,3 +635,38 @@ func TestStoppedHitVerifyFailedMarksResolved(t *testing.T) {
 		t.Errorf("stateErr %v, want only the sibling path listed", err)
 	}
 }
+
+// TestStoppedHitTerminalBeforeUnresolvedOpens (F4): a terminal replay hit
+// that arrives after a primary error stopped the run but BEFORE any
+// unresolved sibling opened the list must still mark its path resolved, so
+// the later unresolved settlement cannot resurrect the path's stale
+// unresolved journal line in stateErr. The runner is driven directly so the
+// ordering (primary error -> terminal replay -> sibling unresolved) is
+// established by the calls, not by timing.
+func TestStoppedHitTerminalBeforeUnresolvedOpens(t *testing.T) {
+	r := &runner{j: &journal{idx: index{latest: map[string]Status{}}}, resolved: map[string]bool{}}
+	// Journal history: the path settled verify_failed under its original
+	// key, then unresolved under a rerouted key, so its latest line is
+	// unresolved.
+	r.j.idx.latest["main/implement0"] = StatusUnresolved
+	// A primary error stops the run first; the unresolved list is empty.
+	r.stop(errors.New("primary boom"))
+	// The reroute back reaches the original key's terminal verify_failed
+	// replay hit while no unresolved sibling has opened the list yet.
+	r.stoppedHit("main/implement0", StatusVerifyFailed)
+	// The already-dispatched sibling settles unresolved afterwards.
+	r.addUnresolved("main/implement1")
+	err := r.stateErr()
+	if err == nil {
+		t.Fatal("stateErr = nil, want the unresolved sibling listed")
+	}
+	if strings.Contains(err.Error(), "main/implement0") {
+		t.Errorf("stateErr %v lists the terminal verify_failed path as unresolved", err)
+	}
+	if !strings.Contains(err.Error(), "unresolved calls: main/implement1") {
+		t.Errorf("stateErr %v, want only the sibling path listed", err)
+	}
+	if !strings.Contains(err.Error(), "primary boom") {
+		t.Errorf("stateErr %v, want the primary cause preserved", err)
+	}
+}

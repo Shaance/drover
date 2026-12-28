@@ -322,11 +322,14 @@ func (s *stub) runJSON(runID string) map[string]any {
 // printRunEnvelope prints the Output::Run reply envelope (data.run with the
 // observation, observed_attempt and report fields) that status, report, stop
 // and verify share, and returns the exit code: 0 when ok, else 1.
-func (s *stub) printRunEnvelope(ok bool, runID, state string, report any) int {
+// observedAttempt is the attempt the caller captured BEFORE reading the
+// report or running checks, so a concurrent resume between those operations
+// cannot attribute old evidence to a newer attempt.
+func (s *stub) printRunEnvelope(ok bool, runID, state string, observedAttempt int, report any) int {
 	printEnvelope(map[string]any{"ok": ok, "data": map[string]any{
 		"run":              s.runJSON(runID),
 		"observation":      map[string]any{"state": state, "evidence": "stub"},
-		"observed_attempt": s.readMeta(runID).Attempt,
+		"observed_attempt": observedAttempt,
 		"report":           report,
 	}, "error": nil})
 	if ok {
@@ -504,13 +507,17 @@ func (s *stub) defaultStatus(runID string, haveRun bool) int {
 	if !haveRun {
 		return printNotFound()
 	}
-	return s.printRunEnvelope(true, runID, s.readState(runID), nil)
+	m := s.readMeta(runID)
+	return s.printRunEnvelope(true, runID, s.readState(runID), m.Attempt, nil)
 }
 
 func (s *stub) defaultReport(runID string, haveRun bool) int {
 	if !haveRun {
 		return printNotFound()
 	}
+	// The observed attempt is captured before the report is read, so a
+	// concurrent resume cannot pair old report bytes with a newer attempt.
+	m := s.readMeta(runID)
 	path := filepath.Join(s.dir, "runs", runID, "report.md")
 	data, err := os.ReadFile(path)
 	report := map[string]any{"path": path, "message": "no report yet"}
@@ -519,7 +526,7 @@ func (s *stub) defaultReport(runID string, haveRun bool) int {
 		report = map[string]any{"path": path, "content": string(data)}
 		code = 0
 	}
-	return s.printRunEnvelope(code == 0, runID, s.readState(runID), report)
+	return s.printRunEnvelope(code == 0, runID, s.readState(runID), m.Attempt, report)
 }
 
 func (s *stub) defaultStop(runID string, haveRun bool) int {
@@ -533,7 +540,8 @@ func (s *stub) defaultStop(runID string, haveRun bool) int {
 		return 1
 	}
 	s.writeFile(filepath.Join("runs", runID), "state", []byte("stopped"))
-	return s.printRunEnvelope(true, runID, "stopped", nil)
+	m := s.readMeta(runID)
+	return s.printRunEnvelope(true, runID, "stopped", m.Attempt, nil)
 }
 
 func (s *stub) defaultResume(runID string, haveRun bool) int {
