@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -133,31 +132,18 @@ func positiveDuration(raw, label string, def time.Duration, stored bool) (time.D
 	return d, nil
 }
 
-func cmdRun(args []string, stdout, stderr io.Writer) int {
-	valueFlags := []string{"args", "repo", "route", "max-calls", "max-tokens", "max-usd", "cap", "deadline", "verify-cap", "verify-deadline"}
+func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	valueFlags := []string{"args", "arg", "arg-json", "repo", "route", "max-calls", "max-tokens", "max-usd", "cap", "deadline", "verify-cap", "verify-deadline"}
 	if helpRequested(args, valueFlags) {
 		usageRun(stdout)
 		return 0
 	}
-	pos, vals, err := parseFlags(args, valueFlags, []string{"route"}, nil)
+	pos, vals, err := parseFlags(args, valueFlags, []string{"route", "arg", "arg-json"}, nil)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
 	if len(pos) != 1 {
-		return fail(stderr, 2, "run: want exactly one script path")
-	}
-	scriptPath := pos[0]
-	script, err := os.ReadFile(scriptPath)
-	if err != nil {
-		return fail(stderr, 2, "reading script: %v", err)
-	}
-	argsJSON := json.RawMessage("{}")
-	if f := first(vals, "args"); f != "" {
-		data, err := os.ReadFile(f)
-		if err != nil {
-			return fail(stderr, 2, "reading --args: %v", err)
-		}
-		argsJSON = json.RawMessage(data)
+		return fail(stderr, 2, "run: want exactly one script path or built-in name")
 	}
 	maxCalls, err := intFlag(vals, "max-calls", 200)
 	if err != nil {
@@ -209,6 +195,16 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	if repo, err = filepath.EvalSymlinks(repo); err != nil {
 		return fail(stderr, 2, "repo: %v", err)
 	}
+	// The script resolves after the repo so a bare name can find the repo's
+	// .drover/workflows override; all usage validation above stays I/O-free.
+	script, scriptName, _, err := resolveWorkflow(repo, pos[0], stderr)
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
+	argsJSON, err := buildArgs(vals, stdin, repo)
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
 	ctx := context.Background()
 	pin, err := checkout.Read(ctx, repo)
 	if err != nil {
@@ -250,7 +246,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	m := &meta{
 		Version: metaVersionFor(maxTokens, maxUSD),
 		RunID:   runID, Repo: repo, Pin: pin,
-		ScriptName: filepath.Base(scriptPath), ScriptSHA256: hex.EncodeToString(sum[:]),
+		ScriptName: scriptName, ScriptSHA256: hex.EncodeToString(sum[:]),
 		HerderBin: bin, HerderStateDir: herderDir,
 		Routes: table.Snapshot(), RouteFlags: vals["route"], MaxCalls: maxCalls, Cap: capN,
 		MaxTokens: maxTokens, MaxUSD: maxUSD,

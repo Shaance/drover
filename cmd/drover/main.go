@@ -18,9 +18,9 @@ import (
 	"github.com/Shaance/drover/internal/routes"
 )
 
-func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
+func main() { os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr)) }
 
-func run(args []string, stdout, stderr io.Writer) int {
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		usage(stderr)
 		return 2
@@ -30,7 +30,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		usage(stdout)
 		return 0
 	case "run":
-		return cmdRun(args[1:], stdout, stderr)
+		return cmdRun(args[1:], stdin, stdout, stderr)
+	case "workflows":
+		return cmdWorkflows(args[1:], stdout, stderr)
 	case "resume":
 		return cmdResume(args[1:], stdout, stderr)
 	case "status":
@@ -66,14 +68,22 @@ func helpRequested(args []string, valueFlags []string) bool {
 
 func usage(w io.Writer) {
 	fmt.Fprint(w, `usage:
-  drover run <script> [--args <json file>] [--repo <dir>] [--route <model>=<executor>:<model>]...
+  drover run <script|name> [--args <file>|--args -] [--arg k=v] [--arg-json k=<json>]
+      [--repo <dir>] [--route <model>=<executor>:<model>]...
       [--max-calls N] [--max-tokens N] [--max-usd F] [--cap N] [--deadline <duration>]
       [--verify-cap N] [--verify-deadline <duration>]
+  drover workflows [--repo <dir>] [--json]
   drover resume <run> [--route ...]... [--max-calls N]
   drover status <run> [--watch] [--all] [--json] [--interval <duration>]
   drover -h | --help | <command> --help
 
 notes:
+  <script|name> is a .star path, or a bare built-in name (council, debate,
+      panel, race, ship, swarm, wave) resolved against <repo>/.drover/workflows,
+      then ~/.config/drover/workflows, then the embedded built-ins.
+  --args reads a JSON or TOML object (by extension, or sniffed for stdin/-);
+      --arg k=v sets a literal string, --arg-json k=<json> a typed value; both
+      override --args, which overrides <repo>/.drover/defaults.toml when present.
   --max-calls N caps dispatches across resumes (default 200; 0 means unlimited).
   --max-tokens N stops new dispatches once N tokens are spent (0: unlimited);
       fails closed when a settle reports no token usage.
@@ -89,11 +99,22 @@ notes:
 
 func usageRun(w io.Writer) {
 	fmt.Fprint(w, `usage:
-  drover run <script> [--args <json file>] [--repo <dir>] [--route <model>=<executor>:<model>]...
+  drover run <script|name> [--args <file>|--args -] [--arg k=v] [--arg-json k=<json>]
+      [--repo <dir>] [--route <model>=<executor>:<model>]...
       [--max-calls N] [--max-tokens N] [--max-usd F] [--cap N] [--deadline <duration>]
       [--verify-cap N] [--verify-deadline <duration>]
 
 notes:
+  <script|name> is a .star path (read strictly from the filesystem), or a bare
+      built-in name resolved against <repo>/.drover/workflows/<name>.star, then
+      ~/.config/drover/workflows/<name>.star, then the embedded built-ins; an
+      override prints a notice to stderr. drover workflows lists them all.
+  --args reads a JSON or TOML object: .json/.toml extensions parse strictly,
+      --args - (or any other extension) sniffs the first non-whitespace byte
+      ('{' means JSON, else TOML). A non-object top level is refused.
+  --arg k=v sets the literal string v (never coerced); --arg-json k=<json>
+      parses v as JSON. Both repeat, reject duplicate keys, and override --args,
+      which overrides <repo>/.drover/defaults.toml when that file exists.
   --max-calls N caps dispatches across resumes (default 200; 0 means unlimited).
   --max-tokens N stops new dispatches once N tokens are spent across resumes
       (0: unlimited); fails closed when a settle reports no token usage.

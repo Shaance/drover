@@ -1,0 +1,361 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Shaance/drover/internal/herdertest"
+)
+
+// writeDeep writes content to path, creating parent directories.
+func writeDeep(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, path, []byte(content))
+}
+
+// ---- resolveWorkflow precedence ----
+
+// TestResolveWorkflowExplicitPath: an explicit path reads strictly from the
+// filesystem and never falls back to a built-in on a typo.
+func TestResolveWorkflowExplicitPath(t *testing.T) {
+	repo := t.TempDir()
+	var stderr bytes.Buffer
+	// ./panel.star does not exist on disk, but panel is a built-in: the
+	// explicit path must fail, not silently load the built-in.
+	if _, _, _, err := resolveWorkflow(repo, "./panel.star", &stderr); err == nil {
+		t.Errorf("./panel.star: want a filesystem error, got none (silent built-in fallback?)")
+	}
+	if _, _, _, err := resolveWorkflow(repo, "councill.star", &stderr); err == nil {
+		t.Errorf("councill.star: want a filesystem error for the typo, got none")
+	}
+	path := filepath.Join(repo, "custom.star")
+	mustWrite(t, path, []byte("def main():\n    return 1\n"))
+	src, name, label, err := resolveWorkflow(repo, path, &stderr)
+	if err != nil {
+		t.Fatalf("explicit path: %v", err)
+	}
+	if name != "custom.star" || label != "file" || !strings.Contains(string(src), "return 1") {
+		t.Errorf("got name=%q label=%q src=%q", name, label, src)
+	}
+}
+
+// TestResolveWorkflowBareName: a bare name resolves repo override, then user
+// override, then the embedded built-in, printing a notice for overrides.
+func TestResolveWorkflowBareName(t *testing.T) {
+	repo := t.TempDir()
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	var stderr bytes.Buffer
+
+	// Built-in with no overrides.
+	src, name, label, err := resolveWorkflow(repo, "panel", &stderr)
+	if err != nil {
+		t.Fatalf("builtin panel: %v", err)
+	}
+	if label != "builtin" || name != "panel.star" || !strings.Contains(string(src), "structured multi-model panel") {
+		t.Errorf("builtin: label=%q name=%q", label, name)
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("builtin printed a notice: %q", stderr.String())
+	}
+
+	// User override wins over the built-in and prints a notice.
+	userPath := filepath.Join(xdg, "drover", "workflows", "panel.star")
+	writeDeep(t, userPath, "# user panel\n")
+	stderr.Reset()
+	_, _, label, err = resolveWorkflow(repo, "panel", &stderr)
+	if err != nil {
+		t.Fatalf("user panel: %v", err)
+	}
+	if label != "user:"+userPath {
+		t.Errorf("user label %q, want user:%s", label, userPath)
+	}
+	if !strings.Contains(stderr.String(), "drover: using workflow override "+userPath) {
+		t.Errorf("user override notice missing: %q", stderr.String())
+	}
+
+	// Repo override wins over user and built-in, with its own notice.
+	repoPath := filepath.Join(repo, ".drover", "workflows", "panel.star")
+	writeDeep(t, repoPath, "# repo panel\n")
+	stderr.Reset()
+	src, _, label, err = resolveWorkflow(repo, "panel", &stderr)
+	if err != nil {
+		t.Fatalf("repo panel: %v", err)
+	}
+	if label != "repo:"+repoPath || string(src) != "# repo panel\n" {
+		t.Errorf("repo: label=%q src=%q", label, src)
+	}
+	if !strings.Contains(stderr.String(), "drover: using workflow override "+repoPath) {
+		t.Errorf("repo override notice missing: %q", stderr.String())
+	}
+
+	// Unknown and malformed bare names are refused; the error lists built-ins.
+	if _, _, _, err := resolveWorkflow(repo, "nope", &stderr); err == nil ||
+		!strings.Contains(err.Error(), "council") || !strings.Contains(err.Error(), "wave") {
+		t.Errorf("unknown name err=%v, want it to list the built-ins", err)
+	}
+	for _, bad := range []string{"", "..", `a\b`} {
+		if _, _, _, err := resolveWorkflow(repo, bad, &stderr); err == nil {
+			t.Errorf("bad name %q accepted", bad)
+		}
+	}
+}
+
+// ---- drover workflows ----
+
+// TestCmdWorkflows: the listing shows all seven built-ins and reports override
+// sources, in text and --json form.
+func TestCmdWorkflows(t *testing.T) {
+	repo := t.TempDir()
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	writeDeep(t, filepath.Join(xdg, "drover", "workflows", "panel.star"), "# user\n")
+	writeDeep(t, filepath.Join(repo, ".drover", "workflows", "wave.star"), "# repo\n")
+	writeDeep(t, filepath.Join(repo, ".drover", "workflows", "extra.star"), "# extra\n")
+
+	var stdout, stderr bytes.Buffer
+	if code := cmdWorkflows([]string{"--repo", repo}, &stdout, &stderr); code != 0 {
+		t.Fatalf("text: exit %d, stderr %q", code, stderr.String())
+	}
+	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	if len(lines) != 8 { // 7 built-ins + the extra script
+		t.Fatalf("text listed %d rows, want 8:\n%s", len(lines), stdout.String())
+	}
+	got := map[string]string{}
+	for _, ln := range lines {
+		f := strings.Split(ln, "\t")
+		got[f[0]] = f[1]
+	}
+	for _, name := range []string{"council", "debate", "race", "ship", "swarm"} {
+		if got[name] != "builtin" {
+			t.Errorf("%s source %q, want builtin", name, got[name])
+		}
+	}
+	if got["panel"] != "user" || got["wave"] != "repo" || got["extra"] != "repo" {
+		t.Errorf("override sources: panel=%q wave=%q extra=%q", got["panel"], got["wave"], got["extra"])
+	}
+
+	stdout.Reset()
+	if code := cmdWorkflows([]string{"--repo", repo, "--json"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("json: exit %d, stderr %q", code, stderr.String())
+	}
+	var rows []struct {
+		Name   string `json:"name"`
+		Source string `json:"source"`
+		Path   string `json:"path"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &rows); err != nil {
+		t.Fatalf("json output: %v\n%s", err, stdout.String())
+	}
+	if len(rows) != 8 {
+		t.Fatalf("json listed %d rows, want 8", len(rows))
+	}
+	for _, r := range rows {
+		if r.Name == "panel" && (r.Source != "user" || r.Path == "") {
+			t.Errorf("json panel row %+v, want user with a path", r)
+		}
+		if r.Name == "council" && (r.Source != "builtin" || r.Path != "") {
+			t.Errorf("json council row %+v, want builtin without a path", r)
+		}
+	}
+
+	stdout.Reset()
+	if code := cmdWorkflows([]string{"--help"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "usage:") {
+		t.Errorf("--help: exit %d stdout %q", code, stdout.String())
+	}
+}
+
+// ---- buildArgs layers ----
+
+// argsOf runs buildArgs and decodes the canonical result.
+func argsOf(t *testing.T, vals map[string][]string, stdin string, repo string) map[string]any {
+	t.Helper()
+	raw, err := buildArgs(vals, strings.NewReader(stdin), repo)
+	if err != nil {
+		t.Fatalf("buildArgs: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("args.json %s: %v", raw, err)
+	}
+	return m
+}
+
+func TestBuildArgsStdin(t *testing.T) {
+	repo := t.TempDir()
+	// --args - sniffs JSON...
+	m := argsOf(t, map[string][]string{"args": {"-"}}, `{"a": 1, "b": "x"}`, repo)
+	if m["a"] != float64(1) || m["b"] != "x" {
+		t.Errorf("json stdin: %v", m)
+	}
+	// ...and TOML.
+	m = argsOf(t, map[string][]string{"args": {"-"}}, "a = 1\nb = \"x\"\n", repo)
+	if m["a"] != float64(1) || m["b"] != "x" {
+		t.Errorf("toml stdin: %v", m)
+	}
+	// No args at all is the empty object.
+	if m := argsOf(t, map[string][]string{}, "", repo); len(m) != 0 {
+		t.Errorf("empty: %v", m)
+	}
+}
+
+func TestBuildArgsFiles(t *testing.T) {
+	repo := t.TempDir()
+	// A .toml file with a triple-quoted prompt.
+	tomlPath := filepath.Join(repo, "args.toml")
+	mustWrite(t, tomlPath, []byte("prompt = \"\"\"line one\nline two\"\"\"\nchecks = [\"make a\"]\n"))
+	m := argsOf(t, map[string][]string{"args": {tomlPath}}, "", repo)
+	if m["prompt"] != "line one\nline two" || m["checks"].([]any)[0] != "make a" {
+		t.Errorf("toml file: %v", m)
+	}
+	// A .json file parses strictly as JSON even when it looks like TOML.
+	jsonPath := filepath.Join(repo, "args.json")
+	mustWrite(t, jsonPath, []byte("{\"a\": \"x\"}"))
+	m = argsOf(t, map[string][]string{"args": {jsonPath}}, "", repo)
+	if m["a"] != "x" {
+		t.Errorf("json file: %v", m)
+	}
+	// A non-object top level is refused.
+	arrPath := filepath.Join(repo, "arr.json")
+	mustWrite(t, arrPath, []byte("[1, 2]"))
+	if _, err := buildArgs(map[string][]string{"args": {arrPath}}, strings.NewReader(""), repo); err == nil {
+		t.Errorf("non-object --args accepted")
+	}
+	if _, err := buildArgs(map[string][]string{"args": {"-"}}, strings.NewReader("[1, 2]"), repo); err == nil {
+		t.Errorf("non-object stdin accepted")
+	}
+}
+
+func TestBuildArgsFlags(t *testing.T) {
+	repo := t.TempDir()
+	// --arg keeps the literal string, never coerced; --arg-json types it.
+	m := argsOf(t, map[string][]string{
+		"arg":      {"id=01234", "flag=true"},
+		"arg-json": {"check=false", `paths=["src/"]`},
+	}, "", repo)
+	if m["id"] != "01234" {
+		t.Errorf("id %v (%T), want the string 01234", m["id"], m["id"])
+	}
+	if m["flag"] != "true" {
+		t.Errorf("flag %v (%T), want the literal string true, never coerced", m["flag"], m["flag"])
+	}
+	if m["check"] != false {
+		t.Errorf("check %v (%T), want boolean false", m["check"], m["check"])
+	}
+	if m["paths"].([]any)[0] != "src/" {
+		t.Errorf("paths %v", m["paths"])
+	}
+	// Duplicate keys across --arg/--arg-json, missing '=', empty keys and bad
+	// JSON are all refused.
+	for _, vals := range []map[string][]string{
+		{"arg": {"a=1", "a=2"}},
+		{"arg": {"a=1"}, "arg-json": {"a=2"}},
+		{"arg": {"noequals"}},
+		{"arg": {"=v"}},
+		{"arg-json": {"a=not json"}},
+	} {
+		if _, err := buildArgs(vals, strings.NewReader(""), repo); err == nil {
+			t.Errorf("vals %v accepted", vals)
+		}
+	}
+}
+
+// TestBuildArgsDefaultsToml: .drover/defaults.toml merges as the lowest
+// precedence layer, under --args and under --arg/--arg-json.
+func TestBuildArgsDefaultsToml(t *testing.T) {
+	repo := t.TempDir()
+	writeDeep(t, filepath.Join(repo, ".drover", "defaults.toml"),
+		"default_model = \"opus\"\ndefault_checks = [\"make test\"]\nshared = \"default\"\n")
+	argsPath := filepath.Join(repo, "args.json")
+	mustWrite(t, argsPath, []byte("{\"shared\": \"args\", \"from_args\": 1}"))
+	m := argsOf(t, map[string][]string{
+		"args": {argsPath},
+		"arg":  {"shared=flag"},
+	}, "", repo)
+	if m["default_model"] != "opus" || m["default_checks"].([]any)[0] != "make test" {
+		t.Errorf("defaults lost: %v", m)
+	}
+	if m["shared"] != "flag" {
+		t.Errorf("shared %v, want the --arg value to win over --args and defaults", m["shared"])
+	}
+	if m["from_args"] != float64(1) {
+		t.Errorf("from_args %v, want the --args value to survive", m["from_args"])
+	}
+	// --args alone still overrides defaults.
+	m = argsOf(t, map[string][]string{"args": {argsPath}}, "", repo)
+	if m["shared"] != "args" {
+		t.Errorf("shared %v, want the --args value to win over defaults", m["shared"])
+	}
+}
+
+// ---- exit codes and end-to-end ----
+
+// TestCLIArgUsageErrors: bad --arg/--arg-json/--args values exit 2 before any
+// run directory is created.
+func TestCLIArgUsageErrors(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	script := e.writeScript("one.star", "def main():\n    return 1\n")
+	for _, args := range [][]string{
+		{"run", script, "--repo", e.repo, "--arg", "a=1", "--arg", "a=2"},
+		{"run", script, "--repo", e.repo, "--arg-json", "a=notjson"},
+		{"run", script, "--repo", e.repo, "--arg", "noequals"},
+		{"run", "nope", "--repo", e.repo},
+	} {
+		if _, _, code := e.run(args...); code != 2 {
+			t.Errorf("%v: exit %d, want 2", args, code)
+		}
+	}
+	if runs := e.runs(); len(runs) != 0 {
+		t.Errorf("runs %v created before the usage error", runs)
+	}
+}
+
+// TestCLIRunBuiltinPanel: drover run panel with --arg/--arg-json and no
+// script path and no args file runs the embedded built-in end to end.
+func TestCLIRunBuiltinPanel(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	stdout, stderr, code := e.run("run", "panel", "--repo", e.repo,
+		"--arg", "prompt=Decide: ship the retry policy?",
+		"--arg-json", `members=[{"model":"rev1","effort":"high","role":"Decider"}]`,
+		"--route", "rev1=vibe:m1")
+	if code != 0 {
+		t.Fatalf("exit %d, stderr:\n%s", code, stderr)
+	}
+	if !strings.Contains(stdout, `"model":"rev1"`) || !strings.Contains(stdout, `"status":"ok"`) {
+		t.Errorf("stdout %q, want the rev1 member ok", stdout)
+	}
+	runDir := e.runDir()
+	m := e.readMeta(t, runDir)
+	if m["script_name"] != "panel.star" {
+		t.Errorf("meta script_name %v, want panel.star (the resolved built-in)", m["script_name"])
+	}
+	data, err := os.ReadFile(filepath.Join(runDir, "args.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var args map[string]any
+	if err := json.Unmarshal(data, &args); err != nil {
+		t.Fatalf("args.json %s: %v", data, err)
+	}
+	if args["prompt"] != "Decide: ship the retry policy?" {
+		t.Errorf("args.json prompt %v", args["prompt"])
+	}
+	if members, ok := args["members"].([]any); !ok || len(members) != 1 {
+		t.Errorf("args.json members %v", args["members"])
+	}
+	// The stored script is the embedded built-in's bytes.
+	stored, err := os.ReadFile(filepath.Join(runDir, "script"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(stored), "structured multi-model panel") {
+		t.Errorf("stored script is not the embedded panel.star")
+	}
+}
