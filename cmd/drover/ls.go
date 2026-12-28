@@ -81,6 +81,17 @@ func scanRuns(stateDir string) ([]runRow, error) {
 					row.Status = "orphaned"
 				}
 			}
+			if !row.Live {
+				// A finished run's summary comes from meta.json alone, zero
+				// journal reads; live rows keep the tier-2 projection.
+				if m.CallsSeen != nil {
+					row.Done, row.Seen, row.Failed = m.CallsDone, m.CallsSeen, m.CallsFailed
+				}
+				if fin, ferr := time.Parse(time.RFC3339Nano, m.Finished); ferr == nil && !row.started.IsZero() {
+					e := round1(fin.Sub(row.started).Seconds())
+					row.ElapsedS = &e
+				}
+			}
 		}
 		rows = append(rows, row)
 	}

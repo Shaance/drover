@@ -53,6 +53,12 @@ type meta struct {
 	BootID         string          `json:"boot_id"`
 	Started        string          `json:"started"`
 	Status         string          `json:"status"`
+	// Terminal display summary for ls, stamped at the final status write,
+	// cleared on resume; additive, so pre-upgrade meta.json still shows "-".
+	Finished    string `json:"finished,omitempty"`
+	CallsDone   *int   `json:"calls_done,omitempty"`
+	CallsSeen   *int   `json:"calls_seen,omitempty"`
+	CallsFailed *int   `json:"calls_failed,omitempty"`
 }
 
 func metaPath(runDir string) string { return filepath.Join(runDir, "meta.json") }

@@ -404,6 +404,12 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if err := os.Remove(filepath.Join(runDir, "result.json")); err != nil && !os.IsNotExist(err) {
 		return fail(stderr, 1, "removing stale result.json: %v", err)
 	}
+	// Clear the terminal display summary: a resumed run must not show the
+	// prior invocation's counts or elapsed while running or orphaned.
+	m.Finished = ""
+	m.CallsDone = nil
+	m.CallsSeen = nil
+	m.CallsFailed = nil
 	m.Status = "running"
 	if err := writeMeta(runDir, m); err != nil {
 		return fail(stderr, 1, "writing meta.json: %v", err)
@@ -472,6 +478,7 @@ func execute(runDir string, m *meta, backend *herder.Backend, engCfg engine.Conf
 	// finish persists the final status and returns the exit code: a meta write
 	// failure is reported and upgrades 0 to 1 but never masks a non-zero code.
 	finish := func(status string, code int) int {
+		stampTerminalSummary(runDir, m)
 		if err := setStatus(runDir, m, status); err != nil {
 			fmt.Fprintf(stderr, "drover: writing meta.json: %v\n", err)
 			if code == 0 {
@@ -541,6 +548,42 @@ func execute(runDir string, m *meta, backend *herder.Backend, engCfg engine.Conf
 		return finish("ok", 3)
 	}
 	return finish("ok", 0)
+}
+
+// stampTerminalSummary records the terminal display summary in m before the
+// final meta.json write: finish time plus the CALLS rollup, so ls shows real
+// counts and elapsed without opening the journal. Best-effort: a journal read
+// failure still records Finished and leaves the counts unset.
+func stampTerminalSummary(runDir string, m *meta) {
+	m.Finished = time.Now().UTC().Format(time.RFC3339Nano)
+	states, err := engine.ReadState(runDir)
+	if err != nil {
+		return
+	}
+	done, seen, failed := rollupCalls(states)
+	m.CallsDone, m.CallsSeen, m.CallsFailed = &done, &seen, &failed
+}
+
+// rollupCalls projects the CALLS summary from the per-key states: one headline
+// attempt per path, seen counting every headline, done the ok/schema_null
+// settles, failed the failed/verify_failed ones.
+func rollupCalls(states []engine.CallState) (done, seen, failed int) {
+	headline := map[string]engine.CallState{}
+	for _, cs := range states {
+		if h, ok := headline[cs.Path]; !ok || laterAttempt(cs, h) {
+			headline[cs.Path] = cs
+		}
+	}
+	for _, cs := range headline {
+		seen++
+		switch cs.Status {
+		case engine.StatusOK, engine.StatusSchemaNull:
+			done++
+		case engine.StatusFailed, engine.StatusVerifyFailed:
+			failed++
+		}
+	}
+	return done, seen, failed
 }
 
 // failedDuring returns the sorted paths whose key settled failed during this

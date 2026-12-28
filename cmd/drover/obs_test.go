@@ -188,6 +188,165 @@ func TestLSListsRuns(t *testing.T) {
 	}
 }
 
+// ---- drover ls terminal summary ----
+
+// lsRow returns the text table line carrying runID, "" when absent.
+func lsRow(stdout, runID string) string {
+	for _, ln := range strings.Split(stdout, "\n") {
+		if strings.Contains(ln, runID) {
+			return ln
+		}
+	}
+	return ""
+}
+
+func TestLSCompletedRunSummarySurvivesJournalRemoval(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	script := e.writeScript("one.star", `def main():
+    return agent("review", model="m")
+`)
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1"); code != 0 {
+		t.Fatalf("run exit %d\n%s", code, stderr)
+	}
+	runID := e.runs()[0]
+	runDir := e.runDir()
+	// The terminal meta.json carries the display summary.
+	m := e.readMeta(t, runDir)
+	if m["status"] != "ok" {
+		t.Fatalf("meta status %v, want ok", m["status"])
+	}
+	if _, ok := m["finished"].(string); !ok {
+		t.Errorf("meta missing finished: %v", m)
+	}
+	for k, want := range map[string]float64{"calls_done": 1, "calls_seen": 1, "calls_failed": 0} {
+		if m[k] != want {
+			t.Errorf("meta %s = %v, want %v", k, m[k], want)
+		}
+	}
+	// Drop the journal and telemetry: ls must still render the summary from
+	// meta.json alone, proving zero historical journal scan.
+	for _, f := range []string{"journal.jsonl", "progress.jsonl"} {
+		if err := os.Remove(filepath.Join(runDir, f)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stdout, _, code := e.run("ls")
+	if code != 0 {
+		t.Fatalf("ls exit %d", code)
+	}
+	line := lsRow(stdout, runID)
+	if f := strings.Fields(line); len(f) < 5 || f[3] != "1/1" || f[4] == "-" {
+		t.Errorf("ls row %q, want CALLS 1/1 and a real ELAPSED\n%s", line, stdout)
+	}
+	stdout, _, code = e.run("ls", "--json")
+	if code != 0 {
+		t.Fatalf("ls --json exit %d", code)
+	}
+	var rows []map[string]any
+	if err := json.Unmarshal([]byte(stdout), &rows); err != nil {
+		t.Fatalf("ls --json unparsable: %v\n%s", err, stdout)
+	}
+	for _, r := range rows {
+		if r["run_id"] != runID {
+			continue
+		}
+		if r["done"] != float64(1) || r["seen"] != float64(1) || r["failed"] != float64(0) {
+			t.Errorf("json row %v, want done=1 seen=1 failed=0", r)
+		}
+		if es, ok := r["elapsed_s"].(float64); !ok || es < 0 {
+			t.Errorf("json row elapsed_s %v, want a non-negative number", r["elapsed_s"])
+		}
+		return
+	}
+	t.Errorf("ls --json missing row for %s\n%s", runID, stdout)
+}
+
+func TestLSResumeClearsTerminalSummary(t *testing.T) {
+	fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "wait", SetState: "finished", SetReport: stubReport, Limit: 1},
+		{Cmd: "wait", Fifo: fifo},
+	}})
+	script := e.writeScript("one.star", `def main():
+    return agent("review", model="m")
+`)
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1"); code != 0 {
+		t.Fatalf("run exit %d\n%s", code, stderr)
+	}
+	runID := e.runs()[0]
+	runDir := e.runDir()
+	if m := e.readMeta(t, runDir); m["finished"] == nil {
+		t.Fatalf("completed run meta missing finished: %v", m)
+	}
+	// A resume with a changed route re-dispatches under a new key and blocks
+	// on the FIFO: the summary must be cleared when it marks the run running.
+	c := e.startChild("resume", runID, "--route", "m=vibe:m2")
+	e.waitLogAtLeast("wait", 2)
+	m := e.readMeta(t, runDir)
+	if m["status"] != "running" {
+		t.Fatalf("mid-resume meta status %v, want running", m["status"])
+	}
+	for _, k := range []string{"finished", "calls_done", "calls_seen", "calls_failed"} {
+		if v, ok := m[k]; ok {
+			t.Errorf("mid-resume meta still carries %s=%v", k, v)
+		}
+	}
+	// Kill the resume: the run is orphaned and must not show the stale
+	// summary's counts or elapsed.
+	c.kill(t)
+	stdout, _, code := e.run("ls")
+	if code != 0 {
+		t.Fatalf("ls exit %d", code)
+	}
+	line := lsRow(stdout, runID)
+	if f := strings.Fields(line); len(f) < 5 || f[2] != "orphaned" || f[3] != "-" || f[4] != "-" {
+		t.Errorf("orphaned ls row %q, want orphaned with - CALLS and ELAPSED\n%s", line, stdout)
+	}
+	// Let the orphaned stub wait finish instead of lingering on the FIFO.
+	herdertest.ReleaseFifo(t, fifo)
+}
+
+func TestLSPreUpgradeMetaShowsDash(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	now := time.Now().UTC()
+	at := func(d time.Duration) string { return now.Add(-d).UTC().Format(time.RFC3339Nano) }
+	// A pre-upgrade meta.json (no summary fields) whose journal holds a
+	// settled call: ls shows "-" for CALLS and ELAPSED and never opens the
+	// journal for a non-live row.
+	craftRun(t, e, "run-old", &meta{Status: "ok", ScriptName: "old.star", Repo: "/other/repo", Started: at(10 * time.Minute)},
+		obsDispatch("k1", "main/a0", "x", at(9*time.Minute), 1),
+		obsSettle("k1", "main/a0", at(8*time.Minute), 1, "ok", "h1", ""),
+	)
+	stdout, _, code := e.run("ls")
+	if code != 0 {
+		t.Fatalf("ls exit %d", code)
+	}
+	line := lsRow(stdout, "run-old")
+	if f := strings.Fields(line); len(f) < 5 || f[3] != "-" || f[4] != "-" {
+		t.Errorf("pre-upgrade ls row %q, want - CALLS and ELAPSED\n%s", line, stdout)
+	}
+	stdout, _, code = e.run("ls", "--json")
+	if code != 0 {
+		t.Fatalf("ls --json exit %d", code)
+	}
+	var rows []map[string]any
+	if err := json.Unmarshal([]byte(stdout), &rows); err != nil {
+		t.Fatalf("ls --json unparsable: %v\n%s", err, stdout)
+	}
+	for _, r := range rows {
+		if r["run_id"] != "run-old" {
+			continue
+		}
+		for _, k := range []string{"done", "seen", "failed", "elapsed_s"} {
+			if _, ok := r[k]; ok {
+				t.Errorf("pre-upgrade json row carries %s: %v", k, r)
+			}
+		}
+		return
+	}
+	t.Errorf("ls --json missing run-old\n%s", stdout)
+}
+
 // ---- resolveRun matrix ----
 
 func TestStatusExplicitEmptyRunArgExits2(t *testing.T) {
