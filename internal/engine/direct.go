@@ -48,46 +48,20 @@ func receiptOf(call Call, out Outcome, report string) receipt {
 // and is retried at attempt+1 on the next run. unresolved aborts the
 // workflow via unresolvedError (rule 4, never returns to Starlark).
 func (r *runner) answerDirect(call Call, scope *pathScope) (json.RawMessage, error) {
-	ks, ok := r.j.idx.lookup(call.Key)
-	terminal := ok && ks.settled()
-	if r.isStopped() {
-		if terminal {
-			r.stoppedHit(call.Path, ks.sett.Status)
+	value, _, err := r.answerCall(call, []Status{StatusOK, StatusVerifyFailed}, func(s *settleLine) error {
+		r.markResolved(call.Path)
+		// A terminal replay still holds its paths: inside a parallel() frame
+		// a replayed sibling must keep blocking an overlapping new sibling,
+		// so a resume validates the frame exactly like the first invocation
+		// did.
+		if err := scope.reserve(call.Key, call.Direct.Paths, call.Direct.AllowOverlap); err != nil {
+			return r.fail(fmt.Errorf("implement %s: %w", call.Path, err))
 		}
-		return nil, stoppedError{"workflow already stopping"}
-	}
-	if terminal {
-		s := ks.sett
-		switch s.Status {
-		case StatusOK, StatusVerifyFailed:
-			r.markResolved(call.Path)
-			// A terminal replay still holds its paths: inside a parallel()
-			// frame a replayed sibling must keep blocking an overlapping new
-			// sibling, so a resume validates the frame exactly like the first
-			// invocation did.
-			if err := scope.reserve(call.Key, call.Direct.Paths, call.Direct.AllowOverlap); err != nil {
-				return nil, r.fail(fmt.Errorf("implement %s: %w", call.Path, err))
-			}
-			return s.Value, nil
-		case StatusFailed:
-			call.Attempt = s.Attempt + 1 // a resume retries a failed call
-			return r.dispatchDirect(call, scope)
-		case StatusUnresolved:
-			r.addUnresolved(call.Path)
-			return nil, unresolvedError{call.Path}
-		}
-	}
-	if ok {
-		// Dispatch without settle: the run crashed mid-call. Re-attach to
-		// the same attempt and its journaled label; the gate writes no
-		// second dispatch line.
-		call.Attempt = ks.disp.Attempt
-		call.Options.Label = ks.disp.Label
-		call.Reattached = true
+		return nil
+	}, func(call Call) (json.RawMessage, bool, error) {
 		return r.dispatchDirect(call, scope)
-	}
-	call.Attempt = 1
-	return r.dispatchDirect(call, scope)
+	})
+	return value, err
 }
 
 // dispatchDirect runs one direct attempt under the concurrency cap. The
@@ -95,83 +69,38 @@ func (r *runner) answerDirect(call Call, scope *pathScope) (json.RawMessage, err
 // the clean-tracked check runs once per invocation before the first direct
 // launch, and the parallel()-frame path reservation is taken before the
 // launch so an overlapping sibling is refused upfront.
-func (r *runner) dispatchDirect(call Call, scope *pathScope) (json.RawMessage, error) {
+func (r *runner) dispatchDirect(call Call, scope *pathScope) (json.RawMessage, bool, error) {
 	de, ok := r.cfg.Exec.(DirectExecutor)
 	if !ok {
-		return nil, r.fail(fmt.Errorf("implement %s: executor %T does not support direct calls (no RunDirect)", call.Path, r.cfg.Exec))
+		return nil, false, r.fail(fmt.Errorf("implement %s: executor %T does not support direct calls (no RunDirect)", call.Path, r.cfg.Exec))
 	}
 	if r.cfg.CleanTracks != nil {
 		r.cleanOnce.Do(func() { r.cleanErr = r.cfg.CleanTracks(r.ctx) })
 		if r.cleanErr != nil {
-			return nil, r.fail(fmt.Errorf("implement %s: %w", call.Path, r.cleanErr))
+			return nil, false, r.fail(fmt.Errorf("implement %s: %w", call.Path, r.cleanErr))
 		}
 	}
 	if err := scope.reserve(call.Key, call.Direct.Paths, call.Direct.AllowOverlap); err != nil {
-		return nil, r.fail(fmt.Errorf("implement %s: %w", call.Path, err))
+		return nil, false, r.fail(fmt.Errorf("implement %s: %w", call.Path, err))
 	}
-	call, release, err := r.startAttempt(call)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	out, err := de.RunDirect(r.ctx, call)
-	if ctxErr := r.ctx.Err(); ctxErr != nil {
-		// Cancelled whatever the executor returned: the attempt stays open.
-		return nil, r.fail(ctxErr)
-	}
-	if err != nil {
-		return nil, r.fail(fmt.Errorf("implement %s: executor: %w", call.Path, err))
-	}
-	if !settleable(out.Status) {
-		return nil, r.fail(fmt.Errorf("implement %s: executor returned unknown status %q", call.Path, out.Status))
-	}
-	return r.finishDirect(call, out)
+	return r.runAttempt(call, "implement", de.RunDirect, settleable, r.finishDirect)
 }
 
-// finishDirect persists a settled direct outcome: report file, settle line
-// carrying the worktree and verify receipt, and the uniform receipt dict as
-// the settle value. An unresolved outcome is registered before any write and
-// still settles when its report cannot be persisted (rule 4). Direct calls
-// never run the schema check or a correction.
-func (r *runner) finishDirect(call Call, out Outcome) (json.RawMessage, error) {
-	if out.Status == StatusUnresolved {
-		r.addUnresolved(call.Path)
-	}
-	report := ""
-	var writeErr error
-	if out.Text != "" {
-		rel, err := r.writeReport(call, out.Text)
+// finishDirect persists a settled direct outcome through the shared settle
+// pipeline: the settle line carries the worktree and verify receipt and the
+// uniform receipt dict as its value. Direct calls never run the schema check
+// or a correction.
+func (r *runner) finishDirect(call Call, out Outcome) (json.RawMessage, bool, error) {
+	value, err := r.persistSettle(call, out, func(s *settleLine) error {
+		v, err := json.Marshal(receiptOf(call, out, s.Report))
 		if err != nil {
-			writeErr = fmt.Errorf("writing report for %s: %w", call.Path, err)
-			if out.Status != StatusUnresolved {
-				return nil, r.fail(writeErr)
-			}
-		} else {
-			report = rel
+			return fmt.Errorf("implement %s: receipt: %w", call.Path, err)
 		}
-	}
-	value, err := json.Marshal(receiptOf(call, out, report))
+		s.Value, s.Worktree, s.Verify = v, out.Worktree, out.Verify
+		return nil
+	}, nil)
 	if err != nil {
-		return nil, r.fail(fmt.Errorf("implement %s: receipt: %w", call.Path, err))
+		return nil, false, err
 	}
-	s := &settleLine{
-		Type: "settle", Time: now(), Key: call.Key, Path: call.Path, Attempt: call.Attempt,
-		Status: out.Status, RunRef: out.RunRef, Value: value, Report: report, Error: out.Error,
-		Worktree: out.Worktree, Verify: out.Verify,
-	}
-	// Last decision before the settle line: a cancellation observed here
-	// leaves the attempt open; a settle already written is never reversed.
-	if ctxErr := r.ctx.Err(); ctxErr != nil {
-		return nil, r.fail(ctxErr)
-	}
-	if err := r.j.appendSettle(s); err != nil {
-		return nil, r.fail(fmt.Errorf("journaling settle for %s: %w", call.Path, err))
-	}
-	if writeErr != nil {
-		return nil, r.fail(writeErr)
-	}
-	if out.Status == StatusUnresolved {
-		return nil, unresolvedError{call.Path}
-	}
-	return value, nil
+	return value, false, nil
 }

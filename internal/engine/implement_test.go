@@ -606,3 +606,32 @@ func TestImplementTerminalReplayReserves(t *testing.T) {
 		t.Fatalf("resume err = %v, want the replayed sibling to keep blocking the overlap", err)
 	}
 }
+
+// TestStoppedHitVerifyFailedMarksResolved (D14): a terminal verify_failed
+// replay hit that arrives after a sibling stopped the run on unresolved still
+// marks its path resolved, so stateErr does not supplement the run error with
+// the path's stale unresolved journal line. The runner is driven directly so
+// the ordering is established by the calls, not by timing: an end-to-end
+// choreography cannot order the terminal hit after the sibling's stop.
+func TestStoppedHitVerifyFailedMarksResolved(t *testing.T) {
+	r := &runner{j: &journal{idx: index{latest: map[string]Status{}}}, resolved: map[string]bool{}}
+	// Journal history: the path settled verify_failed under its original
+	// key, then unresolved under a rerouted key, so its latest line is
+	// unresolved.
+	r.j.idx.latest["main/implement0"] = StatusUnresolved
+	// A sibling stops the run on unresolved first.
+	r.addUnresolved("main/implement1")
+	// The reroute back reaches the original key's terminal verify_failed
+	// replay hit while the run is already stopping.
+	r.stoppedHit("main/implement0", StatusVerifyFailed)
+	err := r.stateErr()
+	if err == nil {
+		t.Fatal("stateErr = nil, want the unresolved sibling listed")
+	}
+	if strings.Contains(err.Error(), "main/implement0") {
+		t.Errorf("stateErr %v lists the terminal verify_failed path as unresolved", err)
+	}
+	if !strings.Contains(err.Error(), "unresolved calls: main/implement1") {
+		t.Errorf("stateErr %v, want only the sibling path listed", err)
+	}
+}

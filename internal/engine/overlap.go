@@ -35,9 +35,11 @@ func (s *pathScope) reserve(key string, paths []string, allowOverlap bool) error
 	if s == nil || allowOverlap {
 		return nil
 	}
+	// Paths arrive validated by checkRelPath (at most one trailing slash), so
+	// normRelPath is the same normalizer unpackImplementArgs applies.
 	norm := make([]string, len(paths))
 	for i, p := range paths {
-		norm[i] = strings.TrimRight(p, "/")
+		norm[i] = normRelPath(p)
 	}
 	var chain []*pathScope
 	for sc := s; sc != nil; sc = sc.parent {

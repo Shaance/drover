@@ -489,6 +489,13 @@ func TestE11Artifact(t *testing.T) {
 	if string(data) != "report of art" {
 		t.Errorf("artifact holds %q, want the report text", data)
 	}
+	info, err := os.Stat(artifact)
+	if err != nil {
+		t.Fatalf("stat artifact: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("artifact mode = %o, want 600", info.Mode().Perm())
+	}
 	if err := os.Remove(artifact); err != nil {
 		t.Fatal(err)
 	}

@@ -37,13 +37,8 @@ func staticChecks(cfg Config, f *syntax.File) error {
 		if !ok {
 			return true
 		}
-		switch flowBuiltin(ident) {
-		case "agent":
-			if err := checkLiteralAgent(cfg, call); err != nil {
-				errs = append(errs, err)
-			}
-		case "implement":
-			if err := checkLiteralImplement(cfg, call); err != nil {
+		if what := flowBuiltin(ident); what != "" {
+			if err := checkLiteralCall(cfg, what, call, literalOptionChecks[what]); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -129,39 +124,30 @@ func checkLiteralModel(cfg Config, what string, call *syntax.CallExpr, kwargs ma
 	return nil
 }
 
-// checkLiteralAgent applies the option rules to one literal agent(...) call.
-func checkLiteralAgent(cfg Config, call *syntax.CallExpr) error {
-	positional, kwargs, err := scanCallArgs("agent", call)
-	if err != nil {
-		return err
-	}
-	if positional != 1 {
-		return fmt.Errorf("%s: agent() takes exactly one positional argument (prompt), got %d", call.Lparen, positional)
-	}
-	for name := range kwargs {
-		if err := checkOptionName(name); err != nil {
-			return fmt.Errorf("%s: agent: %w", call.Lparen, err)
-		}
-	}
-	return checkLiteralModel(cfg, "agent", call, kwargs)
+// literalOptionChecks maps each flow builtin whose literal calls get static
+// checks to its option-name policy.
+var literalOptionChecks = map[string]func(string) error{
+	"agent":     checkOptionName,
+	"implement": checkImplementOptionName,
 }
 
-// checkLiteralImplement applies the option rules to one literal
-// implement(...) call.
-func checkLiteralImplement(cfg Config, call *syntax.CallExpr) error {
-	positional, kwargs, err := scanCallArgs("implement", call)
+// checkLiteralCall applies the option rules to one literal agent(...) or
+// implement(...) call: exactly one positional prompt, only the call kind's
+// keyword options, and a resolvable literal model/effort pair.
+func checkLiteralCall(cfg Config, what string, call *syntax.CallExpr, checkName func(string) error) error {
+	positional, kwargs, err := scanCallArgs(what, call)
 	if err != nil {
 		return err
 	}
 	if positional != 1 {
-		return fmt.Errorf("%s: implement() takes exactly one positional argument (prompt), got %d", call.Lparen, positional)
+		return fmt.Errorf("%s: %s() takes exactly one positional argument (prompt), got %d", call.Lparen, what, positional)
 	}
 	for name := range kwargs {
-		if err := checkImplementOptionName(name); err != nil {
-			return fmt.Errorf("%s: implement: %w", call.Lparen, err)
+		if err := checkName(name); err != nil {
+			return fmt.Errorf("%s: %s: %w", call.Lparen, what, err)
 		}
 	}
-	return checkLiteralModel(cfg, "implement", call, kwargs)
+	return checkLiteralModel(cfg, what, call, kwargs)
 }
 
 // stringLiteral unwraps parentheses and returns the value of a string literal.

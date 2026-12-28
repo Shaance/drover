@@ -1,8 +1,10 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -12,6 +14,21 @@ import (
 // settled lines, otherwise by dispatching to the Executor. It returns the
 // value as JSON, whether the script should see None, and a workflow error.
 func (r *runner) answer(call Call) (json.RawMessage, bool, error) {
+	return r.answerCall(call, []Status{StatusOK, StatusSchemaNull}, func(s *settleLine) error {
+		if err := r.writeArtifact(call, s.Report); err != nil {
+			return r.fail(err)
+		}
+		r.markResolved(call.Path)
+		return nil
+	}, r.dispatch)
+}
+
+// answerCall is the replay, stop-gate and re-attach controller shared by
+// review (agent) and direct (implement) calls. results lists the settled
+// statuses that return the stored value; onResult runs for one before the
+// value returns (the review artifact publish, the direct path reservation)
+// and marks the path resolved. dispatch runs a fresh or re-attached attempt.
+func (r *runner) answerCall(call Call, results []Status, onResult func(*settleLine) error, dispatch func(Call) (json.RawMessage, bool, error)) (json.RawMessage, bool, error) {
 	ks, ok := r.j.idx.lookup(call.Key)
 	terminal := ok && ks.settled()
 	if r.isStopped() {
@@ -22,17 +39,16 @@ func (r *runner) answer(call Call) (json.RawMessage, bool, error) {
 	}
 	if terminal {
 		s := ks.sett
-		switch s.Status {
-		case StatusOK, StatusSchemaNull:
-			if err := r.writeArtifact(call, s.Report); err != nil {
-				return nil, false, r.fail(err)
+		switch {
+		case slices.Contains(results, s.Status):
+			if err := onResult(s); err != nil {
+				return nil, false, err
 			}
-			r.markResolved(call.Path)
 			return s.Value, s.Status == StatusSchemaNull, nil
-		case StatusFailed:
-			call.Attempt = s.Attempt + 1 // a resume retries a failed call once
-			return r.dispatch(call)
-		case StatusUnresolved:
+		case s.Status == StatusFailed:
+			call.Attempt = s.Attempt + 1 // a resume retries a failed call
+			return dispatch(call)
+		case s.Status == StatusUnresolved:
 			r.addUnresolved(call.Path)
 			return nil, false, unresolvedError{call.Path}
 		}
@@ -46,17 +62,15 @@ func (r *runner) answer(call Call) (json.RawMessage, bool, error) {
 		call.Attempt = ks.disp.Attempt
 		call.Options.Label = ks.disp.Label
 		call.Reattached = true
-		return r.dispatch(call)
+		return dispatch(call)
 	}
 	call.Attempt = 1
-	return r.dispatch(call)
+	return dispatch(call)
 }
 
-// dispatch runs one review attempt under the concurrency cap. Per the
-// contract amendment the engine settles only from an executor Outcome with
-// status ok, failed or unresolved: a Go error, a cancelled context or any
-// other status leaves the attempt open (no settle line) and stops the
-// workflow.
+// dispatch runs one review attempt under the concurrency cap: the schema
+// compiles before any journal write, then the shared attempt guard runs the
+// executor and finish persists the settled outcome.
 func (r *runner) dispatch(call Call) (json.RawMessage, bool, error) {
 	var sch *jsonschema.Schema
 	if call.Options.Schema != nil {
@@ -66,24 +80,37 @@ func (r *runner) dispatch(call Call) (json.RawMessage, bool, error) {
 			return nil, false, r.fail(fmt.Errorf("agent %s: schema does not compile: %s", call.Path, oneLine(err.Error())))
 		}
 	}
+	return r.runAttempt(call, "agent", r.cfg.Exec.Run, reviewSettleable, func(call Call, out Outcome) (json.RawMessage, bool, error) {
+		return r.finish(call, out, sch)
+	})
+}
+
+// runAttempt executes one attempt under the concurrency cap, shared by review
+// and direct calls: the startAttempt prologue, the executor run, and the
+// cancel, error and status gates. An attempt whose outcome is unknown (a
+// cancelled context, an executor error or a status the call kind does not
+// settle from) stays open (no settle line) and stops the workflow. what names
+// the call kind in errors, run is Executor.Run or DirectExecutor.RunDirect,
+// accepts gates the outcome status, and finish persists the settled outcome.
+func (r *runner) runAttempt(call Call, what string, run func(context.Context, Call) (Outcome, error), accepts func(Status) bool, finish func(Call, Outcome) (json.RawMessage, bool, error)) (json.RawMessage, bool, error) {
 	call, release, err := r.startAttempt(call)
 	if err != nil {
 		return nil, false, err
 	}
 	defer release()
-	out, err := r.cfg.Exec.Run(r.ctx, call)
+	out, err := run(r.ctx, call)
 	if ctxErr := r.ctx.Err(); ctxErr != nil {
 		// Cancelled whatever the executor returned: the attempt's outcome is
 		// unknown, so it stays open rather than settling.
 		return nil, false, r.fail(ctxErr)
 	}
 	if err != nil {
-		return nil, false, r.fail(fmt.Errorf("agent %s: executor: %w", call.Path, err))
+		return nil, false, r.fail(fmt.Errorf("%s %s: executor: %w", what, call.Path, err))
 	}
-	if !reviewSettleable(out.Status) {
-		return nil, false, r.fail(fmt.Errorf("agent %s: executor returned unknown status %q", call.Path, out.Status))
+	if !accepts(out.Status) {
+		return nil, false, r.fail(fmt.Errorf("%s %s: executor returned unknown status %q", what, call.Path, out.Status))
 	}
-	return r.finish(call, out, sch)
+	return finish(call, out)
 }
 
 // startAttempt is the dispatch prologue shared by review and direct calls:
@@ -182,17 +209,44 @@ func checkReport(sch *jsonschema.Schema, text string) (json.RawMessage, string) 
 	return v, problem
 }
 
-// finish persists a settled outcome: report file, settle line, artifact. An
-// unresolved outcome is registered before any write, so no sibling dispatch
-// starts while a write blocks. A report write failure leaves an ok or failed
-// attempt open (no settle line); an unresolved outcome still settles, because
-// rule 4 never re-dispatches it and the next Run must report it.
+// finish persists a settled review outcome: the schema validation and one
+// correction, then the shared settle pipeline with the artifact publish as
+// its post-settle hook.
 func (r *runner) finish(call Call, out Outcome, sch *jsonschema.Schema) (json.RawMessage, bool, error) {
 	out, value, err := r.validated(call, out, sch)
 	if err != nil {
 		return nil, false, r.fail(err)
 	}
 	none := out.Status == StatusSchemaNull || out.Status == StatusFailed
+	if _, err := r.persistSettle(call, out, func(s *settleLine) error {
+		s.Value = value
+		return nil
+	}, func(report string) error {
+		// Only a result (ok or schema_null) is published as an artifact; a
+		// failed or unresolved call's partial text stays under reports/.
+		// Resolution tracking: fresh settlements via the journal's latest map,
+		// replay hits in answerCall.
+		if out.Status == StatusOK || out.Status == StatusSchemaNull {
+			return r.writeArtifact(call, report)
+		}
+		return nil
+	}); err != nil {
+		return nil, false, err
+	}
+	return value, none, nil
+}
+
+// persistSettle is the crash-safe settle pipeline shared by review and
+// direct calls. An unresolved outcome is registered before any write, so no
+// sibling dispatch starts while a write blocks. The report is written before
+// the settle line that references it: a write failure leaves a non-unresolved
+// attempt open (no settle line), while an unresolved outcome still settles,
+// because rule 4 never re-dispatches it and the next Run must report it.
+// line fills the settle line's value (and the direct worktree and verify
+// fields); post runs after the settle line lands (the review artifact
+// publish). Cancellation is checked last before the append, and a settle
+// already written is never reversed. It returns the settle line's value.
+func (r *runner) persistSettle(call Call, out Outcome, line func(*settleLine) error, post func(report string) error) (json.RawMessage, error) {
 	if out.Status == StatusUnresolved {
 		r.addUnresolved(call.Path)
 	}
@@ -203,7 +257,7 @@ func (r *runner) finish(call Call, out Outcome, sch *jsonschema.Schema) (json.Ra
 		if err != nil {
 			writeErr = fmt.Errorf("writing report for %s: %w", call.Path, err)
 			if out.Status != StatusUnresolved {
-				return nil, false, r.fail(writeErr)
+				return nil, r.fail(writeErr)
 			}
 		} else {
 			report = rel
@@ -211,31 +265,31 @@ func (r *runner) finish(call Call, out Outcome, sch *jsonschema.Schema) (json.Ra
 	}
 	s := &settleLine{
 		Type: "settle", Time: now(), Key: call.Key, Path: call.Path, Attempt: call.Attempt,
-		Status: out.Status, RunRef: out.RunRef, Value: value, Report: report, Error: out.Error,
+		Status: out.Status, RunRef: out.RunRef, Report: report, Error: out.Error,
+	}
+	if err := line(s); err != nil {
+		return nil, r.fail(err)
 	}
 	// Last decision before the settle line: a cancellation observed here
 	// leaves the attempt open; a settle already written is never reversed.
 	if ctxErr := r.ctx.Err(); ctxErr != nil {
-		return nil, false, r.fail(ctxErr)
+		return nil, r.fail(ctxErr)
 	}
 	if err := r.j.appendSettle(s); err != nil {
-		return nil, false, r.fail(fmt.Errorf("journaling settle for %s: %w", call.Path, err))
+		return nil, r.fail(fmt.Errorf("journaling settle for %s: %w", call.Path, err))
 	}
-	// Only a result (ok or schema_null) is published as an artifact; a failed or
-	// unresolved call's partial text stays under reports/. Resolution tracking:
-	// fresh settlements via the journal's latest map, replay hits in answer.
-	if out.Status == StatusOK || out.Status == StatusSchemaNull {
-		if err := r.writeArtifact(call, report); err != nil {
-			return nil, false, r.fail(err)
+	if post != nil {
+		if err := post(report); err != nil {
+			return nil, r.fail(err)
 		}
 	}
 	if writeErr != nil {
-		return nil, false, r.fail(writeErr)
+		return nil, r.fail(writeErr)
 	}
 	if out.Status == StatusUnresolved {
-		return nil, false, unresolvedError{call.Path}
+		return nil, unresolvedError{call.Path}
 	}
-	return value, none, nil
+	return s.Value, nil
 }
 
 // mergeOutcome applies a corrective turn's outcome over the previous one:

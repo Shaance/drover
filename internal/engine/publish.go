@@ -6,6 +6,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+
+	"github.com/Shaance/drover/internal/atomicfile"
 )
 
 // writeReport writes the report text to <RunDir>/reports/<key16>-<attempt>.md
@@ -40,23 +42,7 @@ func (r *runner) writeArtifact(call Call, reportRel string) error {
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return fmt.Errorf("artifact %s: %w", call.Options.Artifact, err)
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(target), ".drover-artifact-")
-	if err != nil {
-		return fmt.Errorf("artifact %s: %w", call.Options.Artifact, err)
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(content); err != nil {
-		tmp.Close()
-		return fmt.Errorf("artifact %s: %w", call.Options.Artifact, err)
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return fmt.Errorf("artifact %s: %w", call.Options.Artifact, err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("artifact %s: %w", call.Options.Artifact, err)
-	}
-	if err := os.Rename(tmp.Name(), target); err != nil {
+	if err := atomicfile.Write(target, content, 0o600); err != nil {
 		return fmt.Errorf("artifact %s: %w", call.Options.Artifact, err)
 	}
 	return nil
