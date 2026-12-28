@@ -316,6 +316,9 @@ func (s *stub) defaults(runID string, haveRun bool) int {
 		return s.defaultResume(runID, haveRun)
 	case "verify":
 		return s.defaultVerify(runID, haveRun)
+	case "clean":
+		printEnvelope(map[string]any{"ok": true, "data": map[string]any{"cleaned": runID}, "error": nil})
+		return 0
 	}
 	printEnvelope(map[string]any{"ok": false, "data": nil, "error": "stub herder: unknown command " + inv.cmd})
 	return 2

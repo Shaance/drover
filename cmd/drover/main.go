@@ -37,6 +37,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdResume(args[1:], stdout, stderr)
 	case "status":
 		return cmdStatus(args[1:], stdout, stderr)
+	case "land":
+		return cmdLand(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "drover: unknown command %q\n", args[0])
 		usage(stderr)
@@ -75,6 +77,9 @@ func usage(w io.Writer) {
   drover workflows [--repo <dir>] [--json]
   drover resume <run> [--route ...]... [--max-calls N]
   drover status <run> [--watch] [--all] [--json] [--interval <duration>]
+  drover land <run> [--packet <id>]... [--commit | --squash] [--into <branch>]
+      [--create-branch] [--verify | --no-verify] [--clean] [--dry-run]
+      [--allow-drift] [--json]
   drover -h | --help | <command> --help
 
 notes:
