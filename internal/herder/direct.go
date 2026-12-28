@@ -36,11 +36,6 @@ func (b *Backend) RunDirect(ctx context.Context, call engine.Call) (engine.Outco
 	if len(call.Direct.Paths) == 0 || len(call.Direct.Checks) == 0 {
 		return engine.Outcome{}, fmt.Errorf("direct call %s: paths and checks must both be non-empty", call.Path)
 	}
-	// The main-checkout pin is checked before dispatch and again strictly
-	// before any settle (see settleVerified).
-	if err := b.checkPin(ctx); err != nil {
-		return engine.Outcome{}, fmt.Errorf("checkout pin: %w", err)
-	}
 	briefPath, err := b.writeDirectBrief(call)
 	if err != nil {
 		return engine.Outcome{}, err
@@ -49,45 +44,24 @@ func (b *Backend) RunDirect(ctx context.Context, call engine.Call) (engine.Outco
 	if err != nil {
 		return engine.Outcome{}, err
 	}
-	args := []string{"--mode", "direct",
-		"--repo", b.cfg.Repo,
-		"--worktree", call.Direct.BaseSHA,
-		"--expected-head", call.Direct.BaseSHA,
-		"--brief", briefPath,
-		"--executor", call.Route.Executor,
-		"--model", call.Route.Model,
-		"--request-id", id}
-	if call.Route.Effort != "" {
-		args = append(args, "--effort", call.Route.Effort)
-	}
-	if call.Route.Profile != "" {
-		args = append(args, "--profile", call.Route.Profile)
-	}
+	var pathArgs []string
 	for _, p := range call.Direct.Paths {
-		args = append(args, "--path", p)
+		pathArgs = append(pathArgs, "--path", p)
 	}
-	if call.Options.Label != "" {
-		args = append(args, "--name", call.Options.Label)
-	}
-	launch, err := b.sendLaunch(ctx, directDispatchLaunch(id, !call.Reattached), args)
+	args := dispatchArgs(call, id,
+		[]string{"--mode", "direct", "--repo", b.cfg.Repo,
+			"--worktree", call.Direct.BaseSHA, "--expected-head", call.Direct.BaseSHA,
+			"--brief", briefPath},
+		nil, pathArgs)
+	// allowEmptyReport: a direct writer's deliverable is its worktree diff,
+	// not a report, so an empty report never fails the call.
+	launch, out, err := b.launchAndWait(ctx, call, directDispatchLaunch(id, !call.Reattached), args, true)
 	if err != nil {
+		// The attempt stays open.
 		return engine.Outcome{}, err
 	}
 	if launch.failed != nil {
-		return *launch.failed, nil
-	}
-	b.register(launch.runID)
-	if call.OnLaunched != nil {
-		call.OnLaunched(launch.runID)
-	}
-	// Direct observations carry --repo like every other call: real herder
-	// 0.14.0 only includes attempt and timed_out in a scoped wait and only
-	// answers the structured not_found on a scoped missing run, so an
-	// unscoped direct wait can never settle (rule 4 wedges on resume).
-	out, err := b.waitSettled(ctx, launch.runID, b.remaining(call), launch.replayed, launch.turn, waitOpts{direct: true, repo: b.cfg.Repo})
-	if err != nil {
-		// The attempt stays open; the possibly-live run stays registered.
-		return engine.Outcome{}, err
+		return out, nil
 	}
 	if out.Status != engine.StatusOK {
 		b.unregister(launch.runID)

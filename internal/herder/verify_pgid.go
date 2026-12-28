@@ -263,7 +263,11 @@ func (b *Backend) runVerifyProcess(ctx context.Context, recordPath, herderRunID 
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
-		syscall.Kill(-pgid, syscall.SIGKILL)
+		// SIGKILL only a group still alive: signaling a dead PGID can hit
+		// an unrelated process that already reused it.
+		if groupAlive(pgid) {
+			syscall.Kill(-pgid, syscall.SIGKILL)
+		}
 		reap()
 		if !waitGroupDead(pgid, verifyTermGrace) {
 			// The group refused to die: keep the record so the next resume
@@ -290,10 +294,17 @@ func (b *Backend) runVerifyProcess(ctx context.Context, recordPath, herderRunID 
 // record only once the group is confirmed dead. A live group that fails the
 // identity check is an unrelated reused process group: its stale record is
 // logged and removed without signaling anything. A group that refuses to die
-// keeps its record and returns an error refusing a concurrent verify. Records
-// from dead PGIDs, older boots or unreadable files are deleted without
-// signaling anything.
+// keeps its record and returns an error refusing a concurrent verify, and so
+// does a process-table read error, which cannot prove the recorded verify is
+// gone. Records from dead PGIDs, older boots or unreadable files are deleted
+// without signaling anything.
 func ReapOrphanVerifies(runDir, bootID string, stderr io.Writer) error {
+	return reapOrphanVerifies(runDir, bootID, stderr, proc.Group)
+}
+
+// reapOrphanVerifies is ReapOrphanVerifies with the process-group lister
+// injected, so the fail-closed read-error path is exercisable in a test.
+func reapOrphanVerifies(runDir, bootID string, stderr io.Writer, groupOf func(int) ([]proc.Process, error)) error {
 	dir := VerifyPGIDDir(runDir)
 	ents, err := os.ReadDir(dir)
 	if err != nil {
@@ -320,8 +331,15 @@ func ReapOrphanVerifies(runDir, bootID string, stderr io.Writer) error {
 			os.Remove(path)
 			continue
 		}
-		procs, err := proc.Group(rec.PGID)
-		if err != nil || !verifyGroupMatch(procs, rec) {
+		procs, err := groupOf(rec.PGID)
+		if err != nil {
+			// Fail closed: an unreadable process table cannot prove the
+			// recorded verify is gone, so the record stays and the error
+			// refuses a concurrent verify.
+			return fmt.Errorf("reap orphan verifies: reading process group %d (run %s, herder run %s): %w; keeping the record and refusing a concurrent verify",
+				rec.PGID, rec.RunID, rec.HerderRunID, err)
+		}
+		if !verifyGroupMatch(procs, rec) {
 			fmt.Fprintf(stderr, "drover: verify PGID %d (run %s, herder run %s, started %s) no longer matches a herder verify process; removing the stale record without signaling\n",
 				rec.PGID, rec.RunID, rec.HerderRunID, rec.Started.Format(time.RFC3339))
 			os.Remove(path)

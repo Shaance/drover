@@ -145,37 +145,66 @@ func (b *Backend) Run(ctx context.Context, call engine.Call) (engine.Outcome, er
 	if err != nil {
 		return engine.Outcome{}, err
 	}
-	args := []string{"--mode", "review",
-		"--repo", b.cfg.Repo, "--brief", briefPath,
-		"--executor", call.Route.Executor, "--model", call.Route.Model,
-		"--request-id", id, "--expected-head", b.cfg.ExpectedHead}
+	args := dispatchArgs(call, id,
+		[]string{"--mode", "review", "--repo", b.cfg.Repo, "--brief", briefPath},
+		[]string{"--expected-head", b.cfg.ExpectedHead}, nil)
+	launch, out, err := b.launchAndWait(ctx, call, dispatchLaunch(id, !call.Reattached), args, call.Options.Schema != nil)
+	if err != nil {
+		// The attempt stays open.
+		return engine.Outcome{}, err
+	}
+	if launch.failed != nil {
+		return out, nil
+	}
+	b.unregister(launch.runID)
+	return out, nil
+}
+
+// dispatchArgs assembles one dispatch's argv: the mode-specific core flags,
+// then the flags both modes share, then the optional --name last. Flags
+// herder expects before the optional route flags (review's --expected-head)
+// ride in before; flags that follow them (direct's --path list) ride in
+// after. The order is an external contract: stub-log tests and herder's
+// receipt hashes read the argv byte for byte.
+func dispatchArgs(call engine.Call, id string, core, before, after []string) []string {
+	args := make([]string, 0, len(core)+len(before)+len(after)+10)
+	args = append(args, core...)
+	args = append(args, "--executor", call.Route.Executor, "--model", call.Route.Model, "--request-id", id)
+	args = append(args, before...)
 	if call.Route.Effort != "" {
 		args = append(args, "--effort", call.Route.Effort)
 	}
 	if call.Route.Profile != "" {
 		args = append(args, "--profile", call.Route.Profile)
 	}
+	args = append(args, after...)
 	if call.Options.Label != "" {
 		args = append(args, "--name", call.Options.Label)
 	}
-	launch, err := b.sendLaunch(ctx, dispatchLaunch(id, !call.Reattached), args)
+	return args
+}
+
+// launchAndWait sends one keyed dispatch, registers the run, fires
+// OnLaunched and waits for settlement. A refused launch returns its failed
+// outcome with launch.failed set and nothing registered; a wait error
+// returns with the possibly-live run still registered so the resume lists it.
+func (b *Backend) launchAndWait(ctx context.Context, call engine.Call, kind launchKind, args []string, allowEmptyReport bool) (launchReply, engine.Outcome, error) {
+	launch, err := b.sendLaunch(ctx, kind, args)
 	if err != nil {
-		return engine.Outcome{}, err
+		return launchReply{}, engine.Outcome{}, err
 	}
 	if launch.failed != nil {
-		return *launch.failed, nil
+		return launch, *launch.failed, nil
 	}
 	b.register(launch.runID)
 	if call.OnLaunched != nil {
 		call.OnLaunched(launch.runID)
 	}
-	out, err := b.waitSettled(ctx, launch.runID, b.remaining(call), launch.replayed, launch.turn, waitOpts{hasSchema: call.Options.Schema != nil, repo: b.cfg.Repo})
+	out, err := b.waitSettled(ctx, launch.runID, b.remaining(call), launch.replayed, launch.turn, allowEmptyReport)
 	if err != nil {
-		// The attempt stays open; the possibly-live run stays registered.
-		return engine.Outcome{}, err
+		return launch, engine.Outcome{}, err
 	}
-	b.unregister(launch.runID)
-	return out, nil
+	return launch, out, nil
 }
 
 func (b *Backend) Correct(ctx context.Context, call engine.Call, prev engine.Outcome, problem string) (engine.Outcome, error) {
@@ -205,7 +234,7 @@ func (b *Backend) Correct(ctx context.Context, call engine.Call, prev engine.Out
 	if call.OnLaunched != nil {
 		call.OnLaunched(launch.runID)
 	}
-	out, err := b.waitSettled(ctx, launch.runID, 10*time.Minute, false, launch.turn, waitOpts{hasSchema: call.Options.Schema != nil, repo: b.cfg.Repo})
+	out, err := b.waitSettled(ctx, launch.runID, 10*time.Minute, false, launch.turn, call.Options.Schema != nil)
 	if err != nil {
 		return engine.Outcome{}, err
 	}

@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/Shaance/drover/internal/proc"
 )
 
 // TestVerifyGateBlocksExecWithoutMagic proves the pre-exec sync gate: the
@@ -225,5 +227,51 @@ func TestReapOrphanVerifiesIdentityMismatch(t *testing.T) {
 	}
 	if ents, err := os.ReadDir(dir); err != nil || len(ents) != 0 {
 		t.Errorf("stale record not removed: %v, %v", ents, err)
+	}
+}
+
+// TestReapOrphanVerifiesGroupReadErrorFailsClosed is the D11 regression test: a
+// process-table read error must not be treated as an identity mismatch. The
+// record stays, the group is never signaled, and the returned error refuses a
+// concurrent verify.
+func TestReapOrphanVerifiesGroupReadErrorFailsClosed(t *testing.T) {
+	runDir := t.TempDir()
+	dir := VerifyPGIDDir(runDir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A live group on this boot, so the record reaches the group read.
+	pgid, sleepPID, done := readyGroup(t, filepath.Join(runDir, "live.ready"))
+	defer func() {
+		syscall.Kill(-pgid, syscall.SIGKILL)
+		<-done
+	}()
+	rec := pgidRecord{PGID: pgid, BootID: "boot1", Started: time.Now(), RunID: "run1", HerderRunID: "stub-0001"}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recordPath := filepath.Join(dir, "live-1.json")
+	mustWrite(t, recordPath, data, 0o644)
+
+	readErr := errors.New("process table unreadable")
+	var stderr bytes.Buffer
+	err = reapOrphanVerifies(runDir, "boot1", &stderr, func(int) ([]proc.Process, error) {
+		return nil, readErr
+	})
+	if !errors.Is(err, readErr) {
+		t.Fatalf("err = %v, want the group read error wrapped", err)
+	}
+	if _, serr := os.Stat(recordPath); serr != nil {
+		t.Errorf("record removed on a read error: %v", serr)
+	}
+	if !groupAlive(pgid) {
+		t.Errorf("group %d was signaled on a read error", pgid)
+	}
+	if err := syscall.Kill(sleepPID, 0); err != nil {
+		t.Errorf("group member %d was signaled: %v", sleepPID, err)
+	}
+	if strings.Contains(stderr.String(), "without signaling") {
+		t.Errorf("stderr = %q, want no stale-record line on a read error", stderr.String())
 	}
 }

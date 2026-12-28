@@ -705,3 +705,76 @@ func TestRequireCleanTrackedRunsNoConfiguredFilters(t *testing.T) {
 		t.Errorf("configured filter program ran: %s exists", marker)
 	}
 }
+
+// TestRequireCleanTrackedFilterArgsInArgvNotEnv is the D10 regression test: the
+// filter overrides must ride in argv (-c filter.<name>.clean= ...), never in
+// the environment, where a bare "-c" entry is malformed and a "filter.*=" entry
+// configures nothing. A git wrapper first on PATH records each invocation's
+// argv and environment; the shell drops a bare "-c" env entry at startup, so
+// the filter.* entries are the leak canary — the bug appended the whole
+// override slice to env, so any one of them proves it.
+func TestRequireCleanTrackedFilterArgsInArgvNotEnv(t *testing.T) {
+	isolateEnv(t)
+	dir := newRepo(t)
+	git(t, dir, "config", "filter.lfs.clean", "cat")
+	git(t, dir, "config", "filter.lfs.process", "cat")
+
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(t.TempDir(), "argv-env.log")
+	wrapper := filepath.Join(t.TempDir(), "git")
+	writeFile(t, wrapper, "#!/bin/sh\n{\necho CMD\nfor a in \"$@\"; do printf 'A:%s\\n' \"$a\"; done\n/usr/bin/printenv | while IFS= read -r l; do printf 'P:%s\\n' \"$l\"; done\necho END\n} >> '"+log+"'\nexec '"+real+"' \"$@\"\n")
+	if err := os.Chmod(wrapper, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", filepath.Dir(wrapper)+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	if err := RequireCleanTracked(context.Background(), dir); err != nil {
+		t.Fatalf("RequireCleanTracked: %v", err)
+	}
+
+	data, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type invocation struct {
+		argv, env []string
+	}
+	var invs []invocation
+	for _, ln := range strings.Split(string(data), "\n") {
+		switch {
+		case ln == "CMD":
+			invs = append(invs, invocation{})
+		case ln == "END" || ln == "":
+		case strings.HasPrefix(ln, "A:"):
+			invs[len(invs)-1].argv = append(invs[len(invs)-1].argv, ln[2:])
+		case strings.HasPrefix(ln, "P:"):
+			invs[len(invs)-1].env = append(invs[len(invs)-1].env, ln[2:])
+		}
+	}
+	want := []string{"-c", "filter.lfs.clean=", "-c", "filter.lfs.process="}
+	var revParse, diffs int
+	for _, inv := range invs {
+		for _, e := range inv.env {
+			if strings.HasPrefix(e, "filter.") {
+				t.Errorf("filter override leaked into the environment of git %v: %q", inv.argv, e)
+			}
+		}
+		switch {
+		case slices.Contains(inv.argv, "rev-parse"):
+			revParse++
+		case slices.Contains(inv.argv, "diff"):
+			diffs++
+		default:
+			continue // the config enumeration call carries no overrides by design
+		}
+		if !hasSubslice(inv.argv, want) {
+			t.Errorf("git %v carries no filter overrides in argv", inv.argv)
+		}
+	}
+	if revParse == 0 || diffs == 0 {
+		t.Errorf("saw %d rev-parse and %d diff invocations, want at least one of each", revParse, diffs)
+	}
+}

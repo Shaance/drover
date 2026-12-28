@@ -224,19 +224,24 @@ func Read(ctx context.Context, repo string) (Pin, error) {
 	if !os.SameFile(rootInfo, argInfo) {
 		return Pin{}, &notRootError{repo: repo, root: root}
 	}
-	head, err := gitOut(ctx, repo, nil, "rev-parse", "--verify", "HEAD")
-	if err != nil {
-		return Pin{}, notWorkTree(repo, err)
-	}
 	fa, drivers, err := filterArgs(ctx, repo)
 	if err != nil {
 		return Pin{}, err
 	}
-	gitDir, err := gitOut(ctx, repo, nil, slices.Concat(fa, []string{"rev-parse", "--absolute-git-dir"})...)
+	// One rev-parse for the git dir and HEAD, carrying the filter overrides
+	// in argv: an unborn HEAD still fails as ErrNotWorkTree, and the root
+	// check above has already returned notRootError for a subdirectory.
+	// rev-parse prints immediate flags during its scan and a verified rev
+	// after it, so the git dir line comes first.
+	rev, err := gitOut(ctx, repo, nil, slices.Concat(fa, []string{"rev-parse", "--absolute-git-dir", "--verify", "HEAD"})...)
 	if err != nil {
-		return Pin{}, fmt.Errorf("checkout %s: %w", repo, err)
+		return Pin{}, notWorkTree(repo, err)
 	}
-	env, cleanup, err := scratchIndex(strings.TrimSpace(gitDir))
+	parts := strings.Split(strings.TrimSpace(rev), "\n")
+	if len(parts) != 2 {
+		return Pin{}, fmt.Errorf("checkout %s: unexpected rev-parse output %q", repo, rev)
+	}
+	env, cleanup, err := scratchIndex(parts[0])
 	if err != nil {
 		return Pin{}, fmt.Errorf("checkout %s: %w", repo, err)
 	}
@@ -246,7 +251,7 @@ func Read(ctx context.Context, repo string) (Pin, error) {
 			return Pin{}, err
 		}
 	}
-	pin := Pin{Head: strings.TrimSpace(head)}
+	pin := Pin{Head: parts[1]}
 
 	h := sha256.New()
 	// The diff streams straight into the hash; it is never buffered whole.
@@ -346,7 +351,7 @@ func RequireCleanTracked(ctx context.Context, repo string) error {
 	if err != nil {
 		return err
 	}
-	gitDir, err := gitOut(ctx, repo, fa, "rev-parse", "--absolute-git-dir")
+	gitDir, err := gitOut(ctx, repo, nil, slices.Concat(fa, []string{"rev-parse", "--absolute-git-dir"})...)
 	if err != nil {
 		return notWorkTree(repo, err)
 	}

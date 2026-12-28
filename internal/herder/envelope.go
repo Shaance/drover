@@ -142,9 +142,6 @@ type runReply struct {
 
 // directStatusData decodes the pre-verify status reply of a direct call.
 type directStatusData struct {
-	Outcome     string `json:"outcome"`
-	Observation struct {
-		State string `json:"state"`
-	} `json:"observation"`
+	statusData
 	Run runView `json:"run"`
 }
