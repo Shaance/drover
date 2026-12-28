@@ -326,6 +326,26 @@ func TestRulesF6bDebrisWithoutMetaNeverRecommendsResume(t *testing.T) {
 	}
 }
 
+// TestRulesF6fFooterMatchesRecommendOnCheckError pins the F6 invariant on
+// the error action: footerLines (human text) and recommend (--json) render
+// the same guidance from the one shared classification.
+func TestRulesF6fFooterMatchesRecommendOnCheckError(t *testing.T) {
+	for _, counts := range []countsView{{Running: 1}, {}} {
+		s := &snapshot{RunID: "r1", Status: "error", hasMeta: true, Counts: counts}
+		if got := s.action(); got != actCheckError {
+			t.Fatalf("action = %v, want actCheckError (counts %+v)", got, counts)
+		}
+		rec := s.recommend()
+		if !strings.Contains(rec, "check the run error") || !strings.Contains(rec, "drover resume r1") {
+			t.Errorf("recommend = %q, want the error/resume guidance (counts %+v)", rec, counts)
+		}
+		foot := footerLines(s, renderOpts{})
+		if len(foot) != 1 || !strings.Contains(foot[0], "check the run error") || !strings.Contains(foot[0], "drover resume r1 retries open calls") {
+			t.Errorf("footer = %v, want the same error/resume guidance as recommend (counts %+v)", foot, counts)
+		}
+	}
+}
+
 func TestRulesF6cMixedVerifyFailedAndFailed(t *testing.T) {
 	s := &snapshot{RunID: "r1", Status: "ok", hasMeta: true,
 		Counts: countsView{VerifyFailed: 1, Failed: 1}}
@@ -650,6 +670,32 @@ func TestRulesQueuedDedupByPath(t *testing.T) {
 	if len(s.Calls) != 1 || s.Counts.Queued != 1 || s.Calls[0].Label != "new" {
 		t.Fatalf("got %d calls (queued=%d, calls=%+v), want 1 headline with label=new",
 			len(s.Calls), s.Counts.Queued, s.Calls)
+	}
+}
+
+// TestRulesQueuedDistinctPathsSharedEmptyKey pins the pass-2 review finding:
+// two distinct unjournaled paths that share an empty key must both survive
+// (sorted by key then path), never collapse into one nondeterministic
+// map-entry overwrite.
+func TestRulesQueuedDistinctPathsSharedEmptyKey(t *testing.T) {
+	dir := t.TempDir()
+	runDir := filepath.Join(dir, "run")
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	rulesMeta(t, runDir, "r1", "running", now.Add(-time.Minute), "")
+	rulesProgress(t, runDir,
+		rulesStart(now.Add(-50*time.Second)),
+		rulesQueued(now.Add(-40*time.Second), "", "main/b"),
+		rulesQueued(now.Add(-30*time.Second), "", "main/a"),
+	)
+	for i := 0; i < 10; i++ {
+		s := rulesBuild(t, runDir, "r1", now, true)
+		if len(s.Calls) != 2 || s.Counts.Queued != 2 {
+			t.Fatalf("build %d: got %d calls (queued=%d), want both paths to survive the shared empty key",
+				i, len(s.Calls), s.Counts.Queued)
+		}
+		if s.Calls[0].Path != "main/a" || s.Calls[1].Path != "main/b" {
+			t.Fatalf("build %d: calls = %+v, want deterministic (key, path) order main/a then main/b", i, s.Calls)
+		}
 	}
 }
 

@@ -166,11 +166,12 @@ func scanEventTail(f *os.File, size int64) string {
 		off  int64
 		data []byte
 	}
-	var chunks []chunk // descending offsets, together covering [off, size)
-	var bounds []int64 // absolute offsets of '\n' inside the coverage, ascending
+	var chunks []chunk // descending offsets, together covering [off, actualEnd)
+	var bounds []int64 // absolute offsets of '\n' inside the coverage, descending
 	off := size
 	tried := 0 // rightmost complete segments already rejected
 	total := int64(0)
+	var actualEnd int64 // highest byte offset actually read, clamped on shrink
 	var scratch []byte
 	// assemble copies [L, R) out of the chunks into scratch.
 	assemble := func(L, R int64) []byte {
@@ -213,19 +214,23 @@ func scanEventTail(f *os.File, size int64) string {
 		if read > 0 {
 			data = data[:read]
 			total += int64(read)
+			if end := off + int64(read); end > actualEnd {
+				actualEnd = end
+			}
 			// New offsets are smaller than all recorded ones (we read
-			// backwards), so they prepend to keep bounds ascending.
-			var fresh []int64
-			for i, b := range data {
-				if b == '\n' {
-					fresh = append(fresh, off+int64(i))
+			// backwards), so they append to keep bounds descending.
+			for i := len(data) - 1; i >= 0; i-- {
+				if data[i] == '\n' {
+					bounds = append(bounds, off+int64(i))
 				}
 			}
-			bounds = append(fresh, bounds...)
 			chunks = append(chunks, chunk{off, data})
 		}
 		if err != nil && err != io.EOF {
 			break // real read error: scan what we have
+		}
+		if len(chunks) == 0 {
+			break // nothing read yet: a concurrent shrink moved EOF past us
 		}
 		// Try complete segments from the EOF side leftward. Segment j is
 		// bounded right by R_j and left by L_j; the leftmost segment
@@ -236,18 +241,21 @@ func scanEventTail(f *os.File, size int64) string {
 			}
 			var L, R int64
 			if j == 0 {
-				R = size
+				// The rightmost segment ends at the highest byte actually
+				// read, never at the stale size: a concurrent shrink must
+				// not zero-pad unread bytes past EOF into the parse.
+				R = actualEnd
 				if len(bounds) == 0 {
 					L = off
 				} else {
-					L = bounds[len(bounds)-1] + 1
+					L = bounds[0] + 1
 				}
 			} else {
-				R = bounds[len(bounds)-j]
+				R = bounds[j-1]
 				if j == len(bounds) {
 					L = off
 				} else {
-					L = bounds[len(bounds)-j-1] + 1
+					L = bounds[j] + 1
 				}
 			}
 			if L == off && off > 0 {

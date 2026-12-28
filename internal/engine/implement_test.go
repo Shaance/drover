@@ -548,6 +548,30 @@ func TestPathScopeNestedChain(t *testing.T) {
 	}
 }
 
+// TestDirectSpecMutationCannotBypassOverlap pins the executor-boundary
+// invariant: an executor mutating the slice its own Direct.Paths() call
+// returned must not corrupt the reservation a sibling's overlap check reads.
+func TestDirectSpecMutationCannotBypassOverlap(t *testing.T) {
+	const base = "0123456789abcdef0123456789abcdef01234567"
+	spec, err := NewDirectSpec(base, []string{"src"}, []string{"make"}, []string{"*.tmp"}, false)
+	if err != nil {
+		t.Fatalf("NewDirectSpec: %v", err)
+	}
+	root := newPathScope(nil)
+	// Call A reserves through the accessor, exactly as dispatchDirect does.
+	if err := root.reserve("a", spec.Paths(), spec.AllowOverlap()); err != nil {
+		t.Fatalf("reserve a: %v", err)
+	}
+	// The executor mutates the path slice handed to its own call.
+	call := DirectCall{Key: "a", Direct: spec}
+	call.Direct.Paths()[0] = "other"
+	// Sibling B reserving a path overlapping A's original reservation must
+	// still be refused.
+	if err := root.reserve("b", []string{"src/file.go"}, false); err == nil {
+		t.Error("overlap accepted after the executor mutated its Paths() result, want refused")
+	}
+}
+
 // TestImplementNestedParallelOverlap: an implement() inside a nested
 // parallel() frame cannot bypass the enclosing frame's path reservations.
 func TestImplementNestedParallelOverlap(t *testing.T) {

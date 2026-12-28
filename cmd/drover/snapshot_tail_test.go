@@ -49,6 +49,20 @@ func TestScanEventTailToleratesShrink(t *testing.T) {
 	}
 }
 
+func TestScanEventTailShrinkNoTrailingNewline(t *testing.T) {
+	// The recorded size is stale (the file shrank concurrently) and the
+	// final valid JSON line has no trailing newline: the scan must parse
+	// the bytes actually read, never zero-pad up to the stale size.
+	f := tailWrite(t, "{\"title\":\"a\"}\n{\"title\":\"b\"}")
+	if got := scanEventTail(f, 100); got != "b" {
+		t.Errorf("scanEventTail shrink without trailing newline = %q, want b", got)
+	}
+	g := tailWrite(t, "{\"title\":\"solo\"}")
+	if got := scanEventTail(g, 100); got != "solo" {
+		t.Errorf("scanEventTail single line without trailing newline = %q, want solo", got)
+	}
+}
+
 func TestScanEventTailCapSkipsHugeLine(t *testing.T) {
 	// A single line larger than the 256 KiB cap yields no kind rather than
 	// a truncated parse.

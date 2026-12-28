@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"maps"
 	"os"
 	"slices"
@@ -240,13 +241,18 @@ func buildSnapshot(runDir, runID string, now time.Time, inProcess bool) (*snapsh
 		}
 	}
 	if !s.hasMeta || s.Status == "running" {
-		queued := make(map[string]engine.ProgressEvent, len(queuedByPath))
-		for _, e := range queuedByPath {
-			queued[e.Key] = e
-		}
-		// Sorted key order: map iteration order must never shuffle calls[].
-		for _, key := range slices.Sorted(maps.Keys(queued)) {
-			s.Calls = append(s.Calls, s.projectQueued(queued[key], now))
+		// Sorted by (key, path): map iteration order must never shuffle
+		// calls[], and distinct paths sharing one key all survive instead
+		// of being nondeterministically overwritten in a re-keyed map.
+		queued := slices.Collect(maps.Values(queuedByPath))
+		slices.SortFunc(queued, func(a, b engine.ProgressEvent) int {
+			if c := cmp.Compare(a.Key, b.Key); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Path, b.Path)
+		})
+		for _, e := range queued {
+			s.Calls = append(s.Calls, s.projectQueued(e, now))
 		}
 	}
 	s.noCalls = len(s.Calls) == 0

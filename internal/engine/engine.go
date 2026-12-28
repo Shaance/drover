@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"go.starlark.net/starlark"
@@ -58,14 +59,17 @@ type DirectSpec struct {
 	allowOverlap bool
 }
 
-// Paths is the call's normalized relative path list.
-func (d DirectSpec) Paths() []string { return d.paths }
+// Paths is the call's normalized relative path list. It returns a copy:
+// the spec is frozen after validation, so an executor mutating the returned
+// slice can neither race the pathScope reservation nor corrupt the spec.
+func (d DirectSpec) Paths() []string { return slices.Clone(d.paths) }
 
-// Checks is the call's verify command list.
-func (d DirectSpec) Checks() []string { return d.checks }
+// Checks is the call's verify command list, a copy (see Paths).
+func (d DirectSpec) Checks() []string { return slices.Clone(d.checks) }
 
-// IgnoreGlobs is the call's untracked-file ignore list for verify.
-func (d DirectSpec) IgnoreGlobs() []string { return d.ignoreGlobs }
+// IgnoreGlobs is the call's untracked-file ignore list for verify, a copy
+// (see Paths).
+func (d DirectSpec) IgnoreGlobs() []string { return slices.Clone(d.ignoreGlobs) }
 
 // BaseSHA is the pinned commit the managed worktree bases on.
 func (d DirectSpec) BaseSHA() string { return d.baseSHA }
@@ -105,7 +109,9 @@ func NewDirectSpec(baseSHA string, paths, checks, ignoreGlobs []string, allowOve
 			return DirectSpec{}, fmt.Errorf("ignore_globs[%d] must be non-empty", i)
 		}
 	}
-	return DirectSpec{paths: norm, checks: checks, ignoreGlobs: ignoreGlobs, baseSHA: baseSHA, allowOverlap: allowOverlap}, nil
+	// Clone the caller's slices: the spec owns its state, so mutating the
+	// constructor inputs afterwards cannot alter the validated contract.
+	return DirectSpec{paths: norm, checks: slices.Clone(checks), ignoreGlobs: slices.Clone(ignoreGlobs), baseSHA: baseSHA, allowOverlap: allowOverlap}, nil
 }
 
 // isPinnedSHA reports whether s is a full 40-char lowercase hex commit ID.
@@ -220,7 +226,6 @@ type Config struct {
 	MaxCalls    int
 	BaseSHA     string
 	CleanTracks func(context.Context) error
-	VerifyCap   int
 	Exec        Executor
 	Routes      Resolver
 	Progress    io.Writer

@@ -68,4 +68,40 @@ func TestNewDirectSpec(t *testing.T) {
 			t.Errorf("zero DirectSpec = %+v, want all empty", zero)
 		}
 	})
+	t.Run("spec is immutable against caller and accessor mutation", func(t *testing.T) {
+		paths := []string{"src/"}
+		checks := []string{"make"}
+		globs := []string{"*.tmp"}
+		spec, err := NewDirectSpec(base, paths, checks, globs, false)
+		if err != nil {
+			t.Fatalf("NewDirectSpec: %v", err)
+		}
+		// Mutating the constructor inputs after construction must not
+		// alter the validated spec.
+		paths[0] = "evil"
+		checks[0] = "evil"
+		globs[0] = "evil"
+		if got := spec.Paths(); len(got) != 1 || got[0] != "src" {
+			t.Errorf("Paths after caller mutation = %v, want [src]", got)
+		}
+		if got := spec.Checks(); len(got) != 1 || got[0] != "make" {
+			t.Errorf("Checks after caller mutation = %v, want [make]", got)
+		}
+		if got := spec.IgnoreGlobs(); len(got) != 1 || got[0] != "*.tmp" {
+			t.Errorf("IgnoreGlobs after caller mutation = %v, want [*.tmp]", got)
+		}
+		// Mutating an accessor result must not alter the spec either.
+		spec.Paths()[0] = "evil"
+		spec.Checks()[0] = "evil"
+		spec.IgnoreGlobs()[0] = "evil"
+		if got := spec.Paths(); got[0] != "src" {
+			t.Errorf("Paths after accessor mutation = %v, want [src]", got)
+		}
+		if got := spec.Checks(); got[0] != "make" {
+			t.Errorf("Checks after accessor mutation = %v, want [make]", got)
+		}
+		if got := spec.IgnoreGlobs(); got[0] != "*.tmp" {
+			t.Errorf("IgnoreGlobs after accessor mutation = %v, want [*.tmp]", got)
+		}
+	})
 }

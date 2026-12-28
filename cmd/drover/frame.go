@@ -94,6 +94,8 @@ func footerLines(s *snapshot, o renderOpts) []string {
 		return []string{fmt.Sprintf("inspect the failed verification worktree(s) (terminal; not retried on resume): drover status %s · run: drover resume %s retries the failed calls", s.RunID, s.RunID)}
 	case actResumeFailed:
 		return []string{fmt.Sprintf("run: drover resume %s retries the failed calls", s.RunID)}
+	case actCheckError:
+		return []string{fmt.Sprintf("check the run error; drover resume %s retries open calls", s.RunID)}
 	}
 	// actWaitIdle, actWait and any other live run keep the watch hint.
 	if s.Alive {
