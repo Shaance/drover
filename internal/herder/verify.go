@@ -96,8 +96,8 @@ func reusableVerification(vs []verification, turn int, checks []string, worktree
 }
 
 // receiptOf builds the engine receipt from a stored verification.
-func receiptOf(v verification) *engine.VerifyReceipt {
-	r := &engine.VerifyReceipt{Verdict: v.Verdict, ScopeOK: scopeOK(v)}
+func receiptOf(v verification) engine.VerifyReceipt {
+	r := engine.VerifyReceipt{Verdict: v.Verdict, ScopeOK: scopeOK(v)}
 	for _, c := range userChecks(v) {
 		r.Checks = append(r.Checks, engine.CheckResult{
 			Cmd:      c.Command,
@@ -111,7 +111,7 @@ func receiptOf(v verification) *engine.VerifyReceipt {
 // verifyDirect runs the verify stage of a direct call whose writer finished:
 // the pre-verify status read and reuse check, the gated herder verify, and
 // the settlement. text is the writer's report text, kept on the outcome.
-func (b *Backend) verifyDirect(ctx context.Context, call engine.Call, launch launchReply, text string) (engine.Outcome, error) {
+func (b *Backend) verifyDirect(ctx context.Context, call engine.DirectCall, launch launchReply, text string) (engine.DirectOutcome, error) {
 	runID, turn := launch.runID, launch.turn
 	// The verify semaphore serializes herder verify behind the caller's cap
 	// slot; the fixed acquire order (cap, then verify) cannot deadlock.
@@ -119,20 +119,20 @@ func (b *Backend) verifyDirect(ctx context.Context, call engine.Call, launch lau
 	case b.verifySem <- struct{}{}:
 		defer func() { <-b.verifySem }()
 	case <-ctx.Done():
-		return engine.Outcome{}, ctx.Err()
+		return engine.DirectOutcome{}, ctx.Err()
 	}
 	var st directStatusData
 	if err := b.observe(ctx, opStatus, runID, &st); err != nil {
-		return engine.Outcome{}, err
+		return engine.DirectOutcome{}, err
 	}
 	if st.Outcome == "not_found" || st.Run.ID == "" {
-		return engine.Outcome{}, fmt.Errorf("herder status %s: no run in the reply before verify; the attempt stays open", runID)
+		return engine.DirectOutcome{}, fmt.Errorf("herder status %s: no run in the reply before verify; the attempt stays open", runID)
 	}
 	if st.Run.Attempt != turn {
-		return engine.Outcome{}, fmt.Errorf("herder status %s records run attempt %d, want this attempt's turn %d; the attempt stays open", runID, st.Run.Attempt, turn)
+		return engine.DirectOutcome{}, fmt.Errorf("herder status %s records run attempt %d, want this attempt's turn %d; the attempt stays open", runID, st.Run.Attempt, turn)
 	}
 	if err := b.checkSourceRepo(st.Run.SourceRepo); err != nil {
-		return engine.Outcome{}, err
+		return engine.DirectOutcome{}, err
 	}
 	worktree := ""
 	if st.Run.WorktreeManaged {
@@ -145,18 +145,18 @@ func (b *Backend) verifyDirect(ctx context.Context, call engine.Call, launch lau
 	// commands, verdict shape and still-present managed worktree all match,
 	// and still passes through settleVerified's pin check before any settle.
 	if call.Reattached {
-		if v, ok := reusableVerification(st.Run.Verifications, turn, call.Direct.Checks, worktree); ok {
+		if v, ok := reusableVerification(st.Run.Verifications, turn, call.Direct.Checks(), worktree); ok {
 			return b.settleVerified(ctx, call, runID, worktree, text, v)
 		}
 	}
 	verifyArgs := []string{runID}
-	for _, p := range call.Direct.Paths {
+	for _, p := range call.Direct.Paths() {
 		verifyArgs = append(verifyArgs, "--path", p)
 	}
-	for _, c := range call.Direct.Checks {
+	for _, c := range call.Direct.Checks() {
 		verifyArgs = append(verifyArgs, "--check", c)
 	}
-	for _, g := range call.Direct.IgnoreGlobs {
+	for _, g := range call.Direct.IgnoreGlobs() {
 		verifyArgs = append(verifyArgs, "--ignore-glob", g)
 	}
 	// NO --repo flag: drover omits it and validates data.run.source_repo
@@ -171,47 +171,46 @@ func (b *Backend) verifyDirect(ctx context.Context, call engine.Call, launch lau
 		// Deadline expiry with the parent alive: the pin is verified, then
 		// the attempt settles verify_failed (terminal, never retried).
 		if err := b.checkPin(ctx); err != nil {
-			return engine.Outcome{}, fmt.Errorf("checkout pin: %w", err)
+			return engine.DirectOutcome{}, fmt.Errorf("checkout pin: %w", err)
 		}
-		return engine.Outcome{Status: engine.StatusVerifyFailed, Text: text, RunRef: runID, Worktree: worktree,
-			Verify: &engine.VerifyReceipt{Verdict: "timeout"},
-			Error:  fmt.Sprintf("herder verify %s exceeded the %s verify deadline", runID, b.verifyDeadline())}, nil
+		return engine.DirectVerifyFailed(text, runID, worktree, engine.VerifyReceipt{Verdict: "timeout"},
+			fmt.Sprintf("herder verify %s exceeded the %s verify deadline", runID, b.verifyDeadline())), nil
 	}
 	if verr != nil && !errors.Is(verr, errVerifyExit) {
 		// Cancelled context or a start failure: the attempt stays open.
-		return engine.Outcome{}, verr
+		return engine.DirectOutcome{}, verr
 	}
 	env, perr := parseEnvelope(out)
 	if perr != nil {
-		return engine.Outcome{}, fmt.Errorf("herder verify %s: %w", runID, perr)
+		return engine.DirectOutcome{}, fmt.Errorf("herder verify %s: %w", runID, perr)
 	}
 	var reply runReply
 	if derr := observerData(env, verr, "verify", runID, &reply); derr != nil {
-		return engine.Outcome{}, derr
+		return engine.DirectOutcome{}, derr
 	}
 	if reply.Run.ID == "" {
 		msg := reply.Message
 		if msg == "" {
 			msg = env.Error
 		}
-		return engine.Outcome{}, fmt.Errorf("herder verify %s: no run in the reply: %s; the attempt stays open", runID, msg)
+		return engine.DirectOutcome{}, fmt.Errorf("herder verify %s: no run in the reply: %s; the attempt stays open", runID, msg)
 	}
 	if err := b.checkSourceRepo(reply.Run.SourceRepo); err != nil {
-		return engine.Outcome{}, err
+		return engine.DirectOutcome{}, err
 	}
 	if reply.Run.Attempt != turn {
-		return engine.Outcome{}, fmt.Errorf("herder verify %s reply records run attempt %d, want this attempt's turn %d; the attempt stays open", runID, reply.Run.Attempt, turn)
+		return engine.DirectOutcome{}, fmt.Errorf("herder verify %s reply records run attempt %d, want this attempt's turn %d; the attempt stays open", runID, reply.Run.Attempt, turn)
 	}
 	if len(reply.Run.Verifications) <= prevCount {
-		return engine.Outcome{}, fmt.Errorf("herder verify %s appended no fresh verification (have %d, want more than %d); the attempt stays open",
+		return engine.DirectOutcome{}, fmt.Errorf("herder verify %s appended no fresh verification (have %d, want more than %d); the attempt stays open",
 			runID, len(reply.Run.Verifications), prevCount)
 	}
 	v := reply.Run.Verifications[len(reply.Run.Verifications)-1]
 	if v.Attempt != turn {
-		return engine.Outcome{}, fmt.Errorf("herder verify %s recorded attempt %d, want this attempt's turn %d; the attempt stays open", runID, v.Attempt, turn)
+		return engine.DirectOutcome{}, fmt.Errorf("herder verify %s recorded attempt %d, want this attempt's turn %d; the attempt stays open", runID, v.Attempt, turn)
 	}
-	if !checksMatch(v, call.Direct.Checks) {
-		return engine.Outcome{}, fmt.Errorf("herder verify %s recorded different check commands than this call requested; the attempt stays open", runID)
+	if !checksMatch(v, call.Direct.Checks()) {
+		return engine.DirectOutcome{}, fmt.Errorf("herder verify %s recorded different check commands than this call requested; the attempt stays open", runID)
 	}
 	return b.settleVerified(ctx, call, runID, worktree, text, v)
 }
@@ -220,24 +219,21 @@ func (b *Backend) verifyDirect(ctx context.Context, call engine.Call, launch lau
 // main-checkout pin strictly before returning the settled outcome: ok iff the
 // verdict is pass and the scope row passed, verify_failed otherwise. A pin
 // drift is a Go error, never a settled ok.
-func (b *Backend) settleVerified(ctx context.Context, call engine.Call, runID, worktree, text string, v verification) (engine.Outcome, error) {
+func (b *Backend) settleVerified(ctx context.Context, call engine.DirectCall, runID, worktree, text string, v verification) (engine.DirectOutcome, error) {
 	receipt := receiptOf(v)
-	changed, err := b.changedFiles(ctx, worktree, call.Direct.BaseSHA)
+	changed, err := b.changedFiles(ctx, worktree, call.Direct.BaseSHA())
 	if err != nil {
-		return engine.Outcome{}, err
+		return engine.DirectOutcome{}, err
 	}
 	receipt.ChangedFiles = changed
 	if err := b.checkPin(ctx); err != nil {
-		return engine.Outcome{}, fmt.Errorf("checkout pin: %w", err)
+		return engine.DirectOutcome{}, fmt.Errorf("checkout pin: %w", err)
 	}
-	out := engine.Outcome{Text: text, RunRef: runID, Worktree: worktree, Verify: receipt}
 	if v.Verdict == "pass" && receipt.ScopeOK {
-		out.Status = engine.StatusOK
-		return out, nil
+		return engine.DirectOK(text, runID, worktree, receipt), nil
 	}
-	out.Status = engine.StatusVerifyFailed
-	out.Error = fmt.Sprintf("herder verify %s settled verdict %q (scope ok: %v)", runID, v.Verdict, receipt.ScopeOK)
-	return out, nil
+	return engine.DirectVerifyFailed(text, runID, worktree, receipt,
+		fmt.Sprintf("herder verify %s settled verdict %q (scope ok: %v)", runID, v.Verdict, receipt.ScopeOK)), nil
 }
 
 // checkSourceRepo fails closed unless the source repo herder recorded is the

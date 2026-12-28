@@ -46,7 +46,7 @@ func compactJSON(raw json.RawMessage) string {
 // renders byte-identical bytes; the block set and wording satisfy
 // check_brief.sh direct with zero warnings, including the "Rejected
 // alternative:" escape hatch the surface-word lint requires.
-func renderDirectBrief(call engine.Call) []byte {
+func renderDirectBrief(call engine.DirectCall) []byte {
 	var sb strings.Builder
 	sb.WriteString("<task>\n")
 	sb.WriteString(call.Prompt)
@@ -54,12 +54,10 @@ func renderDirectBrief(call engine.Call) []byte {
 	sb.WriteString("<workstream_contract>\n")
 	sb.WriteString("Repository and working directory: the detached worktree herder created for this run at the pinned base commit; edit only inside it.\n")
 	sb.WriteString("Authorized paths:\n")
-	if call.Direct != nil {
-		for _, p := range call.Direct.Paths {
-			sb.WriteString("- ")
-			sb.WriteString(p)
-			sb.WriteString("\n")
-		}
+	for _, p := range call.Direct.Paths() {
+		sb.WriteString("- ")
+		sb.WriteString(p)
+		sb.WriteString("\n")
 	}
 	sb.WriteString("Read-only: everything outside Authorized paths and the main checkout\n")
 	sb.WriteString("Rejected alternative: none, no new surface\n")
@@ -78,17 +76,15 @@ func renderDirectBrief(call engine.Call) []byte {
 	sb.WriteString("</default_follow_through_policy>\n")
 	sb.WriteString("<verification_loop>\n")
 	sb.WriteString("Run these checks in the worktree before finishing, and keep refining until they pass:\n")
-	if call.Direct != nil {
-		for _, c := range call.Direct.Checks {
-			sb.WriteString("- ")
-			sb.WriteString(c)
-			sb.WriteString("\n")
-		}
-		for _, g := range call.Direct.IgnoreGlobs {
-			sb.WriteString("Untracked files matching this glob are ignored by verify: ")
-			sb.WriteString(g)
-			sb.WriteString("\n")
-		}
+	for _, c := range call.Direct.Checks() {
+		sb.WriteString("- ")
+		sb.WriteString(c)
+		sb.WriteString("\n")
+	}
+	for _, g := range call.Direct.IgnoreGlobs() {
+		sb.WriteString("Untracked files matching this glob are ignored by verify: ")
+		sb.WriteString(g)
+		sb.WriteString("\n")
 	}
 	sb.WriteString("</verification_loop>\n")
 	sb.WriteString("<economy_contract>\n")
@@ -102,7 +98,7 @@ func renderDirectBrief(call engine.Call) []byte {
 
 // writeDirectBrief writes the direct brief idempotently: a replay reuses the
 // existing bytes, and a mismatch is a determinism bug and a Go error.
-func (b *Backend) writeDirectBrief(call engine.Call) (string, error) {
+func (b *Backend) writeDirectBrief(call engine.DirectCall) (string, error) {
 	path := filepath.Join(b.cfg.RunDir, "briefs", fmt.Sprintf("%s-%d.md", key16(call.Key), call.Attempt))
 	if err := writeOnce(path, renderDirectBrief(call)); err != nil {
 		return "", fmt.Errorf("direct brief: %w", err)

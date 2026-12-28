@@ -296,8 +296,8 @@ def main():
 		// Fix 12: a Correct that returns a failed Outcome with empty text and
 		// run ref leaves the first turn's report and reference in the settle.
 		fake := &fakeExec{
-			reportText:    map[string]string{"s": "first report without a block"},
-			correctStatus: map[string]Status{"s": StatusFailed},
+			reportText:        map[string]string{"s": "first report without a block"},
+			correctOutcomeFor: map[string]Outcome{"s": Failed("", "", "")},
 		}
 		cfg := testConfig(t, fake, fakeResolver{})
 		result, err := runScript(t, cfg, script, "")
@@ -543,28 +543,32 @@ func TestArtifactOnlyForResults(t *testing.T) {
 	script := `def main():
     return agent("p", model="m", label="x", artifact="out/report.md")
 `
-	for _, st := range []Status{StatusFailed, StatusUnresolved} {
-		t.Run(string(st), func(t *testing.T) {
-			fake := &fakeExec{
-				rawStatusFor: map[string]Status{"x": st},
-				rawErrorFor:  map[string]string{"x": "boom"},
-				reportText:   map[string]string{"x": "partial report"},
-			}
+	for _, tc := range []struct {
+		name       string
+		out        Outcome
+		wantErr    string
+		wantRunErr bool
+	}{
+		{"failed", Failed("partial report", "run-x", "boom"), "boom", false},
+		{"unresolved", Unresolved("partial report", "run-x"), "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeExec{outcomeFor: map[string]Outcome{"x": tc.out}}
 			cfg := testConfig(t, fake, fakeResolver{})
 			cfg.WorkDir = filepath.Join(cfg.RunDir, "work")
 			_, err := runScript(t, cfg, script, "")
-			if st == StatusUnresolved && err == nil {
+			if tc.wantRunErr && err == nil {
 				t.Fatal("want the unresolved error")
 			}
 			settles := settlesOf(readJournal(t, cfg.RunDir))
-			if len(settles) != 1 || settles[0].Status != st || settles[0].Report == "" {
-				t.Fatalf("want one %s settle with a report file, got %+v", st, settles)
+			if len(settles) != 1 || settles[0].Status != tc.out.Status() || settles[0].Report == "" {
+				t.Fatalf("want one %s settle with a report file, got %+v", tc.out.Status(), settles)
 			}
 			if settles[0].Path != "main/agent0" {
 				t.Errorf("settle path = %q, want main/agent0", settles[0].Path)
 			}
-			if settles[0].Error != "boom" {
-				t.Errorf("settle error = %q, want the executor's wire error", settles[0].Error)
+			if settles[0].Error != tc.wantErr {
+				t.Errorf("settle error = %q, want %q", settles[0].Error, tc.wantErr)
 			}
 			data, err := os.ReadFile(filepath.Join(cfg.RunDir, filepath.FromSlash(settles[0].Report)))
 			if err != nil {
@@ -574,7 +578,7 @@ func TestArtifactOnlyForResults(t *testing.T) {
 				t.Errorf("report file holds %q, want the partial text", data)
 			}
 			if _, err := os.Stat(filepath.Join(cfg.WorkDir, "out", "report.md")); !os.IsNotExist(err) {
-				t.Errorf("artifact written for a %s call", st)
+				t.Errorf("artifact written for a %s call", tc.out.Status())
 			}
 		})
 	}

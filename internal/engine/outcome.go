@@ -1,0 +1,92 @@
+package engine
+
+// Status is the settle status of a call.
+type Status string
+
+const (
+	StatusOK           Status = "ok"
+	StatusSchemaNull   Status = "schema_null"
+	StatusFailed       Status = "failed"
+	StatusVerifyFailed Status = "verify_failed"
+	StatusUnresolved   Status = "unresolved"
+)
+
+// Outcome is what an Executor returns for one review attempt. Backends
+// return ok, failed or unresolved; the engine decides schema_null. The
+// status is unexported: build one with OK, Failed or Unresolved, so a review
+// outcome can never carry the direct-only verify_failed status or an
+// arbitrary string. The zero Outcome marks an error path (the attempt stays
+// open).
+type Outcome struct {
+	status              Status
+	Text, RunRef, Error string
+}
+
+// Status is the outcome's settle status; "" on the zero Outcome.
+func (o Outcome) Status() Status { return o.status }
+
+// OK builds an ok review outcome carrying the report text and run ref.
+func OK(text, runRef string) Outcome {
+	return Outcome{status: StatusOK, Text: text, RunRef: runRef}
+}
+
+// Failed builds a failed review outcome with its error text.
+func Failed(text, runRef, errText string) Outcome {
+	return Outcome{status: StatusFailed, Text: text, RunRef: runRef, Error: errText}
+}
+
+// Unresolved builds an unresolved review outcome; its partial report text is
+// still persisted so the next Run can report it.
+func Unresolved(text, runRef string) Outcome {
+	return Outcome{status: StatusUnresolved, Text: text, RunRef: runRef}
+}
+
+// DirectOutcome is what a DirectExecutor returns for one direct attempt. The
+// status is unexported: build one with DirectOK, DirectVerifyFailed,
+// DirectFailed or DirectUnresolved. The verified variants take their
+// VerifyReceipt by value, so a verified outcome without a receipt is
+// unrepresentable, while DirectFailed and DirectUnresolved carry none. The
+// zero DirectOutcome marks an error path (the attempt stays open).
+type DirectOutcome struct {
+	status              Status
+	Text, RunRef, Error string
+	Worktree            string
+	verify              VerifyReceipt
+}
+
+// Status is the outcome's settle status; "" on the zero DirectOutcome.
+func (o DirectOutcome) Status() Status { return o.status }
+
+// Verify returns the receipt the settle line persists: non-nil exactly on
+// the verified variants (ok, verify_failed), whose constructors always carry
+// one; failed and unresolved never verified.
+func (o DirectOutcome) Verify() *VerifyReceipt {
+	switch o.status {
+	case StatusOK, StatusVerifyFailed:
+		return &o.verify
+	}
+	return nil
+}
+
+// DirectOK builds a verified ok direct outcome.
+func DirectOK(text, runRef, worktree string, verify VerifyReceipt) DirectOutcome {
+	return DirectOutcome{status: StatusOK, Text: text, RunRef: runRef, Worktree: worktree, verify: verify}
+}
+
+// DirectVerifyFailed builds a verify_failed direct outcome: the writer
+// finished but verification failed or timed out. Terminal, never retried.
+func DirectVerifyFailed(text, runRef, worktree string, verify VerifyReceipt, errText string) DirectOutcome {
+	return DirectOutcome{status: StatusVerifyFailed, Text: text, RunRef: runRef, Worktree: worktree, verify: verify, Error: errText}
+}
+
+// DirectFailed builds a failed direct outcome (the writer never finished);
+// no verification ran, so it carries no receipt.
+func DirectFailed(text, runRef, worktree, errText string) DirectOutcome {
+	return DirectOutcome{status: StatusFailed, Text: text, RunRef: runRef, Worktree: worktree, Error: errText}
+}
+
+// DirectUnresolved builds an unresolved direct outcome: a replayed dispatch
+// whose run was never published (rule 4).
+func DirectUnresolved(runRef string) DirectOutcome {
+	return DirectOutcome{status: StatusUnresolved, RunRef: runRef}
+}

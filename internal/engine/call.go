@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -10,17 +9,48 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
+// attemptHeader is the engine-internal identity of one call attempt, shared
+// by the review (agent) and direct (implement) pipelines: everything the
+// replay controller, the dispatch gate, the telemetry and the settle
+// pipeline read or write. The executor-facing Call and DirectCall are built
+// from it at the run boundary, so neither pipeline's machinery can mix the
+// two call kinds.
+type attemptHeader struct {
+	Key, Path    string
+	Attempt      int
+	Label        string
+	Phase        string
+	Route        Route
+	Kind         CallKind
+	DispatchedAt time.Time
+	Reattached   bool
+	OnLaunched   func(runRef string)
+}
+
+// settleOutcome is the outcome data the shared settle pipeline persists,
+// projected from either an Outcome or a DirectOutcome: the two executor
+// protocols share the settle line's status, report text, run ref and error.
+type settleOutcome struct {
+	status  Status
+	text    string
+	runRef  string
+	errText string
+}
+
 // answer answers one agent() invocation: from the journal when the key has
 // settled lines, otherwise by dispatching to the Executor. It returns the
 // value as JSON, whether the script should see None, and a workflow error.
 func (r *runner) answer(call Call) (json.RawMessage, bool, error) {
-	return r.answerCall(call, []Status{StatusOK, StatusSchemaNull}, func(s *settleLine) error {
+	h := &attemptHeader{Key: call.Key, Path: call.Path, Label: call.Options.Label, Phase: call.Options.Phase, Route: call.Route, Kind: CallKindReview}
+	return r.answerCall(h, []Status{StatusOK, StatusSchemaNull}, func(s *settleLine) error {
 		if err := r.writeArtifact(call, s.Report); err != nil {
 			return r.fail(err)
 		}
 		r.markResolved(call.Path)
 		return nil
-	}, r.dispatch)
+	}, func() (json.RawMessage, bool, error) {
+		return r.dispatchReview(h, call.Prompt, call.Options)
+	})
 }
 
 // answerCall is the replay, stop-gate and re-attach controller shared by
@@ -28,12 +58,12 @@ func (r *runner) answer(call Call) (json.RawMessage, bool, error) {
 // statuses that return the stored value; onResult runs for one before the
 // value returns (the review artifact publish, the direct path reservation)
 // and marks the path resolved. dispatch runs a fresh or re-attached attempt.
-func (r *runner) answerCall(call Call, results []Status, onResult func(*settleLine) error, dispatch func(Call) (json.RawMessage, bool, error)) (json.RawMessage, bool, error) {
-	ks, ok := r.j.idx.lookup(call.Key)
+func (r *runner) answerCall(h *attemptHeader, results []Status, onResult func(*settleLine) error, dispatch func() (json.RawMessage, bool, error)) (json.RawMessage, bool, error) {
+	ks, ok := r.j.idx.lookup(h.Key)
 	terminal := ok && ks.settled()
 	if r.isStopped() {
 		if terminal {
-			r.stoppedHit(call.Path, ks.sett.Status)
+			r.stoppedHit(h.Path, ks.sett.Status)
 		}
 		return nil, false, stoppedError{"workflow already stopping"}
 	}
@@ -46,11 +76,11 @@ func (r *runner) answerCall(call Call, results []Status, onResult func(*settleLi
 			}
 			return s.Value, s.Status == StatusSchemaNull, nil
 		case s.Status == StatusFailed:
-			call.Attempt = s.Attempt + 1 // a resume retries a failed call
-			return dispatch(call)
+			h.Attempt = s.Attempt + 1 // a resume retries a failed call
+			return dispatch()
 		case s.Status == StatusUnresolved:
-			r.addUnresolved(call.Path)
-			return nil, false, unresolvedError{call.Path}
+			r.addUnresolved(h.Path)
+			return nil, false, unresolvedError{h.Path}
 		}
 	}
 	if ok {
@@ -59,100 +89,90 @@ func (r *runner) answerCall(call Call, results []Status, onResult func(*settleLi
 		// the same --name; the gate writes no second dispatch line. The label
 		// is not part of the call key, so the script may name it differently
 		// on resume.
-		call.Attempt = ks.disp.Attempt
-		call.Options.Label = ks.disp.Label
-		call.Reattached = true
-		return dispatch(call)
+		h.Attempt = ks.disp.Attempt
+		h.Label = ks.disp.Label
+		h.Reattached = true
+		return dispatch()
 	}
-	call.Attempt = 1
-	return dispatch(call)
+	h.Attempt = 1
+	return dispatch()
 }
 
-// dispatch runs one review attempt under the concurrency cap: the schema
-// compiles before any journal write, then the shared attempt guard runs the
-// executor and finish persists the settled outcome.
-func (r *runner) dispatch(call Call) (json.RawMessage, bool, error) {
+// dispatchReview runs one review attempt under the concurrency cap: the
+// schema compiles before any journal write, then the shared attempt guard
+// runs the executor and finish persists the settled outcome.
+func (r *runner) dispatchReview(h *attemptHeader, prompt string, opts Options) (json.RawMessage, bool, error) {
 	var sch *jsonschema.Schema
-	if call.Options.Schema != nil {
+	if opts.Schema != nil {
 		var err error
-		sch, err = r.vals.compile(call.Options.Schema)
+		sch, err = r.vals.compile(opts.Schema)
 		if err != nil {
-			return nil, false, r.fail(fmt.Errorf("agent %s: schema does not compile: %s", call.Path, oneLine(err.Error())))
+			return nil, false, r.fail(fmt.Errorf("agent %s: schema does not compile: %s", h.Path, oneLine(err.Error())))
 		}
 	}
-	return r.runAttempt(call, "agent", r.cfg.Exec.Run, reviewSettleable, func(call Call, out Outcome) (json.RawMessage, bool, error) {
-		return r.finish(call, out, sch)
-	})
-}
-
-// runAttempt executes one attempt under the concurrency cap, shared by review
-// and direct calls: the startAttempt prologue, the executor run, and the
-// cancel, error and status gates. An attempt whose outcome is unknown (a
-// cancelled context, an executor error or a status the call kind does not
-// settle from) stays open (no settle line) and stops the workflow. what names
-// the call kind in errors, run is Executor.Run or DirectExecutor.RunDirect,
-// accepts gates the outcome status, and finish persists the settled outcome.
-func (r *runner) runAttempt(call Call, what string, run func(context.Context, Call) (Outcome, error), accepts func(Status) bool, finish func(Call, Outcome) (json.RawMessage, bool, error)) (json.RawMessage, bool, error) {
-	call, release, err := r.startAttempt(call)
+	release, err := r.startAttempt(h)
 	if err != nil {
 		return nil, false, err
 	}
 	defer release()
-	out, err := run(r.ctx, call)
+	opts.Label, opts.Phase = h.Label, h.Phase
+	call := Call{Key: h.Key, Path: h.Path, Attempt: h.Attempt, DispatchedAt: h.DispatchedAt, Reattached: h.Reattached, Prompt: prompt, Options: opts, Route: h.Route, OnLaunched: h.OnLaunched}
+	out, err := r.cfg.Exec.Run(r.ctx, call)
 	if ctxErr := r.ctx.Err(); ctxErr != nil {
 		// Cancelled whatever the executor returned: the attempt's outcome is
 		// unknown, so it stays open rather than settling.
 		return nil, false, r.fail(ctxErr)
 	}
 	if err != nil {
-		return nil, false, r.fail(fmt.Errorf("%s %s: executor: %w", what, call.Path, err))
+		return nil, false, r.fail(fmt.Errorf("agent %s: executor: %w", h.Path, err))
 	}
-	if !accepts(out.Status) {
-		return nil, false, r.fail(fmt.Errorf("%s %s: executor returned unknown status %q", what, call.Path, out.Status))
+	if out.Status() == "" {
+		return nil, false, r.fail(fmt.Errorf("agent %s: executor returned unknown status %q", h.Path, out.Status()))
 	}
-	return finish(call, out)
+	return r.finish(h, call, out, sch)
 }
 
 // startAttempt is the dispatch prologue shared by review and direct calls:
 // the queued telemetry, the cap slot, the journaled dispatch line through
-// the gate, and the launched hook. The returned Call carries DispatchedAt
-// and OnLaunched; the caller must invoke release when the attempt ends.
-func (r *runner) startAttempt(call Call) (Call, func(), error) {
+// the gate, and the launched hook. It updates the header's DispatchedAt and
+// OnLaunched in place; the caller must invoke the returned release when the
+// attempt ends.
+func (r *runner) startAttempt(h *attemptHeader) (func(), error) {
 	// Telemetry: the call is queued until it holds a cap slot, so a viewer
 	// sees it now, before any journal line exists. Best-effort only.
-	r.telemetry.emit(ProgressEvent{Type: "queued", Time: now(), Key: call.Key, Path: call.Path,
-		Label: call.Options.Label, Phase: call.Options.Phase, Route: routeRef(call.Route)})
+	r.telemetry.emit(ProgressEvent{Type: "queued", Time: now(), Key: h.Key, Path: h.Path,
+		Label: h.Label, Phase: h.Phase, Route: routeRef(h.Route)})
 	select {
 	case r.sem <- struct{}{}:
 	case <-r.ctx.Done():
-		return call, nil, r.fail(r.ctx.Err())
+		return nil, r.fail(r.ctx.Err())
 	}
 	release := func() { <-r.sem }
 	t := time.Now().UTC().Round(0)
 	d := &dispatchLine{
-		Type: "dispatch", Time: t.Format(time.RFC3339Nano), Key: call.Key, Path: call.Path,
-		Attempt: call.Attempt, Route: routeOf(call.Route), Label: call.Options.Label, Phase: call.Options.Phase,
-		Kind: call.Kind,
+		Type: "dispatch", Time: t.Format(time.RFC3339Nano), Key: h.Key, Path: h.Path,
+		Attempt: h.Attempt, Route: routeOf(h.Route), Label: h.Label, Phase: h.Phase,
+		Kind: h.Kind,
 	}
 	dispatchedAt, err := r.gate(d, t)
 	if err != nil {
 		release()
-		return call, nil, r.fail(err)
+		return nil, r.fail(err)
 	}
-	call.DispatchedAt = dispatchedAt
+	h.DispatchedAt = dispatchedAt
 	// The executor reports the live backend run ID through this hook while
 	// the call is in flight (internal/herder wires the call in a follow-up).
-	call.OnLaunched = func(runRef string) {
-		r.telemetry.emit(ProgressEvent{Type: "launched", Time: now(), Key: call.Key, Attempt: call.Attempt, RunRef: runRef})
+	h.OnLaunched = func(runRef string) {
+		r.telemetry.emit(ProgressEvent{Type: "launched", Time: now(), Key: h.Key, Attempt: h.Attempt, RunRef: runRef})
 	}
-	return call, release, nil
+	return release, nil
 }
 
 // validated runs the schema check and the one correction. It returns the
 // final outcome and the value JSON; a non-nil error means the attempt stays
 // open (no settle line) and the workflow stops.
 func (r *runner) validated(call Call, out Outcome, sch *jsonschema.Schema) (Outcome, json.RawMessage, error) {
-	if out.Status != StatusOK {
+	if out.Status() != StatusOK {
 		return out, nil, nil
 	}
 	if sch == nil {
@@ -179,17 +199,17 @@ func (r *runner) validated(call Call, out Outcome, sch *jsonschema.Schema) (Outc
 	if err != nil {
 		return out, nil, fmt.Errorf("agent %s: correction: %w", call.Path, err)
 	}
-	if !reviewSettleable(corr.Status) {
-		return out, nil, fmt.Errorf("agent %s: correction returned unknown status %q", call.Path, corr.Status)
+	if corr.Status() == "" {
+		return out, nil, fmt.Errorf("agent %s: correction returned unknown status %q", call.Path, corr.Status())
 	}
 	out = mergeOutcome(out, corr)
-	if out.Status != StatusOK {
+	if out.Status() != StatusOK {
 		return out, nil, nil
 	}
 	// The corrective reply is validated on its own, not on the merged report:
 	// two incomplete turns must not combine into a valid answer.
 	if v, problem = checkReport(sch, corr.Text); problem != "" {
-		out.Status = StatusSchemaNull
+		out.status = StatusSchemaNull
 		out.Error = problem
 		return out, nil, nil
 	}
@@ -212,13 +232,13 @@ func checkReport(sch *jsonschema.Schema, text string) (json.RawMessage, string) 
 // finish persists a settled review outcome: the schema validation and one
 // correction, then the shared settle pipeline with the artifact publish as
 // its post-settle hook.
-func (r *runner) finish(call Call, out Outcome, sch *jsonschema.Schema) (json.RawMessage, bool, error) {
+func (r *runner) finish(h *attemptHeader, call Call, out Outcome, sch *jsonschema.Schema) (json.RawMessage, bool, error) {
 	out, value, err := r.validated(call, out, sch)
 	if err != nil {
 		return nil, false, r.fail(err)
 	}
-	none := out.Status == StatusSchemaNull || out.Status == StatusFailed
-	if _, err := r.persistSettle(call, out, func(s *settleLine) error {
+	none := out.Status() == StatusSchemaNull || out.Status() == StatusFailed
+	if _, err := r.persistSettle(h, settleOutcome{status: out.status, text: out.Text, runRef: out.RunRef, errText: out.Error}, func(s *settleLine) error {
 		s.Value = value
 		return nil
 	}, func(report string) error {
@@ -226,7 +246,7 @@ func (r *runner) finish(call Call, out Outcome, sch *jsonschema.Schema) (json.Ra
 		// failed or unresolved call's partial text stays under reports/.
 		// Resolution tracking: fresh settlements via the journal's latest map,
 		// replay hits in answerCall.
-		if out.Status == StatusOK || out.Status == StatusSchemaNull {
+		if out.Status() == StatusOK || out.Status() == StatusSchemaNull {
 			return r.writeArtifact(call, report)
 		}
 		return nil
@@ -246,17 +266,17 @@ func (r *runner) finish(call Call, out Outcome, sch *jsonschema.Schema) (json.Ra
 // fields); post runs after the settle line lands (the review artifact
 // publish). Cancellation is checked last before the append, and a settle
 // already written is never reversed. It returns the settle line's value.
-func (r *runner) persistSettle(call Call, out Outcome, line func(*settleLine) error, post func(report string) error) (json.RawMessage, error) {
-	if out.Status == StatusUnresolved {
-		r.addUnresolved(call.Path)
+func (r *runner) persistSettle(h *attemptHeader, out settleOutcome, line func(*settleLine) error, post func(report string) error) (json.RawMessage, error) {
+	if out.status == StatusUnresolved {
+		r.addUnresolved(h.Path)
 	}
 	report := ""
 	var writeErr error
-	if out.Text != "" {
-		rel, err := r.writeReport(call, out.Text)
+	if out.text != "" {
+		rel, err := r.writeReport(h.Key, h.Attempt, out.text)
 		if err != nil {
-			writeErr = fmt.Errorf("writing report for %s: %w", call.Path, err)
-			if out.Status != StatusUnresolved {
+			writeErr = fmt.Errorf("writing report for %s: %w", h.Path, err)
+			if out.status != StatusUnresolved {
 				return nil, r.fail(writeErr)
 			}
 		} else {
@@ -264,8 +284,8 @@ func (r *runner) persistSettle(call Call, out Outcome, line func(*settleLine) er
 		}
 	}
 	s := &settleLine{
-		Type: "settle", Time: now(), Key: call.Key, Path: call.Path, Attempt: call.Attempt,
-		Status: out.Status, RunRef: out.RunRef, Report: report, Error: out.Error,
+		Type: "settle", Time: now(), Key: h.Key, Path: h.Path, Attempt: h.Attempt,
+		Status: out.status, RunRef: out.runRef, Report: report, Error: out.errText,
 	}
 	if err := line(s); err != nil {
 		return nil, r.fail(err)
@@ -276,7 +296,7 @@ func (r *runner) persistSettle(call Call, out Outcome, line func(*settleLine) er
 		return nil, r.fail(ctxErr)
 	}
 	if err := r.j.appendSettle(s); err != nil {
-		return nil, r.fail(fmt.Errorf("journaling settle for %s: %w", call.Path, err))
+		return nil, r.fail(fmt.Errorf("journaling settle for %s: %w", h.Path, err))
 	}
 	if post != nil {
 		if err := post(report); err != nil {
@@ -286,8 +306,8 @@ func (r *runner) persistSettle(call Call, out Outcome, line func(*settleLine) er
 	if writeErr != nil {
 		return nil, r.fail(writeErr)
 	}
-	if out.Status == StatusUnresolved {
-		return nil, unresolvedError{call.Path}
+	if out.status == StatusUnresolved {
+		return nil, unresolvedError{h.Path}
 	}
 	return s.Value, nil
 }
@@ -307,7 +327,7 @@ func mergeOutcome(prev, corr Outcome) Outcome {
 	if corr.RunRef != "" {
 		prev.RunRef = corr.RunRef
 	}
-	prev.Status = corr.Status
+	prev.status = corr.status
 	if corr.Error != "" {
 		prev.Error = corr.Error
 	}

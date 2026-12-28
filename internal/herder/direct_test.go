@@ -77,17 +77,19 @@ func newDirectBackend(t *testing.T, repo, head string, sc herdertest.Scenario, c
 
 // directCall is one implement() call pinned at head, editing src/ and
 // verified by the given checks.
-func directCall(head string, attempt int, checks ...string) engine.Call {
-	return engine.Call{
+func directCall(t *testing.T, head string, attempt int, checks ...string) engine.DirectCall {
+	t.Helper()
+	spec, err := engine.NewDirectSpec(head, []string{"src"}, checks, nil, false)
+	if err != nil {
+		t.Fatalf("NewDirectSpec: %v", err)
+	}
+	return engine.DirectCall{
 		Key: testKey, Path: "main/implement0", Attempt: attempt,
-		Kind:         engine.CallKindDirect,
 		DispatchedAt: time.Now(),
 		Prompt:       "implement the feature",
-		Direct: &engine.DirectSpec{
-			Paths: []string{"src/"}, Checks: checks, BaseSHA: head,
-		},
-		Options: engine.Options{Model: "m", Label: "impl"},
-		Route:   engine.Route{Executor: "vibe", Model: "m", Effort: "high"},
+		Label:        "impl",
+		Direct:       spec,
+		Route:        engine.Route{Executor: "vibe", Model: "m", Effort: "high"},
 	}
 }
 
@@ -168,9 +170,13 @@ func TestRenderDirectBriefContract(t *testing.T) {
 	if _, err := os.Stat(script); err != nil {
 		t.Skipf("check_brief.sh not available: %v", err)
 	}
-	call := directCall(strings.Repeat("a", 40), 1, "go build ./...", "go test ./internal/herder/")
-	call.Direct.Paths = []string{"src/", "internal/herder/"}
-	call.Direct.IgnoreGlobs = []string{"*.tmp"}
+	call := directCall(t, strings.Repeat("a", 40), 1, "go build ./...", "go test ./internal/herder/")
+	spec, err := engine.NewDirectSpec(strings.Repeat("a", 40), []string{"src/", "internal/herder/"},
+		[]string{"go build ./...", "go test ./internal/herder/"}, []string{"*.tmp"}, false)
+	if err != nil {
+		t.Fatalf("NewDirectSpec: %v", err)
+	}
+	call.Direct = spec
 	brief := renderDirectBrief(call)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "brief.md")
@@ -211,13 +217,13 @@ func TestRenderDirectBriefContract(t *testing.T) {
 func TestRunDirectHappyPath(t *testing.T) {
 	repo, head := newDirectRepo(t)
 	b, stateDir, runDir := newDirectBackend(t, repo, head, directHappyScenario(), nil, 0)
-	call := directCall(head, 1, "true")
+	call := directCall(t, head, 1, "true")
 	out, err := b.RunDirect(context.Background(), call)
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)
 	}
-	if out.Status != engine.StatusOK {
-		t.Fatalf("status = %s, want ok (error %q)", out.Status, out.Error)
+	if out.Status() != engine.StatusOK {
+		t.Fatalf("status = %s, want ok (error %q)", out.Status(), out.Error)
 	}
 	wantWorktree := filepath.Join(stateDir, "worktrees", out.RunRef)
 	if out.Worktree != wantWorktree {
@@ -226,18 +232,18 @@ func TestRunDirectHappyPath(t *testing.T) {
 	if out.Text != "" {
 		t.Errorf("text = %q, want empty: a direct writer's empty report does not fail the call", out.Text)
 	}
-	if out.Verify == nil {
+	if out.Verify() == nil {
 		t.Fatal("verify receipt is nil")
 	}
-	if out.Verify.Verdict != "pass" || !out.Verify.ScopeOK {
-		t.Errorf("receipt = %+v, want verdict pass with scope ok", out.Verify)
+	if out.Verify().Verdict != "pass" || !out.Verify().ScopeOK {
+		t.Errorf("receipt = %+v, want verdict pass with scope ok", out.Verify())
 	}
-	if len(out.Verify.Checks) != 1 || out.Verify.Checks[0].Cmd != "true" ||
-		out.Verify.Checks[0].ExitCode == nil || *out.Verify.Checks[0].ExitCode != 0 || !out.Verify.Checks[0].Passed {
-		t.Errorf("checks = %+v, want one passing true", out.Verify.Checks)
+	if len(out.Verify().Checks) != 1 || out.Verify().Checks[0].Cmd != "true" ||
+		out.Verify().Checks[0].ExitCode == nil || *out.Verify().Checks[0].ExitCode != 0 || !out.Verify().Checks[0].Passed {
+		t.Errorf("checks = %+v, want one passing true", out.Verify().Checks)
 	}
-	if !slices.Equal(out.Verify.ChangedFiles, []string{"src/new.txt"}) {
-		t.Errorf("changed_files = %v, want [src/new.txt]", out.Verify.ChangedFiles)
+	if !slices.Equal(out.Verify().ChangedFiles, []string{"src/new.txt"}) {
+		t.Errorf("changed_files = %v, want [src/new.txt]", out.Verify().ChangedFiles)
 	}
 	// The argv contract, read back from the stub log.
 	var dispatch, verify, wait, status, report *herdertest.LogEntry
@@ -271,14 +277,14 @@ func TestRunDirectHappyPath(t *testing.T) {
 	if got := dispatch.Flag("repo"); got != repo {
 		t.Errorf("dispatch --repo = %q, want %s", got, repo)
 	}
-	if got := dispatch.Flag("path"); got != "src/" {
-		t.Errorf("dispatch --path = %q, want src/", got)
+	if got := dispatch.Flag("path"); got != "src" {
+		t.Errorf("dispatch --path = %q, want src (NewDirectSpec normalized)", got)
 	}
 	if got := verify.Flag("repo"); got != "" {
 		t.Errorf("verify carried --repo %q; herder 0.14.0 rejects verify --repo without --accept-with", got)
 	}
-	if got := verify.Flag("path"); got != "src/" {
-		t.Errorf("verify --path = %q, want src/", got)
+	if got := verify.Flag("path"); got != "src" {
+		t.Errorf("verify --path = %q, want src (NewDirectSpec normalized)", got)
 	}
 	if got := verify.Flag("check"); got != "true" {
 		t.Errorf("verify --check = %q, want true", got)
@@ -301,18 +307,18 @@ func TestRunDirectHappyPath(t *testing.T) {
 func TestRunDirectVerifyFailed(t *testing.T) {
 	repo, head := newDirectRepo(t)
 	b, _, _ := newDirectBackend(t, repo, head, directHappyScenario(), nil, 0)
-	out, err := b.RunDirect(context.Background(), directCall(head, 1, "false"))
+	out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "false"))
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)
 	}
-	if out.Status != engine.StatusVerifyFailed {
-		t.Fatalf("status = %s, want verify_failed", out.Status)
+	if out.Status() != engine.StatusVerifyFailed {
+		t.Fatalf("status = %s, want verify_failed", out.Status())
 	}
-	if out.Verify == nil || out.Verify.Verdict != "fail" || !out.Verify.ScopeOK {
-		t.Errorf("receipt = %+v, want verdict fail with scope ok", out.Verify)
+	if out.Verify() == nil || out.Verify().Verdict != "fail" || !out.Verify().ScopeOK {
+		t.Errorf("receipt = %+v, want verdict fail with scope ok", out.Verify())
 	}
-	if len(out.Verify.Checks) != 1 || out.Verify.Checks[0].ExitCode == nil || *out.Verify.Checks[0].ExitCode != 1 || out.Verify.Checks[0].Passed {
-		t.Errorf("checks = %+v, want one failed false with exit 1", out.Verify.Checks)
+	if len(out.Verify().Checks) != 1 || out.Verify().Checks[0].ExitCode == nil || *out.Verify().Checks[0].ExitCode != 1 || out.Verify().Checks[0].Passed {
+		t.Errorf("checks = %+v, want one failed false with exit 1", out.Verify().Checks)
 	}
 	if out.Error == "" {
 		t.Error("error is empty on verify_failed")
@@ -326,18 +332,18 @@ func TestRunDirectScopeViolation(t *testing.T) {
 	repo, head := newDirectRepo(t)
 	sc := directHappyScenario(herdertest.FileEdit{Path: "other/evil.txt", Content: "no\n"})
 	b, _, _ := newDirectBackend(t, repo, head, sc, nil, 0)
-	out, err := b.RunDirect(context.Background(), directCall(head, 1, "true"))
+	out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)
 	}
-	if out.Status != engine.StatusVerifyFailed {
-		t.Fatalf("status = %s, want verify_failed", out.Status)
+	if out.Status() != engine.StatusVerifyFailed {
+		t.Fatalf("status = %s, want verify_failed", out.Status())
 	}
-	if out.Verify == nil || out.Verify.ScopeOK {
-		t.Errorf("receipt = %+v, want scope ok false", out.Verify)
+	if out.Verify() == nil || out.Verify().ScopeOK {
+		t.Errorf("receipt = %+v, want scope ok false", out.Verify())
 	}
-	if !slices.Equal(out.Verify.ChangedFiles, []string{"other/evil.txt"}) {
-		t.Errorf("changed_files = %v, want [other/evil.txt]", out.Verify.ChangedFiles)
+	if !slices.Equal(out.Verify().ChangedFiles, []string{"other/evil.txt"}) {
+		t.Errorf("changed_files = %v, want [other/evil.txt]", out.Verify().ChangedFiles)
 	}
 }
 
@@ -346,17 +352,17 @@ func TestRunDirectNullExitCode(t *testing.T) {
 	b, _, _ := newDirectBackend(t, repo, head, directHappyScenario(), nil, 0)
 	// A check killed by a signal records exit_code null, like herder's
 	// Option<i32> Check.exit_code.
-	out, err := b.RunDirect(context.Background(), directCall(head, 1, "kill -TERM $$"))
+	out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "kill -TERM $$"))
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)
 	}
-	if out.Status != engine.StatusVerifyFailed {
-		t.Fatalf("status = %s, want verify_failed", out.Status)
+	if out.Status() != engine.StatusVerifyFailed {
+		t.Fatalf("status = %s, want verify_failed", out.Status())
 	}
-	if out.Verify == nil || len(out.Verify.Checks) != 1 {
-		t.Fatalf("receipt = %+v, want one check", out.Verify)
+	if out.Verify() == nil || len(out.Verify().Checks) != 1 {
+		t.Fatalf("receipt = %+v, want one check", out.Verify())
 	}
-	c := out.Verify.Checks[0]
+	c := out.Verify().Checks[0]
 	if c.ExitCode != nil {
 		t.Errorf("exit_code = %d, want null for a signaled check", *c.ExitCode)
 	}
@@ -372,7 +378,7 @@ func TestRunDirectPermanentDispatchRejection(t *testing.T) {
 		{Cmd: "dispatch", Envelope: json.RawMessage(`{"ok": false, "data": null, "error": "brief missing <task>"}`), Exit: &two},
 	}}
 	b, stateDir, _ := newDirectBackend(t, repo, head, sc, nil, 0)
-	_, err := b.RunDirect(context.Background(), directCall(head, 1, "true"))
+	_, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
 	if err == nil {
 		t.Fatal("RunDirect succeeded on a permanent dispatch rejection")
 	}
@@ -444,15 +450,15 @@ func TestRunDirectVerifyTimeout(t *testing.T) {
 			time.Sleep(5 * time.Millisecond)
 		}
 	}()
-	out, err := b.RunDirect(context.Background(), directCall(head, 1, "true"))
+	out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)
 	}
-	if out.Status != engine.StatusVerifyFailed {
-		t.Fatalf("status = %s, want verify_failed", out.Status)
+	if out.Status() != engine.StatusVerifyFailed {
+		t.Fatalf("status = %s, want verify_failed", out.Status())
 	}
-	if out.Verify == nil || out.Verify.Verdict != "timeout" {
-		t.Errorf("receipt = %+v, want verdict timeout", out.Verify)
+	if out.Verify() == nil || out.Verify().Verdict != "timeout" {
+		t.Errorf("receipt = %+v, want verdict timeout", out.Verify())
 	}
 	if !pinSawVerify {
 		t.Error("checkPin never ran after the verify started; the timeout settle must re-verify the pin")
@@ -509,11 +515,11 @@ func TestRunDirectCtrlC(t *testing.T) {
 			time.Sleep(5 * time.Millisecond)
 		}
 	}()
-	out, err := b.RunDirect(ctx, directCall(head, 1, "true"))
+	out, err := b.RunDirect(ctx, directCall(t, head, 1, "true"))
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
-	if out.Status != "" {
+	if out.Status() != "" {
 		t.Errorf("outcome = %+v, want no settled outcome on Ctrl-C (the attempt stays open)", out)
 	}
 	if ents, err := os.ReadDir(VerifyPGIDDir(runDir)); err == nil && len(ents) > 0 {
@@ -536,11 +542,11 @@ func TestRunDirectPinDriftAfterVerify(t *testing.T) {
 		return nil
 	}
 	b := newDirectBackendAt(t, repo, head, runDir, stateDir, directHappyScenario(), checkPin, 0)
-	out, err := b.RunDirect(context.Background(), directCall(head, 1, "true"))
+	out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
 	if !errors.Is(err, drift) {
 		t.Fatalf("err = %v, want the pin drift error after verify", err)
 	}
-	if out.Status == engine.StatusOK {
+	if out.Status() == engine.StatusOK {
 		t.Fatal("settled ok despite the main-checkout pin drift")
 	}
 }
@@ -559,7 +565,7 @@ func TestRunDirectPreVerifyReuse(t *testing.T) {
 		return nil
 	}
 	b1 := newDirectBackendAt(t, repo, head, runDir, stateDir, sc, checkPin, 0)
-	call := directCall(head, 1, "true")
+	call := directCall(t, head, 1, "true")
 	if _, err := b1.RunDirect(context.Background(), call); !errors.Is(err, drift) {
 		t.Fatalf("phase 1 err = %v, want the drift error", err)
 	}
@@ -572,14 +578,14 @@ func TestRunDirectPreVerifyReuse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("phase 2 RunDirect: %v", err)
 	}
-	if out.Status != engine.StatusOK {
-		t.Fatalf("phase 2 status = %s, want ok (error %q)", out.Status, out.Error)
+	if out.Status() != engine.StatusOK {
+		t.Fatalf("phase 2 status = %s, want ok (error %q)", out.Status(), out.Error)
 	}
-	if out.Verify == nil || out.Verify.Verdict != "pass" || !out.Verify.ScopeOK {
-		t.Errorf("phase 2 receipt = %+v, want the reused pass", out.Verify)
+	if out.Verify() == nil || out.Verify().Verdict != "pass" || !out.Verify().ScopeOK {
+		t.Errorf("phase 2 receipt = %+v, want the reused pass", out.Verify())
 	}
-	if !slices.Equal(out.Verify.ChangedFiles, []string{"src/new.txt"}) {
-		t.Errorf("phase 2 changed_files = %v, want [src/new.txt]", out.Verify.ChangedFiles)
+	if !slices.Equal(out.Verify().ChangedFiles, []string{"src/new.txt"}) {
+		t.Errorf("phase 2 changed_files = %v, want [src/new.txt]", out.Verify().ChangedFiles)
 	}
 	if n := countCommands(t, stateDir, "verify"); n != 1 {
 		t.Errorf("verify ran %d times, want 1 (the stored entry is reused)", n)
@@ -596,14 +602,14 @@ func TestRunDirectPreVerifyReuse(t *testing.T) {
 func TestRunDirectProfileDispatch(t *testing.T) {
 	repo, head := newDirectRepo(t)
 	b, stateDir, _ := newDirectBackend(t, repo, head, directHappyScenario(), nil, 0)
-	call := directCall(head, 1, "true")
+	call := directCall(t, head, 1, "true")
 	call.Route.Profile = "claude-prod"
 	out, err := b.RunDirect(context.Background(), call)
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)
 	}
-	if out.Status != engine.StatusOK {
-		t.Fatalf("status = %s, want ok (error %q)", out.Status, out.Error)
+	if out.Status() != engine.StatusOK {
+		t.Fatalf("status = %s, want ok (error %q)", out.Status(), out.Error)
 	}
 	var dispatch *herdertest.LogEntry
 	for _, e := range herdertest.ReadLog(t, stateDir) {
@@ -630,12 +636,12 @@ func TestRunDirectFailedKeepsWorktree(t *testing.T) {
 		{Cmd: "wait", SetState: "stopped"},
 	}}
 	b, stateDir, _ := newDirectBackend(t, repo, head, sc, nil, 0)
-	out, err := b.RunDirect(context.Background(), directCall(head, 1, "true"))
+	out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)
 	}
-	if out.Status != engine.StatusFailed {
-		t.Fatalf("status = %s, want failed", out.Status)
+	if out.Status() != engine.StatusFailed {
+		t.Fatalf("status = %s, want failed", out.Status())
 	}
 	if out.RunRef == "" {
 		t.Fatal("run ref is empty on a stopped writer")
@@ -658,16 +664,16 @@ func TestRunDirectChangedFilesVerbatim(t *testing.T) {
 		herdertest.FileEdit{Path: "src/trailing ", Content: "c\n"},
 	)
 	b, _, _ := newDirectBackend(t, repo, head, sc, nil, 0)
-	out, err := b.RunDirect(context.Background(), directCall(head, 1, "true"))
+	out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)
 	}
-	if out.Status != engine.StatusOK {
-		t.Fatalf("status = %s, want ok (error %q)", out.Status, out.Error)
+	if out.Status() != engine.StatusOK {
+		t.Fatalf("status = %s, want ok (error %q)", out.Status(), out.Error)
 	}
 	want := []string{"src/my file.txt", "src/quo\"te.txt", "src/trailing "}
-	if !slices.Equal(out.Verify.ChangedFiles, want) {
-		t.Errorf("changed_files = %q, want %q verbatim", out.Verify.ChangedFiles, want)
+	if !slices.Equal(out.Verify().ChangedFiles, want) {
+		t.Errorf("changed_files = %q, want %q verbatim", out.Verify().ChangedFiles, want)
 	}
 }
 
@@ -683,7 +689,7 @@ func TestRunDirectPreVerifyStatusTurnMismatch(t *testing.T) {
 		{Cmd: "status", Envelope: json.RawMessage(stale)},
 	}}
 	b, stateDir, _ := newDirectBackend(t, repo, head, sc, nil, 0)
-	_, err := b.RunDirect(context.Background(), directCall(head, 1, "true"))
+	_, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
 	if err == nil || !strings.Contains(err.Error(), "records run attempt 2") {
 		t.Fatalf("err = %v, want the advanced-turn rejection", err)
 	}
@@ -704,7 +710,7 @@ func TestRunDirectVerifyReplyTurnMismatch(t *testing.T) {
 		{Cmd: "verify", Envelope: json.RawMessage(advanced)},
 	}}
 	b, stateDir, _ := newDirectBackend(t, repo, head, sc, nil, 0)
-	_, err := b.RunDirect(context.Background(), directCall(head, 1, "true"))
+	_, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
 	if err == nil || !strings.Contains(err.Error(), "reply records run attempt 2") {
 		t.Fatalf("err = %v, want the advanced-turn rejection", err)
 	}
@@ -730,7 +736,7 @@ func TestRunDirectReuseRejectsStrippedBuiltins(t *testing.T) {
 		return nil
 	}
 	b1 := newDirectBackendAt(t, repo, head, runDir, stateDir, sc, checkPin, 0)
-	call := directCall(head, 1, "true")
+	call := directCall(t, head, 1, "true")
 	if _, err := b1.RunDirect(context.Background(), call); !errors.Is(err, drift) {
 		t.Fatalf("phase 1 err = %v, want the drift error", err)
 	}
@@ -752,8 +758,8 @@ func TestRunDirectReuseRejectsStrippedBuiltins(t *testing.T) {
 	if err != nil {
 		t.Fatalf("phase 2 RunDirect: %v", err)
 	}
-	if out.Status != engine.StatusOK {
-		t.Fatalf("phase 2 status = %s, want ok from a fresh verify (error %q)", out.Status, out.Error)
+	if out.Status() != engine.StatusOK {
+		t.Fatalf("phase 2 status = %s, want ok from a fresh verify (error %q)", out.Status(), out.Error)
 	}
 	if n := countCommands(t, stateDir, "verify"); n != 2 {
 		t.Errorf("verify ran %d times, want 2 (the stripped entry is not reused)", n)
@@ -811,12 +817,12 @@ func TestRunDirectVerifyReapsGrandchildOnExit(t *testing.T) {
 	verifyTermGrace = 100 * time.Millisecond
 	defer func() { verifyTermGrace = old }()
 	b, _, runDir := newDirectBackend(t, repo, head, sc, nil, 0)
-	out, err := b.RunDirect(context.Background(), directCall(head, 1, "true"))
+	out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)
 	}
-	if out.Status != engine.StatusOK {
-		t.Fatalf("status = %s, want ok (error %q)", out.Status, out.Error)
+	if out.Status() != engine.StatusOK {
+		t.Fatalf("status = %s, want ok (error %q)", out.Status(), out.Error)
 	}
 	pid := readPID(t, pidFile)
 	if !waitDead(pid) {

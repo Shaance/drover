@@ -26,17 +26,6 @@ type unresolvedError struct{ path string }
 
 func (e unresolvedError) Error() string { return "call " + e.path + " settled unresolved" }
 
-// settleable reports the outcome statuses the engine settles from. Anything
-// else (empty, schema_null, unknown) leaves the attempt open.
-func settleable(s Status) bool {
-	return s == StatusOK || s == StatusFailed || s == StatusVerifyFailed || s == StatusUnresolved
-}
-
-// reviewSettleable is the outcome set an agent() call settles from: the
-// direct-only verify_failed status is refused on the review path, where no
-// verification ever ran.
-func reviewSettleable(s Status) bool { return settleable(s) && s != StatusVerifyFailed }
-
 // runner carries one Run invocation: the configuration, the cap semaphore,
 // the workflow stop state and the journal. mu guards the stop state; the
 // dispatch gate holds it across the stop check and the dispatch append so no

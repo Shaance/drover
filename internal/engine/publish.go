@@ -13,8 +13,8 @@ import (
 // writeReport writes the report text to <RunDir>/reports/<key16>-<attempt>.md
 // and fsyncs it; it must happen before the settle line that references it.
 // It returns the path relative to RunDir, slash-separated.
-func (r *runner) writeReport(call Call, text string) (string, error) {
-	rel := path.Join("reports", fmt.Sprintf("%s-%d.md", call.Key[:16], call.Attempt))
+func (r *runner) writeReport(key string, attempt int, text string) (string, error) {
+	rel := path.Join("reports", fmt.Sprintf("%s-%d.md", key[:16], attempt))
 	if err := writeFileSync(filepath.Join(r.cfg.RunDir, filepath.FromSlash(rel)), []byte(text)); err != nil {
 		return "", err
 	}

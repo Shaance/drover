@@ -82,8 +82,8 @@ func TestRealHerderContract(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Run: %v, want a settled refusal, not a Go error", err)
 		}
-		if out.Status != engine.StatusFailed {
-			t.Errorf("status = %s, want failed", out.Status)
+		if out.Status() != engine.StatusFailed {
+			t.Errorf("status = %s, want failed", out.Status())
 		}
 		if !strings.Contains(out.Error, "isolated checkout") || !strings.Contains(out.Error, "executor agy") {
 			t.Errorf("error = %q, want the isolated_repo refusal naming agy", out.Error)

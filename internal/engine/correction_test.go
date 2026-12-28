@@ -409,10 +409,11 @@ def main():
 	})
 }
 
-// C4: an executor Go error, an Outcome with status "" or "schema_null", an
-// unknown status, or a cancellation — whenever it lands, even when the
-// executor returns a normal Outcome and a nil error — writes no settle line,
-// fails the run, and the next Run replays the same attempt.
+// C4: an executor Go error, a zero Outcome (no status), or a cancellation —
+// whenever it lands, even when the executor returns a normal Outcome and a
+// nil error — writes no settle line, fails the run, and the next Run replays
+// the same attempt. Statuses outside the outcome constructors (schema_null
+// from the executor, arbitrary strings) are unrepresentable and need no rows.
 func TestC4OpenAttemptOnExecutorError(t *testing.T) {
 	const simple = "def main():\n    return agent(\"p\", model=\"m\", label=\"x\")\n"
 	const withSchema = `
@@ -430,16 +431,11 @@ def main():
 		wantCorrects    int  // Correct calls the first run must make
 	}{
 		{"Go error from Run", &fakeExec{goErrorFor: map[string]bool{"x": true}}, simple, "", "", false, 0},
-		{"empty status", &fakeExec{rawStatusFor: map[string]Status{"x": ""}}, simple, "", "", false, 0},
-		{"schema_null status from the executor", &fakeExec{rawStatusFor: map[string]Status{"x": StatusSchemaNull}}, simple, "", "", false, 0},
+		{"empty status", &fakeExec{outcomeFor: map[string]Outcome{"x": {}}}, simple, "", "", false, 0},
 		{"Go error from Correct", &fakeExec{
 			invalidFor:     map[string]bool{"x": true},
 			correctGoError: map[string]bool{"x": true},
 		}, withSchema, "", "", true, 1},
-		{"unknown status from Correct", &fakeExec{
-			invalidFor:    map[string]bool{"x": true},
-			correctStatus: map[string]Status{"x": "bogus"},
-		}, withSchema, "", "unknown status", false, 1},
 		{"context cancelled during Correct", &fakeExec{
 			invalidFor: map[string]bool{"x": true},
 			honorCtx:   true,

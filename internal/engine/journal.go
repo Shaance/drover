@@ -209,6 +209,16 @@ func (idx *index) load(data []byte) error {
 	return nil
 }
 
+// validJournalStatus reports the five settle statuses the engine writes,
+// checked at the journal wire boundary when loading a line.
+func validJournalStatus(s Status) bool {
+	switch s {
+	case StatusOK, StatusSchemaNull, StatusFailed, StatusVerifyFailed, StatusUnresolved:
+		return true
+	}
+	return false
+}
+
 func (idx *index) loadLine(ln []byte) error {
 	var head struct {
 		Type string `json:"type"`
@@ -240,7 +250,7 @@ func (idx *index) loadLine(ln []byte) error {
 		if ks.disp.Attempt != s.Attempt {
 			return fmt.Errorf("settle attempt %d does not match the latest dispatch attempt %d", s.Attempt, ks.disp.Attempt)
 		}
-		if !settleable(s.Status) && s.Status != StatusSchemaNull {
+		if !validJournalStatus(s.Status) {
 			return fmt.Errorf("unknown settle status %q", s.Status)
 		}
 		ks.sett = &s

@@ -16,30 +16,29 @@ import (
 // fakeExec is the test Executor. It answers deterministically from the call's
 // label and schema, tracks in-flight calls across Run and Correct, and can
 // fail, stay unresolved, return schema-invalid or unreadable reports, return
-// Go errors or raw statuses, and answer corrections, per label.
+// Go errors or canned outcomes, and answer corrections, per label.
 type fakeExec struct {
 	mu       sync.Mutex
 	delay    time.Duration
 	delayFor map[string]time.Duration
 
-	reportText     map[string]string // label -> exact report text for ok outcomes
-	invalidFor     map[string]bool
-	failFor        map[string]bool
-	unresolvedFor  map[string]bool
-	unresolvedText map[string]string
-	goErrorFor     map[string]bool
-	rawStatusFor   map[string]Status
-	rawErrorFor    map[string]string
-	correctText    map[string]string
-	correctGoError map[string]bool
-	correctStatus  map[string]Status // label -> Correct returns this status with empty text and run ref
-	correctDelay   time.Duration
-	honorCtx       bool
-	onRun          func(call Call)
-	onCorrect      func(call Call)
-	order          []string // completion order a test pins; each label waits for its predecessor
-	orderDone      map[string]chan struct{}
-	orderTimeouts  []string // labels whose ordered wait expired
+	reportText        map[string]string // label -> exact report text for ok outcomes
+	invalidFor        map[string]bool
+	failFor           map[string]bool
+	unresolvedFor     map[string]bool
+	unresolvedText    map[string]string
+	goErrorFor        map[string]bool
+	outcomeFor        map[string]Outcome // label -> Run returns this canned outcome (zero Outcome included)
+	correctText       map[string]string
+	correctGoError    map[string]bool
+	correctOutcomeFor map[string]Outcome // label -> Correct returns this canned outcome
+	correctDelay      time.Duration
+	honorCtx          bool
+	onRun             func(call Call)
+	onCorrect         func(call Call)
+	order             []string // completion order a test pins; each label waits for its predecessor
+	orderDone         map[string]chan struct{}
+	orderTimeouts     []string // labels whose ordered wait expired
 
 	calls        []Call
 	correctCalls []Call
@@ -133,16 +132,16 @@ func (f *fakeExec) Run(ctx context.Context, call Call) (Outcome, error) {
 	if f.goErrorFor[label] {
 		return Outcome{}, fmt.Errorf("fake Go error of %s", label)
 	}
-	if st, ok := f.rawStatusFor[label]; ok {
-		return Outcome{Status: st, Text: f.reportFor(call), RunRef: "run-" + label, Error: f.rawErrorFor[label]}, nil
+	if out, ok := f.outcomeFor[label]; ok {
+		return out, nil
 	}
 	if f.failFor[label] {
-		return Outcome{Status: StatusFailed, Error: "fake failure of " + label}, nil
+		return Failed("", "", "fake failure of "+label), nil
 	}
 	if f.unresolvedFor[label] {
-		return Outcome{Status: StatusUnresolved, Text: f.unresolvedText[label], RunRef: "run-" + label}, nil
+		return Unresolved(f.unresolvedText[label], "run-"+label), nil
 	}
-	return Outcome{Status: StatusOK, Text: f.reportFor(call), RunRef: "run-" + label}, nil
+	return OK(f.reportFor(call), "run-"+label), nil
 }
 
 func (f *fakeExec) Correct(ctx context.Context, call Call, prev Outcome, problem string) (Outcome, error) {
@@ -151,7 +150,7 @@ func (f *fakeExec) Correct(ctx context.Context, call Call, prev Outcome, problem
 	f.problems = append(f.problems, problem)
 	text := f.correctText[call.Options.Label]
 	goErr := f.correctGoError[call.Options.Label]
-	status, hasStatus := f.correctStatus[call.Options.Label]
+	canned, hasCanned := f.correctOutcomeFor[call.Options.Label]
 	delay := f.correctDelay
 	onCorrect := f.onCorrect
 	f.mu.Unlock()
@@ -179,13 +178,13 @@ func (f *fakeExec) Correct(ctx context.Context, call Call, prev Outcome, problem
 	if goErr {
 		return Outcome{}, fmt.Errorf("fake correction Go error of %s", call.Options.Label)
 	}
-	if hasStatus {
-		return Outcome{Status: status}, nil // empty text and run ref
+	if hasCanned {
+		return canned, nil
 	}
 	if text == "" {
 		text = prev.Text
 	}
-	return Outcome{Status: StatusOK, Text: text, RunRef: prev.RunRef}, nil
+	return OK(text, prev.RunRef), nil
 }
 
 // reportFor builds the fake's report text: the exact override when set, else a

@@ -28,8 +28,9 @@ const checkSchemaJSON = `{"properties":{"evidence":{"type":"string"},"verdict":{
 
 // fakeExec answers Run and Correct from canned report texts keyed by call
 // label and records every call, read after engine.Run returns. statuses
-// optionally overrides the outcome status per label, for workflows that must
-// see a failed call come back as None.
+// optionally overrides the outcome per label, for workflows that must see a
+// failed call come back as None; only constructor-backed statuses are
+// produced, anything else is a fake configuration error.
 type fakeExec struct {
 	mu       sync.Mutex
 	calls    []engine.Call
@@ -43,15 +44,23 @@ func (f *fakeExec) Run(_ context.Context, call engine.Call) (engine.Outcome, err
 	f.mu.Lock()
 	f.calls = append(f.calls, call)
 	text, ok := f.reports[call.Options.Label]
-	status := f.statuses[call.Options.Label]
+	status, hasStatus := f.statuses[call.Options.Label]
 	f.mu.Unlock()
-	if status != "" {
-		return engine.Outcome{Status: status, RunRef: "run-" + call.Options.Label}, nil
+	if hasStatus {
+		switch status {
+		case engine.StatusOK:
+			return engine.OK("", "run-"+call.Options.Label), nil
+		case engine.StatusFailed:
+			return engine.Failed("", "run-"+call.Options.Label, ""), nil
+		case engine.StatusUnresolved:
+			return engine.Unresolved("", "run-"+call.Options.Label), nil
+		}
+		return engine.Outcome{}, fmt.Errorf("fakeExec: no outcome constructor for status %q", status)
 	}
 	if !ok {
 		return engine.Outcome{}, fmt.Errorf("no canned report for label %q", call.Options.Label)
 	}
-	return engine.Outcome{Status: engine.StatusOK, Text: text, RunRef: "run-" + call.Options.Label}, nil
+	return engine.OK(text, "run-"+call.Options.Label), nil
 }
 
 func (f *fakeExec) Correct(_ context.Context, call engine.Call, prev engine.Outcome, _ string) (engine.Outcome, error) {
@@ -62,7 +71,7 @@ func (f *fakeExec) Correct(_ context.Context, call engine.Call, prev engine.Outc
 	if !ok {
 		return engine.Outcome{}, fmt.Errorf("no canned correction for label %q", call.Options.Label)
 	}
-	return engine.Outcome{Status: engine.StatusOK, Text: text, RunRef: prev.RunRef}, nil
+	return engine.OK(text, prev.RunRef), nil
 }
 
 // fakeResolver accepts every model and effort.

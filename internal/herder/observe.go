@@ -12,8 +12,8 @@ import (
 )
 
 // remaining is the call's deadline counted from the journaled dispatch time.
-func (b *Backend) remaining(call engine.Call) time.Duration {
-	rem := b.cfg.Deadline - time.Since(call.DispatchedAt)
+func (b *Backend) remaining(dispatchedAt time.Time) time.Duration {
+	rem := b.cfg.Deadline - time.Since(dispatchedAt)
 	if rem < 0 {
 		rem = 0
 	}
@@ -49,17 +49,6 @@ func (b *Backend) observe(ctx context.Context, o op, runID string, v any, extra 
 	return observerData(env, runErr, o.name, runID, v)
 }
 
-// settleStatus maps a herder run state to the engine status it settles; false means it settles nothing.
-func settleStatus(state string) (engine.Status, bool) {
-	switch state {
-	case "finished":
-		return engine.StatusOK, true
-	case "stopped", "failed":
-		return engine.StatusFailed, true
-	}
-	return "", false
-}
-
 // waitSettled runs the read-only wait and the stop / fresh-read state machine
 // until a terminal state, then reads the report. A stop happens only for a
 // structured blocked or unknown state or a timed-out wait, and the state is
@@ -74,7 +63,7 @@ func (b *Backend) waitSettled(ctx context.Context, runID string, timeout time.Du
 	if w.Outcome == "not_found" {
 		if replayed {
 			// The receipt exists but the run was never published: rule 4.
-			return engine.Outcome{Status: engine.StatusUnresolved, RunRef: runID}, nil
+			return engine.Unresolved("", runID), nil
 		}
 		return engine.Outcome{}, fmt.Errorf("herder wait %s: not_found after a fresh dispatch", runID)
 	}
@@ -85,11 +74,15 @@ func (b *Backend) waitSettled(ctx context.Context, runID string, timeout time.Du
 	if entry.Attempt != turn {
 		return engine.Outcome{}, fmt.Errorf("herder wait %s observed turn %d, want this attempt's turn %d; the attempt stays open", runID, entry.Attempt, turn)
 	}
-	if status, ok := settleStatus(entry.State); ok {
-		return b.settledReport(ctx, runID, status, entry.State, turn, allowEmptyReport)
-	}
-	if entry.State != "blocked" && entry.State != "unknown" && !w.TimedOut {
-		return engine.Outcome{}, fmt.Errorf("herder wait %s: state %q with no timeout; the attempt stays open", runID, entry.State)
+	switch entry.State {
+	case "finished", "stopped", "failed":
+		return b.settledReport(ctx, runID, entry.State, turn, allowEmptyReport)
+	case "blocked", "unknown":
+		// Stop, then re-read whatever the stop did.
+	default:
+		if !w.TimedOut {
+			return engine.Outcome{}, fmt.Errorf("herder wait %s: state %q with no timeout; the attempt stays open", runID, entry.State)
+		}
 	}
 	// blocked, unknown or timed out: stop, then re-read whatever the stop did.
 	if err := b.stopRun(ctx, runID); err != nil {
@@ -116,22 +109,24 @@ func (b *Backend) freshRead(ctx context.Context, runID string, turn int, allowEm
 	if st.Outcome == "not_found" {
 		return engine.Outcome{}, fmt.Errorf("herder status %s: not_found after stop", runID)
 	}
-	if status, ok := settleStatus(st.Observation.State); ok {
-		return b.settledReport(ctx, runID, status, st.Observation.State, turn, allowEmptyReport)
+	switch st.Observation.State {
+	case "finished", "stopped", "failed":
+		return b.settledReport(ctx, runID, st.Observation.State, turn, allowEmptyReport)
 	}
 	return engine.Outcome{}, fmt.Errorf("herder run %s is still %s after stop; the attempt stays open for the next resume", runID, st.Observation.State)
 }
 
-// settledReport checks the pin, then reads the report. A finished run whose
-// report is missing, empty or whitespace-only never leaves the attempt open:
-// a schema call settles ok with the text as is ("" when the report is
-// missing), so the engine's schema check sends its one correction and then
-// settles schema_null; a schema-free review call settles failed with an error
-// naming the run; a direct call settles ok either way and proceeds to verify,
+// settledReport checks the pin, then reads the report and builds the settled
+// outcome from the herder run state. A finished run whose report is missing,
+// empty or whitespace-only never leaves the attempt open: a schema call
+// settles ok with the text as is ("" when the report is missing), so the
+// engine's schema check sends its one correction and then settles
+// schema_null; a schema-free review call settles failed with an error naming
+// the run; a direct call settles ok either way and proceeds to verify,
 // because a direct writer's deliverable is its worktree diff, not a report.
 // A stopped or failed run keeps its handling: a missing report is empty
 // evidence.
-func (b *Backend) settledReport(ctx context.Context, runID string, status engine.Status, state string, turn int, allowEmptyReport bool) (engine.Outcome, error) {
+func (b *Backend) settledReport(ctx context.Context, runID, state string, turn int, allowEmptyReport bool) (engine.Outcome, error) {
 	if err := b.checkPin(ctx); err != nil {
 		return engine.Outcome{}, fmt.Errorf("checkout pin: %w", err)
 	}
@@ -139,15 +134,16 @@ func (b *Backend) settledReport(ctx context.Context, runID string, status engine
 	if err != nil {
 		return engine.Outcome{}, err
 	}
-	if status == engine.StatusOK && !has && !allowEmptyReport {
-		return engine.Outcome{Status: engine.StatusFailed, RunRef: runID,
-			Error: fmt.Sprintf("herder run %s finished with an empty report", runID)}, nil
+	switch state {
+	case "finished":
+		if !has && !allowEmptyReport {
+			return engine.Failed("", runID, fmt.Sprintf("herder run %s finished with an empty report", runID)), nil
+		}
+		return engine.OK(text, runID), nil
+	case "stopped", "failed":
+		return engine.Failed(text, runID, fmt.Sprintf("herder run %s settled %s", runID, state)), nil
 	}
-	out := engine.Outcome{Status: status, Text: text, RunRef: runID}
-	if status == engine.StatusFailed {
-		out.Error = fmt.Sprintf("herder run %s settled %s", runID, state)
-	}
-	return out, nil
+	return engine.Outcome{}, fmt.Errorf("herder run %s settled in state %q; the attempt stays open", runID, state)
 }
 
 // readReport reads the run's report text; herder reads the file of

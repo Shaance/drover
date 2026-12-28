@@ -17,23 +17,23 @@ import (
 type fakeDirect struct {
 	fakeExec
 	mu       sync.Mutex
-	directs  []Call
-	outcomes map[string]Outcome
+	directs  []DirectCall
+	outcomes map[string]DirectOutcome
 	errs     map[string]error
 }
 
-func (f *fakeDirect) RunDirect(_ context.Context, call Call) (Outcome, error) {
+func (f *fakeDirect) RunDirect(_ context.Context, call DirectCall) (DirectOutcome, error) {
 	f.mu.Lock()
 	f.directs = append(f.directs, call)
-	out, ok := f.outcomes[call.Options.Label]
-	err := f.errs[call.Options.Label]
+	out, ok := f.outcomes[call.Label]
+	err := f.errs[call.Label]
 	f.mu.Unlock()
 	if err != nil {
-		return Outcome{}, err
+		return DirectOutcome{}, err
 	}
 	if !ok {
-		return Outcome{Status: StatusOK, RunRef: "run-" + call.Options.Label, Worktree: "/wt/" + call.Options.Label,
-			Verify: &VerifyReceipt{Verdict: "pass", ScopeOK: true}}, nil
+		return DirectOK("", "run-"+call.Label, "/wt/"+call.Label,
+			VerifyReceipt{Verdict: "pass", ScopeOK: true}), nil
 	}
 	return out, nil
 }
@@ -67,17 +67,17 @@ const twoImplementScript = `def main():
 // including a nullable exit_code; the journal carries the additive
 // kind/worktree/verify fields and ReadState projects them.
 func TestImplementParallelReceipts(t *testing.T) {
-	fake := &fakeDirect{outcomes: map[string]Outcome{
-		"a": {Status: StatusOK, RunRef: "run-a", Worktree: "/wt/a", Verify: &VerifyReceipt{
+	fake := &fakeDirect{outcomes: map[string]DirectOutcome{
+		"a": DirectOK("", "run-a", "/wt/a", VerifyReceipt{
 			Verdict: "pass", ScopeOK: true,
 			Checks:       []CheckResult{{Cmd: "make a", ExitCode: intPtr(0), Passed: true}},
 			ChangedFiles: []string{"a/x.go"},
-		}},
-		"b": {Status: StatusOK, RunRef: "run-b", Worktree: "/wt/b", Verify: &VerifyReceipt{
+		}),
+		"b": DirectOK("", "run-b", "/wt/b", VerifyReceipt{
 			Verdict: "pass", ScopeOK: true,
 			Checks:       []CheckResult{{Cmd: "make b", ExitCode: nil, Passed: false}},
 			ChangedFiles: []string{"b/y.go"},
-		}},
+		}),
 	}}
 	cfg := directConfig(t, fake, fakeResolver{})
 	result, err := runScript(t, cfg, twoImplementScript, "")
@@ -97,11 +97,8 @@ func TestImplementParallelReceipts(t *testing.T) {
 		t.Fatalf("want 2 direct calls, got %d", n)
 	}
 	for _, c := range fake.directs {
-		if c.Kind != CallKindDirect || c.Direct == nil {
-			t.Errorf("call %s: kind %q direct %v, want a direct call", c.Path, c.Kind, c.Direct != nil)
-		}
-		if c.Direct.BaseSHA != base || c.Attempt != 1 || c.Reattached {
-			t.Errorf("call %s: base %q attempt %d reattached %v", c.Path, c.Direct.BaseSHA, c.Attempt, c.Reattached)
+		if c.Direct.BaseSHA() != base || c.Attempt != 1 || c.Reattached {
+			t.Errorf("call %s: base %q attempt %d reattached %v", c.Path, c.Direct.BaseSHA(), c.Attempt, c.Reattached)
 		}
 	}
 	lines := readJournal(t, cfg.RunDir)
@@ -330,11 +327,11 @@ func TestImplementVerifyFailedTerminal(t *testing.T) {
 	script := `def main():
     return implement("p", model="m", paths=["a"], checks=["make"], label="a")
 `
-	fake1 := &fakeDirect{outcomes: map[string]Outcome{
-		"a": {Status: StatusVerifyFailed, RunRef: "run-a", Worktree: "/wt/a", Error: "check failed",
-			Verify: &VerifyReceipt{Verdict: "fail", ScopeOK: true,
-				Checks:       []CheckResult{{Cmd: "make", ExitCode: intPtr(1), Passed: false}},
-				ChangedFiles: []string{"a/x.go"}}},
+	fake1 := &fakeDirect{outcomes: map[string]DirectOutcome{
+		"a": DirectVerifyFailed("", "run-a", "/wt/a", VerifyReceipt{
+			Verdict: "fail", ScopeOK: true,
+			Checks:       []CheckResult{{Cmd: "make", ExitCode: intPtr(1), Passed: false}},
+			ChangedFiles: []string{"a/x.go"}}, "check failed"),
 	}}
 	cfg := directConfig(t, fake1, fakeResolver{})
 	result1, err := runScript(t, cfg, script, "")
@@ -374,8 +371,8 @@ func TestImplementFailedRetried(t *testing.T) {
 	script := `def main():
     return implement("p", model="m", paths=["a"], checks=["c"], label="a")
 `
-	fake1 := &fakeDirect{outcomes: map[string]Outcome{
-		"a": {Status: StatusFailed, RunRef: "run-a", Error: "launch failed"},
+	fake1 := &fakeDirect{outcomes: map[string]DirectOutcome{
+		"a": DirectFailed("", "run-a", "", "launch failed"),
 	}}
 	cfg := directConfig(t, fake1, fakeResolver{})
 	result1, err := runScript(t, cfg, script, "")
@@ -489,7 +486,7 @@ func TestImplementTrailingSlashPath(t *testing.T) {
 	if n := fake.numDirects(); n != 1 {
 		t.Fatalf("direct calls = %d, want 1", n)
 	}
-	if got := fake.directs[0].Direct.Paths; len(got) != 1 || got[0] != "pkg/slug" {
+	if got := fake.directs[0].Direct.Paths(); len(got) != 1 || got[0] != "pkg/slug" {
 		t.Errorf("dispatched paths = %v, want [pkg/slug] normalized", got)
 	}
 	for _, bad := range []string{"/", "pkg//", "pkg//slug", "./pkg", "pkg/./slug", "pkg/../slug"} {

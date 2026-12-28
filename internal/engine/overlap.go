@@ -35,12 +35,7 @@ func (s *pathScope) reserve(key string, paths []string, allowOverlap bool) error
 	if s == nil || allowOverlap {
 		return nil
 	}
-	// Paths arrive validated by checkRelPath (at most one trailing slash), so
-	// normRelPath is the same normalizer unpackImplementArgs applies.
-	norm := make([]string, len(paths))
-	for i, p := range paths {
-		norm[i] = normRelPath(p)
-	}
+	// Paths arrive validated and normalized by NewDirectSpec.
 	var chain []*pathScope
 	for sc := s; sc != nil; sc = sc.parent {
 		chain = append(chain, sc)
@@ -58,7 +53,7 @@ func (s *pathScope) reserve(key string, paths []string, allowOverlap bool) error
 			if other == key {
 				continue
 			}
-			for _, a := range norm {
+			for _, a := range paths {
 				for _, b := range res {
 					if pathsOverlap(a, b) {
 						return fmt.Errorf("paths %q and %q overlap across sibling implement() calls in one parallel() (give each call disjoint paths or pass allow_overlap=True to race them)", a, b)
@@ -68,7 +63,7 @@ func (s *pathScope) reserve(key string, paths []string, allowOverlap bool) error
 		}
 	}
 	for _, sc := range chain {
-		sc.byKey[key] = norm
+		sc.byKey[key] = paths
 	}
 	return nil
 }

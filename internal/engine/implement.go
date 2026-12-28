@@ -81,19 +81,20 @@ func normRelPath(p string) string {
 	return strings.TrimSuffix(p, "/")
 }
 
-// unpackImplementArgs validates one implement() call at call time: exactly
-// one positional prompt, only the implement keyword options (checked by name
-// first so the policy messages win), then the values with herder's path
-// rules and non-empty checks.
-func unpackImplementArgs(args starlark.Tuple, kwargs []starlark.Tuple) (string, Options, *DirectSpec, error) {
+// unpackImplementArgs validates one implement() call's Starlark-level
+// arguments at call time: exactly one positional prompt, only the implement
+// keyword options (checked by name first so the policy messages win), then
+// the value types. The direct contract itself (pinned base SHA, non-empty
+// validated paths and checks, non-empty ignore globs) is validated once by
+// NewDirectSpec in implement, before any journal write.
+func unpackImplementArgs(args starlark.Tuple, kwargs []starlark.Tuple) (string, Options, []string, []string, []string, bool, error) {
 	var opts Options
-	spec := &DirectSpec{}
 	if len(args) != 1 {
-		return "", opts, nil, fmt.Errorf("implement: want exactly one positional argument (prompt), got %d", len(args))
+		return "", opts, nil, nil, nil, false, fmt.Errorf("implement: want exactly one positional argument (prompt), got %d", len(args))
 	}
 	for _, kv := range kwargs {
 		if err := checkImplementOptionName(string(kv[0].(starlark.String))); err != nil {
-			return "", opts, nil, fmt.Errorf("implement: %w", err)
+			return "", opts, nil, nil, nil, false, fmt.Errorf("implement: %w", err)
 		}
 	}
 	var prompt, model, effort, label, phase string
@@ -103,55 +104,31 @@ func unpackImplementArgs(args starlark.Tuple, kwargs []starlark.Tuple) (string, 
 		"prompt", &prompt, "model", &model, "paths", &pathsV, "checks", &checksV,
 		"effort?", &effort, "ignore_globs?", &globsV,
 		"label?", &label, "phase?", &phase, "allow_overlap?", &allowOverlap); err != nil {
-		return "", opts, nil, err
+		return "", opts, nil, nil, nil, false, err
 	}
 	if prompt == "" {
-		return "", opts, nil, fmt.Errorf("implement: prompt must be non-empty")
+		return "", opts, nil, nil, nil, false, fmt.Errorf("implement: prompt must be non-empty")
 	}
 	if model == "" {
-		return "", opts, nil, fmt.Errorf("implement: model must be non-empty")
+		return "", opts, nil, nil, nil, false, fmt.Errorf("implement: model must be non-empty")
 	}
 	paths, err := stringList(pathsV, "implement: paths")
 	if err != nil {
-		return "", opts, nil, err
-	}
-	if len(paths) == 0 {
-		return "", opts, nil, fmt.Errorf("implement: paths must be a non-empty list")
-	}
-	for i, p := range paths {
-		if err := checkRelPath(p); err != nil {
-			return "", opts, nil, fmt.Errorf("implement: %w", err)
-		}
-		paths[i] = normRelPath(p)
+		return "", opts, nil, nil, nil, false, err
 	}
 	checks, err := stringList(checksV, "implement: checks")
 	if err != nil {
-		return "", opts, nil, err
-	}
-	if len(checks) == 0 {
-		return "", opts, nil, fmt.Errorf("implement: checks must be a non-empty list")
-	}
-	for i, c := range checks {
-		if c == "" {
-			return "", opts, nil, fmt.Errorf("implement: checks[%d] must be non-empty", i)
-		}
+		return "", opts, nil, nil, nil, false, err
 	}
 	var globs []string
 	if globsV != nil && globsV != starlark.None {
 		if globs, err = stringList(globsV, "implement: ignore_globs"); err != nil {
-			return "", opts, nil, err
-		}
-		for i, g := range globs {
-			if g == "" {
-				return "", opts, nil, fmt.Errorf("implement: ignore_globs[%d] must be non-empty", i)
-			}
+			return "", opts, nil, nil, nil, false, err
 		}
 	}
 	opts.Model, opts.Effort = model, effort
 	opts.Label, opts.Phase = label, phase
-	spec.Paths, spec.Checks, spec.IgnoreGlobs = paths, checks, globs
-	spec.AllowOverlap = allowOverlap
-	return prompt, opts, spec, nil
+	return prompt, opts, paths, checks, globs, allowOverlap, nil
 }
 
 // implement is the implement() builtin: one worktree-isolated direct call
@@ -164,7 +141,7 @@ func (h *host) implement(t *starlark.Thread, b *starlark.Builtin, args starlark.
 	if err := h.flowGuard(t, "implement"); err != nil {
 		return nil, err
 	}
-	prompt, opts, spec, err := unpackImplementArgs(args, kwargs)
+	prompt, opts, paths, checks, ignoreGlobs, allowOverlap, err := unpackImplementArgs(args, kwargs)
 	if err != nil {
 		return nil, h.r.fail(err)
 	}
@@ -176,7 +153,10 @@ func (h *host) implement(t *starlark.Thread, b *starlark.Builtin, args starlark.
 	if h.r.cfg.BaseSHA == "" {
 		return nil, h.r.fail(fmt.Errorf("implement: no base SHA configured (engine Config.BaseSHA)"))
 	}
-	spec.BaseSHA = h.r.cfg.BaseSHA
+	spec, err := NewDirectSpec(h.r.cfg.BaseSHA, paths, checks, ignoreGlobs, allowOverlap)
+	if err != nil {
+		return nil, h.r.fail(fmt.Errorf("implement: %w", err))
+	}
 	route, err := h.r.cfg.Routes.Resolve(opts.Model, opts.Effort)
 	if err != nil {
 		return nil, h.r.fail(fmt.Errorf("implement: cannot resolve model %q effort %q: %w", opts.Model, opts.Effort, err))
@@ -186,7 +166,7 @@ func (h *host) implement(t *starlark.Thread, b *starlark.Builtin, args starlark.
 	if err != nil {
 		return nil, h.r.fail(fmt.Errorf("implement: %w", err))
 	}
-	call := Call{Key: key, Path: path, Kind: CallKindDirect, Prompt: prompt, Options: opts, Direct: spec, Route: route}
+	call := DirectCall{Key: key, Path: path, Prompt: prompt, Label: opts.Label, Phase: opts.Phase, Route: route, Direct: spec}
 	value, err := h.r.answerDirect(call, ts(t).scope)
 	if err != nil {
 		return nil, h.r.fail(err)

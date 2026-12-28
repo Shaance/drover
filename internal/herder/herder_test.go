@@ -229,7 +229,7 @@ func TestRunOKPath(t *testing.T) {
 	call.Route.Executor = "claude"
 	call.Route.Profile = "claude-max"
 	out := mustRun(t, b, call)
-	if out.Status != engine.StatusOK || out.Text != validReport || out.RunRef == "" {
+	if out.Status() != engine.StatusOK || out.Text != validReport || out.RunRef == "" {
 		t.Fatalf("outcome %+v", out)
 	}
 	if got := b.InFlight(); len(got) != 0 {
@@ -300,7 +300,7 @@ func TestRunStopFlows(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			b, stateDir, _ := newTestBackend(t, herdertest.Scenario{Rules: tc.rules}, nil)
 			out := mustRun(t, b, testCall(1))
-			if out.Status != tc.want || out.Text != tc.text {
+			if out.Status() != tc.want || out.Text != tc.text {
 				t.Fatalf("outcome %+v, want status %v text %q", out, tc.want, tc.text)
 			}
 			cmds := logCommands(t, stateDir)
@@ -354,7 +354,7 @@ func TestRunIsolatedRepo(t *testing.T) {
 	call := testCall(1)
 	call.Route.Executor = "claude"
 	out := mustRun(t, b, call)
-	if out.Status != engine.StatusFailed {
+	if out.Status() != engine.StatusFailed {
 		t.Fatalf("outcome %+v, want failed", out)
 	}
 	if !strings.Contains(out.Error, "claude") || !strings.Contains(out.Error, "/Users/x/Work") {
@@ -396,7 +396,7 @@ func TestRunIsolatedRepoReattachRefused(t *testing.T) {
 	}
 	// Normal replies restored: the replayed dispatch collects the first run.
 	out := mustRun(t, b, reattached)
-	if out.Status != engine.StatusOK || out.Text != validReport {
+	if out.Status() != engine.StatusOK || out.Text != validReport {
 		t.Fatalf("outcome %+v, want ok with the first valid report", out)
 	}
 	if ids := herdertest.RunIDs(t, stateDir); len(ids) != 1 {
@@ -426,7 +426,7 @@ func TestRunIsolatedRepoRetryRefused(t *testing.T) {
 		t.Fatalf("wait called %d times, want 0", n)
 	}
 	out := mustRun(t, b, call)
-	if out.Status != engine.StatusOK || out.Text != validReport {
+	if out.Status() != engine.StatusOK || out.Text != validReport {
 		t.Fatalf("outcome %+v, want ok with the original report", out)
 	}
 	if ids := herdertest.RunIDs(t, stateDir); len(ids) != 1 {
@@ -450,7 +450,7 @@ func TestCorrectIsolatedRepoSettlesFailed(t *testing.T) {
 		call.Reattached = reattached
 		first := mustRun(t, b, call)
 		out, err := b.Correct(context.Background(), call, first, "problem")
-		if err != nil || out.Status != engine.StatusFailed || !strings.Contains(out.Error, "isolated checkout") {
+		if err != nil || out.Status() != engine.StatusFailed || !strings.Contains(out.Error, "isolated checkout") {
 			t.Fatalf("reattached=%v: got %v %+v, want a settled refusal failure", reattached, err, out)
 		}
 		if got := b.InFlight(); len(got) != 0 {
@@ -479,7 +479,7 @@ func TestCorrectIsolatedRepoRetryRefused(t *testing.T) {
 	// Try 0's reply carries no known outcome, try 1 is refused for isolation:
 	// a settled failure, not a Go error.
 	out, err := b.Correct(context.Background(), call, first, "missing fenced json block")
-	if err != nil || out.Status != engine.StatusFailed || !strings.Contains(out.Error, "isolated checkout") {
+	if err != nil || out.Status() != engine.StatusFailed || !strings.Contains(out.Error, "isolated checkout") {
 		t.Fatalf("got %v %+v, want a settled refusal failure", err, out)
 	}
 	if cmds := logCommands(t, stateDir); strings.Join(cmds, ",") != "dispatch,wait,report,resume,resume" {
@@ -537,7 +537,7 @@ func TestRunCheckoutBusyRetry(t *testing.T) {
 		}}
 		b, stateDir, _ := newTestBackend(t, sc, nil)
 		out := mustRun(t, b, testCall(1))
-		if out.Status != engine.StatusOK {
+		if out.Status() != engine.StatusOK {
 			t.Fatalf("outcome %+v", out)
 		}
 		if n := countCmd(t, stateDir, "dispatch"); n != 3 {
@@ -605,7 +605,7 @@ func TestRunNotFound(t *testing.T) {
 		}}
 		b, _, _ := newTestBackend(t, sc, nil)
 		out := mustRun(t, b, testCall(1))
-		if out.Status != engine.StatusUnresolved || out.RunRef != "stub-9999" {
+		if out.Status() != engine.StatusUnresolved || out.RunRef != "stub-9999" {
 			t.Fatalf("outcome %+v, want unresolved with the receipt's run ID", out)
 		}
 	})
@@ -686,7 +686,7 @@ func TestRunFinishedWithoutReport(t *testing.T) {
 			if err != nil {
 				t.Fatalf("got %v, want a settled %s (the attempt never stays open)", err, tc.wantStatus)
 			}
-			if out.Status != tc.wantStatus || out.Text != tc.wantText {
+			if out.Status() != tc.wantStatus || out.Text != tc.wantText {
 				t.Fatalf("got %+v, want %s with text %q", out, tc.wantStatus, tc.wantText)
 			}
 			if tc.wantStatus == engine.StatusFailed {
@@ -711,7 +711,7 @@ func TestCorrectBlankReportKeepsSchemaSettle(t *testing.T) {
 	call := testCall(1)
 	first := mustRun(t, b, call)
 	corr := mustCorrect(t, b, call, first, "missing fenced json block")
-	if corr.Status != engine.StatusOK || corr.Text != " \n" {
+	if corr.Status() != engine.StatusOK || corr.Text != " \n" {
 		t.Fatalf("correction %+v, want ok with the blank text \" \\n\"", corr)
 	}
 }
@@ -756,7 +756,7 @@ func TestCorrectMissingReservation(t *testing.T) {
 			`{"ok":true,"data":{"run":{"id":"stub-0001","attempt":1,"request_attempts":{}},"observed_attempt":1,"observation":{"state":"finished"},"report":null},"error":null}`)},
 	}}
 	b, stateDir, _ := newTestBackend(t, sc, nil)
-	prev := engine.Outcome{Status: engine.StatusOK, Text: "turn one", RunRef: "stub-0001"}
+	prev := engine.OK("turn one", "stub-0001")
 	if _, err := b.Correct(context.Background(), testCall(1), prev, "problem"); err == nil ||
 		!strings.Contains(err.Error(), "reserves no turn") {
 		t.Fatalf("got %v, want a missing-reservation Go error", err)
@@ -776,11 +776,11 @@ func TestCorrectSavesTurn1BeforeResume(t *testing.T) {
 	}}, nil)
 	call := testCall(1)
 	first := mustRun(t, b, call)
-	if first.Status != engine.StatusOK {
+	if first.Status() != engine.StatusOK {
 		t.Fatalf("first turn %+v", first)
 	}
 	corr := mustCorrect(t, b, call, first, "missing fenced json block")
-	if corr.Status != engine.StatusOK || corr.Text != validReport {
+	if corr.Status() != engine.StatusOK || corr.Text != validReport {
 		t.Fatalf("correction %+v", corr)
 	}
 	// The turn-1 record holds the first turn's text and run ref.
@@ -833,7 +833,7 @@ func TestCorrectAfterManualAdvance(t *testing.T) {
 	first := mustRun(t, b, call)
 	advanceResume(t, stateDir, herdertest.RunIDs(t, stateDir)[0])
 	corr := mustCorrect(t, b, call, first, "missing fenced json block")
-	if corr.Status != engine.StatusOK || corr.Text != "turn three report" {
+	if corr.Status() != engine.StatusOK || corr.Text != "turn three report" {
 		t.Fatalf("correction %+v, want ok with the correction's report", corr)
 	}
 }
@@ -1567,7 +1567,7 @@ func TestRunBriefWriteFailure(t *testing.T) {
 	}
 	restore()
 	out := mustRun(t, b, call)
-	if out.Status != engine.StatusOK {
+	if out.Status() != engine.StatusOK {
 		t.Fatalf("outcome %+v", out)
 	}
 	persisted := mustRead(t, filepath.Join(briefs, testKey+"-1.md"))

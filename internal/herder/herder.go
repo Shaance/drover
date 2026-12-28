@@ -77,8 +77,8 @@ func RequestID(runID, key string, attempt int) string {
 }
 
 // requestID builds the call's request ID with the suffix, enforcing herder's byte limit.
-func (b *Backend) requestID(call engine.Call, suffix string) (string, error) {
-	id := RequestID(b.cfg.RunID, call.Key, call.Attempt) + suffix
+func (b *Backend) requestID(key string, attempt int, suffix string) (string, error) {
+	id := RequestID(b.cfg.RunID, key, attempt) + suffix
 	if len(id) > maxRequestID {
 		return "", fmt.Errorf("request ID is %d bytes, over herder's %d-byte limit", len(id), maxRequestID)
 	}
@@ -135,20 +135,20 @@ func (b *Backend) Run(ctx context.Context, call engine.Call) (engine.Outcome, er
 		return engine.Outcome{}, err
 	}
 	if ok {
-		return engine.Outcome{Status: engine.StatusOK, Text: rec.Text, RunRef: rec.RunRef}, nil
+		return engine.OK(rec.Text, rec.RunRef), nil
 	}
 	briefPath, err := b.writeBrief(call)
 	if err != nil {
 		return engine.Outcome{}, err
 	}
-	id, err := b.requestID(call, "")
+	id, err := b.requestID(call.Key, call.Attempt, "")
 	if err != nil {
 		return engine.Outcome{}, err
 	}
-	args := dispatchArgs(call, id,
+	args := dispatchArgs(call.Route, call.Options.Label, id,
 		[]string{"--mode", "review", "--repo", b.cfg.Repo, "--brief", briefPath},
 		[]string{"--expected-head", b.cfg.ExpectedHead}, nil)
-	launch, out, err := b.launchAndWait(ctx, call, dispatchLaunch(id, !call.Reattached), args, call.Options.Schema != nil)
+	launch, out, err := b.launchAndWait(ctx, call.OnLaunched, call.DispatchedAt, dispatchLaunch(id, !call.Reattached), args, call.Options.Schema != nil)
 	if err != nil {
 		// The attempt stays open.
 		return engine.Outcome{}, err
@@ -166,29 +166,29 @@ func (b *Backend) Run(ctx context.Context, call engine.Call) (engine.Outcome, er
 // ride in before; flags that follow them (direct's --path list) ride in
 // after. The order is an external contract: stub-log tests and herder's
 // receipt hashes read the argv byte for byte.
-func dispatchArgs(call engine.Call, id string, core, before, after []string) []string {
+func dispatchArgs(route engine.Route, label, id string, core, before, after []string) []string {
 	args := make([]string, 0, len(core)+len(before)+len(after)+10)
 	args = append(args, core...)
-	args = append(args, "--executor", call.Route.Executor, "--model", call.Route.Model, "--request-id", id)
+	args = append(args, "--executor", route.Executor, "--model", route.Model, "--request-id", id)
 	args = append(args, before...)
-	if call.Route.Effort != "" {
-		args = append(args, "--effort", call.Route.Effort)
+	if route.Effort != "" {
+		args = append(args, "--effort", route.Effort)
 	}
-	if call.Route.Profile != "" {
-		args = append(args, "--profile", call.Route.Profile)
+	if route.Profile != "" {
+		args = append(args, "--profile", route.Profile)
 	}
 	args = append(args, after...)
-	if call.Options.Label != "" {
-		args = append(args, "--name", call.Options.Label)
+	if label != "" {
+		args = append(args, "--name", label)
 	}
 	return args
 }
 
 // launchAndWait sends one keyed dispatch, registers the run, fires
-// OnLaunched and waits for settlement. A refused launch returns its failed
+// onLaunched and waits for settlement. A refused launch returns its failed
 // outcome with launch.failed set and nothing registered; a wait error
 // returns with the possibly-live run still registered so the resume lists it.
-func (b *Backend) launchAndWait(ctx context.Context, call engine.Call, kind launchKind, args []string, allowEmptyReport bool) (launchReply, engine.Outcome, error) {
+func (b *Backend) launchAndWait(ctx context.Context, onLaunched func(runRef string), dispatchedAt time.Time, kind launchKind, args []string, allowEmptyReport bool) (launchReply, engine.Outcome, error) {
 	launch, err := b.sendLaunch(ctx, kind, args)
 	if err != nil {
 		return launchReply{}, engine.Outcome{}, err
@@ -197,10 +197,10 @@ func (b *Backend) launchAndWait(ctx context.Context, call engine.Call, kind laun
 		return launch, *launch.failed, nil
 	}
 	b.register(launch.runID)
-	if call.OnLaunched != nil {
-		call.OnLaunched(launch.runID)
+	if onLaunched != nil {
+		onLaunched(launch.runID)
 	}
-	out, err := b.waitSettled(ctx, launch.runID, b.remaining(call), launch.replayed, launch.turn, allowEmptyReport)
+	out, err := b.waitSettled(ctx, launch.runID, b.remaining(dispatchedAt), launch.replayed, launch.turn, allowEmptyReport)
 	if err != nil {
 		return launch, engine.Outcome{}, err
 	}
@@ -215,7 +215,7 @@ func (b *Backend) Correct(ctx context.Context, call engine.Call, prev engine.Out
 	if err != nil {
 		return engine.Outcome{}, err
 	}
-	id, err := b.requestID(call, "/fix")
+	id, err := b.requestID(call.Key, call.Attempt, "/fix")
 	if err != nil {
 		return engine.Outcome{}, err
 	}
@@ -365,10 +365,8 @@ func (b *Backend) sendLaunch(ctx context.Context, kind launchKind, args []string
 }
 
 func refusedOutcome(executor, matched string) *engine.Outcome {
-	return &engine.Outcome{
-		Status: engine.StatusFailed,
-		Error:  fmt.Sprintf("herder refused the launch on an isolated checkout (executor %s, matched %s)", executor, matched),
-	}
+	out := engine.Failed("", "", fmt.Sprintf("herder refused the launch on an isolated checkout (executor %s, matched %s)", executor, matched))
+	return &out
 }
 
 func firstErr(a, b error) error {

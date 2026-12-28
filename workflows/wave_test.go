@@ -20,9 +20,9 @@ import (
 type waveFake struct {
 	mu       sync.Mutex
 	calls    []engine.Call
-	directs  []engine.Call
+	directs  []engine.DirectCall
 	reports  map[string]string
-	outcomes map[string]engine.Outcome
+	outcomes map[string]engine.DirectOutcome
 }
 
 func (f *waveFake) Run(_ context.Context, call engine.Call) (engine.Outcome, error) {
@@ -33,20 +33,20 @@ func (f *waveFake) Run(_ context.Context, call engine.Call) (engine.Outcome, err
 	if !ok {
 		return engine.Outcome{}, fmt.Errorf("no canned report for label %q", call.Options.Label)
 	}
-	return engine.Outcome{Status: engine.StatusOK, Text: text, RunRef: "run-" + call.Options.Label}, nil
+	return engine.OK(text, "run-"+call.Options.Label), nil
 }
 
 func (f *waveFake) Correct(_ context.Context, _ engine.Call, _ engine.Outcome, _ string) (engine.Outcome, error) {
 	return engine.Outcome{}, fmt.Errorf("no corrections in wave tests")
 }
 
-func (f *waveFake) RunDirect(_ context.Context, call engine.Call) (engine.Outcome, error) {
+func (f *waveFake) RunDirect(_ context.Context, call engine.DirectCall) (engine.DirectOutcome, error) {
 	f.mu.Lock()
 	f.directs = append(f.directs, call)
-	out, ok := f.outcomes[call.Options.Label]
+	out, ok := f.outcomes[call.Label]
 	f.mu.Unlock()
 	if !ok {
-		return engine.Outcome{}, fmt.Errorf("no canned outcome for label %q", call.Options.Label)
+		return engine.DirectOutcome{}, fmt.Errorf("no canned outcome for label %q", call.Label)
 	}
 	return out, nil
 }
@@ -69,7 +69,7 @@ type waveRun struct {
 
 const waveBaseSHA = "0000000000000000000000000000000000000000"
 
-func newWaveRun(t *testing.T, argsJSON string, outcomes map[string]engine.Outcome, reports map[string]string) *waveRun {
+func newWaveRun(t *testing.T, argsJSON string, outcomes map[string]engine.DirectOutcome, reports map[string]string) *waveRun {
 	t.Helper()
 	code, err := os.ReadFile("wave.star")
 	if err != nil {
@@ -161,7 +161,15 @@ func decodeWave(t *testing.T, result json.RawMessage) waveResult {
 	return out
 }
 
-func directByLabel(calls []engine.Call) map[string]engine.Call {
+func directByLabel(calls []engine.DirectCall) map[string]engine.DirectCall {
+	by := map[string]engine.DirectCall{}
+	for _, c := range calls {
+		by[c.Label] = c
+	}
+	return by
+}
+
+func reviewByLabel(calls []engine.Call) map[string]engine.Call {
 	by := map[string]engine.Call{}
 	for _, c := range calls {
 		by[c.Options.Label] = c
@@ -251,18 +259,17 @@ func TestWaveParallelReceipts(t *testing.T) {
 			 "model": "astra", "effort": "max", "ignore_globs": ["*.log"]}
 		]
 	}`
-	outcomes := map[string]engine.Outcome{
-		"p1": {Status: engine.StatusOK, RunRef: "run-p1", Worktree: "/wt/p1", Verify: &engine.VerifyReceipt{
+	outcomes := map[string]engine.DirectOutcome{
+		"p1": engine.DirectOK("", "run-p1", "/wt/p1", engine.VerifyReceipt{
 			Verdict: "pass", ScopeOK: true,
 			Checks:       []engine.CheckResult{{Cmd: "make a", ExitCode: intp(0), Passed: true}},
 			ChangedFiles: []string{"a/x.go"},
-		}},
-		"p2": {Status: engine.StatusVerifyFailed, RunRef: "run-p2", Worktree: "/wt/p2", Error: "check failed",
-			Verify: &engine.VerifyReceipt{
-				Verdict: "fail", ScopeOK: true,
-				Checks:       []engine.CheckResult{{Cmd: "make b", ExitCode: nil, Passed: false}},
-				ChangedFiles: []string{"b/y.go"},
-			}},
+		}),
+		"p2": engine.DirectVerifyFailed("", "run-p2", "/wt/p2", engine.VerifyReceipt{
+			Verdict: "fail", ScopeOK: true,
+			Checks:       []engine.CheckResult{{Cmd: "make b", ExitCode: nil, Passed: false}},
+			ChangedFiles: []string{"b/y.go"},
+		}, "check failed"),
 	}
 	h := newWaveRun(t, argsJSON, outcomes, nil)
 	res := decodeWave(t, h.run())
@@ -301,22 +308,19 @@ func TestWaveParallelReceipts(t *testing.T) {
 	if !ok {
 		t.Fatal("no direct call labeled p1")
 	}
-	if c1.Kind != engine.CallKindDirect || c1.Direct == nil {
-		t.Fatalf("p1 call kind %q, want a direct call", c1.Kind)
-	}
-	if strings.Join(c1.Direct.Paths, ",") != "a" || strings.Join(c1.Direct.Checks, ",") != "make a" ||
-		c1.Direct.BaseSHA != waveBaseSHA || c1.Direct.AllowOverlap || len(c1.Direct.IgnoreGlobs) != 0 {
+	if strings.Join(c1.Direct.Paths(), ",") != "a" || strings.Join(c1.Direct.Checks(), ",") != "make a" ||
+		c1.Direct.BaseSHA() != waveBaseSHA || c1.Direct.AllowOverlap() || len(c1.Direct.IgnoreGlobs()) != 0 {
 		t.Errorf("p1 direct spec %+v", c1.Direct)
 	}
-	if c1.Options.Model != "opus" || c1.Options.Effort != "high" {
-		t.Errorf("p1 model %q effort %q, want the inherited defaults", c1.Options.Model, c1.Options.Effort)
+	if c1.Route.Model != "opus" || c1.Route.Effort != "high" {
+		t.Errorf("p1 model %q effort %q, want the inherited defaults", c1.Route.Model, c1.Route.Effort)
 	}
 	c2 := by["p2"]
-	if c2.Options.Model != "astra" || c2.Options.Effort != "max" {
-		t.Errorf("p2 model %q effort %q, want the packet overrides", c2.Options.Model, c2.Options.Effort)
+	if c2.Route.Model != "astra" || c2.Route.Effort != "max" {
+		t.Errorf("p2 model %q effort %q, want the packet overrides", c2.Route.Model, c2.Route.Effort)
 	}
-	if len(c2.Direct.IgnoreGlobs) != 1 || c2.Direct.IgnoreGlobs[0] != "*.log" {
-		t.Errorf("p2 ignore_globs %v, want [*.log]", c2.Direct.IgnoreGlobs)
+	if len(c2.Direct.IgnoreGlobs()) != 1 || c2.Direct.IgnoreGlobs()[0] != "*.log" {
+		t.Errorf("p2 ignore_globs %v, want [*.log]", c2.Direct.IgnoreGlobs())
 	}
 	if !strings.Contains(h.progress.String(), "phase: implement\n") {
 		t.Errorf("progress %q misses the implement phase", h.progress.String())
@@ -343,12 +347,12 @@ func TestWaveOverlapsAndReview(t *testing.T) {
 			"artifact_dir": "review-out"
 		}
 	}`
-	okOutcome := func(run, wt string, files ...string) engine.Outcome {
-		return engine.Outcome{Status: engine.StatusOK, RunRef: run, Worktree: wt, Verify: &engine.VerifyReceipt{
+	okOutcome := func(run, wt string, files ...string) engine.DirectOutcome {
+		return engine.DirectOK("", run, wt, engine.VerifyReceipt{
 			Verdict: "pass", ScopeOK: true, ChangedFiles: files,
-		}}
+		})
 	}
-	outcomes := map[string]engine.Outcome{
+	outcomes := map[string]engine.DirectOutcome{
 		"p1": okOutcome("run-p1", "/wt/p1", "a/x.go", "shared.go"),
 		"p2": okOutcome("run-p2", "/wt/p2", "b/y.go", "shared.go"),
 	}
@@ -384,7 +388,7 @@ func TestWaveOverlapsAndReview(t *testing.T) {
 	if n := len(h.fake.calls); n != 4 {
 		t.Fatalf("want 4 review agent calls, got %d", n)
 	}
-	by := directByLabel(h.fake.calls)
+	by := reviewByLabel(h.fake.calls)
 	c := by["review-p1-astra"]
 	if c.Options.Model != "astra" || c.Options.Effort != "high" {
 		t.Errorf("review call model %q effort %q", c.Options.Model, c.Options.Effort)
@@ -416,9 +420,9 @@ func TestWaveAllowOverlap(t *testing.T) {
 			{"id": "p2", "prompt": "B.", "paths": ["x"], "checks": ["c"], "allow_overlap": true}
 		]
 	}`
-	outcomes := map[string]engine.Outcome{
-		"p1": {Status: engine.StatusOK, RunRef: "run-p1", Worktree: "/wt/p1", Verify: &engine.VerifyReceipt{Verdict: "pass", ScopeOK: true}},
-		"p2": {Status: engine.StatusOK, RunRef: "run-p2", Worktree: "/wt/p2", Verify: &engine.VerifyReceipt{Verdict: "pass", ScopeOK: true}},
+	outcomes := map[string]engine.DirectOutcome{
+		"p1": engine.DirectOK("", "run-p1", "/wt/p1", engine.VerifyReceipt{Verdict: "pass", ScopeOK: true}),
+		"p2": engine.DirectOK("", "run-p2", "/wt/p2", engine.VerifyReceipt{Verdict: "pass", ScopeOK: true}),
 	}
 	h := newWaveRun(t, argsJSON, outcomes, nil)
 	res := decodeWave(t, h.run())
@@ -429,8 +433,8 @@ func TestWaveAllowOverlap(t *testing.T) {
 		t.Errorf("want 2 racing direct calls, got %d", n)
 	}
 	for _, c := range h.fake.directs {
-		if !c.Direct.AllowOverlap {
-			t.Errorf("call %s: allow_overlap not propagated", c.Options.Label)
+		if !c.Direct.AllowOverlap() {
+			t.Errorf("call %s: allow_overlap not propagated", c.Label)
 		}
 	}
 }
@@ -446,12 +450,12 @@ func TestWaveReplay(t *testing.T) {
 			{"id": "p2", "prompt": "B.", "paths": ["b"], "checks": ["cb"]}
 		]
 	}`
-	outcomes := map[string]engine.Outcome{
-		"p1": {Status: engine.StatusOK, RunRef: "run-p1", Worktree: "/wt/p1", Verify: &engine.VerifyReceipt{
+	outcomes := map[string]engine.DirectOutcome{
+		"p1": engine.DirectOK("", "run-p1", "/wt/p1", engine.VerifyReceipt{
 			Verdict: "pass", ScopeOK: true, ChangedFiles: []string{"a/x.go"},
-		}},
-		"p2": {Status: engine.StatusVerifyFailed, RunRef: "run-p2", Worktree: "/wt/p2", Error: "check failed",
-			Verify: &engine.VerifyReceipt{Verdict: "fail", ScopeOK: true, ChangedFiles: []string{"b/y.go"}}},
+		}),
+		"p2": engine.DirectVerifyFailed("", "run-p2", "/wt/p2", engine.VerifyReceipt{
+			Verdict: "fail", ScopeOK: true, ChangedFiles: []string{"b/y.go"}}, "check failed"),
 	}
 	run := func() (json.RawMessage, *waveRun) {
 		h := newWaveRun(t, argsJSON, outcomes, nil)
@@ -482,13 +486,13 @@ func TestWaveTrailingSlashPaths(t *testing.T) {
 			{"id": "p2", "prompt": "B.", "paths": ["other/"], "checks": ["cb"]}
 		]
 	}`
-	outcomes := map[string]engine.Outcome{
-		"p1": {Status: engine.StatusOK, RunRef: "run-p1", Worktree: "/wt/p1", Verify: &engine.VerifyReceipt{
+	outcomes := map[string]engine.DirectOutcome{
+		"p1": engine.DirectOK("", "run-p1", "/wt/p1", engine.VerifyReceipt{
 			Verdict: "pass", ScopeOK: true, ChangedFiles: []string{"pkg/slug/x.go"},
-		}},
-		"p2": {Status: engine.StatusOK, RunRef: "run-p2", Worktree: "/wt/p2", Verify: &engine.VerifyReceipt{
+		}),
+		"p2": engine.DirectOK("", "run-p2", "/wt/p2", engine.VerifyReceipt{
 			Verdict: "pass", ScopeOK: true, ChangedFiles: []string{"other/y.go"},
-		}},
+		}),
 	}
 	h := newWaveRun(t, argsJSON, outcomes, nil)
 	res := decodeWave(t, h.run())
@@ -496,10 +500,10 @@ func TestWaveTrailingSlashPaths(t *testing.T) {
 		t.Errorf("passed %v failed %v, want both packets passing", res.Passed, res.Failed)
 	}
 	by := directByLabel(h.fake.directs)
-	if got := by["p1"].Direct.Paths; len(got) != 1 || got[0] != "pkg/slug" {
+	if got := by["p1"].Direct.Paths(); len(got) != 1 || got[0] != "pkg/slug" {
 		t.Errorf("p1 dispatched paths = %v, want [pkg/slug] normalized", got)
 	}
-	if got := by["p2"].Direct.Paths; len(got) != 1 || got[0] != "other" {
+	if got := by["p2"].Direct.Paths(); len(got) != 1 || got[0] != "other" {
 		t.Errorf("p2 dispatched paths = %v, want [other] normalized", got)
 	}
 }

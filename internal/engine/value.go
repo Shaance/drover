@@ -45,7 +45,7 @@ func callKey(path, prompt string, o Options, route Route) (string, error) {
 // pinned base SHA and the direct spec's paths, checks and ignore globs.
 // Label, phase and allow_overlap are deliberately excluded. The review
 // callKey above is untouched, so v0 keys stay byte-identical.
-func directCallKey(path, prompt string, route Route, d *DirectSpec) (string, error) {
+func directCallKey(path, prompt string, route Route, d DirectSpec) (string, error) {
 	material := struct {
 		Kind        CallKind  `json:"kind"`
 		Path        string    `json:"path"`
@@ -55,7 +55,7 @@ func directCallKey(path, prompt string, route Route, d *DirectSpec) (string, err
 		Paths       []string  `json:"paths"`
 		Checks      []string  `json:"checks"`
 		IgnoreGlobs []string  `json:"ignore_globs,omitempty"`
-	}{CallKindDirect, path, prompt, routeOf(route), d.BaseSHA, d.Paths, d.Checks, d.IgnoreGlobs}
+	}{CallKindDirect, path, prompt, routeOf(route), d.BaseSHA(), d.Paths(), d.Checks(), d.IgnoreGlobs()}
 	b, err := json.Marshal(material)
 	if err != nil {
 		return "", err

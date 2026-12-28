@@ -36,8 +36,10 @@ type Options struct {
 }
 
 // CallKind distinguishes read-only review agent() calls from direct-mode
-// implement() calls. The zero value ("") is a review call for v0 journal
-// compatibility.
+// implement() calls on the journal's dispatch line and the read-only
+// CallState. The zero value ("") is a review call for v0 journal
+// compatibility; the executor-facing Call and DirectCall types carry the
+// distinction structurally instead.
 type CallKind string
 
 const (
@@ -45,13 +47,80 @@ const (
 	CallKindDirect CallKind = "direct"
 )
 
-// DirectSpec carries the frozen direct-mode contract for one implement() call.
+// DirectSpec carries the frozen direct-mode contract for one implement()
+// call. Its fields are unexported: construct one through NewDirectSpec,
+// which validates and normalizes everything once, before any journal write.
 type DirectSpec struct {
-	Paths        []string `json:"paths"`
-	Checks       []string `json:"checks"`
-	IgnoreGlobs  []string `json:"ignore_globs,omitempty"`
-	BaseSHA      string   `json:"base_sha"`
-	AllowOverlap bool     `json:"-"`
+	paths        []string
+	checks       []string
+	ignoreGlobs  []string
+	baseSHA      string
+	allowOverlap bool
+}
+
+// Paths is the call's normalized relative path list.
+func (d DirectSpec) Paths() []string { return d.paths }
+
+// Checks is the call's verify command list.
+func (d DirectSpec) Checks() []string { return d.checks }
+
+// IgnoreGlobs is the call's untracked-file ignore list for verify.
+func (d DirectSpec) IgnoreGlobs() []string { return d.ignoreGlobs }
+
+// BaseSHA is the pinned commit the managed worktree bases on.
+func (d DirectSpec) BaseSHA() string { return d.baseSHA }
+
+// AllowOverlap reports whether the call may race siblings on the same paths.
+func (d DirectSpec) AllowOverlap() bool { return d.allowOverlap }
+
+// NewDirectSpec validates and normalizes one implement() call's direct
+// contract: a pinned 40-char lowercase hex base SHA, a non-empty path list
+// validated by checkRelPath and normalized by normRelPath, non-empty checks
+// and non-empty ignore globs. implement() calls it before any journal write,
+// so an invalid spec never reaches a dispatch line or the herder backend.
+func NewDirectSpec(baseSHA string, paths, checks, ignoreGlobs []string, allowOverlap bool) (DirectSpec, error) {
+	if !isPinnedSHA(baseSHA) {
+		return DirectSpec{}, fmt.Errorf("base SHA %q is not a pinned 40-char lowercase hex commit", baseSHA)
+	}
+	if len(paths) == 0 {
+		return DirectSpec{}, fmt.Errorf("paths must be a non-empty list")
+	}
+	norm := make([]string, len(paths))
+	for i, p := range paths {
+		if err := checkRelPath(p); err != nil {
+			return DirectSpec{}, err
+		}
+		norm[i] = normRelPath(p)
+	}
+	if len(checks) == 0 {
+		return DirectSpec{}, fmt.Errorf("checks must be a non-empty list")
+	}
+	for i, c := range checks {
+		if c == "" {
+			return DirectSpec{}, fmt.Errorf("checks[%d] must be non-empty", i)
+		}
+	}
+	for i, g := range ignoreGlobs {
+		if g == "" {
+			return DirectSpec{}, fmt.Errorf("ignore_globs[%d] must be non-empty", i)
+		}
+	}
+	return DirectSpec{paths: norm, checks: checks, ignoreGlobs: ignoreGlobs, baseSHA: baseSHA, allowOverlap: allowOverlap}, nil
+}
+
+// isPinnedSHA reports whether s is a full 40-char lowercase hex commit ID.
+// herder hashes the literal --worktree spec string, so a short or symbolic
+// ref would pin something other than the reviewed HEAD.
+func isPinnedSHA(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // CheckResult is one herder verify check result; ExitCode is nil when a check
@@ -72,7 +141,6 @@ type VerifyReceipt struct {
 
 type Call struct {
 	Key, Path string
-	Kind      CallKind
 	Attempt   int
 	// DispatchedAt is the attempt's journaled dispatch time; on a re-attached
 	// attempt, the time already in the journal. Backends count per-call
@@ -85,7 +153,6 @@ type Call struct {
 	Reattached bool
 	Prompt     string
 	Options    Options
-	Direct     *DirectSpec
 	Route      Route
 	// OnLaunched, set by the engine before Exec.Run and Exec.Correct, is
 	// called by the executor once it learns the live backend run ID of
@@ -95,27 +162,24 @@ type Call struct {
 	OnLaunched func(runRef string)
 }
 
-// Status is the settle status of a call.
-type Status string
-
-const (
-	StatusOK           Status = "ok"
-	StatusSchemaNull   Status = "schema_null"
-	StatusFailed       Status = "failed"
-	StatusVerifyFailed Status = "verify_failed"
-	StatusUnresolved   Status = "unresolved"
-)
-
-// Outcome is what an Executor returns for one attempt. Backends return ok,
-// verify_failed, failed or unresolved; the engine decides schema_null.
-type Outcome struct {
-	Status              Status
-	Text, RunRef, Error string
-	Worktree            string
-	Verify              *VerifyReceipt
+// DirectCall is one direct-mode implement() call, the DirectExecutor
+// counterpart of Call: it carries the frozen DirectSpec by value and none of
+// the review-only options (schema, artifact).
+type DirectCall struct {
+	Key, Path string
+	Attempt   int
+	// DispatchedAt and Reattached mean exactly what they mean on Call.
+	DispatchedAt time.Time
+	Reattached   bool
+	Prompt       string
+	Label, Phase string
+	Route        Route
+	Direct       DirectSpec
+	// OnLaunched is Call's hook, wired by the engine before RunDirect.
+	OnLaunched func(runRef string)
 }
 
-// Executor runs agent calls.
+// Executor runs review agent() calls.
 //
 // Run and Correct must be idempotent per (Key, Attempt) — Correct whatever
 // problem text it receives, because M2b persists the corrective delta once
@@ -125,15 +189,15 @@ type Outcome struct {
 // Correct returns the corrective turn's own reply; the engine appends it to
 // the first turn's report and validates the correction's fenced json block.
 //
-// The engine settles a call only from an Outcome whose status is ok,
-// verify_failed, failed or unresolved. A Go error from either method leaves
-// the attempt open: no settle line is written and the next Run replays the
-// same attempt. The same holds when the context is cancelled, even if the
-// method returns a normal Outcome and a nil error. An unresolved outcome is
-// the one exception to the open-attempt rule for local write failures: its
-// settle is still written (with an empty report reference when the partial
-// report could not be persisted) so the next Run reports it without
-// re-dispatching.
+// The engine settles a call only from an Outcome whose status is ok, failed
+// or unresolved (schema_null is the engine's own validation result). A Go
+// error from either method leaves the attempt open: no settle line is
+// written and the next Run replays the same attempt. The same holds when the
+// context is cancelled, even if the method returns a normal Outcome and a
+// nil error. An unresolved outcome is the one exception to the open-attempt
+// rule for local write failures: its settle is still written (with an empty
+// report reference when the partial report could not be persisted) so the
+// next Run reports it without re-dispatching.
 type Executor interface {
 	Run(ctx context.Context, call Call) (Outcome, error)
 	Correct(ctx context.Context, call Call, prev Outcome, problem string) (Outcome, error)
@@ -143,7 +207,7 @@ type Executor interface {
 // direct implement() calls verified through herder verify.
 type DirectExecutor interface {
 	Executor
-	RunDirect(ctx context.Context, call Call) (Outcome, error)
+	RunDirect(ctx context.Context, call DirectCall) (DirectOutcome, error)
 }
 
 type Config struct {
