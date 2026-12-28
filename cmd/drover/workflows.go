@@ -121,7 +121,8 @@ func buildArgs(vals map[string][]string, stdin io.Reader, repo string) (json.Raw
 	} else if !os.IsNotExist(err) {
 		return nil, fmt.Errorf("reading defaults.toml: %w", err)
 	}
-	if f := first(vals, "args"); f != "" {
+	if argsVals := vals["args"]; len(argsVals) > 0 {
+		f := argsVals[0]
 		data, err := readArgsSource(f, stdin)
 		if err != nil {
 			return nil, fmt.Errorf("reading --args: %w", err)
@@ -161,19 +162,13 @@ func buildArgs(vals map[string][]string, stdin io.Reader, repo string) (json.Raw
 
 // cmdWorkflows lists every workflow name with its active source.
 func cmdWorkflows(args []string, stdout, stderr io.Writer) int {
-	if helpRequested(args, []string{"repo"}) {
-		usageWorkflows(stdout)
-		return 0
+	var cli workflowsCLI
+	if code := parseCommandArgs("workflows", args, &cli, stdout, stderr); code >= 0 {
+		return code
 	}
-	pos, vals, err := parseFlags(args, []string{"repo"}, nil, []string{"json"})
-	if err != nil {
-		return fail(stderr, 2, "%v", err)
-	}
-	if len(pos) != 0 {
-		return fail(stderr, 2, "workflows: no positional arguments")
-	}
-	repo := first(vals, "repo")
+	repo := cli.Repo
 	if repo == "" {
+		var err error
 		if repo, err = os.Getwd(); err != nil {
 			return fail(stderr, 2, "cwd: %v", err)
 		}
@@ -202,7 +197,7 @@ func cmdWorkflows(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	rows := slices.SortedFunc(maps.Values(byName), func(a, b row) int { return strings.Compare(a.Name, b.Name) })
-	if first(vals, "json") == "true" {
+	if cli.JSON {
 		out, _ := json.Marshal(rows) // string-only rows cannot fail to marshal
 		fmt.Fprintln(stdout, string(out))
 		return 0
@@ -211,15 +206,4 @@ func cmdWorkflows(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "%s\t%s\t%s\n", r.Name, r.Source, r.Path)
 	}
 	return 0
-}
-
-func usageWorkflows(w io.Writer) {
-	fmt.Fprint(w, `usage:
-  drover workflows [--repo <dir>] [--json]
-
-notes:
-  Lists every workflow name with its active source: the embedded built-ins,
-  plus any ~/.config/drover/workflows/*.star or <repo>/.drover/workflows/*.star
-  override or extra script (repo wins over user, user over built-in).
-`)
 }

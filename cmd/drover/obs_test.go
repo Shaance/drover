@@ -499,13 +499,13 @@ func TestCompactRenderWaveLabels(t *testing.T) {
 		t.Errorf("compact output carries the routes wall:\n%s", out)
 	}
 	for _, want := range []string{
-		"▸ Wave  1/4",                     // phase header with done/seen and failure count
-		"✓ review (main/wave0[0]/agent0)", // duplicate label disambiguated by path
-		"● review (main/wave0[1]/agent0)",
-		"✗ vf  verify failed", // verify failed glyph and gloss
-		"1.5k tok",            // compact usage gloss
-		"herder run h1",       // herder run ID preserved
-		"! solo  needs check", // unique label leads without a path suffix
+		"wave · run0001 · running",          // header strips .star and the drover prefix
+		"▸ Wave  1/4",                       // phase header with done/seen and failure count
+		"  ✓ review (main/wave0[0]/agent0)", // rows indented 2 spaces, duplicate label disambiguated by path
+		"  ● review (main/wave0[1]/agent0)",
+		"  ✗ vf  verify failed", // verify failed glyph and gloss
+		"1.5k tok",              // compact usage gloss
+		"  ! solo  needs check", // unique label leads without a path suffix
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("compact output missing %q\n%s", want, out)
@@ -514,9 +514,16 @@ func TestCompactRenderWaveLabels(t *testing.T) {
 	if strings.Contains(out, "solo (") {
 		t.Errorf("unique label carries a disambiguation suffix:\n%s", out)
 	}
-	// Routine rows hide their request ID.
+	// Routine rows hide their request ID and the raw herder run ID.
 	if strings.Contains(out, "drover:run0001:k2:1") {
 		t.Errorf("compact running row leaks its request ID:\n%s", out)
+	}
+	if strings.Contains(out, "herder run") {
+		t.Errorf("compact output leaks the raw herder run ID:\n%s", out)
+	}
+	// The header strips .star from the workflow name.
+	if strings.Contains(out, "wave.star") {
+		t.Errorf("compact header keeps the .star suffix:\n%s", out)
 	}
 }
 
@@ -904,7 +911,7 @@ func TestObsHelp(t *testing.T) {
 	e := newCLIEnv(t, herdertest.Scenario{})
 	for _, args := range [][]string{{"ls", "--help"}, {"result", "--help"}, {"logs", "--help"}, {"status", "--help"}} {
 		stdout, stderr, code := e.run(args...)
-		if code != 0 || !strings.Contains(stdout, "usage:") || stderr != "" {
+		if code != 0 || !strings.Contains(stdout, "Usage:") || stderr != "" {
 			t.Errorf("%v: exit %d stdout %q stderr %q", args, code, stdout, stderr)
 		}
 	}
@@ -912,7 +919,7 @@ func TestObsHelp(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("--help exit %d", code)
 	}
-	for _, want := range []string{"drover ls", "drover result", "drover logs", "drover status [run]"} {
+	for _, want := range []string{"run", "workflows", "ls", "resume", "status", "result", "logs", "land"} {
 		if !strings.Contains(stdout, want) {
 			t.Errorf("top-level usage missing %q", want)
 		}

@@ -129,7 +129,7 @@ func TestCLIHelp(t *testing.T) {
 			t.Errorf("%v: exit %d, want 0\nstderr: %s", args, code, stderr)
 			continue
 		}
-		if !strings.Contains(stdout, "usage:") {
+		if !strings.Contains(stdout, "Usage:") {
 			t.Errorf("%v: stdout %q, want usage", args, stdout)
 		}
 		if stderr != "" {
@@ -138,8 +138,18 @@ func TestCLIHelp(t *testing.T) {
 	}
 	// PD8: the top-level usage documents --max-calls 0 as unlimited.
 	stdout, _, code := e.run("--help")
-	if code != 0 || !strings.Contains(stdout, "0 means unlimited") {
-		t.Errorf("exit %d stdout %q, want the --max-calls 0 documentation", code, stdout)
+	if code != 0 || !strings.Contains(stdout, "Commands:") {
+		t.Errorf("exit %d stdout %q, want the commands list", code, stdout)
+	}
+	// Root help shows the tagline, the commands table and -h/--help, and does
+	// not dump subcommand flags at the root.
+	for _, want := range []string{"Deterministic, resumable Starlark workflow runner", "Commands:", "run", "workflows", "ls", "resume", "status", "result", "logs", "land", "-h, --help"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("root help missing %q\n%s", want, stdout)
+		}
+	}
+	if strings.Contains(stdout, "--max-calls") || strings.Contains(stdout, "--packet") {
+		t.Errorf("root help dumps subcommand flags:\n%s", stdout)
 	}
 	// Unknown flags stay usage errors (exit 2), help aside.
 	if _, _, code := e.run("run", script, "--bogus", "x"); code != 2 {

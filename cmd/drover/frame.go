@@ -97,8 +97,10 @@ func footerLines(s *snapshot, o renderOpts) []string {
 	case actCheckError:
 		return []string{fmt.Sprintf("check the run error; drover resume %s retries open calls", s.RunID)}
 	}
-	// actWaitIdle, actWait and any other live run keep the watch hint.
-	if s.Alive {
+	// actWaitIdle, actWait and any other live run keep the watch hint, except
+	// on compact TTY where the routine watch:/json: line is noise; actionable
+	// recovery hints above are always kept.
+	if s.Alive && !o.Compact {
 		return []string{fmt.Sprintf("watch: drover status %s --watch · json: drover status %s --json", s.RunID, s.RunID)}
 	}
 	return nil

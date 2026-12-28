@@ -1,0 +1,334 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/alecthomas/kong"
+)
+
+// cli.go holds the kong grammar for every drover subcommand and the shared
+// parsing pipeline. All value flags are stringly typed in the grammar;
+// validation (integer ranges, USD literals, durations) happens after parsing
+// so error messages and exit codes match the legacy behavior exactly.
+//
+// The pipeline per command is:
+//  1. detectHelp scans args for -h/--help that is not another flag's value.
+//  2. preProcessArgs rewrites `--flag value` to `--flag=value` for known
+//     value flags, so kong never pops a bare token that looks like a flag
+//     (this is what lets `--route --help` pass --help through as a value).
+//     It also rejects repeated single-valued flags and empty values.
+//  3. kong.Parse handles unknown flags, bool flags, and positional binding.
+//
+// Each subcommand parser is built from its own grammar struct with
+// kong.Name("drover <cmd>"), so help shows the full command path.
+
+// --- Command grammars ---
+
+type runCLI struct {
+	Script         string   `arg:"" help:"Script path or built-in name."`
+	Args           string   `name:"args" help:"JSON/TOML args file, or - for stdin."`
+	Arg            []string `name:"arg" sep:"none" help:"Literal string argument k=v (repeatable)."`
+	ArgJSON        []string `name:"arg-json" sep:"none" help:"JSON argument k=<json> (repeatable)."`
+	Repo           string   `name:"repo" help:"Repository directory."`
+	Route          []string `name:"route" sep:"none" help:"Route model=executor:model (repeatable)."`
+	MaxCalls       string   `name:"max-calls" help:"Maximum dispatches across resumes (default 200; 0 means unlimited)."`
+	MaxTokens      string   `name:"max-tokens" help:"Maximum tokens across resumes (0: unlimited)."`
+	MaxUSD         string   `name:"max-usd" help:"Maximum USD spend across resumes (0: unlimited)."`
+	Cap            string   `name:"cap" help:"Concurrent call cap (1..16, default 4)."`
+	Deadline       string   `name:"deadline" help:"Bounds each call (default 30m)."`
+	VerifyCap      string   `name:"verify-cap" help:"Concurrent verify cap (default 1)."`
+	VerifyDeadline string   `name:"verify-deadline" help:"Bounds each herder verify (default 10m)."`
+}
+
+type workflowsCLI struct {
+	Repo string `name:"repo" help:"Repository directory."`
+	JSON bool   `name:"json" help:"JSON output."`
+}
+
+type lsCLI struct {
+	Running bool   `name:"running" help:"Show only live runs."`
+	Repo    string `name:"repo" help:"Filter by canonical repo path."`
+	Limit   string `name:"limit" help:"Max recent finished runs (default 10)."`
+	All     bool   `name:"all" help:"Show every run."`
+	JSON    bool   `name:"json" help:"JSON output."`
+}
+
+type resumeCLI struct {
+	Run       string   `arg:"" help:"Run ID."`
+	Route     []string `name:"route" sep:"none" help:"Route override (repeatable)."`
+	MaxCalls  string   `name:"max-calls" help:"Maximum dispatches across resumes."`
+	MaxTokens string   `name:"max-tokens" help:"Maximum tokens across resumes."`
+	MaxUSD    string   `name:"max-usd" help:"Maximum USD spend across resumes."`
+}
+
+type statusCLI struct {
+	Run      *string `arg:"" optional:"" help:"Run ID (omit when exactly one run is live)."`
+	Watch    bool    `name:"watch" short:"w" help:"Follow the run live."`
+	All      bool    `name:"all" help:"Expand completed phases in watch mode."`
+	JSON     bool    `name:"json" help:"Machine-readable snapshot."`
+	Interval string  `name:"interval" help:"Watch repaint interval (default 2s)."`
+	Verbose  bool    `name:"verbose" short:"v" help:"Full legacy output (routes, paths, request IDs)."`
+}
+
+type resultCLI struct {
+	Run *string `arg:"" optional:"" help:"Run ID (omit when exactly one run is live)."`
+}
+
+type logsCLI struct {
+	Run    *string `arg:"" optional:"" help:"Run ID (omit when exactly one run is live)."`
+	Call   string  `name:"call" help:"Call ID, path or label (required)."`
+	Tail   string  `name:"tail" help:"Number of output lines (1..1000, default 40)."`
+	Report bool    `name:"report" help:"Show the settled report."`
+	Diff   bool    `name:"diff" help:"Show the worktree diff."`
+}
+
+type landCLI struct {
+	Run          string   `arg:"" help:"Run ID."`
+	Packet       []string `name:"packet" sep:"none" help:"Packet ID (repeatable)."`
+	Into         string   `name:"into" help:"Target branch."`
+	Commit       bool     `name:"commit" help:"Land one commit per packet."`
+	Squash       bool     `name:"squash" help:"Land one combined commit."`
+	CreateBranch bool     `name:"create-branch" help:"Create the target branch."`
+	Verify       bool     `name:"verify" help:"Force combined verification."`
+	NoVerify     bool     `name:"no-verify" help:"Skip combined verification."`
+	Clean        bool     `name:"clean" help:"Run herder clean per landed packet."`
+	DryRun       bool     `name:"dry-run" help:"Print the plan only."`
+	AllowDrift   bool     `name:"allow-drift" help:"Allow target drift."`
+	JSON         bool     `name:"json" help:"JSON output."`
+}
+
+// cliRoot is the unified grammar used for root help generation only.
+// The Help field exists purely for display: root-level -h/--help is handled
+// in run() before any kong parsing, so this flag is never populated.
+type cliRoot struct {
+	Help      bool         `name:"help" short:"h" help:"Show context-sensitive help."`
+	Run       runCLI       `cmd:"" name:"run" help:"Run a workflow script."`
+	Workflows workflowsCLI `cmd:"" name:"workflows" help:"List available workflows."`
+	Ls        lsCLI        `cmd:"" name:"ls" help:"List runs."`
+	Resume    resumeCLI    `cmd:"" name:"resume" help:"Resume a run."`
+	Status    statusCLI    `cmd:"" name:"status" help:"Show run status."`
+	Result    resultCLI    `cmd:"" name:"result" help:"Print a finished run's result."`
+	Logs      logsCLI      `cmd:"" name:"logs" help:"Show a call's output."`
+	Land      landCLI      `cmd:"" name:"land" help:"Land verified packets."`
+}
+
+// --- Kong parser construction ---
+
+const appDescription = "Deterministic, resumable Starlark workflow runner for coding agents"
+
+// newKong builds a kong parser for target (a pointer to a command struct or
+// cliRoot). Default help is disabled: help is detected by detectHelp before
+// parsing so it wins over every other error and --help can flow through as
+// another flag's value. For a subcommand parser, cmdName sets the display
+// name to "drover <cmd>" so help shows the full command path.
+func newKong(target any, cmdName string, stdout, stderr io.Writer) (*kong.Kong, error) {
+	name := "drover"
+	if cmdName != "" {
+		name = "drover " + cmdName
+	}
+	return kong.New(target,
+		kong.Name(name),
+		kong.Description(appDescription),
+		kong.Writers(stdout, stderr),
+		kong.Exit(func(int) {}),
+		kong.NoDefaultHelp(),
+		kong.ConfigureHelp(kong.HelpOptions{Compact: true, Summary: true}),
+	)
+}
+
+// flagMeta holds the parsing metadata derived from a kong model.
+type flagMeta struct {
+	valueFlags map[string]bool   // flags taking a separate value
+	repeatable map[string]bool   // slice flags that may repeat
+	boolFlags  map[string]bool   // bool flags (--flag, --flag=true|false)
+	shortFlags map[string]string // short char -> canonical long flag name
+}
+
+// buildFlagMeta extracts parsing metadata from a kong model's root node.
+// For a per-command parser the command struct IS the root, so its flags are
+// directly on k.Model.Node.
+func buildFlagMeta(k *kong.Kong) *flagMeta {
+	m := &flagMeta{
+		valueFlags: map[string]bool{},
+		repeatable: map[string]bool{},
+		boolFlags:  map[string]bool{},
+		shortFlags: map[string]string{},
+	}
+	for _, f := range k.Model.Node.Flags {
+		if f.Short != 0 {
+			m.shortFlags[string(f.Short)] = f.Name
+		}
+		if f.IsBool() {
+			m.boolFlags[f.Name] = true
+		} else {
+			m.valueFlags[f.Name] = true
+			if f.IsSlice() {
+				m.repeatable[f.Name] = true
+			}
+		}
+	}
+	return m
+}
+
+// --- Help detection ---
+
+// detectHelp scans args for -h or --help that is not another flag's value.
+// Value flags consume the next argument, so `--route --help` passes --help
+// to --route and is not a help request.
+func detectHelp(args []string, meta *flagMeta) bool {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "-h" || a == "--help" {
+			return true
+		}
+		if strings.HasPrefix(a, "--") && !strings.Contains(a, "=") {
+			name := strings.TrimPrefix(a, "--")
+			if meta.valueFlags[name] && i+1 < len(args) {
+				i++ // next arg is this flag's value, not a help request
+			}
+		}
+	}
+	return false
+}
+
+// --- Arg pre-processing ---
+
+// preProcessArgs rewrites `--flag value` to `--flag=value` for known value
+// flags so kong never pops a bare token that looks like a flag. It rejects:
+//   - a value flag with no following argument (missing value)
+//   - a value flag with an empty value (--flag= or --flag "")
+//   - a repeated single-valued (non-slice) flag, in any mix of short and
+//     long forms (-v --verbose is as much a repeat as --verbose --verbose)
+//
+// Short flag tokens (-w, -wv) pass through for kong to parse; only their
+// canonical names are recorded for the repeat check.
+func preProcessArgs(args []string, meta *flagMeta) ([]string, error) {
+	out := make([]string, 0, len(args))
+	seen := map[string]bool{}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !strings.HasPrefix(a, "--") {
+			if len(a) > 1 && a[0] == '-' {
+				if err := trackShortFlags(a[1:], meta, seen); err != nil {
+					return nil, err
+				}
+			}
+			out = append(out, a)
+			continue
+		}
+		name, value, hasValue := strings.Cut(strings.TrimPrefix(a, "--"), "=")
+		if meta.boolFlags[name] {
+			if hasValue && value != "true" && value != "false" {
+				return nil, fmt.Errorf("flag --%s wants true or false", name)
+			}
+			if seen[name] {
+				return nil, fmt.Errorf("flag --%s given more than once", name)
+			}
+			seen[name] = true
+			out = append(out, a)
+			continue
+		}
+		if !meta.valueFlags[name] {
+			// Unknown flag: leave for kong to reject with its own error.
+			out = append(out, a)
+			continue
+		}
+		if seen[name] && !meta.repeatable[name] {
+			return nil, fmt.Errorf("flag --%s given more than once", name)
+		}
+		seen[name] = true
+		if !hasValue {
+			if i+1 >= len(args) {
+				return nil, fmt.Errorf("flag --%s needs a value", name)
+			}
+			i++
+			value = args[i]
+		}
+		if value == "" {
+			return nil, fmt.Errorf("flag --%s needs a non-empty value", name)
+		}
+		out = append(out, "--"+name+"="+value)
+	}
+	return out, nil
+}
+
+// trackShortFlags records each char of a short-flag token (-w, or combined
+// -wv) under its canonical long name in seen, so a repeat in any mix of
+// short and long forms is rejected with the legacy usage error instead of
+// falling through to kong's last-value-wins parsing. A token whose chars are
+// not all known bool short flags (-z, -w=x) is left for kong to reject.
+func trackShortFlags(chars string, meta *flagMeta, seen map[string]bool) error {
+	canonicals := make([]string, 0, len(chars))
+	for _, r := range chars {
+		canon, ok := meta.shortFlags[string(r)]
+		if !ok || !meta.boolFlags[canon] {
+			return nil
+		}
+		canonicals = append(canonicals, canon)
+	}
+	for _, canon := range canonicals {
+		if seen[canon] {
+			return fmt.Errorf("flag --%s given more than once", canon)
+		}
+		seen[canon] = true
+	}
+	return nil
+}
+
+// --- Shared command parsing entry point ---
+
+// parseCommandArgs parses args for one subcommand into target (a pointer to
+// the command's kong struct). It returns -1 on success, else the exit code
+// (0 for help, 2 for usage errors). Help text goes to stdout; errors to
+// stderr.
+func parseCommandArgs(cmdName string, args []string, target any, stdout, stderr io.Writer) int {
+	k, err := newKong(target, cmdName, stdout, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "drover: %v\n", err)
+		return 2
+	}
+	meta := buildFlagMeta(k)
+	if detectHelp(args, meta) {
+		printCommandHelp(k, stdout)
+		return 0
+	}
+	processed, err := preProcessArgs(args, meta)
+	if err != nil {
+		fmt.Fprintf(stderr, "drover: %v\n", err)
+		return 2
+	}
+	if _, err := k.Parse(processed); err != nil {
+		fmt.Fprintf(stderr, "drover: %v\n", err)
+		return 2
+	}
+	return -1
+}
+
+// printCommandHelp prints kong-generated help for one subcommand. The parser
+// was built from the command struct directly, so the root node IS the command.
+func printCommandHelp(k *kong.Kong, w io.Writer) {
+	ctx, err := kong.Trace(k, []string{})
+	if err != nil {
+		fmt.Fprintf(w, "drover: %v\n", err)
+		return
+	}
+	_ = ctx.PrintUsage(false)
+}
+
+// printRootHelp prints kong-generated root help listing all commands.
+func printRootHelp(w io.Writer) {
+	cli := &cliRoot{}
+	k, err := newKong(cli, "", w, w)
+	if err != nil {
+		fmt.Fprintf(w, "drover: %v\n", err)
+		return
+	}
+	ctx, err := kong.Trace(k, []string{})
+	if err != nil {
+		fmt.Fprintf(w, "drover: %v\n", err)
+		return
+	}
+	_ = ctx.PrintUsage(false)
+}

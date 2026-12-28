@@ -27,49 +27,17 @@ type landOpts struct {
 	jsonOut                   bool
 }
 
-func usageLand(w io.Writer) {
-	fmt.Fprint(w, `usage:
-  drover land <run> [--packet <id>]... [--commit | --squash] [--into <branch>]
-      [--create-branch] [--verify | --no-verify] [--clean]
-      [--dry-run] [--allow-drift] [--json]
-
-notes:
-  Lands verified implement() packets atomically: every packet is snapshotted
-  and composed in the object database first, so a conflict or failed check
-  leaves the target untouched. Without --packet, all unlanded passing packets
-  land; packets touching the same file are refused. The default stages
-  uncommitted; --commit lands one commit per packet, --squash one combined.
-  --into <branch> implies --commit unless --squash; a missing branch needs
-  --create-branch. Untracked and ignored files the composed delta would
-  overwrite are refused. Combined verification re-runs the packets' checks on
-  the composed result when >1 packet lands, the target drifted, or a receipt
-  predates content binding, unless --no-verify. --dry-run only prints the
-  plan. --clean runs herder clean per landed packet after success, only when
-  the source worktree still matches the landed snapshot.
-`)
-}
-
 func cmdLand(args []string, stdout, stderr io.Writer) int {
-	valueFlags := []string{"packet", "into"}
-	boolFlags := []string{"commit", "squash", "create-branch", "verify", "no-verify", "clean", "dry-run", "allow-drift", "json"}
-	if helpRequested(args, valueFlags) {
-		usageLand(stdout)
-		return 0
+	var cli landCLI
+	if code := parseCommandArgs("land", args, &cli, stdout, stderr); code >= 0 {
+		return code
 	}
-	pos, vals, err := parseFlags(args, valueFlags, []string{"packet"}, boolFlags)
-	if err != nil {
-		return fail(stderr, 2, "%v", err)
+	if !validRunID(cli.Run) {
+		return fail(stderr, 2, "land: invalid run ID %q: want a single clean path segment", cli.Run)
 	}
-	if len(pos) != 1 {
-		return fail(stderr, 2, "land: want exactly one run ID")
-	}
-	if !validRunID(pos[0]) {
-		return fail(stderr, 2, "land: invalid run ID %q: want a single clean path segment", pos[0])
-	}
-	b := func(name string) bool { return first(vals, name) == "true" }
-	o := landOpts{packets: vals["packet"], into: first(vals, "into"), commit: b("commit"), squash: b("squash"),
-		createBranch: b("create-branch"), verify: b("verify"), noVerify: b("no-verify"), clean: b("clean"),
-		dryRun: b("dry-run"), allowDrift: b("allow-drift"), jsonOut: b("json")}
+	o := landOpts{packets: cli.Packet, into: cli.Into, commit: cli.Commit, squash: cli.Squash,
+		createBranch: cli.CreateBranch, verify: cli.Verify, noVerify: cli.NoVerify, clean: cli.Clean,
+		dryRun: cli.DryRun, allowDrift: cli.AllowDrift, jsonOut: cli.JSON}
 	if o.commit && o.squash {
 		return fail(stderr, 2, "land: --commit and --squash are mutually exclusive")
 	}
@@ -90,9 +58,9 @@ func cmdLand(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
-	runDir := runDirPath(stateDir, pos[0])
+	runDir := runDirPath(stateDir, cli.Run)
 	if fi, err := os.Lstat(runDir); err != nil {
-		return fail(stderr, 2, "no such run %s", pos[0])
+		return fail(stderr, 2, "no such run %s", cli.Run)
 	} else if fi.Mode()&os.ModeSymlink != 0 {
 		return fail(stderr, 2, "land: run directory %s is a symlink; refusing", runDir)
 	}
@@ -108,8 +76,8 @@ func cmdLand(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, 1, "%v", err)
 	}
-	if m.RunID != pos[0] {
-		return fail(stderr, 1, "land: run directory records run_id %q, want %q; refusing", m.RunID, pos[0])
+	if m.RunID != cli.Run {
+		return fail(stderr, 1, "land: run directory records run_id %q, want %q; refusing", m.RunID, cli.Run)
 	}
 	if o.into != "" {
 		if err := checkout.CheckRefFormat(context.Background(), m.Repo, o.into); err != nil {
@@ -118,7 +86,7 @@ func cmdLand(args []string, stdout, stderr io.Writer) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return runLand(ctx, m, runDir, pos[0], o, stdout, stderr)
+	return runLand(ctx, m, runDir, cli.Run, o, stdout, stderr)
 }
 
 // runLand selects, preflights, composes, verifies and materializes the run's

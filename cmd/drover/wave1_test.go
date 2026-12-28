@@ -466,17 +466,17 @@ func TestCLIHelpNotAFlagValue(t *testing.T) {
 	if !strings.Contains(stderr, "invalid --route value") {
 		t.Errorf("stderr %q, want the bad --route value error", stderr)
 	}
-	if strings.Contains(stdout, "usage:") {
+	if strings.Contains(stdout, "Usage:") {
 		t.Errorf("stdout %q, want no usage: --help was a flag value, not a help request", stdout)
 	}
 
 	// A real help request still wins, and the run usage describes --deadline
 	// as per call.
 	stdout, _, code = e.run("run", "--help")
-	if code != 0 || !strings.Contains(stdout, "usage:") {
+	if code != 0 || !strings.Contains(stdout, "Usage:") {
 		t.Errorf("run --help: exit %d stdout %q, want usage", code, stdout)
 	}
-	if !strings.Contains(stdout, "bounds each call") {
+	if !strings.Contains(stdout, "Bounds each call") {
 		t.Errorf("run usage %q, want --deadline described as per call", stdout)
 	}
 }

@@ -18,35 +18,14 @@ const stallAfter = 20 * time.Minute
 // here writes to the run directory. [run] may be omitted when exactly one run
 // is live; the compact human view renders on a TTY unless --verbose.
 func cmdStatus(args []string, stdout, stderr io.Writer) int {
-	if helpRequested(args, []string{"interval"}) {
-		usageStatus(stdout)
-		return 0
-	}
-	// -w and -v are the shorthands for --watch and --verbose; parseFlags only
-	// knows --flags. Copy args: the caller's slice must not be mutated.
-	argv := make([]string, len(args))
-	for i, a := range args {
-		switch a {
-		case "-w":
-			argv[i] = "--watch"
-		case "-v":
-			argv[i] = "--verbose"
-		default:
-			argv[i] = a
-		}
-	}
-	pos, vals, err := parseFlags(argv, []string{"interval"}, nil, []string{"watch", "all", "json", "verbose"})
-	if err != nil {
-		fmt.Fprintf(stderr, "drover: %v\n", err)
-		return 2
-	}
-	if len(pos) > 1 {
-		fmt.Fprintln(stderr, "drover status: want at most one run ID")
-		return 2
+	var cli statusCLI
+	if code := parseCommandArgs("status", args, &cli, stdout, stderr); code >= 0 {
+		return code
 	}
 	var runArg string
-	if len(pos) == 1 {
-		runArg = pos[0]
+	hasArg := cli.Run != nil
+	if hasArg {
+		runArg = *cli.Run
 	}
 	stateDir, err := stateDir()
 	if err != nil {
@@ -54,19 +33,19 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	interval := 2 * time.Second
-	if v := first(vals, "interval"); v != "" {
-		d, err := time.ParseDuration(v)
+	if cli.Interval != "" {
+		d, err := time.ParseDuration(cli.Interval)
 		if err != nil || d <= 0 {
-			fmt.Fprintf(stderr, "drover: bad --interval %q\n", v)
+			fmt.Fprintf(stderr, "drover: bad --interval %q\n", cli.Interval)
 			return 2
 		}
 		interval = d
 	}
-	watch := first(vals, "watch") == "true"
-	all := first(vals, "all") == "true"
-	jsonOut := first(vals, "json") == "true"
-	verbose := first(vals, "verbose") == "true"
-	res, err := resolveRun(runArg, len(pos) == 1, "", stateDir)
+	watch := cli.Watch
+	all := cli.All
+	jsonOut := cli.JSON
+	verbose := cli.Verbose
+	res, err := resolveRun(runArg, hasArg, "", stateDir)
 	if err != nil {
 		if errors.Is(err, errNoLiveRuns) && !watch && !jsonOut {
 			return showRecentRuns(stateDir, stdout, stderr)
@@ -115,7 +94,7 @@ func showRecentRuns(stateDir string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	fmt.Fprintln(stdout, "no live runs; most recent:")
-	printLSRows(stdout, rows[:min(len(rows), 10)])
+	printLSRows(stdout, rows[:min(len(rows), 10)], false)
 	return 0
 }
 

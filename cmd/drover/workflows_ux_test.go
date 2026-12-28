@@ -169,7 +169,7 @@ func TestCmdWorkflows(t *testing.T) {
 	}
 
 	stdout.Reset()
-	if code := cmdWorkflows([]string{"--help"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "usage:") {
+	if code := cmdWorkflows([]string{"--help"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "Usage:") {
 		t.Errorf("--help: exit %d stdout %q", code, stdout.String())
 	}
 }

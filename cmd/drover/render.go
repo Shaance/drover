@@ -19,13 +19,20 @@ type renderOpts struct {
 
 func secs(f float64) time.Duration { return time.Duration(f * float64(time.Second)) }
 
+// workflowDisplayName strips the .star suffix for human display: the ls table
+// and the compact status header show "ship", not "ship.star". The exact
+// script filename is preserved in --json and legacy/non-TTY output.
+func workflowDisplayName(script string) string {
+	return strings.TrimSuffix(script, ".star")
+}
+
 // renderText renders one frame. Every line a test or a script ever parsed is
 // preserved verbatim inside the new layout: the routes: line, the per-path
 // headlines with their attempt/run-ref/request-ID text, the superseded
 // diagnostics, the stalled: line and the no-calls line.
 func renderText(s *snapshot, o renderOpts, now time.Time) string {
 	var b strings.Builder
-	b.WriteString(headerLine(s) + "\n")
+	b.WriteString(headerLine(s, o.Compact) + "\n")
 	if !o.Compact && len(s.Routes) > 0 {
 		b.WriteString("routes: " + strings.Join(s.Routes, " ") + "\n")
 	}
@@ -49,14 +56,28 @@ func renderText(s *snapshot, o renderOpts, now time.Time) string {
 }
 
 // headerLine is the one-line run summary; showing meta.status here is what
-// fixes PD7 (status was recorded but never printed).
-func headerLine(s *snapshot) string {
+// fixes PD7 (status was recorded but never printed). In compact mode the
+// header drops the "drover " prefix, strips .star from the workflow name, and
+// shows slots only while the run is running; the legacy format is preserved
+// byte-identically for non-TTY and -v output.
+func headerLine(s *snapshot, compact bool) string {
 	if !s.hasMeta {
+		if compact {
+			return fmt.Sprintf("%s · no meta.json", s.RunID)
+		}
 		return fmt.Sprintf("drover %s · no meta.json", s.RunID)
 	}
-	parts := []string{"drover " + s.RunID, s.Script, s.Status, ageString(secs(s.ElapsedS))}
-	if s.SlotsCap > 0 {
-		parts = append(parts, fmt.Sprintf("%d/%d slots", s.SlotsUsed, s.SlotsCap))
+	var parts []string
+	if compact {
+		parts = []string{workflowDisplayName(s.Script), s.RunID, s.Status, ageString(secs(s.ElapsedS))}
+		if s.Status == "running" && s.SlotsCap > 0 {
+			parts = append(parts, fmt.Sprintf("%d/%d slots", s.SlotsUsed, s.SlotsCap))
+		}
+	} else {
+		parts = []string{"drover " + s.RunID, s.Script, s.Status, ageString(secs(s.ElapsedS))}
+		if s.SlotsCap > 0 {
+			parts = append(parts, fmt.Sprintf("%d/%d slots", s.SlotsUsed, s.SlotsCap))
+		}
 	}
 	line := strings.Join(parts, " · ")
 	if s.TotalTokens != nil || s.TotalCostUSD != nil {
@@ -194,7 +215,7 @@ func renderRows(b *strings.Builder, s *snapshot, calls []*callView, diags map[st
 	}
 	row := func(c *callView) string {
 		if o.Compact {
-			return renderCallCompact(c, now, dup[c.Label])
+			return "  " + renderCallCompact(c, now, dup[c.Label])
 		}
 		return renderCall(s, c, now)
 	}
@@ -313,7 +334,9 @@ var compactGlyphs = map[callState]string{
 // renderCallCompact renders one row of the compact TTY view: the label (or
 // path) leads, a width-1 glyph carries the state, and the request ID is
 // hidden on routine rows but always preserved on unresolved and superseded
-// rows, which carry no herder run ID.
+// rows, which carry no herder run ID. The raw herder run ID is hidden on
+// compact TTY (it stays in -v and non-TTY output); in-flight rows show
+// "active <age> ago" as the plain-English live-activity gloss.
 func renderCallCompact(c *callView, now time.Time, dup bool) string {
 	name := c.Label
 	if name == "" {
@@ -340,13 +363,30 @@ func renderCallCompact(c *callView, now time.Time, dup bool) string {
 		line += " · " + oneLine(c.Error, 60)
 	}
 	if c.State.isInFlight() {
-		if act := activityGloss(c, now); act != "" {
+		if act := compactActivityGloss(c, now); act != "" {
 			line += " · " + act
 		}
 	}
 	line += callUsageGloss(c)
-	if c.HerderRunID != "" {
-		line += " · herder run " + c.HerderRunID
-	}
 	return line
+}
+
+// compactActivityGloss is the compact TTY live-activity column: plain-English
+// "active <age> ago" for a streaming call, an explicit silence warning past
+// 3m, and an honest label for executors that record no event stream.
+func compactActivityGloss(c *callView, now time.Time) string {
+	if c.noStream {
+		return "live stream unavailable"
+	}
+	if c.HerderRunID == "" {
+		return ""
+	}
+	if c.activityAt.IsZero() {
+		return "no output yet"
+	}
+	age := now.Sub(c.activityAt)
+	if age >= 3*time.Minute {
+		return "no output for " + ageString(age)
+	}
+	return "active " + ageString(age) + " ago"
 }

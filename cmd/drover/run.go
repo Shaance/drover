@@ -32,9 +32,8 @@ func fail(stderr io.Writer, code int, format string, args ...any) int {
 	return code
 }
 
-// intFlag parses an optional non-negative integer flag with a default.
-func intFlag(vals map[string][]string, name string, def int) (int, error) {
-	v := first(vals, name)
+// intFlag parses an optional non-negative integer flag value with a default.
+func intFlag(v string, name string, def int) (int, error) {
 	if v == "" {
 		return def, nil
 	}
@@ -46,8 +45,7 @@ func intFlag(vals map[string][]string, name string, def int) (int, error) {
 }
 
 // int64Flag is intFlag for 64-bit values.
-func int64Flag(vals map[string][]string, name string, def int64) (int64, error) {
-	v := first(vals, name)
+func int64Flag(v string, name string, def int64) (int64, error) {
 	if v == "" {
 		return def, nil
 	}
@@ -95,9 +93,8 @@ func parseUSDLiteral(lit string) (float64, bool) {
 // literal check in parseUSDLiteral (the constant is finite, so never nil).
 var maxUSDCeilingRat = new(big.Rat).SetFloat64(engine.MaxUSDCeiling)
 
-// usdFlag parses an optional non-negative finite dollar flag.
-func usdFlag(vals map[string][]string, name string, def float64) (float64, error) {
-	v := first(vals, name)
+// usdFlag parses an optional non-negative finite dollar flag value.
+func usdFlag(v string, name string, def float64) (float64, error) {
 	if v == "" {
 		return def, nil
 	}
@@ -133,31 +130,23 @@ func positiveDuration(raw, label string, def time.Duration, stored bool) (time.D
 }
 
 func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	valueFlags := []string{"args", "arg", "arg-json", "repo", "route", "max-calls", "max-tokens", "max-usd", "cap", "deadline", "verify-cap", "verify-deadline"}
-	if helpRequested(args, valueFlags) {
-		usageRun(stdout)
-		return 0
+	var cli runCLI
+	if code := parseCommandArgs("run", args, &cli, stdout, stderr); code >= 0 {
+		return code
 	}
-	pos, vals, err := parseFlags(args, valueFlags, []string{"route", "arg", "arg-json"}, nil)
+	maxCalls, err := intFlag(cli.MaxCalls, "max-calls", 200)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
-	if len(pos) != 1 {
-		return fail(stderr, 2, "run: want exactly one script path or built-in name")
-	}
-	maxCalls, err := intFlag(vals, "max-calls", 200)
+	maxTokens, err := int64Flag(cli.MaxTokens, "max-tokens", 0)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
-	maxTokens, err := int64Flag(vals, "max-tokens", 0)
+	maxUSD, err := usdFlag(cli.MaxUSD, "max-usd", 0)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
-	maxUSD, err := usdFlag(vals, "max-usd", 0)
-	if err != nil {
-		return fail(stderr, 2, "%v", err)
-	}
-	capN, err := intFlag(vals, "cap", 4)
+	capN, err := intFlag(cli.Cap, "cap", 4)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
@@ -165,22 +154,22 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		// Usage error before any setup: no checkout read, no run directory.
 		return fail(stderr, 2, "cap %d out of range 1..16", capN)
 	}
-	deadline, err := positiveDuration(first(vals, "deadline"), "--deadline", 30*time.Minute, false)
+	deadline, err := positiveDuration(cli.Deadline, "--deadline", 30*time.Minute, false)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
-	verifyCap, err := intFlag(vals, "verify-cap", 1)
+	verifyCap, err := intFlag(cli.VerifyCap, "verify-cap", 1)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
 	if verifyCap < 1 {
 		return fail(stderr, 2, "verify-cap %d out of range (must be at least 1)", verifyCap)
 	}
-	verifyDeadline, err := positiveDuration(first(vals, "verify-deadline"), "--verify-deadline", 10*time.Minute, false)
+	verifyDeadline, err := positiveDuration(cli.VerifyDeadline, "--verify-deadline", 10*time.Minute, false)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
-	repo := first(vals, "repo")
+	repo := cli.Repo
 	if repo == "" {
 		if repo, err = os.Getwd(); err != nil {
 			return fail(stderr, 2, "cwd: %v", err)
@@ -197,11 +186,11 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	// The script resolves after the repo so a bare name can find the repo's
 	// .drover/workflows override; all usage validation above stays I/O-free.
-	script, scriptName, _, err := resolveWorkflow(repo, pos[0], stderr)
+	script, scriptName, _, err := resolveWorkflow(repo, cli.Script, stderr)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
-	argsJSON, err := buildArgs(vals, stdin, repo)
+	argsJSON, err := buildArgs(runArgsVals(cli), stdin, repo)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
@@ -210,7 +199,7 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, exitCode(err), "%v", err)
 	}
-	src, err := routeSources(vals["route"])
+	src, err := routeSources(cli.Route)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
@@ -248,7 +237,7 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		RunID:   runID, Repo: repo, Pin: pin,
 		ScriptName: scriptName, ScriptSHA256: hex.EncodeToString(sum[:]),
 		HerderBin: bin, HerderStateDir: herderDir,
-		Routes: table.Snapshot(), RouteFlags: vals["route"], MaxCalls: maxCalls, Cap: capN,
+		Routes: table.Snapshot(), RouteFlags: cli.Route, MaxCalls: maxCalls, Cap: capN,
 		MaxTokens: maxTokens, MaxUSD: maxUSD,
 		Deadline:  deadline.String(),
 		VerifyCap: verifyCap, VerifyDeadline: verifyDeadline.String(),
@@ -273,25 +262,17 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 }
 
 func cmdResume(args []string, stdout, stderr io.Writer) int {
-	valueFlags := []string{"route", "max-calls", "max-tokens", "max-usd"}
-	if helpRequested(args, valueFlags) {
-		usageResume(stdout)
-		return 0
-	}
-	pos, vals, err := parseFlags(args, valueFlags, []string{"route"}, nil)
-	if err != nil {
-		return fail(stderr, 2, "%v", err)
-	}
-	if len(pos) != 1 {
-		return fail(stderr, 2, "resume: want exactly one run ID")
+	var cli resumeCLI
+	if code := parseCommandArgs("resume", args, &cli, stdout, stderr); code >= 0 {
+		return code
 	}
 	stateDir, err := stateDir()
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
-	runDir := runDirPath(stateDir, pos[0])
+	runDir := runDirPath(stateDir, cli.Run)
 	if _, err := os.Stat(runDir); err != nil {
-		return fail(stderr, 2, "no such run %s", pos[0])
+		return fail(stderr, 2, "no such run %s", cli.Run)
 	}
 	lock, err := proc.TryLock(lockPath(runDir))
 	if err != nil {
@@ -352,7 +333,7 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	}
 	// Resume rebuilds the flag layer from the run's recorded flag routes,
 	// then applies new --route flags last; the file layers reload fresh.
-	flags := append(append([]string{}, m.RouteFlags...), vals["route"]...)
+	flags := append(append([]string{}, m.RouteFlags...), cli.Route...)
 	src, err := routeSources(flags)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
@@ -361,17 +342,17 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, exitCode(err), "%v", err)
 	}
-	maxCalls, err := intFlag(vals, "max-calls", m.MaxCalls)
+	maxCalls, err := intFlag(cli.MaxCalls, "max-calls", m.MaxCalls)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
 	// Budget overrides ride like --max-calls: absent flags keep the stored
 	// values, a passed flag replaces them and persists on the meta write.
-	maxTokens, err := int64Flag(vals, "max-tokens", m.MaxTokens)
+	maxTokens, err := int64Flag(cli.MaxTokens, "max-tokens", m.MaxTokens)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
-	maxUSD, err := usdFlag(vals, "max-usd", m.MaxUSD)
+	maxUSD, err := usdFlag(cli.MaxUSD, "max-usd", m.MaxUSD)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
@@ -633,9 +614,17 @@ func exitFailures(before, after []engine.CallState) (failed, verifyFailed []stri
 	return failed, verifyFailed
 }
 
-func first(vals map[string][]string, key string) string {
-	if v := vals[key]; len(v) > 0 {
-		return v[0]
+// runArgsVals converts the parsed runCLI to the map shape buildArgs expects.
+func runArgsVals(cli runCLI) map[string][]string {
+	vals := map[string][]string{}
+	if cli.Args != "" {
+		vals["args"] = []string{cli.Args}
 	}
-	return ""
+	if len(cli.Arg) > 0 {
+		vals["arg"] = cli.Arg
+	}
+	if len(cli.ArgJSON) > 0 {
+		vals["arg-json"] = cli.ArgJSON
+	}
+	return vals
 }

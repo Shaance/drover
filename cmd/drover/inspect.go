@@ -41,16 +41,13 @@ func inspectRun(pos []string, stateDir string, stderr io.Writer) (resolvedRun, *
 // cmdResult prints a finished run's persisted result.json: exact stored bytes
 // plus a trailing newline, only for meta status "ok" with a free lock.
 func cmdResult(args []string, stdout, stderr io.Writer) int {
-	if helpRequested(args, nil) {
-		usageResult(stdout)
-		return 0
+	var cli resultCLI
+	if code := parseCommandArgs("result", args, &cli, stdout, stderr); code >= 0 {
+		return code
 	}
-	pos, _, err := parseFlags(args, nil, nil, nil)
-	if err != nil {
-		return fail(stderr, 2, "%v", err)
-	}
-	if len(pos) > 1 {
-		return fail(stderr, 2, "result: want at most one run ID")
+	var pos []string
+	if cli.Run != nil {
+		pos = []string{*cli.Run}
 	}
 	stateDir, err := stateDir()
 	if err != nil {
@@ -81,23 +78,19 @@ func cmdResult(args []string, stdout, stderr io.Writer) int {
 // cmdLogs shows one call's output tail, report or worktree diff, delegating
 // to the run's recorded herder binary and store and to read-only git.
 func cmdLogs(args []string, stdout, stderr io.Writer) int {
-	if helpRequested(args, []string{"call", "tail"}) {
-		usageLogs(stdout)
-		return 0
+	var cli logsCLI
+	if code := parseCommandArgs("logs", args, &cli, stdout, stderr); code >= 0 {
+		return code
 	}
-	pos, vals, err := parseFlags(args, []string{"call", "tail"}, nil, []string{"report", "diff"})
-	if err != nil {
-		return fail(stderr, 2, "%v", err)
+	var pos []string
+	if cli.Run != nil {
+		pos = []string{*cli.Run}
 	}
-	if len(pos) > 1 {
-		return fail(stderr, 2, "logs: want at most one run ID")
-	}
-	sel := first(vals, "call")
+	sel := cli.Call
 	if sel == "" {
 		return fail(stderr, 2, "logs: --call <id-or-label> is required")
 	}
-	if first(vals, "tail") != "" && (first(vals, "report") == "true" || first(vals, "diff") == "true") ||
-		first(vals, "report") == "true" && first(vals, "diff") == "true" {
+	if cli.Tail != "" && (cli.Report || cli.Diff) || cli.Report && cli.Diff {
 		return fail(stderr, 2, "logs: --tail, --report and --diff are mutually exclusive")
 	}
 	stateDir, err := stateDir()
@@ -116,18 +109,18 @@ func cmdLogs(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
-	if first(vals, "diff") == "true" {
+	if cli.Diff {
 		return logsDiff(m, c, stdout, stderr)
 	}
 	mode := "tail"
-	if first(vals, "report") == "true" {
+	if cli.Report {
 		mode = "report"
 	}
 	tail := 40
-	if v := first(vals, "tail"); v != "" {
-		n, err := strconv.Atoi(v)
+	if cli.Tail != "" {
+		n, err := strconv.Atoi(cli.Tail)
 		if err != nil || n < 1 || n > 1000 {
-			return fail(stderr, 2, "bad --tail %q: want 1..1000", v)
+			return fail(stderr, 2, "bad --tail %q: want 1..1000", cli.Tail)
 		}
 		tail = n
 	}
@@ -426,27 +419,4 @@ func writeBytesLine(w io.Writer, data []byte) {
 	if len(data) == 0 || data[len(data)-1] != '\n' {
 		fmt.Fprintln(w)
 	}
-}
-
-func usageResult(w io.Writer) {
-	fmt.Fprint(w, `usage:
-  drover result [run]
-
-notes:
-  Prints the finished run's stored result.json bytes plus a trailing newline.
-  [run] may be omitted when exactly one run is live. Only status-ok runs are
-  shown; any other status is refused (exit 1), never a stale result.json.
-`)
-}
-
-func usageLogs(w io.Writer) {
-	fmt.Fprint(w, `usage:
-  drover logs [run] --call <id-or-label> [--tail N | --report | --diff]
-
-notes:
-  --call matches a herder run ID, then a call path, then a label (ambiguous
-  labels are refused with the matching paths). Default --tail 40 (1..1000) via
-  the run's recorded herder; --report prefers the settled report file;
-  --diff shows the tracked diff vs the pinned HEAD plus every untracked file.
-`)
 }

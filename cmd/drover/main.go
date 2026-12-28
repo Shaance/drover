@@ -22,12 +22,12 @@ func main() { os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr)) }
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		usage(stderr)
+		printRootHelp(stderr)
 		return 2
 	}
 	switch args[0] {
 	case "-h", "--help":
-		usage(stdout)
+		printRootHelp(stdout)
 		return 0
 	case "run":
 		return cmdRun(args[1:], stdin, stdout, stderr)
@@ -47,191 +47,9 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdLand(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "drover: unknown command %q\n", args[0])
-		usage(stderr)
+		printRootHelp(stderr)
 		return 2
 	}
-}
-
-// helpRequested reports whether args ask for usage: -h or --help anywhere
-// except as another flag's value (`--route --help` passes --help to --route,
-// it does not ask for help). Each subcommand checks this before flag parsing,
-// so --help wins over every other error and exits 0 with the usage on stdout.
-// valueFlags names the flags that consume the next argument.
-func helpRequested(args []string, valueFlags []string) bool {
-	takes := make(map[string]bool, len(valueFlags))
-	for _, f := range valueFlags {
-		takes[f] = true
-	}
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "-h" || a == "--help" {
-			return true
-		}
-		if name, _, hasValue := strings.Cut(strings.TrimPrefix(a, "--"), "="); strings.HasPrefix(a, "--") && !hasValue && takes[name] {
-			i++ // the next argument is this flag's value, not a help request
-		}
-	}
-	return false
-}
-
-func usage(w io.Writer) {
-	fmt.Fprint(w, `usage:
-  drover run <script|name> [--args <file>|--args -] [--arg k=v] [--arg-json k=<json>]
-      [--repo <dir>] [--route <model>=<executor>:<model>]...
-      [--max-calls N] [--max-tokens N] [--max-usd F] [--cap N] [--deadline <duration>]
-      [--verify-cap N] [--verify-deadline <duration>]
-  drover workflows [--repo <dir>] [--json]
-  drover ls [--running] [--repo <dir>] [--limit N | --all] [--json]
-  drover resume <run> [--route ...]... [--max-calls N]
-  drover status [run] [--watch] [--all] [--json] [--interval <duration>] [-v]
-  drover result [run]
-  drover logs [run] --call <id-or-label> [--tail N | --report | --diff]
-  drover land <run> [--packet <id>]... [--commit | --squash] [--into <branch>]
-      [--create-branch] [--verify | --no-verify] [--clean] [--dry-run]
-      [--allow-drift] [--json]
-  drover -h | --help | <command> --help
-
-notes:
-  <script|name> is a .star path, or a bare built-in name (council, debate,
-      panel, race, ship, swarm, wave) resolved against <repo>/.drover/workflows,
-      then ~/.config/drover/workflows, then the embedded built-ins.
-  --args reads a JSON or TOML object (by extension, or sniffed for stdin/-);
-      --arg k=v sets a literal string, --arg-json k=<json> a typed value; both
-      override --args, which overrides <repo>/.drover/defaults.toml when present.
-  --max-calls N caps dispatches across resumes (default 200; 0 means unlimited).
-  --max-tokens N stops new dispatches once N tokens are spent (0: unlimited);
-      fails closed when a settle reports no token usage.
-  --max-usd F stops new dispatches once $F is spent (0: unlimited); fails
-      closed when a settle reports no cost.
-  --cap N runs at most N calls at once (1..16, default 4); further calls wait queued.
-  --verify-cap N runs at most N herder verify processes at once (default 1).
-  --verify-deadline <duration> bounds each herder verify (default 10m).
-  Ctrl-C pauses the run (workers keep running); a second Ctrl-C exits at once.
-  drover status <run> --watch follows a live run; --json prints a machine-readable snapshot.
-`)
-}
-
-func usageRun(w io.Writer) {
-	fmt.Fprint(w, `usage:
-  drover run <script|name> [--args <file>|--args -] [--arg k=v] [--arg-json k=<json>]
-      [--repo <dir>] [--route <model>=<executor>:<model>]...
-      [--max-calls N] [--max-tokens N] [--max-usd F] [--cap N] [--deadline <duration>]
-      [--verify-cap N] [--verify-deadline <duration>]
-
-notes:
-  <script|name> is a .star path (read strictly from the filesystem), or a bare
-      built-in name resolved against <repo>/.drover/workflows/<name>.star, then
-      ~/.config/drover/workflows/<name>.star, then the embedded built-ins; an
-      override prints a notice to stderr. drover workflows lists them all.
-  --args reads a JSON or TOML object: .json/.toml extensions parse strictly,
-      --args - (or any other extension) sniffs the first non-whitespace byte
-      ('{' means JSON, else TOML). A non-object top level is refused.
-  --arg k=v sets the literal string v (never coerced); --arg-json k=<json>
-      parses v as JSON. Both repeat, reject duplicate keys, and override --args,
-      which overrides <repo>/.drover/defaults.toml when that file exists.
-  --max-calls N caps dispatches across resumes (default 200; 0 means unlimited).
-  --max-tokens N stops new dispatches once N tokens are spent across resumes
-      (0: unlimited); fails closed when a settle reports no token usage.
-  --max-usd F stops new dispatches once $F is spent across resumes (0: unlimited);
-      fails closed when a settle reports no cost. Both budgets are recorded in
-      meta.json and replayed on resume.
-  --cap N runs at most N calls at once (1..16, default 4); further calls wait queued.
-  --deadline <duration> bounds each call (default 30m).
-  --verify-cap N runs at most N herder verify processes at once (default 1).
-  --verify-deadline <duration> bounds each herder verify (default 10m); a timeout
-      settles the call verify_failed, which is terminal and not retried on resume.
-  Ctrl-C pauses the run (workers keep running); a second Ctrl-C exits at once.
-  drover status <run> --watch follows the run live; --json prints a snapshot.
-`)
-}
-
-func usageResume(w io.Writer) {
-	fmt.Fprint(w, `usage:
-  drover resume <run> [--route ...]... [--max-calls N] [--max-tokens N] [--max-usd F]
-
-notes:
-  --max-calls N caps dispatches across resumes (default: the run's recorded value; 0 means unlimited).
-  --max-tokens N and --max-usd F override the run's recorded budgets (default: the recorded values;
-      0 means unlimited); the override persists in meta.json.
-  Resume replays settled calls and re-attaches open attempts; failed calls retry once.
-  Ctrl-C pauses the run (workers keep running); a second Ctrl-C exits at once.
-`)
-}
-
-func usageStatus(w io.Writer) {
-	fmt.Fprint(w, `usage:
-  drover status [run] [--watch] [--all] [--json] [--interval <duration>] [-v|--verbose]
-
-notes:
-  Prints the run's status, phases and per-call state, read-only. [run] may be
-  omitted when exactly one run is live (in this repo, else globally, shown in
-  the header); with none live, a plain status lists the most recent runs.
-  --watch (-w) repaints every --interval (default 2s) until the run finishes or Ctrl-C.
-  --all expands completed phases that --watch folds to one line.
-  --json prints one self-describing snapshot (NDJSON, one per tick, with --watch).
-  On a TTY the compact human view renders; -v/--verbose keeps the full legacy
-  output (routes, paths, request IDs).
-`)
-}
-
-// parseFlags parses interspersed --flag value and --flag=value pairs and
-// positionals. valueFlags names the flags taking a value; repeatable names
-// those that may repeat; boolFlags names the flags that take no value
-// (--flag means true, --flag=true|false also accepted). Unknown flags,
-// missing or empty values, and repeated single-valued flags are usage errors.
-func parseFlags(argv []string, valueFlags, repeatable, boolFlags []string) (pos []string, vals map[string][]string, err error) {
-	takes := map[string]bool{}
-	for _, f := range valueFlags {
-		takes[f] = true
-	}
-	bools := map[string]bool{}
-	for _, f := range boolFlags {
-		bools[f] = true
-	}
-	again := map[string]bool{}
-	for _, f := range repeatable {
-		again[f] = true
-	}
-	vals = map[string][]string{}
-	for i := 0; i < len(argv); i++ {
-		a := argv[i]
-		if !strings.HasPrefix(a, "--") {
-			pos = append(pos, a)
-			continue
-		}
-		name, value, hasValue := strings.Cut(strings.TrimPrefix(a, "--"), "=")
-		if bools[name] {
-			if !hasValue {
-				value = "true"
-			}
-			if value != "true" && value != "false" {
-				return nil, nil, fmt.Errorf("flag --%s wants true or false", name)
-			}
-			if len(vals[name]) > 0 && !again[name] {
-				return nil, nil, fmt.Errorf("flag --%s given more than once", name)
-			}
-			vals[name] = append(vals[name], value)
-			continue
-		}
-		if !takes[name] {
-			return nil, nil, fmt.Errorf("unknown flag --%s", name)
-		}
-		if !hasValue {
-			if i+1 >= len(argv) {
-				return nil, nil, fmt.Errorf("flag --%s needs a value", name)
-			}
-			i++
-			value = argv[i]
-		}
-		if value == "" {
-			return nil, nil, fmt.Errorf("flag --%s needs a non-empty value", name)
-		}
-		if len(vals[name]) > 0 && !again[name] {
-			return nil, nil, fmt.Errorf("flag --%s given more than once", name)
-		}
-		vals[name] = append(vals[name], value)
-	}
-	return pos, vals, nil
 }
 
 // exitCode maps an error to the process exit code with errors.As and

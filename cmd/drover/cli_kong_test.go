@@ -1,0 +1,378 @@
+package main
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Shaance/drover/internal/herdertest"
+)
+
+// TestKongRootHelpCleanCommands: drover --help shows a clean aligned Commands
+// list with the tagline and -h/--help, without dumping subcommand flags.
+func TestKongRootHelpCleanCommands(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	stdout, stderr, code := e.run("--help")
+	if code != 0 {
+		t.Fatalf("--help exit %d, stderr %q", code, stderr)
+	}
+	for _, want := range []string{
+		"Deterministic, resumable Starlark workflow runner for coding agents",
+		"Commands:",
+		"run", "workflows", "ls", "resume", "status", "result", "logs", "land",
+		"-h, --help",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("root help missing %q\n%s", want, stdout)
+		}
+	}
+	// No subcommand flags dumped at the root.
+	for _, unwanted := range []string{"--max-calls", "--packet", "--route", "--arg-json", "--verify-cap"} {
+		if strings.Contains(stdout, unwanted) {
+			t.Errorf("root help dumps subcommand flag %q\n%s", unwanted, stdout)
+		}
+	}
+}
+
+// TestKongSepNonePreservesCommas: --arg and --arg-json with sep:"none" must
+// not split values on commas; --arg-json 'k=[1,2]' stays one value.
+func TestKongSepNonePreservesCommas(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	script := e.writeScript("one.star", `def main():
+    return 1
+`)
+	_, stderr, code := e.run("run", script, "--repo", e.repo,
+		"--arg", "msg=a,b",
+		"--arg-json", "x=[1,2]",
+		"--route", "m=vibe:m1")
+	if code != 0 {
+		t.Fatalf("exit %d, stderr:\n%s", code, stderr)
+	}
+	// The stored args.json must carry the unsplit values.
+	data := mustRead(t, filepath.Join(e.runDir(), "args.json"))
+	if !strings.Contains(string(data), `"msg":"a,b"`) {
+		t.Errorf("args.json missing unsplit --arg value: %s", data)
+	}
+	if !strings.Contains(string(data), `"x":[1,2]`) {
+		t.Errorf("args.json missing unsplit --arg-json value: %s", data)
+	}
+}
+
+// TestKongUnknownShortFlagExits2: an unknown short flag (-z) is a usage error
+// (exit 2), never silently treated as a positional argument.
+func TestKongUnknownShortFlagExits2(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	script := e.writeScript("one.star", `def main():
+    return 1
+`)
+	for _, args := range [][]string{
+		{"run", script, "--repo", e.repo, "-z"},
+		{"status", "-z"},
+		{"ls", "-z"},
+		{"land", "run1", "-z"},
+	} {
+		if _, _, code := e.run(args...); code != 2 {
+			t.Errorf("%v: exit %d, want 2", args, code)
+		}
+	}
+}
+
+// TestKongRepeatedSingleFlagExits2: a repeated single-valued flag is a usage
+// error, matching the legacy parseFlags behavior.
+func TestKongRepeatedSingleFlagExits2(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	script := e.writeScript("one.star", `def main():
+    return 1
+`)
+	if _, _, code := e.run("run", script, "--repo", e.repo, "--max-calls", "1", "--max-calls", "2"); code != 2 {
+		t.Errorf("repeated --max-calls: exit %d, want 2", code)
+	}
+	if _, _, code := e.run("run", script, "--repo", e.repo, "--repo", e.repo); code != 2 {
+		t.Errorf("repeated --repo: exit %d, want 2", code)
+	}
+}
+
+// TestKongEmptyValueExits2: an empty flag value (--flag= or --flag "") is a
+// usage error, matching the legacy parseFlags behavior.
+func TestKongEmptyValueExits2(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	script := e.writeScript("one.star", `def main():
+    return 1
+`)
+	for _, args := range [][]string{
+		{"run", script, "--repo", e.repo, "--max-calls="},
+		{"run", script, "--repo", e.repo, "--cap="},
+		{"run", script, "--repo", e.repo, "--deadline", ""},
+	} {
+		if _, _, code := e.run(args...); code != 2 {
+			t.Errorf("%v: exit %d, want 2", args, code)
+		}
+	}
+}
+
+// TestCompactHeaderStripsStarAndHidesSlots: the compact TTY header strips
+// .star from the workflow name and omits the slots gloss on finished runs.
+func TestCompactHeaderStripsStarAndHidesSlots(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	// Finished run: no slots gloss even when SlotsCap is set.
+	finished := &snapshot{
+		RunID: "run0001", Script: "ship.star", Status: "ok", hasMeta: true,
+		SlotsUsed: 0, SlotsCap: 4, ElapsedS: 42,
+	}
+	out := renderText(finished, renderOpts{Compact: true}, now)
+	header := strings.SplitN(out, "\n", 2)[0]
+	if !strings.Contains(header, "ship · run0001 · ok") {
+		t.Errorf("compact header %q, want stripped workflow name", header)
+	}
+	if strings.Contains(header, "ship.star") {
+		t.Errorf("compact header keeps .star: %q", header)
+	}
+	if strings.Contains(header, "slots") {
+		t.Errorf("compact header shows slots on a finished run: %q", header)
+	}
+	if strings.Contains(header, "drover ") {
+		t.Errorf("compact header keeps the drover prefix: %q", header)
+	}
+
+	// Running run: slots gloss appears.
+	running := &snapshot{
+		RunID: "run0002", Script: "wave.star", Status: "running", hasMeta: true,
+		SlotsUsed: 2, SlotsCap: 4, ElapsedS: 10,
+	}
+	out = renderText(running, renderOpts{Compact: true}, now)
+	header = strings.SplitN(out, "\n", 2)[0]
+	if !strings.Contains(header, "2/4 slots") {
+		t.Errorf("compact header %q, want 2/4 slots on a running run", header)
+	}
+
+	// Non-compact (legacy) header is byte-identical to the old format.
+	legacy := renderText(finished, renderOpts{}, now)
+	legacyHeader := strings.SplitN(legacy, "\n", 2)[0]
+	if !strings.Contains(legacyHeader, "drover run0001") || !strings.Contains(legacyHeader, "ship.star") {
+		t.Errorf("legacy header %q, want drover prefix and .star suffix", legacyHeader)
+	}
+	if !strings.Contains(legacyHeader, "0/4 slots") {
+		t.Errorf("legacy header %q, want 0/4 slots (legacy always shows slots)", legacyHeader)
+	}
+}
+
+// TestCompactFooterHidesWatchHint: the compact TTY footer hides the routine
+// watch:/json: hint line but keeps actionable recovery hints.
+func TestCompactFooterHidesWatchHint(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	// A live, healthy run: the only footer would be the watch:/json: hint.
+	live := &snapshot{
+		RunID: "run0001", Script: "ship.star", Status: "running", Alive: true, hasMeta: true,
+		SlotsCap: 4,
+	}
+	compact := renderText(live, renderOpts{Compact: true}, now)
+	if strings.Contains(compact, "watch: drover status") {
+		t.Errorf("compact footer keeps the watch hint:\n%s", compact)
+	}
+	if strings.Contains(compact, "json: drover status") {
+		t.Errorf("compact footer keeps the json hint:\n%s", compact)
+	}
+	// Non-compact keeps the hint.
+	legacy := renderText(live, renderOpts{}, now)
+	if !strings.Contains(legacy, "watch: drover status") {
+		t.Errorf("legacy footer lost the watch hint:\n%s", legacy)
+	}
+}
+
+// TestCompactActiveGloss: in-flight compact rows show "active <age> ago"
+// instead of the legacy activity gloss, and hide the raw herder run ID.
+func TestCompactActiveGloss(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	c := &callView{
+		Path: "main/agent0", Key: "k1", Label: "review", State: stRunning,
+		Attempt: 1, HerderRunID: "h1", ElapsedS: 30,
+		reqID:      "drover:run0001:k1:1",
+		activityAt: now.Add(-5 * time.Second),
+	}
+	s := &snapshot{
+		RunID: "run0001", Script: "ship.star", Status: "running", hasMeta: true,
+		Calls:  []*callView{c},
+		Phases: []*phaseView{{Name: "(default)", Done: 0, Seen: 1}},
+	}
+	out := renderText(s, renderOpts{Compact: true}, now)
+	if !strings.Contains(out, "active 5s ago") {
+		t.Errorf("compact row missing active gloss:\n%s", out)
+	}
+	if strings.Contains(out, "herder run h1") {
+		t.Errorf("compact row leaks herder run ID:\n%s", out)
+	}
+	if strings.Contains(out, "drover:run0001:k1:1") {
+		t.Errorf("compact routine row leaks request ID:\n%s", out)
+	}
+	// Non-compact keeps the full diagnostics.
+	legacy := renderText(s, renderOpts{}, now)
+	if !strings.Contains(legacy, "herder run h1") {
+		t.Errorf("legacy row lost herder run ID:\n%s", legacy)
+	}
+	if !strings.Contains(legacy, "drover:run0001:k1:1") {
+		t.Errorf("legacy row lost request ID:\n%s", legacy)
+	}
+}
+
+// TestVerboseRestoresFullDiagnostics: -v/--verbose on a TTY restores the full
+// legacy output (routes wall, herder run IDs, request IDs, watch hint).
+func TestVerboseRestoresFullDiagnostics(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	tok := int64(1500)
+	c := &callView{
+		Path: "main/agent0", Key: "k1", Label: "review", State: stOK,
+		Attempt: 1, HerderRunID: "h1", ElapsedS: 12, Tokens: &tok,
+	}
+	s := &snapshot{
+		RunID: "run0001", Script: "ship.star", Status: "ok", hasMeta: true,
+		Routes: []string{"m=vibe:m1"},
+		Calls:  []*callView{c},
+		Phases: []*phaseView{{Name: "(default)", Done: 1, Seen: 1, Complete: true, WallS: 12}},
+	}
+	// Compact hides routes and herder run ID.
+	compact := renderText(s, renderOpts{Compact: true}, now)
+	if strings.Contains(compact, "routes:") {
+		t.Errorf("compact output carries routes wall:\n%s", compact)
+	}
+	if strings.Contains(compact, "herder run h1") {
+		t.Errorf("compact output carries herder run ID:\n%s", compact)
+	}
+	// Non-compact (what -v produces on a TTY) shows everything.
+	legacy := renderText(s, renderOpts{}, now)
+	if !strings.Contains(legacy, "routes: m=vibe:m1") {
+		t.Errorf("legacy output lost routes wall:\n%s", legacy)
+	}
+	if !strings.Contains(legacy, "herder run h1") {
+		t.Errorf("legacy output lost herder run ID:\n%s", legacy)
+	}
+	if !strings.Contains(legacy, "ship.star") {
+		t.Errorf("legacy output lost .star suffix:\n%s", legacy)
+	}
+}
+
+// TestLSStripsStarInTextTable: drover ls text table strips .star from the
+// WORKFLOW column; --json keeps the exact script filename.
+func TestLSStripsStarInTextTable(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	now := time.Now().UTC()
+	craftRun(t, e, "run-star", &meta{Status: "ok", ScriptName: "ship.star", Repo: "/other/repo", Started: now.Add(-time.Minute).UTC().Format(time.RFC3339Nano)})
+
+	stdout, _, code := e.run("ls")
+	if code != 0 {
+		t.Fatalf("ls exit %d", code)
+	}
+	line := lsRow(stdout, "run-star")
+	if strings.Contains(line, "ship.star") {
+		t.Errorf("ls text table keeps .star: %q", line)
+	}
+	if !strings.Contains(line, "ship") {
+		t.Errorf("ls text table missing stripped name: %q", line)
+	}
+
+	// --json keeps the exact script filename.
+	jsonOut, _, code := e.run("ls", "--json")
+	if code != 0 {
+		t.Fatalf("ls --json exit %d", code)
+	}
+	if !strings.Contains(jsonOut, "ship.star") {
+		t.Errorf("ls --json lost the exact script filename: %s", jsonOut)
+	}
+}
+
+// TestKongShortFlagDuplicateDetection: a short alias repeated in any mix of
+// short and long forms is the legacy usage error (exit 2, "given more than
+// once"), not kong's silent last-value-wins. Covers repeated -v, mixed
+// -w/--watch=false, and combined shorthands.
+func TestKongShortFlagDuplicateDetection(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	for _, args := range [][]string{
+		{"status", "-v", "-v"},
+		{"status", "-v", "--verbose"},
+		{"status", "--verbose", "-v"},
+		{"status", "-w", "-w"},
+		{"status", "-w", "--watch"},
+		{"status", "--watch", "-w"},
+		{"status", "-w", "--watch=false"},
+		{"status", "--watch=false", "-w"},
+		{"status", "-ww"},
+		{"status", "--watch", "--watch=false"},
+	} {
+		_, stderr, code := e.run(args...)
+		if code != 2 {
+			t.Errorf("%v: exit %d, want 2 (stderr %q)", args, code, stderr)
+		}
+		if !strings.Contains(stderr, "given more than once") {
+			t.Errorf("%v: stderr %q, want the duplicate-flag usage error", args, stderr)
+		}
+	}
+	// Distinct flags and single uses parse cleanly: no duplicate error.
+	for _, args := range [][]string{
+		{"status", "-v"},
+		{"status", "-w"},
+		{"status", "-wv"},
+		{"status", "--watch=false"},
+	} {
+		_, stderr, _ := e.run(args...)
+		if strings.Contains(stderr, "given more than once") {
+			t.Errorf("%v: unexpected duplicate-flag error %q", args, stderr)
+		}
+	}
+}
+
+// TestStatusFallbackKeepsExactScriptName: with no live runs, the no-arg
+// status fallback lists recent runs with the exact script filename (the
+// legacy byte-identical path for piped and --verbose output); only the
+// drover ls table strips .star.
+func TestStatusFallbackKeepsExactScriptName(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	craftRun(t, e, "run-fin", &meta{
+		Status: "ok", ScriptName: "ship.star", Repo: "/other/repo",
+		Started: time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano),
+	})
+	for _, args := range [][]string{{"status"}, {"status", "-v"}} {
+		stdout, _, code := e.run(args...)
+		if code != 0 {
+			t.Fatalf("%v: exit %d, want 0", args, code)
+		}
+		if !strings.Contains(stdout, "no live runs") {
+			t.Errorf("%v: missing fallback header:\n%s", args, stdout)
+		}
+		line := lsRow(stdout, "run-fin")
+		if !strings.Contains(line, "ship.star") {
+			t.Errorf("%v: fallback row lost the exact script filename: %q", args, line)
+		}
+	}
+	// Contrast: the same fixture in drover ls strips the suffix.
+	stdout, _, code := e.run("ls")
+	if code != 0 {
+		t.Fatalf("ls exit %d", code)
+	}
+	if line := lsRow(stdout, "run-fin"); strings.Contains(line, "ship.star") {
+		t.Errorf("ls text table keeps .star: %q", line)
+	}
+}

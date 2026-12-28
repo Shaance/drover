@@ -206,7 +206,11 @@ func projectLiveCounts(stateDir string, row *runRow, now time.Time) {
 
 // printLSRows renders the text table: RUN_ID WORKFLOW STATUS CALLS ELAPSED
 // REPO. CALLS is done/seen with !N when failed > 0, "-" when unavailable.
-func printLSRows(w io.Writer, rows []runRow) {
+// When stripStar is set the WORKFLOW column drops the .star suffix for human
+// readability (the drover ls table); the legacy status fallback passes false
+// so piped and --verbose status output keeps the exact script filename.
+// --json always keeps the exact script filename.
+func printLSRows(w io.Writer, rows []runRow, stripStar bool) {
 	fmt.Fprintf(w, "%-22s %-18s %-12s %-10s %-8s %s\n", "RUN_ID", "WORKFLOW", "STATUS", "CALLS", "ELAPSED", "REPO")
 	for _, r := range rows {
 		calls, elapsed := "-", "-"
@@ -219,22 +223,19 @@ func printLSRows(w io.Writer, rows []runRow) {
 		if r.ElapsedS != nil {
 			elapsed = ageString(secs(*r.ElapsedS))
 		}
+		script := r.Script
+		if stripStar {
+			script = workflowDisplayName(script)
+		}
 		fmt.Fprintf(w, "%-22s %-18s %-12s %-10s %-8s %s\n",
-			r.RunID, oneLine(r.Script, 18), oneLine(r.Status, 12), calls, elapsed, filepath.Base(r.Repo))
+			r.RunID, oneLine(script, 18), oneLine(r.Status, 12), calls, elapsed, filepath.Base(r.Repo))
 	}
 }
 
 func cmdLS(args []string, stdout, stderr io.Writer) int {
-	if helpRequested(args, []string{"repo", "limit"}) {
-		usageLS(stdout)
-		return 0
-	}
-	pos, vals, err := parseFlags(args, []string{"repo", "limit"}, nil, []string{"running", "all", "json"})
-	if err != nil {
-		return fail(stderr, 2, "%v", err)
-	}
-	if len(pos) != 0 {
-		return fail(stderr, 2, "ls: takes no positional arguments")
+	var cli lsCLI
+	if code := parseCommandArgs("ls", args, &cli, stdout, stderr); code >= 0 {
+		return code
 	}
 	stateDir, err := stateDir()
 	if err != nil {
@@ -244,22 +245,22 @@ func cmdLS(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
-	if repo := first(vals, "repo"); repo != "" {
-		canon, err := canonicalRepo(repo)
+	if cli.Repo != "" {
+		canon, err := canonicalRepo(cli.Repo)
 		if err != nil {
 			return fail(stderr, 2, "%v", err)
 		}
 		rows = slices.DeleteFunc(rows, func(r runRow) bool { return r.Repo != canon })
 	}
 	limit := 10
-	if v := first(vals, "limit"); v != "" {
-		n, err := strconv.Atoi(v)
+	if cli.Limit != "" {
+		n, err := strconv.Atoi(cli.Limit)
 		if err != nil || n < 1 {
-			return fail(stderr, 2, "bad --limit %q", v)
+			return fail(stderr, 2, "bad --limit %q", cli.Limit)
 		}
 		limit = n
 	}
-	runningOnly, showAll := first(vals, "running") == "true", first(vals, "all") == "true"
+	runningOnly, showAll := cli.Running, cli.All
 	vis := make([]runRow, 0, len(rows))
 	nonLive := 0
 	for _, r := range rows {
@@ -276,24 +277,12 @@ func cmdLS(args []string, stdout, stderr io.Writer) int {
 			projectLiveCounts(stateDir, &vis[i], now)
 		}
 	}
-	if first(vals, "json") == "true" {
+	if cli.JSON {
 		if err := json.NewEncoder(stdout).Encode(vis); err != nil {
 			return fail(stderr, 1, "%v", err)
 		}
 		return 0
 	}
-	printLSRows(stdout, vis)
+	printLSRows(stdout, vis, true)
 	return 0
-}
-
-func usageLS(w io.Writer) {
-	fmt.Fprint(w, `usage:
-  drover ls [--running] [--repo <dir>] [--limit N | --all] [--json]
-
-notes:
-  Lists runs without scanning journals: live runs (lock held) first, then the
-  most recent finished ones. --running shows live only, --repo <dir> filters
-  by canonical repo path, --limit N overrides the default 10 recent finished
-  runs, --all shows every run, --json prints a structured array.
-`)
 }
