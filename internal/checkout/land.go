@@ -456,3 +456,183 @@ func RemoveWorktree(ctx context.Context, repo, dir string) error {
 	}
 	return nil
 }
+
+// CheckCollisions refuses when any untracked OR ignored file in the worktree
+// collides with the composed tree delta between targetHead and finalTree —
+// by exact path or by a file/directory ancestor transition.
+func CheckCollisions(ctx context.Context, repo, targetHead, finalTree string) error {
+	delta, err := TreeDeltaNames(ctx, repo, targetHead, finalTree)
+	if err != nil {
+		return err
+	}
+	if len(delta) == 0 {
+		return nil
+	}
+	others, err := UntrackedAndIgnored(ctx, repo)
+	if err != nil {
+		return err
+	}
+	var clashes []string
+	for _, u := range others {
+		for _, d := range delta {
+			if u == d || strings.HasPrefix(d, u+"/") || strings.HasPrefix(u, d+"/") {
+				clashes = append(clashes, u)
+				break
+			}
+		}
+	}
+	if len(clashes) > 0 {
+		return fmt.Errorf("target has untracked or ignored files landing would overwrite: %s", strings.Join(clashes, ", "))
+	}
+	return nil
+}
+
+// RevalidateTarget re-checks the target identity immediately before
+// materializing, closing the TOCTOU window that combined verification opens.
+// For a current (checked-out) target: HEAD must still be expectedHead, the
+// branch must still be expectedBranch, and the checkout must still be clean.
+// For a non-current target ref: the branch must not have become checked out
+// elsewhere, and (unless casOld is the zero OID) must still point at casOld.
+func RevalidateTarget(ctx context.Context, repo, ref, expectedHead, expectedBranch string, current bool, casOld string) error {
+	head, err := HeadRev(ctx, repo)
+	if err != nil {
+		return err
+	}
+	curBranch, err := CurrentBranch(ctx, repo)
+	if err != nil {
+		return err
+	}
+	if current {
+		if head != expectedHead {
+			return fmt.Errorf("target HEAD moved from %s to %s during verification; refusing", expectedHead, head)
+		}
+		if curBranch != expectedBranch {
+			return fmt.Errorf("checked-out branch changed from %q to %q during verification; refusing", expectedBranch, curBranch)
+		}
+		if err := RequireCleanTracked(ctx, repo); err != nil {
+			return fmt.Errorf("target checkout is no longer clean: %w", err)
+		}
+		return nil
+	}
+	branch := strings.TrimPrefix(ref, "refs/heads/")
+	if elsewhere, err := BranchCheckedElsewhere(ctx, repo, branch); err != nil {
+		return err
+	} else if elsewhere {
+		return fmt.Errorf("branch %s became checked out elsewhere during verification; refusing", branch)
+	}
+	if casOld != strings.Repeat("0", 40) {
+		oid, ok, err := RefOID(ctx, repo, branch)
+		if err != nil {
+			return err
+		}
+		if !ok || oid != casOld {
+			return fmt.Errorf("branch %s moved from %s during verification; refusing", branch, casOld)
+		}
+	}
+	return nil
+}
+
+// TargetInfo is the resolved landing destination.
+type TargetInfo struct {
+	Ref        string
+	Head       string
+	CurBranch  string
+	Current    bool
+	CommitMode bool
+	CasOld     string
+	Drift      string
+}
+
+// ResolveTarget validates the --into contract and resolves the landing
+// destination: symbolic-ref aliases are refused, into implies commit mode
+// unless squash, and drift from the run base is classified.
+func ResolveTarget(ctx context.Context, repo, base, into string, commit, squash, createBranch, allowDrift bool) (*TargetInfo, error) {
+	curBranch, err := CurrentBranch(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	t := &TargetInfo{CurBranch: curBranch, Ref: "HEAD", Current: true, Drift: "none"}
+	if curBranch != "" {
+		t.Ref = "refs/heads/" + curBranch
+	}
+	if into != "" {
+		if alias, err := RefIsSymbolicAlias(ctx, repo, into); err != nil {
+			return nil, err
+		} else if alias {
+			return nil, fmt.Errorf("branch %s is a symbolic-ref alias; land onto its target directly", into)
+		}
+		t.Current = into == curBranch
+		t.Ref = "refs/heads/" + into
+	}
+	t.CommitMode = commit || squash || into != ""
+	if into != "" && !t.Current {
+		oid, ok, err := RefOID(ctx, repo, into)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			if !createBranch {
+				return nil, fmt.Errorf("branch %s does not exist (pass --create-branch)", into)
+			}
+			t.Head, t.CasOld = base, strings.Repeat("0", 40)
+		} else {
+			elsewhere, err := BranchCheckedElsewhere(ctx, repo, into)
+			if err != nil {
+				return nil, err
+			}
+			if elsewhere {
+				return nil, fmt.Errorf("branch %s is checked out in another worktree", into)
+			}
+			t.Head, t.CasOld = oid, oid
+		}
+	} else {
+		head, err := HeadRev(ctx, repo)
+		if err != nil {
+			return nil, err
+		}
+		t.Head = head
+	}
+	if t.Current {
+		if err := RequireCleanTracked(ctx, repo); err != nil {
+			return nil, err
+		}
+	}
+	if t.Head != base {
+		anc, err := IsAncestor(ctx, repo, base, t.Head)
+		if err != nil {
+			return nil, err
+		}
+		switch {
+		case anc:
+			t.Drift = "fast-forward"
+		case allowDrift:
+			t.Drift = "diverged-allowed"
+		default:
+			return nil, fmt.Errorf("target %s diverged from the run base %s (pass --allow-drift to compose anyway)", t.Head, base)
+		}
+	}
+	return t, nil
+}
+
+// PreflightWorktree refuses a packet worktree that moved off the run base or
+// whose filename set changed after its herder verify receipt was recorded.
+func PreflightWorktree(ctx context.Context, id, worktree, base string, files []string) error {
+	if _, err := os.Stat(worktree); err != nil {
+		return fmt.Errorf("packet %s: worktree %s: %w", id, worktree, err)
+	}
+	head, err := HeadRev(ctx, worktree)
+	if err != nil {
+		return fmt.Errorf("packet %s: %w", id, err)
+	}
+	if head != base {
+		return fmt.Errorf("packet %s: worktree HEAD %s moved from the run base %s (stray commits in the worktree)", id, head, base)
+	}
+	live, err := LandChangedFiles(ctx, worktree, base)
+	if err != nil {
+		return fmt.Errorf("packet %s: %w", id, err)
+	}
+	if !slices.Equal(live, files) {
+		return fmt.Errorf("packet %s: worktree edited after herder verify (live %v, verified %v)", id, live, files)
+	}
+	return nil
+}

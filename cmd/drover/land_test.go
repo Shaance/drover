@@ -23,18 +23,20 @@ func writeFile(t *testing.T, path, content string) {
 
 // fakePacket is one fabricated direct call: a setup that mutates its
 // worktree, the check commands its receipt claims passed, and its herder run
-// ref.
+// ref. noTreeOID omits the content binding, simulating a pre-TreeOID receipt.
 type fakePacket struct {
-	id     string
-	setup  func(t *testing.T, wt string)
-	checks []string
-	runRef string
+	id        string
+	setup     func(t *testing.T, wt string)
+	checks    []string
+	runRef    string
+	noTreeOID bool
 }
 
 // fabricateLandRun writes a run directory with meta.json and a journal of
 // passing direct calls whose worktrees are real linked worktrees of e.repo
-// holding the packets' uncommitted changes. It returns the run dir, the base
-// SHA and each packet's worktree path.
+// holding the packets' uncommitted changes. Each receipt carries the
+// snapshot TreeOID binding the verified content, unless the packet opts out.
+// It returns the run dir, the base SHA and each packet's worktree path.
 func fabricateLandRun(t *testing.T, e *cliEnv, runID string, packets []fakePacket) (runDir, base string, wts map[string]string) {
 	t.Helper()
 	base = strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
@@ -59,6 +61,14 @@ func fabricateLandRun(t *testing.T, e *cliEnv, runID string, packets []fakePacke
 		if err != nil {
 			t.Fatal(err)
 		}
+		verify := map[string]any{"verdict": "pass", "scope_ok": true, "changed_files": files}
+		if !p.noTreeOID && len(files) > 0 {
+			tree, _, err := checkout.Snapshot(context.Background(), checkout.LandPacket{ID: p.id, Worktree: wt, BaseSHA: base, ChangedFiles: files})
+			if err != nil {
+				t.Fatal(err)
+			}
+			verify["tree_oid"] = tree
+		}
 		key, path := fmt.Sprintf("k%d", i), "main/implement-"+p.id
 		runRef := p.runRef
 		if runRef == "" {
@@ -69,9 +79,9 @@ func fabricateLandRun(t *testing.T, e *cliEnv, runID string, packets []fakePacke
 		for _, c := range p.checks {
 			checks = append(checks, map[string]any{"cmd": c, "exit_code": 0, "passed": true})
 		}
+		verify["checks"] = checks
 		settle := map[string]any{"type": "settle", "time": now, "key": key, "path": path, "attempt": 1,
-			"status": "ok", "run_ref": runRef, "worktree": wt,
-			"verify": map[string]any{"verdict": "pass", "scope_ok": true, "checks": checks, "changed_files": files}}
+			"status": "ok", "run_ref": runRef, "worktree": wt, "verify": verify}
 		data, err := json.Marshal(settle)
 		if err != nil {
 			t.Fatal(err)
@@ -427,31 +437,43 @@ func TestLandCleanAfterSuccess(t *testing.T) {
 	}
 }
 
-// TestLandSinglePacketTrustsReceipt: one packet on an undrifted target skips
-// combined verification unless --verify forces it.
+// TestLandSinglePacketTrustsReceipt: one packet on an undrifted target with
+// a content-bound (TreeOID) receipt skips combined verification unless
+// --verify forces it. A receipt WITHOUT a TreeOID predates content binding
+// and forces combined verification even for a single packet.
 func TestLandSinglePacketTrustsReceipt(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "marker")
-	mk := func(runID string) *cliEnv {
+	mk := func(runID string, noTreeOID bool) *cliEnv {
 		e := newCLIEnv(t, herdertest.Scenario{})
-		packets := []fakePacket{{id: "alpha", checks: []string{"touch " + marker}, setup: func(t *testing.T, wt string) {
+		packets := []fakePacket{{id: "alpha", noTreeOID: noTreeOID, checks: []string{"touch " + marker}, setup: func(t *testing.T, wt string) {
 			writeFile(t, filepath.Join(wt, "alpha.txt"), "A\n")
 		}}}
 		fabricateLandRun(t, e, runID, packets)
 		return e
 	}
-	e1 := mk("land-trust")
+	// Content-bound receipt: single undrifted packet skips combined verify.
+	e1 := mk("land-trust", false)
 	if _, stderr, code := e1.run("land", "land-trust"); code != 0 {
 		t.Fatalf("land exit %d\n%s", code, stderr)
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
-		t.Errorf("combined verify ran for a single undrifted packet: %v", err)
+		t.Errorf("combined verify ran for a single undrifted content-bound packet: %v", err)
 	}
-	e2 := mk("land-forced")
+	// --verify still forces it.
+	e2 := mk("land-forced", false)
 	if _, stderr, code := e2.run("land", "land-forced", "--verify"); code != 0 {
 		t.Fatalf("land --verify exit %d\n%s", code, stderr)
 	}
 	if _, err := os.Stat(marker); err != nil {
 		t.Errorf("--verify did not run the combined check: %v", err)
+	}
+	// Legacy receipt without TreeOID: combined verify is forced.
+	e3 := mk("land-legacy", true)
+	if _, stderr, code := e3.run("land", "land-legacy"); code != 0 {
+		t.Fatalf("land legacy exit %d\n%s", code, stderr)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Errorf("combined verify did not run for a legacy receipt without TreeOID: %v", err)
 	}
 }
 
@@ -492,5 +514,314 @@ func TestLandUsage(t *testing.T) {
 	stdout, _, code := e.run("land", "-h")
 	if code != 0 || !strings.Contains(stdout, "drover land <run>") {
 		t.Errorf("land -h: exit %d stdout %q", code, stdout)
+	}
+}
+
+// TestLandIgnoredFileCollision: an ignored local file in the target at the
+// same path a packet adds refuses both --commit and --squash, preserving the
+// ignored file byte-for-byte with unchanged HEAD, index, landed.json and
+// zero herder clean calls. (P0-1)
+func TestLandIgnoredFileCollision(t *testing.T) {
+	for _, mode := range []string{"--commit", "--squash"} {
+		t.Run(mode, func(t *testing.T) {
+			e := newCLIEnv(t, herdertest.Scenario{})
+			packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+				writeFile(t, filepath.Join(wt, "config.local"), "packet\n")
+			}}}
+			runDir, base, _ := fabricateLandRun(t, e, "land-ignored"+mode, packets)
+			// Target advances with a .gitignore covering config.local, then
+			// the operator creates a private local file there.
+			writeFile(t, filepath.Join(e.repo, ".gitignore"), "config.local\n")
+			git(t, e.repo, "add", ".gitignore")
+			git(t, e.repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-q", "-m", "ignore")
+			writeFile(t, filepath.Join(e.repo, "config.local"), "precious operator config\n")
+			target := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
+			indexBefore := git(t, e.repo, "status", "--porcelain")
+
+			_, stderr, code := e.run("land", "land-ignored"+mode, mode, "--clean")
+			if code != 1 {
+				t.Fatalf("exit %d, want 1; stderr %q", code, stderr)
+			}
+			if data, _ := os.ReadFile(filepath.Join(e.repo, "config.local")); string(data) != "precious operator config\n" {
+				t.Errorf("ignored file clobbered: %q", data)
+			}
+			if got := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD")); got != target {
+				t.Errorf("HEAD moved: %s, want %s", got, target)
+			}
+			if got := git(t, e.repo, "status", "--porcelain"); got != indexBefore {
+				t.Errorf("index changed: %q, want %q", got, indexBefore)
+			}
+			if _, err := os.Stat(landedPath(runDir)); !os.IsNotExist(err) {
+				t.Errorf("landed.json written on refused landing: %v", err)
+			}
+			if n := e.logCount("clean"); n != 0 {
+				t.Errorf("herder clean ran %d times on a refused landing", n)
+			}
+			_ = base
+		})
+	}
+}
+
+// TestLandContentTamper: modifying the CONTENT of an already-verified file
+// (same filename set) is caught by the TreeOID binding and refused before
+// the target is touched. (P1-2 / Opus P1-4)
+func TestLandContentTamper(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	var wtAlpha string
+	packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+		wtAlpha = wt
+		writeFile(t, filepath.Join(wt, "file.txt"), "alpha\n")
+	}}}
+	_, base, _ := fabricateLandRun(t, e, "land-content-tamper", packets)
+	// Tamper: same filename, different content.
+	writeFile(t, filepath.Join(wtAlpha, "file.txt"), "evil tampered content\n")
+	_, stderr, code := e.run("land", "land-content-tamper")
+	if code != 1 || !strings.Contains(stderr, "tampered") && !strings.Contains(stderr, "changed after herder verify") {
+		t.Fatalf("exit %d stderr %q, want exit 1 naming the tamper", code, stderr)
+	}
+	if got := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD")); got != base {
+		t.Errorf("HEAD moved: %s", got)
+	}
+	if got := git(t, e.repo, "status", "--porcelain"); got != "" {
+		t.Errorf("checkout dirty: %q", got)
+	}
+}
+
+// TestLandSymlinkTamper: replacing a verified file with a symlink (same
+// filename) is caught by the TreeOID binding. (P1-2)
+func TestLandSymlinkTamper(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	var wtAlpha string
+	packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+		wtAlpha = wt
+		writeFile(t, filepath.Join(wt, "file.txt"), "alpha\n")
+	}}}
+	_, base, _ := fabricateLandRun(t, e, "land-symlink-tamper", packets)
+	if err := os.Remove(filepath.Join(wtAlpha, "file.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/passwd", filepath.Join(wtAlpha, "file.txt")); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, code := e.run("land", "land-symlink-tamper")
+	if code != 1 {
+		t.Fatalf("exit %d stderr %q, want exit 1", code, stderr)
+	}
+	if got := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD")); got != base {
+		t.Errorf("HEAD moved: %s", got)
+	}
+}
+
+// TestLandDuplicatePacketFlag: repeating --packet <id> exits 2. (P1-4)
+func TestLandDuplicatePacketFlag(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+		writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
+	}}}
+	fabricateLandRun(t, e, "land-dup", packets)
+	_, _, code := e.run("land", "land-dup", "--packet", "alpha", "--packet", "alpha")
+	if code != 2 {
+		t.Errorf("duplicate --packet: exit %d, want 2", code)
+	}
+}
+
+// TestLandExplicitOverlap: --packet alpha --packet beta with overlapping
+// files refuses, same as auto-selection. (P1-4 / Opus P1-2)
+func TestLandExplicitOverlap(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	packets := []fakePacket{
+		{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+			writeFile(t, filepath.Join(wt, "file.txt"), "alpha\n")
+		}},
+		{id: "beta", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+			writeFile(t, filepath.Join(wt, "file.txt"), "beta\n")
+		}},
+	}
+	_, base, _ := fabricateLandRun(t, e, "land-explicit-overlap", packets)
+	_, stderr, code := e.run("land", "land-explicit-overlap", "--packet", "alpha", "--packet", "beta")
+	if code != 1 || !strings.Contains(stderr, "both change") {
+		t.Fatalf("exit %d stderr %q, want exit 1 naming the overlap", code, stderr)
+	}
+	if got := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD")); got != base {
+		t.Errorf("HEAD moved: %s", got)
+	}
+}
+
+// TestLandIntoInvalidRef: --into with an invalid refname exits 2 upfront.
+// (P1-5 / Opus P1-5)
+func TestLandIntoInvalidRef(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+		writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
+	}}}
+	fabricateLandRun(t, e, "land-badref", packets)
+	for _, bad := range []string{"main@{0}", "../evil", "foo..bar"} {
+		_, _, code := e.run("land", "land-badref", "--into", bad)
+		if code != 2 {
+			t.Errorf("--into %q: exit %d, want 2", bad, code)
+		}
+	}
+}
+
+// TestLandCreateBranchWithoutInto: --create-branch without --into exits 2.
+// (P1-5 / Opus P1-5)
+func TestLandCreateBranchWithoutInto(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+		writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
+	}}}
+	fabricateLandRun(t, e, "land-cb-no-into", packets)
+	_, _, code := e.run("land", "land-cb-no-into", "--create-branch")
+	if code != 2 {
+		t.Errorf("--create-branch without --into: exit %d, want 2", code)
+	}
+}
+
+// TestLandSymbolicRefAlias: --into <alias> where the branch is a symbolic-ref
+// alias is refused. (P1-6)
+func TestLandSymbolicRefAlias(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+		writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
+	}}}
+	_, base, _ := fabricateLandRun(t, e, "land-alias", packets)
+	git(t, e.repo, "symbolic-ref", "refs/heads/alias", "refs/heads/main")
+	_, stderr, code := e.run("land", "land-alias", "--into", "alias", "--commit")
+	if code != 1 || !strings.Contains(stderr, "alias") {
+		t.Fatalf("exit %d stderr %q, want exit 1 naming the alias", code, stderr)
+	}
+	if got := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD")); got != base {
+		t.Errorf("HEAD moved: %s", got)
+	}
+}
+
+// TestLandInvalidRunID: a run ID that is not a single clean path segment
+// exits 2 before any lock is acquired. (P1-11)
+func TestLandInvalidRunID(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	for _, bad := range []string{"../evil", "a/b", `a\b`, "..", ""} {
+		_, _, code := e.run("land", bad)
+		if code != 2 {
+			t.Errorf("run ID %q: exit %d, want 2", bad, code)
+		}
+	}
+}
+
+// TestLandSymlinkRunDir: a symlinked run directory is refused before locking.
+// (P1-11)
+func TestLandSymlinkRunDir(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+		writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
+	}}}
+	runDir, _, _ := fabricateLandRun(t, e, "land-symlink-run", packets)
+	// Replace the run directory with a symlink to it.
+	realDir := runDir + "-real"
+	if err := os.Rename(runDir, realDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realDir, runDir); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, code := e.run("land", "land-symlink-run")
+	if code != 2 || !strings.Contains(stderr, "symlink") {
+		t.Fatalf("exit %d stderr %q, want exit 2 naming the symlink", code, stderr)
+	}
+}
+
+// TestLandJSONNeverNull: --json output serializes commits and cleaned as []
+// never null, in every mode. (Opus P2-4)
+func TestLandJSONNeverNull(t *testing.T) {
+	e, _, _ := landTwoPacketEnv(t, "land-json-null")
+	// Uncommitted mode: commits is empty.
+	stdout, _, code := e.run("land", "land-json-null", "--dry-run", "--json")
+	if code != 0 {
+		t.Fatalf("dry-run --json exit %d", code)
+	}
+	if strings.Contains(stdout, `"commits":null`) || strings.Contains(stdout, `"cleaned":null`) {
+		t.Errorf("JSON contains null slice: %s", stdout)
+	}
+	var plan map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &plan); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := plan["commits"].([]any); !ok {
+		t.Errorf("commits is not a list: %v", plan["commits"])
+	}
+	if _, ok := plan["cleaned"].([]any); !ok {
+		t.Errorf("cleaned is not a list: %v", plan["cleaned"])
+	}
+}
+
+// TestLandIntoImpliesCommit: --into <current-branch> without --commit lands
+// as a commit, not uncommitted. (P1-5 / Opus P1-5)
+func TestLandIntoImpliesCommit(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+		writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
+	}}}
+	_, base, _ := fabricateLandRun(t, e, "land-into-implies", packets)
+	cur := strings.TrimSpace(git(t, e.repo, "symbolic-ref", "-q", "--short", "HEAD"))
+	_, stderr, code := e.run("land", "land-into-implies", "--into", cur)
+	if code != 0 {
+		t.Fatalf("land --into %s exit %d\n%s", cur, code, stderr)
+	}
+	if got := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD")); got == base {
+		t.Errorf("HEAD did not move; --into should imply --commit")
+	}
+	if got := git(t, e.repo, "status", "--porcelain"); got != "" {
+		t.Errorf("checkout dirty after --into landing: %q", got)
+	}
+}
+
+// TestLandTOCTOUBranchSwitch: switching branches during combined verification
+// is caught by the post-verify revalidation and refused. (P1-5 TOCTOU)
+func TestLandTOCTOUBranchSwitch(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	origBranch := strings.TrimSpace(git(t, e.repo, "symbolic-ref", "-q", "--short", "HEAD"))
+	packets := []fakePacket{
+		{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+			writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
+		}},
+		{id: "beta", checks: []string{"git -C " + e.repo + " checkout -q -b toctou-switched && true"}, setup: func(t *testing.T, wt string) {
+			writeFile(t, filepath.Join(wt, "b.txt"), "B\n")
+		}},
+	}
+	_, base, _ := fabricateLandRun(t, e, "land-toctou", packets)
+	_, stderr, code := e.run("land", "land-toctou")
+	if code != 1 || !strings.Contains(stderr, "branch changed") && !strings.Contains(stderr, "during verification") {
+		t.Fatalf("exit %d stderr %q, want exit 1 naming the branch drift", code, stderr)
+	}
+	if got := strings.TrimSpace(git(t, e.repo, "rev-parse", origBranch)); got != base {
+		t.Errorf("original branch moved: %s, want %s", got, base)
+	}
+}
+
+// TestLandTOCTOUHeadAdvance: advancing HEAD during combined verification is
+// caught by the post-verify revalidation and refused. (P1-5 TOCTOU)
+func TestLandTOCTOUHeadAdvance(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	packets := []fakePacket{
+		{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+			writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
+		}},
+		{id: "beta", checks: []string{"cd " + e.repo + " && git commit -q --allow-empty -m drift"}, setup: func(t *testing.T, wt string) {
+			writeFile(t, filepath.Join(wt, "b.txt"), "B\n")
+		}},
+	}
+	_, base, _ := fabricateLandRun(t, e, "land-toctou-head", packets)
+	_, stderr, code := e.run("land", "land-toctou-head")
+	if code != 1 || !strings.Contains(stderr, "HEAD moved") && !strings.Contains(stderr, "during verification") {
+		t.Fatalf("exit %d stderr %q, want exit 1 naming the HEAD drift", code, stderr)
+	}
+	if got := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD")); got == base {
+		t.Errorf("HEAD did not move (drift commit missing)")
+	}
+	// The landing must not have been recorded.
+	recs := readLandedFile(t, e, "land-toctou-head")
+	for _, r := range recs {
+		if r.Status == "landed" {
+			t.Errorf("landing recorded despite TOCTOU drift: %+v", r)
+		}
 	}
 }
