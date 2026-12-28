@@ -30,39 +30,15 @@ func (e *LandConflict) Error() string {
 	return "merge conflict in " + strings.Join(e.Paths, ", ")
 }
 
-// landGitEnvVars lists the repo-selecting GIT_* environment variables that
-// must not leak from the caller's environment into a landing subprocess: an
-// ambient GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE would silently redirect
-// the operation to a foreign repository, checkout or index.
-var landGitEnvVars = []string{
-	"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
-	"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-	"GIT_NAMESPACE", "GIT_PREFIX",
-}
-
-// stripLandGitEnv returns env without the repo-selecting GIT_* variables.
-func stripLandGitEnv(env []string) []string {
-	out := make([]string, 0, len(env))
-	for _, kv := range env {
-		key, _, _ := strings.Cut(kv, "=")
-		if slices.Contains(landGitEnvVars, key) {
-			continue
-		}
-		out = append(out, kv)
-	}
-	return out
-}
-
-// landGitCmd builds a git invocation for landing operations. Beyond what
-// gitCmd does, it strips the caller's repo-selecting GIT_* variables, disables
-// repo-configured hooks (core.hooksPath=/dev/null) so no post-index-change,
-// post-checkout or post-merge program runs, and passes --literal-pathspecs so
-// glob metacharacters and magic signatures in a verified filename stage
-// exactly that file and no other.
+// landGitCmd builds a git invocation for landing operations: gitCmd's
+// isolation plus disabled hooks and --literal-pathspecs.
 func landGitCmd(ctx context.Context, repo string, env []string, args ...string) *exec.Cmd {
-	argv := append([]string{"-C", repo, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "--literal-pathspecs"}, args...)
+	argv := append([]string{"-C", repo, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+		"-c", "hook.post-index-change.enabled=false", "-c", "hook.post-checkout.enabled=false",
+		"-c", "hook.post-merge.enabled=false", "-c", "hook.reference-transaction.enabled=false",
+		"-c", "hook.pre-commit.enabled=false", "-c", "hook.commit-msg.enabled=false", "--literal-pathspecs"}, args...)
 	cmd := exec.CommandContext(ctx, "git", argv...)
-	cmd.Env = append(stripLandGitEnv(os.Environ()), "GIT_OPTIONAL_LOCKS=0")
+	cmd.Env = append(stripGitEnv(os.Environ()), "GIT_OPTIONAL_LOCKS=0")
 	cmd.Env = append(cmd.Env, env...)
 	return cmd
 }
@@ -311,12 +287,30 @@ func RefIsSymbolicAlias(ctx context.Context, repo, branch string) (bool, error) 
 	return false, fmt.Errorf("checkout %s: %w", repo, err)
 }
 
-// CheckRefFormat validates branch as a branch name via git check-ref-format
-// --branch, refusing refnames like "main@{0}" or "../evil" upfront instead of
-// failing late inside a ref transaction.
+// canonicalBranch returns the exact-case name of branch as it exists in
+// refs/heads, or "" when no case-variant exists. On case-insensitive
+// filesystems a case-only variant resolves to the same ref.
+func canonicalBranch(ctx context.Context, repo, branch string) (string, error) {
+	out, err := landGitOut(ctx, repo, nil, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+	if err != nil {
+		return "", fmt.Errorf("checkout %s: %w", repo, err)
+	}
+	for _, name := range strings.Split(out, "\n") {
+		if name = strings.TrimSpace(name); name != "" && strings.EqualFold(name, branch) {
+			return name, nil
+		}
+	}
+	return "", nil
+} // CheckRefFormat validates branch via git check-ref-format --branch. The
+// normalized output must equal the input exactly, rejecting @{-1} and
+// repo-relative expansions.
 func CheckRefFormat(ctx context.Context, repo, branch string) error {
-	if err := landGitCmd(ctx, repo, nil, "check-ref-format", "--branch", branch).Run(); err != nil {
+	out, err := landGitOut(ctx, repo, nil, "check-ref-format", "--branch", branch)
+	if err != nil {
 		return fmt.Errorf("checkout %s: invalid branch name %q: %w", repo, branch, err)
+	}
+	if strings.TrimSpace(out) != branch {
+		return fmt.Errorf("checkout %s: branch name %q expands to %q; refusing", repo, branch, strings.TrimSpace(out))
 	}
 	return nil
 }
@@ -411,10 +405,21 @@ func MaterializeUncommitted(ctx context.Context, repo, targetHead, finalTree str
 	return nil
 }
 
+// IndexTree returns the tree OID of the repo's current index, used to detect
+// whether a crashed uncommitted landing was materialized before the crash.
+func IndexTree(ctx context.Context, repo string) (string, error) {
+	out, err := landGitOut(ctx, repo, nil, "write-tree")
+	if err != nil {
+		return "", fmt.Errorf("checkout %s: %w", repo, err)
+	}
+	return strings.TrimSpace(out), nil
+}
+
 // UpdateRefCAS atomically moves ref to newOID, refusing when ref no longer
-// points at oldOID; the zero OID means ref must not yet exist.
+// points at oldOID; the zero OID means ref must not yet exist. --no-deref
+// refuses to follow a symbolic ref.
 func UpdateRefCAS(ctx context.Context, repo, ref, newOID, oldOID string) error {
-	if _, err := landGitOut(ctx, repo, nil, "update-ref", ref, newOID, oldOID); err != nil {
+	if _, err := landGitOut(ctx, repo, nil, "update-ref", "--no-deref", ref, newOID, oldOID); err != nil {
 		return fmt.Errorf("checkout %s: %w", repo, err)
 	}
 	return nil
@@ -489,11 +494,12 @@ func CheckCollisions(ctx context.Context, repo, targetHead, finalTree string) er
 
 // RevalidateTarget re-checks the target identity immediately before
 // materializing, closing the TOCTOU window that combined verification opens.
-// For a current (checked-out) target: HEAD must still be expectedHead, the
-// branch must still be expectedBranch, and the checkout must still be clean.
-// For a non-current target ref: the branch must not have become checked out
-// elsewhere, and (unless casOld is the zero OID) must still point at casOld.
-func RevalidateTarget(ctx context.Context, repo, ref, expectedHead, expectedBranch string, current bool, casOld string) error {
+// Current target: HEAD, branch, cleanliness must be unchanged; uncommitted
+// mode also re-runs CheckCollisions against finalTree. Non-current ref: the
+// branch must not have become a symbolic alias, become the checked-out
+// branch (exact or case-canonical match), become checked out elsewhere, or
+// moved from casOld.
+func RevalidateTarget(ctx context.Context, repo, ref, expectedHead, expectedBranch string, current, commitMode bool, casOld, finalTree string) error {
 	head, err := HeadRev(ctx, repo)
 	if err != nil {
 		return err
@@ -509,12 +515,40 @@ func RevalidateTarget(ctx context.Context, repo, ref, expectedHead, expectedBran
 		if curBranch != expectedBranch {
 			return fmt.Errorf("checked-out branch changed from %q to %q during verification; refusing", expectedBranch, curBranch)
 		}
+		if alias, err := RefIsSymbolicAlias(ctx, repo, curBranch); err != nil {
+			return err
+		} else if alias {
+			return fmt.Errorf("checked-out branch %s became a symbolic-ref alias during verification; refusing", curBranch)
+		}
 		if err := RequireCleanTracked(ctx, repo); err != nil {
 			return fmt.Errorf("target checkout is no longer clean: %w", err)
+		}
+		if !commitMode {
+			if err := CheckCollisions(ctx, repo, expectedHead, finalTree); err != nil {
+				return fmt.Errorf("target gained a colliding file during verification: %w", err)
+			}
 		}
 		return nil
 	}
 	branch := strings.TrimPrefix(ref, "refs/heads/")
+	if alias, err := RefIsSymbolicAlias(ctx, repo, branch); err != nil {
+		return err
+	} else if alias {
+		return fmt.Errorf("branch %s became a symbolic-ref alias during verification; refusing", branch)
+	}
+	if curBranch != "" && curBranch != branch {
+		cc, err := canonicalBranch(ctx, repo, curBranch)
+		if err != nil {
+			return err
+		}
+		cb, err := canonicalBranch(ctx, repo, branch)
+		if err != nil {
+			return err
+		}
+		if cc != "" && cc == cb {
+			return fmt.Errorf("branch %s is now the checked-out branch %q; refusing", branch, curBranch)
+		}
+	}
 	if elsewhere, err := BranchCheckedElsewhere(ctx, repo, branch); err != nil {
 		return err
 	} else if elsewhere {
@@ -544,8 +578,9 @@ type TargetInfo struct {
 }
 
 // ResolveTarget validates the --into contract and resolves the landing
-// destination: symbolic-ref aliases are refused, into implies commit mode
-// unless squash, and drift from the run base is classified.
+// destination: symbolic-ref aliases are refused on both --into and the
+// current branch, case-variant names are canonicalized, into implies commit
+// mode unless squash, and drift from the run base is classified.
 func ResolveTarget(ctx context.Context, repo, base, into string, commit, squash, createBranch, allowDrift bool) (*TargetInfo, error) {
 	curBranch, err := CurrentBranch(ctx, repo)
 	if err != nil {
@@ -553,6 +588,11 @@ func ResolveTarget(ctx context.Context, repo, base, into string, commit, squash,
 	}
 	t := &TargetInfo{CurBranch: curBranch, Ref: "HEAD", Current: true, Drift: "none"}
 	if curBranch != "" {
+		if alias, err := RefIsSymbolicAlias(ctx, repo, curBranch); err != nil {
+			return nil, err
+		} else if alias {
+			return nil, fmt.Errorf("checked-out branch %s is a symbolic-ref alias; refusing", curBranch)
+		}
 		t.Ref = "refs/heads/" + curBranch
 	}
 	if into != "" {
@@ -560,6 +600,12 @@ func ResolveTarget(ctx context.Context, repo, base, into string, commit, squash,
 			return nil, err
 		} else if alias {
 			return nil, fmt.Errorf("branch %s is a symbolic-ref alias; land onto its target directly", into)
+		}
+		// Canonicalize case-variant names on case-insensitive filesystems.
+		if canon, err := canonicalBranch(ctx, repo, into); err != nil {
+			return nil, err
+		} else if canon != "" && canon != into {
+			into = canon
 		}
 		t.Current = into == curBranch
 		t.Ref = "refs/heads/" + into

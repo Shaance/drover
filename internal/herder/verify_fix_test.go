@@ -124,3 +124,45 @@ func TestRunDirectFailedWriterFallsBackToStatusUsage(t *testing.T) {
 		t.Errorf("usage tokens = (%d, %v), want (10, true)", n, ok)
 	}
 }
+
+// TestRunDirectReattachedNoTreeOID: on the pre-verify reuse path (reattached
+// historical verification), the receipt must NOT carry a TreeOID — it was not
+// minted from a fresh pass with authoritative reply.ChangedFiles, so drover
+// land must fail closed and run fresh combined verification. (R2-02/R2-03)
+func TestRunDirectReattachedNoTreeOID(t *testing.T) {
+	repo, head := newDirectRepo(t)
+	stateDir, runDir := t.TempDir(), t.TempDir()
+	sc := herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "dispatch", WorktreeEdits: []herdertest.FileEdit{{Path: "src/new.txt", Content: "hello\n"}}},
+		{Cmd: "wait", SetState: "finished"},
+		{Cmd: "status", Limit: 1},
+	}}
+	// Phase 1: verify appends a passing entry, then a pin drift fails the
+	// settle — the crash-between-append-and-settle window.
+	drift := errors.New("drift")
+	checkPin := func(context.Context) error {
+		if logHasCommand(stateDir, "verify") {
+			return drift
+		}
+		return nil
+	}
+	b1 := newDirectBackendAt(t, repo, head, runDir, stateDir, sc, checkPin, 0)
+	call := directCall(t, head, 1, "true")
+	if _, err := b1.RunDirect(context.Background(), call); !errors.Is(err, drift) {
+		t.Fatalf("phase 1 err = %v, want the drift error", err)
+	}
+	// Phase 2: re-attach. The stored verification is reused; the settled
+	// receipt must have an empty TreeOID (fail-closed for drover land).
+	b2 := newDirectBackendAt(t, repo, head, runDir, stateDir, sc, nil, 0)
+	call.Reattached = true
+	out, err := b2.RunDirect(context.Background(), call)
+	if err != nil {
+		t.Fatalf("phase 2 RunDirect: %v", err)
+	}
+	if out.Status() != engine.StatusOK {
+		t.Fatalf("phase 2 status = %s, want ok", out.Status())
+	}
+	if v := out.Verify(); v != nil && v.TreeOID != "" {
+		t.Errorf("reattached receipt TreeOID = %q, want empty (fail-closed)", v.TreeOID)
+	}
+}

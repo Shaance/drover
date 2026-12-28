@@ -61,12 +61,28 @@ func (e *ChangedError) Error() string {
 	return "checkout changed: " + strings.Join(what, " and ")
 }
 
+// gitEnvVars lists repo-selecting GIT_* variables that must not leak from
+// the caller's environment into any git subprocess.
+var gitEnvVars = []string{
+	"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+	"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"GIT_NAMESPACE", "GIT_PREFIX",
+}
+
+// stripGitEnv returns env without the repo-selecting GIT_* variables.
+func stripGitEnv(env []string) []string {
+	return slices.DeleteFunc(slices.Clone(env), func(kv string) bool {
+		key, _, _ := strings.Cut(kv, "=")
+		return slices.Contains(gitEnvVars, key)
+	})
+}
+
 // gitCmd builds a read-only git invocation: no optional locks, no fsmonitor
-// hook, no repo-configured programs. env carries extras such as GIT_INDEX_FILE.
+// hook, no repo-configured programs, no ambient repo-selecting GIT_* vars.
 func gitCmd(ctx context.Context, repo string, env []string, args ...string) *exec.Cmd {
 	argv := append([]string{"-C", repo, "-c", "core.fsmonitor=false"}, args...)
 	cmd := exec.CommandContext(ctx, "git", argv...)
-	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
+	cmd.Env = append(stripGitEnv(os.Environ()), "GIT_OPTIONAL_LOCKS=0")
 	cmd.Env = append(cmd.Env, env...)
 	return cmd
 }

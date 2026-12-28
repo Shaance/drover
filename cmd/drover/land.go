@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -78,11 +79,6 @@ func cmdLand(args []string, stdout, stderr io.Writer) int {
 	if o.createBranch && o.into == "" {
 		return fail(stderr, 2, "land: --create-branch requires --into <branch>")
 	}
-	if o.into != "" {
-		if err := checkout.CheckRefFormat(context.Background(), ".", o.into); err != nil {
-			return fail(stderr, 2, "land: invalid --into branch %q", o.into)
-		}
-	}
 	seen := map[string]bool{}
 	for _, p := range o.packets {
 		if seen[p] {
@@ -100,6 +96,9 @@ func cmdLand(args []string, stdout, stderr io.Writer) int {
 	} else if fi.Mode()&os.ModeSymlink != 0 {
 		return fail(stderr, 2, "land: run directory %s is a symlink; refusing", runDir)
 	}
+	if fi, err := os.Lstat(lockPath(runDir)); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fail(stderr, 2, "land: lock file %s is a symlink; refusing", lockPath(runDir))
+	}
 	lock, err := proc.TryLock(lockPath(runDir))
 	if err != nil {
 		return fail(stderr, exitCode(err), "land refused: %v", err)
@@ -111,6 +110,11 @@ func cmdLand(args []string, stdout, stderr io.Writer) int {
 	}
 	if m.RunID != pos[0] {
 		return fail(stderr, 1, "land: run directory records run_id %q, want %q; refusing", m.RunID, pos[0])
+	}
+	if o.into != "" {
+		if err := checkout.CheckRefFormat(context.Background(), m.Repo, o.into); err != nil {
+			return fail(stderr, 2, "land: invalid --into branch %q", o.into)
+		}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -130,7 +134,7 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	if err != nil {
 		return fail(stderr, 1, "%v", err)
 	}
-	if landed, err = reconcilePending(ctx, m, landed, stderr); err != nil {
+	if landed, err = reconcilePending(ctx, m, runDir, landed, stderr); err != nil {
 		return fail(stderr, 1, "%v", err)
 	}
 	sel, err := selectPackets(states, landed, o.packets)
@@ -169,12 +173,7 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 			return fail(stderr, 1, "land: %v", err)
 		}
 	}
-	lacksTreeOID := false
-	for _, p := range todo {
-		if p.verify == nil || p.verify.TreeOID == "" {
-			lacksTreeOID = true
-		}
-	}
+	lacksTreeOID := slices.ContainsFunc(todo, func(p landPacket) bool { return p.verify == nil || p.verify.TreeOID == "" })
 	runVerify := o.verify || (!o.noVerify && (len(todo) > 1 || target.Head != base || lacksTreeOID))
 	mode := "uncommitted"
 	if o.squash {
@@ -190,16 +189,16 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 			return fail(stderr, 1, "land: combined verify: %v", err)
 		}
 	}
-	if err := checkout.RevalidateTarget(ctx, m.Repo, target.Ref, target.Head, target.CurBranch, target.Current, target.CasOld); err != nil {
+	if err := checkout.RevalidateTarget(ctx, m.Repo, target.Ref, target.Head, target.CurBranch, target.Current, target.CommitMode, target.CasOld, plan.finalTree); err != nil {
 		return fail(stderr, 1, "land: %v", err)
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	packetIDs := make([]string, len(todo))
+	pendingPackets := make([]pendingPacket, len(todo))
 	for i, p := range todo {
-		packetIDs[i] = p.id
+		pendingPackets[i] = pendingPacket{PacketID: p.id, CallPath: p.callPath, HerderRunID: p.runRef}
 	}
-	pending := landedRecord{Status: "pending", TargetRef: target.Ref, OldOID: target.Head,
-		PlannedCommit: plan.finalCommit, Packets: packetIDs, LandedAt: now, TreeOID: plan.finalTree}
+	pending := landedRecord{Status: "pending", TargetRef: target.Ref, OldOID: target.Head, PlannedCommit: plan.finalCommit,
+		PendingPackets: pendingPackets, CommitMode: target.CommitMode, LandedAt: now, TreeOID: plan.finalTree}
 	if err := writeLanded(runDir, append(landed, pending)); err != nil {
 		return fail(stderr, 1, "land: writing landed.json: %v", err)
 	}

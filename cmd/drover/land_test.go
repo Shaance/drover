@@ -825,3 +825,115 @@ func TestLandTOCTOUHeadAdvance(t *testing.T) {
 		}
 	}
 }
+
+// TestLandCleanSkipsExtraFile: an extra untracked file added to the packet
+// worktree during combined verification is caught by cleanLanded's
+// LandChangedFiles check, skipping the herder clean. (R2-01)
+func TestLandCleanSkipsExtraFile(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	pathFile := filepath.Join(t.TempDir(), "wtpath")
+	packets := []fakePacket{{id: "alpha", checks: []string{"touch $(cat " + pathFile + ")/evil.txt"}, setup: func(t *testing.T, wt string) {
+		writeFile(t, filepath.Join(wt, "file.txt"), "alpha\n")
+		writeFile(t, pathFile, wt)
+	}}}
+	fabricateLandRun(t, e, "land-clean-extra", packets)
+	_, stderr, code := e.run("land", "land-clean-extra", "--verify", "--clean")
+	if code != 0 {
+		t.Fatalf("land exit %d\n%s", code, stderr)
+	}
+	if n := e.logCount("clean"); n != 0 {
+		t.Errorf("herder clean ran %d times, want 0 (extra file must skip clean)", n)
+	}
+	if !strings.Contains(stderr, "skipping clean") {
+		t.Errorf("stderr missing skip warning: %q", stderr)
+	}
+}
+
+// TestLandTOCTOUIgnoredFile: an ignored file created in the target repo
+// during combined verification collides with the landing delta; the
+// CheckCollisions re-run inside RevalidateTarget must refuse before
+// MaterializeUncommitted clobbers it. (R2-05)
+func TestLandTOCTOUIgnoredFile(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	packets := []fakePacket{
+		{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+			writeFile(t, filepath.Join(wt, "config.local"), "packet\n")
+		}},
+		{id: "beta", checks: []string{"echo config.local > " + e.repo + "/.gitignore && touch " + e.repo + "/config.local"}, setup: func(t *testing.T, wt string) {
+			writeFile(t, filepath.Join(wt, "b.txt"), "B\n")
+		}},
+	}
+	_, base, _ := fabricateLandRun(t, e, "land-toctou-ignored", packets)
+	_, stderr, code := e.run("land", "land-toctou-ignored")
+	if code != 1 {
+		t.Fatalf("exit %d, want 1; stderr %q", code, stderr)
+	}
+	if data, _ := os.ReadFile(filepath.Join(e.repo, "config.local")); string(data) == "packet\n" {
+		t.Errorf("ignored file clobbered by materialize")
+	}
+	if got := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD")); got != base {
+		t.Errorf("HEAD moved: %s, want %s", got, base)
+	}
+}
+
+// TestLandReconcilePendingAdvance: a crash after UpdateRefCAS leaves a
+// pending record; another commit lands on top. On retry, reconcilePending
+// must detect the planned commit as an ancestor, expand per-packet records,
+// and persist immediately so the early exit never leaves a stale pending
+// record on disk. (R2-07)
+func TestLandReconcilePendingAdvance(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+		writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
+	}}}
+	runDir, _, _ := fabricateLandRun(t, e, "land-reconcile", packets)
+	// First landing succeeds, giving us the planned commit and target ref.
+	if _, stderr, code := e.run("land", "land-reconcile", "--commit"); code != 0 {
+		t.Fatalf("first land exit %d\n%s", code, stderr)
+	}
+	recs := readLandedFile(t, e, "land-reconcile")
+	if len(recs) != 1 || recs[0].Commit == "" {
+		t.Fatalf("landed.json = %+v", recs)
+	}
+	// Simulate the crash: rewrite landed.json with only a pending record.
+	pending := landedRecord{Status: "pending", TargetRef: recs[0].TargetRef, PlannedCommit: recs[0].Commit,
+		PendingPackets: []pendingPacket{{PacketID: "alpha", CallPath: recs[0].CallPath, HerderRunID: recs[0].HerderRunID}},
+		CommitMode:     true, TreeOID: recs[0].TreeOID, LandedAt: recs[0].LandedAt}
+	if err := writeLanded(runDir, []landedRecord{pending}); err != nil {
+		t.Fatal(err)
+	}
+	// Another commit lands on top of the planned commit.
+	writeFile(t, filepath.Join(e.repo, "other.txt"), "other\n")
+	git(t, e.repo, "add", "other.txt")
+	git(t, e.repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-q", "-m", "other")
+	// Retry: reconcilePending must resolve via IsAncestor and refuse re-land.
+	_, stderr, code := e.run("land", "land-reconcile", "--commit")
+	if code != 1 || !strings.Contains(stderr, "no unlanded") {
+		t.Fatalf("retry exit %d stderr %q, want exit 1 'no unlanded'", code, stderr)
+	}
+	// The reconciled records must be persisted on disk immediately.
+	recs = readLandedFile(t, e, "land-reconcile")
+	if len(recs) != 1 || recs[0].Status != "landed" || recs[0].PacketID != "alpha" || recs[0].CallPath == "" {
+		t.Errorf("landed.json after reconcile = %+v, want one landed per-packet record", recs)
+	}
+}
+
+// TestLandSymlinkLock: a symlinked lock file is refused before TryLock.
+// (R2-08)
+func TestLandSymlinkLock(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+		writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
+	}}}
+	runDir, _, _ := fabricateLandRun(t, e, "land-symlink-lock", packets)
+	// Replace the lock file with a symlink.
+	realLock := filepath.Join(t.TempDir(), "real-lock")
+	writeFile(t, realLock, "99999")
+	if err := os.Symlink(realLock, lockPath(runDir)); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, code := e.run("land", "land-symlink-lock")
+	if code != 2 || !strings.Contains(stderr, "symlink") {
+		t.Fatalf("exit %d stderr %q, want exit 2 naming the symlink", code, stderr)
+	}
+}

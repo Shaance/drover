@@ -15,21 +15,32 @@ import (
 	"github.com/Shaance/drover/internal/engine"
 )
 
+// pendingPacket is one packet in a crashed landing's intent record, preserving
+// its identity so reconciliation can expand per-packet landed records without
+// an empty-key summary row.
+type pendingPacket struct {
+	PacketID    string `json:"packet_id"`
+	CallPath    string `json:"call_path"`
+	HerderRunID string `json:"herder_run_id"`
+}
+
 // landedRecord is one entry in <runDir>/landed.json. Status "pending" is a
 // crash-safe intent written before materializing, finalized to "landed"
 // after the ref/tree postcondition is confirmed.
 type landedRecord struct {
-	PacketID      string   `json:"packet_id,omitempty"`
-	CallPath      string   `json:"call_path,omitempty"`
-	HerderRunID   string   `json:"herder_run_id,omitempty"`
-	Commit        string   `json:"commit,omitempty"`
-	TargetRef     string   `json:"target_ref"`
-	LandedAt      string   `json:"landed_at,omitempty"`
-	Status        string   `json:"status,omitempty"`
-	OldOID        string   `json:"old_oid,omitempty"`
-	PlannedCommit string   `json:"planned_commit,omitempty"`
-	Packets       []string `json:"packets,omitempty"`
-	TreeOID       string   `json:"tree_oid,omitempty"`
+	PacketID       string          `json:"packet_id,omitempty"`
+	CallPath       string          `json:"call_path,omitempty"`
+	HerderRunID    string          `json:"herder_run_id,omitempty"`
+	Commit         string          `json:"commit,omitempty"`
+	TargetRef      string          `json:"target_ref"`
+	LandedAt       string          `json:"landed_at,omitempty"`
+	Status         string          `json:"status,omitempty"`
+	OldOID         string          `json:"old_oid,omitempty"`
+	PlannedCommit  string          `json:"planned_commit,omitempty"`
+	Packets        []string        `json:"packets,omitempty"`
+	PendingPackets []pendingPacket `json:"pending_packets,omitempty"`
+	CommitMode     bool            `json:"commit_mode,omitempty"`
+	TreeOID        string          `json:"tree_oid,omitempty"`
 }
 
 func landedPath(runDir string) string { return filepath.Join(runDir, "landed.json") }
@@ -107,12 +118,20 @@ func landableErr(cs engine.CallState) error {
 
 // selectPackets chooses the packets to land, refusing unknown, unlandable,
 // already-landed or duplicate ids, ambiguous duplicate labels, and — on the
-// final selection however chosen — overlapping file sets.
+// final selection however chosen — overlapping file sets. Call-path and
+// legacy-label identities live in separate maps so a label can never collide
+// with a path across namespaces.
 func selectPackets(states []engine.CallState, landed []landedRecord, want []string) ([]landPacket, error) {
-	done := map[string]bool{}
+	doneCallPaths := map[string]bool{}
+	doneLegacyLabels := map[string]bool{}
 	for _, r := range landed {
 		if r.Status != "pending" {
-			done[recordKey(r)] = true
+			if r.CallPath != "" {
+				doneCallPaths[r.CallPath] = true
+			}
+			if r.PacketID != "" {
+				doneLegacyLabels[r.PacketID] = true
+			}
 		}
 	}
 	heads := headlineDirect(states)
@@ -136,7 +155,7 @@ func selectPackets(states []engine.CallState, landed []landedRecord, want []stri
 			if !ok {
 				return nil, fmt.Errorf("packet %s: no such direct call in run", id)
 			}
-			if done[cs.Path] || done[id] {
+			if doneCallPaths[cs.Path] || doneLegacyLabels[id] {
 				return nil, fmt.Errorf("packet %s: already landed", id)
 			}
 			if err := landableErr(cs); err != nil {
@@ -146,7 +165,7 @@ func selectPackets(states []engine.CallState, landed []landedRecord, want []stri
 		}
 	} else {
 		for _, cs := range heads {
-			if done[cs.Path] || done[packetID(cs)] || landableErr(cs) != nil {
+			if doneCallPaths[cs.Path] || doneLegacyLabels[packetID(cs)] || landableErr(cs) != nil {
 				continue
 			}
 			chosen = append(chosen, cs)

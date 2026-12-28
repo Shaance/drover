@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/Shaance/drover/internal/checkout"
 	"github.com/Shaance/drover/internal/engine"
@@ -236,6 +237,13 @@ func (b *Backend) verifyDirect(ctx context.Context, call engine.DirectCall, laun
 // returning the settled outcome: ok iff the verdict is pass and the scope row
 // passed, verify_failed otherwise. A pin drift is a Go error, never a settled
 // ok. usage is the writer turn's reported spend, attached to the outcome.
+//
+// TreeOID is minted ONLY on a fresh verification pass where the reply carried
+// authoritative changed_files (changed != nil) AND the post-verify live
+// LandChangedFiles still matches the verified set, catching any out-of-scope
+// file a check generated. Reattached historical verifications and the Herder
+// 0.14.0 fallback (changed == nil) leave TreeOID empty so drover land fails
+// closed and runs fresh combined verification.
 func (b *Backend) settleVerified(ctx context.Context, call engine.DirectCall, runID, worktree, text string, v verification, usage *engine.Usage, changed *[]string) (engine.DirectOutcome, error) {
 	receipt := receiptOf(v)
 	if changed != nil {
@@ -247,17 +255,14 @@ func (b *Backend) settleVerified(ctx context.Context, call engine.DirectCall, ru
 		}
 		receipt.ChangedFiles = local
 	}
-	// Bind the receipt to the verified content: snapshot the worktree's
-	// changed files into a scratch index at the call's base and record the
-	// resulting tree OID, so a later land detects any content, symlink or
-	// mode tamper that kept the same filename set. Best-effort: a snapshot
-	// failure leaves TreeOID empty and land requires combined verification
-	// for that packet instead of trusting the receipt's content.
-	if v.Verdict == "pass" && receipt.ScopeOK && worktree != "" && len(receipt.ChangedFiles) > 0 {
-		if tree, _, err := checkout.Snapshot(ctx, checkout.LandPacket{
-			ID: runID, Worktree: worktree, BaseSHA: call.Direct.BaseSHA(), ChangedFiles: receipt.ChangedFiles,
-		}); err == nil {
-			receipt.TreeOID = tree
+	if changed != nil && v.Verdict == "pass" && receipt.ScopeOK && worktree != "" && len(receipt.ChangedFiles) > 0 {
+		live, err := checkout.LandChangedFiles(ctx, worktree, call.Direct.BaseSHA())
+		if err == nil && slices.Equal(live, receipt.ChangedFiles) {
+			if tree, _, err := checkout.Snapshot(ctx, checkout.LandPacket{
+				ID: runID, Worktree: worktree, BaseSHA: call.Direct.BaseSHA(), ChangedFiles: receipt.ChangedFiles,
+			}); err == nil {
+				receipt.TreeOID = tree
+			}
 		}
 	}
 	if err := b.checkPin(ctx); err != nil {

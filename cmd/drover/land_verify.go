@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -91,16 +93,16 @@ func runLandCheck(ctx context.Context, dir, command string) error {
 	case <-ctx.Done():
 		pgid := cmd.Process.Pid
 		syscall.Kill(-pgid, syscall.SIGTERM)
-		deadline := time.Now().Add(landTermGrace)
-		for time.Now().Before(deadline) {
-			if err := syscall.Kill(-pgid, 0); err != nil && err != syscall.EPERM {
-				break
-			}
-			time.Sleep(5 * time.Millisecond)
+		select {
+		case <-done:
+		case <-time.After(landTermGrace):
+			syscall.Kill(-pgid, syscall.SIGKILL)
+			<-done
 		}
-		syscall.Kill(-pgid, syscall.SIGKILL)
-		<-done
-		return fmt.Errorf("timed out: %s", readTail(out, landCheckTail))
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("timed out: %s", readTail(out, landCheckTail))
+		}
+		return fmt.Errorf("cancelled: %s", readTail(out, landCheckTail))
 	}
 }
 
@@ -138,9 +140,9 @@ func stripLandCheckEnv(env []string) []string {
 	return out
 }
 
-// herderClean asks herder to clean one landed packet's run.
-func herderClean(m *meta, runRef string) error {
-	cmd := exec.Command(m.HerderBin, "--json", "clean", runRef)
+// herderClean asks herder to clean one landed packet's run, bounded by ctx.
+func herderClean(ctx context.Context, m *meta, runRef string) error {
+	cmd := exec.CommandContext(ctx, m.HerderBin, "--json", "clean", runRef)
 	cmd.Env = append(os.Environ(), "HERDER_STATE_DIR="+m.HerderStateDir)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -150,25 +152,49 @@ func herderClean(m *meta, runRef string) error {
 }
 
 // cleanLanded runs herder clean per landed packet, but only after
-// re-verifying each packet worktree's current snapshot tree still matches
-// the tree that was landed — refusing to delete a worktree modified during
-// or after combined verification.
+// re-verifying each packet worktree still matches the landed state: HEAD is
+// the run base, the changed-file set is exactly the verified set, and the
+// content snapshot hashes to the landed tree. Any mismatch skips the clean.
 func cleanLanded(ctx context.Context, m *meta, base string, sel []landPacket, stderr io.Writer) []string {
 	cleaned := []string{}
 	for _, p := range sel {
-		if p.verify != nil && p.verify.TreeOID != "" && p.treeOID != "" {
-			tree, _, err := checkout.Snapshot(ctx, checkout.LandPacket{ID: p.id, Worktree: p.worktree, BaseSHA: base, ChangedFiles: p.files})
+		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		skip := func(format string, args ...any) {
+			fmt.Fprintf(stderr, "drover: skipping clean for %s: "+format+"\n", append([]any{p.runRef}, args...)...)
+			cancel()
+		}
+		head, err := checkout.HeadRev(cctx, p.worktree)
+		if err != nil {
+			skip("HEAD check failed: %v", err)
+			continue
+		}
+		if head != base {
+			skip("worktree HEAD moved (%s, want %s)", shortSHA(head), shortSHA(base))
+			continue
+		}
+		live, err := checkout.LandChangedFiles(cctx, p.worktree, base)
+		if err != nil {
+			skip("file listing failed: %v", err)
+			continue
+		}
+		if !slices.Equal(live, p.files) {
+			skip("worktree files changed after landing (live %v, landed %v)", live, p.files)
+			continue
+		}
+		if p.treeOID != "" {
+			tree, _, err := checkout.Snapshot(cctx, checkout.LandPacket{ID: p.id, Worktree: p.worktree, BaseSHA: base, ChangedFiles: p.files})
 			if err != nil {
-				fmt.Fprintf(stderr, "drover: skipping clean for %s: re-snapshot failed: %v\n", p.runRef, err)
+				skip("re-snapshot failed: %v", err)
 				continue
 			}
 			if tree != p.treeOID {
-				fmt.Fprintf(stderr, "drover: skipping clean for %s: worktree changed after landing (tree %s, landed %s)\n",
-					p.runRef, shortSHA(tree), shortSHA(p.treeOID))
+				skip("worktree changed after landing (tree %s, landed %s)", shortSHA(tree), shortSHA(p.treeOID))
 				continue
 			}
 		}
-		if err := herderClean(m, p.runRef); err != nil {
+		err = herderClean(cctx, m, p.runRef)
+		cancel()
+		if err != nil {
 			fmt.Fprintf(stderr, "drover: landing succeeded but herder clean failed for %s: %v\n", p.runRef, err)
 		} else {
 			cleaned = append(cleaned, p.runRef)
@@ -177,38 +203,59 @@ func cleanLanded(ctx context.Context, m *meta, base string, sel []landPacket, st
 	return cleaned
 }
 
-func recordKey(r landedRecord) string {
-	if r.CallPath != "" {
-		return r.CallPath
-	}
-	return r.PacketID
-}
-
-// reconcilePending resolves a crashed previous landing: a "pending" record
-// whose planned commit already sits at its target ref published but died
-// before finalizing; mark it landed and record each packet. A pending record
-// whose commit never arrived is dropped for a clean retry.
-func reconcilePending(ctx context.Context, m *meta, landed []landedRecord, stderr io.Writer) ([]landedRecord, error) {
+// reconcilePending resolves a crashed previous landing. Commit mode: the
+// planned commit at the target ref — or its ancestor — means it published;
+// expand one landed record per pending packet (preserving PacketID, CallPath,
+// HerderRunID; never an empty-key summary row). Uncommitted mode: the live
+// index tree matching TreeOID means MaterializeUncommitted completed. Any
+// resolution or drop persists landed.json immediately, before selectPackets.
+func reconcilePending(ctx context.Context, m *meta, runDir string, landed []landedRecord, stderr io.Writer) ([]landedRecord, error) {
 	out := make([]landedRecord, 0, len(landed))
+	modified := false
 	for _, r := range landed {
 		if r.Status != "pending" {
 			out = append(out, r)
 			continue
 		}
-		at, err := refOIDOrHead(ctx, m.Repo, r.TargetRef)
-		if err != nil {
-			return nil, err
+		modified = true
+		published := false
+		if r.CommitMode {
+			at, err := refOIDOrHead(ctx, m.Repo, r.TargetRef)
+			if err != nil {
+				return nil, err
+			}
+			published = at == r.PlannedCommit
+			if !published && at != "" && r.PlannedCommit != "" {
+				anc, err := checkout.IsAncestor(ctx, m.Repo, r.PlannedCommit, at)
+				if err != nil {
+					return nil, err
+				}
+				published = anc
+			}
+		} else {
+			live, err := checkout.IndexTree(ctx, m.Repo)
+			if err != nil {
+				return nil, err
+			}
+			published = live == r.TreeOID
 		}
-		if at != r.PlannedCommit {
+		if !published {
 			fmt.Fprintf(stderr, "drover: dropping stale pending landing onto %s\n", r.TargetRef)
 			continue
 		}
-		fmt.Fprintf(stderr, "drover: reconciling pending landing onto %s at %s\n", r.TargetRef, shortSHA(at))
-		r.Status = "landed"
-		out = append(out, r)
-		for _, pid := range r.Packets {
-			out = append(out, landedRecord{PacketID: pid, Commit: r.PlannedCommit, TargetRef: r.TargetRef,
-				LandedAt: r.LandedAt, Status: "landed", TreeOID: r.TreeOID})
+		fmt.Fprintf(stderr, "drover: reconciling pending landing onto %s\n", r.TargetRef)
+		commit := ""
+		if r.CommitMode {
+			commit = r.PlannedCommit
+		}
+		for _, pp := range r.PendingPackets {
+			out = append(out, landedRecord{PacketID: pp.PacketID, CallPath: pp.CallPath, HerderRunID: pp.HerderRunID,
+				Commit: commit, TargetRef: r.TargetRef, LandedAt: r.LandedAt, Status: "landed", TreeOID: r.TreeOID})
+		}
+	}
+	if modified {
+		if err := writeLanded(runDir, out); err != nil {
+			return nil, fmt.Errorf("writing reconciled landed.json: %w", err)
 		}
 	}
 	return out, nil
