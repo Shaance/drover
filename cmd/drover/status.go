@@ -1,9 +1,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
-	"os"
 	"time"
 
 	"github.com/Shaance/drover/internal/engine"
@@ -15,40 +15,42 @@ const stallAfter = 20 * time.Minute
 
 // cmdStatus prints one read-only frame of the run: the shared snapshot
 // rendered as text or --json, optionally followed live with --watch. Nothing
-// here writes to the run directory.
+// here writes to the run directory. [run] may be omitted when exactly one run
+// is live; the compact human view renders on a TTY unless --verbose.
 func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	if helpRequested(args, []string{"interval"}) {
 		usageStatus(stdout)
 		return 0
 	}
-	// -w is the shorthand for --watch; parseFlags only knows --flags. Copy
-	// args: the caller's slice must not be mutated.
+	// -w and -v are the shorthands for --watch and --verbose; parseFlags only
+	// knows --flags. Copy args: the caller's slice must not be mutated.
 	argv := make([]string, len(args))
 	for i, a := range args {
-		if a == "-w" {
+		switch a {
+		case "-w":
 			argv[i] = "--watch"
-		} else {
+		case "-v":
+			argv[i] = "--verbose"
+		default:
 			argv[i] = a
 		}
 	}
-	pos, vals, err := parseFlags(argv, []string{"interval"}, nil, []string{"watch", "all", "json"})
+	pos, vals, err := parseFlags(argv, []string{"interval"}, nil, []string{"watch", "all", "json", "verbose"})
 	if err != nil {
 		fmt.Fprintf(stderr, "drover: %v\n", err)
 		return 2
 	}
-	if len(pos) != 1 {
-		fmt.Fprintln(stderr, "drover status: want exactly one run ID")
+	if len(pos) > 1 {
+		fmt.Fprintln(stderr, "drover status: want at most one run ID")
 		return 2
 	}
-	runID := pos[0]
+	var runArg string
+	if len(pos) == 1 {
+		runArg = pos[0]
+	}
 	stateDir, err := stateDir()
 	if err != nil {
 		fmt.Fprintf(stderr, "drover: %v\n", err)
-		return 2
-	}
-	runDir := runDirPath(stateDir, runID)
-	if _, err := os.Stat(runDir); err != nil {
-		fmt.Fprintf(stderr, "drover: no such run %s\n", runID)
 		return 2
 	}
 	interval := 2 * time.Second
@@ -63,10 +65,28 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	watch := first(vals, "watch") == "true"
 	all := first(vals, "all") == "true"
 	jsonOut := first(vals, "json") == "true"
-	if watch {
-		return watchStatus(runDir, runID, interval, all, jsonOut, stdout, stderr)
+	verbose := first(vals, "verbose") == "true"
+	res, err := resolveRun(runArg, "", stateDir)
+	if err != nil {
+		if errors.Is(err, errNoLiveRuns) && !watch && !jsonOut {
+			return showRecentRuns(stateDir, stdout, stderr)
+		}
+		fmt.Fprintf(stderr, "drover: %v\n", err)
+		return 2
 	}
-	s, err := buildSnapshot(runDir, runID, time.Now(), false)
+	if res.repo != "" {
+		// Picked outside this repo's scope: say so (stderr under --json, so
+		// stdout stays one clean snapshot).
+		w := stdout
+		if jsonOut {
+			w = stderr
+		}
+		fmt.Fprintf(w, "repo: %s\n", res.repo)
+	}
+	if watch {
+		return watchStatusV(res.dir, res.id, interval, all, jsonOut, verbose, stdout, stderr)
+	}
+	s, err := buildSnapshot(res.dir, res.id, time.Now(), false)
 	if err != nil {
 		fmt.Fprintf(stderr, "drover: %v\n", err)
 		return 1
@@ -78,7 +98,24 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
-	fmt.Fprint(stdout, renderText(s, renderOpts{All: all}, time.Now()))
+	// Pipes, scripts and --verbose keep the full legacy output byte-identical.
+	fmt.Fprint(stdout, renderText(s, renderOpts{All: all, Compact: isTTY(stdout) && !verbose}, time.Now()))
+	return 0
+}
+
+// showRecentRuns renders the recent-runs table for a no-argument status when
+// no run is live anywhere (the matrix's zero-live case).
+func showRecentRuns(stateDir string, stdout, stderr io.Writer) int {
+	rows, err := scanRuns(stateDir)
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
+	if len(rows) == 0 {
+		fmt.Fprintln(stdout, "no runs yet; drover run <script> starts one")
+		return 0
+	}
+	fmt.Fprintln(stdout, "no live runs; most recent:")
+	printLSRows(stdout, rows[:min(len(rows), 10)])
 	return 0
 }
 

@@ -10,6 +10,10 @@ import (
 )
 
 func watchStatus(runDir, runID string, interval time.Duration, all, jsonOut bool, stdout, stderr io.Writer) int {
+	return watchStatusV(runDir, runID, interval, all, jsonOut, false, stdout, stderr)
+}
+
+func watchStatusV(runDir, runID string, interval time.Duration, all, jsonOut, verbose bool, stdout, stderr io.Writer) int {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT)
 	defer signal.Stop(sig)
@@ -40,7 +44,7 @@ func watchStatus(runDir, runID string, interval time.Duration, all, jsonOut bool
 				return 1
 			}
 		} else if tty {
-			opts := renderOpts{All: all, Watch: true, Interval: interval}
+			opts := renderOpts{All: all, Watch: true, Compact: !verbose, Interval: interval}
 			if f, ok := stdout.(*os.File); ok {
 				opts.Width = termWidth(f)
 			}

@@ -115,6 +115,7 @@ type callView struct {
 	DispatchedAt string    `json:"dispatched_at,omitempty"`
 	SettledAt    string    `json:"settled_at,omitempty"`
 	HerderRunID  string    `json:"herder_run_id,omitempty"`
+	RequestID    string    `json:"request_id,omitempty"` // additive: recovery identity for open/unresolved rows
 	Worktree     string    `json:"worktree,omitempty"`
 	LastActivity string    `json:"last_activity,omitempty"`
 	QuietS       *float64  `json:"quiet_s,omitempty"`
@@ -325,6 +326,9 @@ func buildSnapshot(runDir, runID string, now time.Time, inProcess bool) (*snapsh
 		}
 	}
 	s.countAndGroup()
+	for _, c := range s.Calls {
+		c.RequestID = c.reqID // additive --json identity for open/unresolved rows
+	}
 	s.computeStall(states, now)
 	s.ElapsedS = s.runElapsed(now)
 	s.RecommendedAction = s.recommend()

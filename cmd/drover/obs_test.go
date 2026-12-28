@@ -1,0 +1,671 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Shaance/drover/internal/checkout"
+	"github.com/Shaance/drover/internal/herdertest"
+	"github.com/Shaance/drover/internal/proc"
+)
+
+// ---- helpers ----
+
+// runInDir executes the CLI with the child's working directory set to dir.
+func runInDir(e *cliEnv, dir string, args ...string) (string, string, int) {
+	c := e.startChildDir(dir, args...)
+	code := c.wait(e.t)
+	return c.stdout.String(), c.stderr.String(), code
+}
+
+// craftRun writes a run directory with the given meta and journal lines,
+// returning the run directory. HerderBin and HerderStateDir default to the
+// test's stub and store.
+func craftRun(t *testing.T, e *cliEnv, id string, m *meta, journalLines ...string) string {
+	t.Helper()
+	runDir := filepath.Join(e.stateDir, "runs", id)
+	mustMkdir(t, runDir)
+	m.RunID = id
+	if m.HerderBin == "" {
+		m.HerderBin = e.stubBin
+	}
+	if m.HerderStateDir == "" {
+		m.HerderStateDir = e.herderDir
+	}
+	if m.Started == "" {
+		m.Started = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	if err := writeMeta(runDir, m); err != nil {
+		t.Fatal(err)
+	}
+	if len(journalLines) > 0 {
+		writeJournalLines(t, runDir, journalLines...)
+	}
+	return runDir
+}
+
+func obsDispatch(key, path, label, tm string, attempt int) string {
+	return fmt.Sprintf(`{"type":"dispatch","time":%q,"key":%q,"path":%q,"attempt":%d,`+
+		`"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":%q}`, tm, key, path, attempt, label)
+}
+
+func obsSettle(key, path, tm string, attempt int, status, runRef, extra string) string {
+	return fmt.Sprintf(`{"type":"settle","time":%q,"key":%q,"path":%q,"attempt":%d,`+
+		`"status":%q,"run_ref":%q,"value":null,"report":"","error":""%s}`, tm, key, path, attempt, status, runRef, extra)
+}
+
+// ---- validRunID ----
+
+func TestValidRunID(t *testing.T) {
+	dir := t.TempDir()
+	for _, id := range []string{"", ".", "..", "a/b", `a\b`, "a..b", "x/../y"} {
+		if err := validRunID(dir, id); err == nil {
+			t.Errorf("validRunID(%q) = nil, want an error", id)
+		}
+	}
+	if err := validRunID(dir, "20261226-183000-a3f7"); err != nil {
+		t.Errorf("validRunID(good) = %v", err)
+	}
+	// A symlinked run directory is refused even though it resolves inside.
+	real := filepath.Join(dir, "real")
+	mustMkdir(t, real)
+	if err := os.Symlink(real, filepath.Join(dir, "link")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	if err := validRunID(dir, "link"); err == nil {
+		t.Errorf("validRunID(symlink) = nil, want a refusal")
+	}
+}
+
+// ---- drover ls ----
+
+func TestLSListsRuns(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	now := time.Now().UTC()
+	at := func(d time.Duration) string { return now.Add(-d).UTC().Format(time.RFC3339Nano) }
+	// Live run with one ok and one failed call (done/seen/failed projection).
+	liveDir := craftRun(t, e, "run-live", &meta{Status: "running", ScriptName: "w.star", Repo: "/other/repo", Started: at(time.Minute)},
+		obsDispatch("k1", "main/a0", "x", at(2*time.Minute), 1),
+		obsSettle("k1", "main/a0", at(90*time.Second), 1, "ok", "h1", ""),
+		obsDispatch("k2", "main/a1", "y", at(2*time.Minute), 1),
+		obsSettle("k2", "main/a1", at(80*time.Second), 1, "failed", "h2", ""),
+	)
+	lock, err := proc.TryLock(lockPath(liveDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	craftRun(t, e, "run-orphan", &meta{Status: "running", ScriptName: "o.star", Repo: "/other/repo", Started: at(5 * time.Minute)})
+	canon, err := canonicalRepo(e.repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	craftRun(t, e, "run-ok", &meta{Status: "ok", ScriptName: "f.star", Repo: canon, Started: at(10 * time.Minute)})
+	badDir := filepath.Join(e.stateDir, "runs", "run-bad")
+	mustMkdir(t, badDir)
+	mustWrite(t, filepath.Join(badDir, "meta.json"), []byte("{not json"))
+
+	stdout, stderr, code := e.run("ls")
+	if code != 0 {
+		t.Fatalf("ls exit %d\n%s", code, stderr)
+	}
+	for _, want := range []string{"RUN_ID", "WORKFLOW", "STATUS", "CALLS", "ELAPSED", "REPO", "run-live", "run-orphan", "run-ok", "run-bad", "orphaned", "corrupt", "1/2!1"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("ls stdout missing %q\n%s", want, stdout)
+		}
+	}
+	// Live first, then non-live by latest Started descending.
+	order := []string{"run-live", "run-orphan", "run-ok", "run-bad"}
+	prev := -1
+	for _, id := range order {
+		i := strings.Index(stdout, id)
+		if i < 0 {
+			t.Fatalf("ls stdout missing %s\n%s", id, stdout)
+		}
+		if i < prev {
+			t.Errorf("ls order wrong: %s before %s\n%s", id, order[0], stdout)
+		}
+		prev = i
+	}
+
+	// --json: structured rows with tier-2 counts only on the live row.
+	stdout, _, code = e.run("ls", "--json")
+	if code != 0 {
+		t.Fatalf("ls --json exit %d", code)
+	}
+	var rows []map[string]any
+	if err := json.Unmarshal([]byte(stdout), &rows); err != nil {
+		t.Fatalf("ls --json unparsable: %v\n%s", err, stdout)
+	}
+	if len(rows) != 4 {
+		t.Fatalf("ls --json got %d rows, want 4", len(rows))
+	}
+	byID := map[string]map[string]any{}
+	for _, r := range rows {
+		byID[r["run_id"].(string)] = r
+	}
+	live := byID["run-live"]
+	if live["live"] != true || live["status"] != "running" || live["done"] != float64(1) || live["seen"] != float64(2) || live["failed"] != float64(1) {
+		t.Errorf("live row %v", live)
+	}
+	if _, ok := live["elapsed_s"]; !ok {
+		t.Errorf("live row missing elapsed_s: %v", live)
+	}
+	if byID["run-orphan"]["status"] != "orphaned" || byID["run-orphan"]["live"] != false {
+		t.Errorf("orphan row %v", byID["run-orphan"])
+	}
+	if _, ok := byID["run-orphan"]["done"]; ok {
+		t.Errorf("orphan row carries tier-2 counts: %v", byID["run-orphan"])
+	}
+	if byID["run-ok"]["status"] != "ok" || byID["run-bad"]["status"] != "corrupt" {
+		t.Errorf("terminal rows %v %v", byID["run-ok"], byID["run-bad"])
+	}
+
+	// Filters.
+	stdout, _, _ = e.run("ls", "--running")
+	if strings.Contains(stdout, "run-ok") || !strings.Contains(stdout, "run-live") {
+		t.Errorf("ls --running stdout\n%s", stdout)
+	}
+	stdout, _, _ = e.run("ls", "--limit", "1")
+	if !strings.Contains(stdout, "run-live") || !strings.Contains(stdout, "run-orphan") || strings.Contains(stdout, "run-ok") {
+		t.Errorf("ls --limit 1 stdout\n%s", stdout)
+	}
+	stdout, _, _ = e.run("ls", "--all")
+	if !strings.Contains(stdout, "run-bad") {
+		t.Errorf("ls --all stdout\n%s", stdout)
+	}
+	stdout, _, _ = e.run("ls", "--repo", e.repo)
+	if !strings.Contains(stdout, "run-ok") || strings.Contains(stdout, "run-live") {
+		t.Errorf("ls --repo stdout\n%s", stdout)
+	}
+	if _, _, code := e.run("ls", "--limit", "0"); code != 2 {
+		t.Errorf("ls --limit 0 exit %d, want 2", code)
+	}
+}
+
+// ---- resolveRun matrix ----
+
+func TestResolveRunMatrix(t *testing.T) {
+	now := time.Now().UTC()
+	at := func(d time.Duration) string { return now.Add(-d).UTC().Format(time.RFC3339Nano) }
+
+	t.Run("one live run in cwd repo is selected", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		canon, err := canonicalRepo(e.repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := craftRun(t, e, "run-a", &meta{Status: "running", Repo: canon, Started: at(time.Minute)})
+		lock, err := proc.TryLock(lockPath(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Close()
+		stdout, stderr, code := runInDir(e, e.repo, "status")
+		if code != 0 || !strings.Contains(stdout, "run-a") {
+			t.Errorf("status exit %d stdout %q stderr %q", code, stdout, stderr)
+		}
+		// result resolves the same run and refuses it as still running.
+		_, stderr, code = runInDir(e, e.repo, "result")
+		if code != 1 || !strings.Contains(stderr, "run-a is still running") {
+			t.Errorf("result exit %d stderr %q", code, stderr)
+		}
+	})
+
+	t.Run("one live run globally is selected and its repo shown", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		other := t.TempDir()
+		otherCanon, err := canonicalRepo(other)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := craftRun(t, e, "run-b", &meta{Status: "running", Repo: otherCanon, Started: at(time.Minute)})
+		lock, err := proc.TryLock(lockPath(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Close()
+		stdout, _, code := runInDir(e, e.repo, "status")
+		if code != 0 || !strings.Contains(stdout, "run-b") || !strings.Contains(stdout, "repo: "+otherCanon) {
+			t.Errorf("status exit %d stdout %q, want the run and its repo", code, stdout)
+		}
+	})
+
+	t.Run("multiple live runs refuse with candidates", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		canon, err := canonicalRepo(e.repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var locks []proc.Lock
+		for _, id := range []string{"run-c1", "run-c2"} {
+			dir := craftRun(t, e, id, &meta{Status: "running", Repo: canon, Started: at(time.Minute)})
+			l, err := proc.TryLock(lockPath(dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			locks = append(locks, *l)
+		}
+		defer func() {
+			for i := range locks {
+				locks[i].Close()
+			}
+		}()
+		_, stderr, code := runInDir(e, e.repo, "status")
+		if code != 2 || !strings.Contains(stderr, "run-c1") || !strings.Contains(stderr, "run-c2") {
+			t.Errorf("status exit %d stderr %q, want exit 2 with both candidates", code, stderr)
+		}
+		stdout, _, code := runInDir(e, e.repo, "status", "--json")
+		if code != 2 || stdout != "" {
+			t.Errorf("status --json exit %d stdout %q, want exit 2 and zero stdout", code, stdout)
+		}
+		// -w refuses before any watch poll starts.
+		_, _, code = runInDir(e, e.repo, "status", "-w")
+		if code != 2 {
+			t.Errorf("status -w exit %d, want 2", code)
+		}
+	})
+
+	t.Run("no live runs anywhere", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		craftRun(t, e, "run-d", &meta{Status: "ok", Repo: "/other/repo", Started: at(time.Minute)})
+		stdout, _, code := runInDir(e, e.repo, "status")
+		if code != 0 || !strings.Contains(stdout, "no live runs") || !strings.Contains(stdout, "run-d") {
+			t.Errorf("status exit %d stdout %q, want the recent-runs table", code, stdout)
+		}
+		stdout, _, code = runInDir(e, e.repo, "status", "--json")
+		if code != 2 || stdout != "" {
+			t.Errorf("status --json exit %d stdout %q, want exit 2 and zero stdout", code, stdout)
+		}
+		if _, _, code := runInDir(e, e.repo, "status", "-w"); code != 2 {
+			t.Errorf("status -w exit %d, want 2", code)
+		}
+		if _, _, code := e.run("result"); code != 2 {
+			t.Errorf("result exit %d, want 2", code)
+		}
+		if _, _, code := e.run("logs", "--call", "x"); code != 2 {
+			t.Errorf("logs exit %d, want 2", code)
+		}
+	})
+}
+
+// ---- compact renderer (unit, Compact: true) ----
+
+func compactFixture() (*snapshot, time.Time) {
+	now := time.Now()
+	tok := int64(1500)
+	cost := 0.03
+	s := &snapshot{
+		RunID: "run0001", Script: "wave.star", Status: "running", Alive: true, hasMeta: true,
+		Routes: []string{"m=vibe:m1"},
+		Calls: []*callView{
+			{Path: "main/wave0[0]/agent0", Key: "k1", Label: "review", Phase: "Wave", State: stOK, Attempt: 1, HerderRunID: "h1", ElapsedS: 12, Tokens: &tok, CostUSD: &cost},
+			{Path: "main/wave0[1]/agent0", Key: "k2", Label: "review", Phase: "Wave", State: stRunning, Attempt: 1, HerderRunID: "h2", ElapsedS: 30, reqID: "drover:run0001:k2:1", noStream: true},
+			{Path: "main/agent9", Key: "k3", Label: "solo", Phase: "Wave", State: stUnresolved, Attempt: 2, reqID: "drover:run0001:k3:2"},
+			{Path: "main/agent9", Key: "k3", Label: "solo", Phase: "Wave", State: stRunning, Attempt: 1, Superseded: true, supersededBy: 2, reqID: "drover:run0001:k3:1"},
+			{Path: "main/agent10", Key: "k4", Label: "vf", Phase: "Wave", State: stVerifyFailed, Attempt: 1, HerderRunID: "h4", ElapsedS: 5},
+		},
+		Phases: []*phaseView{{Name: "Wave", Done: 1, Seen: 4, Failed: 1}},
+	}
+	return s, now
+}
+
+func TestCompactRenderWaveLabels(t *testing.T) {
+	s, now := compactFixture()
+	out := renderText(s, renderOpts{Compact: true}, now)
+	if strings.Contains(out, "routes:") {
+		t.Errorf("compact output carries the routes wall:\n%s", out)
+	}
+	for _, want := range []string{
+		"▸ Wave  1/4",                     // phase header with done/seen and failure count
+		"✓ review (main/wave0[0]/agent0)", // duplicate label disambiguated by path
+		"● review (main/wave0[1]/agent0)",
+		"✗ vf  verify failed", // verify failed glyph and gloss
+		"1.5k tok",            // compact usage gloss
+		"herder run h1",       // herder run ID preserved
+		"! solo  needs check", // unique label leads without a path suffix
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("compact output missing %q\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "solo (") {
+		t.Errorf("unique label carries a disambiguation suffix:\n%s", out)
+	}
+	// Routine rows hide their request ID.
+	if strings.Contains(out, "drover:run0001:k2:1") {
+		t.Errorf("compact running row leaks its request ID:\n%s", out)
+	}
+}
+
+func TestCompactRenderNarrowWidth(t *testing.T) {
+	s, now := compactFixture()
+	out := renderText(s, renderOpts{Compact: true, Width: 40}, now)
+	for _, ln := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
+		if len([]rune(ln)) > 40 {
+			t.Errorf("line over 40 cells: %q", ln)
+		}
+	}
+}
+
+func TestCompactRenderUnresolvedPreservesReqID(t *testing.T) {
+	s, now := compactFixture()
+	out := renderText(s, renderOpts{Compact: true}, now)
+	// The unresolved row and the superseded row always keep their request ID:
+	// they carry no herder run ID, so the request ID is the recovery identity.
+	for _, want := range []string{"drover:run0001:k3:2", "drover:run0001:k3:1", "superseded"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("compact output missing %q\n%s", want, out)
+		}
+	}
+}
+
+// ---- drover result ----
+
+func TestResultPrintsStored(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	script := e.writeScript("one.star", `def main():
+    return agent("review", model="m")
+`)
+	stdout, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1")
+	if code != 0 {
+		t.Fatalf("run exit %d\n%s", code, stderr)
+	}
+	runID := e.runs()[0]
+	stored := mustRead(t, filepath.Join(e.runDir(), "result.json"))
+	stdout, _, code = e.run("result", runID)
+	if code != 0 {
+		t.Fatalf("result exit %d", code)
+	}
+	want := string(stored)
+	if !strings.HasSuffix(want, "\n") {
+		want += "\n"
+	}
+	if stdout != want {
+		t.Errorf("result stdout %q, want the stored bytes %q", stdout, want)
+	}
+}
+
+func TestResultRefusesInFlightResume(t *testing.T) {
+	fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
+	exit1 := 1
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "wait", SetState: "finished", SetReport: stubReport, Limit: 1},
+		{Cmd: "wait", Fifo: fifo, Envelope: json.RawMessage(`{"ok":false,"data":null,"error":"boom"}`), Exit: &exit1},
+	}})
+	script := e.writeScript("one.star", `def main():
+    return agent("review", model="m")
+`)
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1"); code != 0 {
+		t.Fatalf("run exit %d\n%s", code, stderr)
+	}
+	runID := e.runs()[0]
+	runDir := e.runDir()
+	stored := mustRead(t, filepath.Join(runDir, "result.json"))
+	if len(stored) == 0 {
+		t.Fatal("run 1 left no result.json")
+	}
+	// Resume with a changed route re-dispatches under a new key and blocks on
+	// the FIFO: an in-flight resume with a prior result.json.
+	c := e.startChild("resume", runID, "--route", "m=vibe:m2")
+	e.waitLogAtLeast("wait", 2)
+	if _, err := os.Stat(filepath.Join(runDir, "result.json")); !os.IsNotExist(err) {
+		t.Errorf("stale result.json survives the resume start (err %v)", err)
+	}
+	_, stderr, code := e.run("result", runID)
+	if code != 1 || !strings.Contains(stderr, "run "+runID+" is still running") {
+		t.Errorf("result during in-flight resume: exit %d stderr %q", code, stderr)
+	}
+	herdertest.ReleaseFifo(t, fifo)
+	if code := c.wait(t); code == 0 {
+		t.Errorf("resume exit 0, want a failure after the boom answer")
+	}
+	if m := e.readMeta(t, runDir); m["status"] != "error" {
+		t.Errorf("meta status %v, want error", m["status"])
+	}
+	// The failed resume must not leave the stale result masquerading as current.
+	_, stderr, code = e.run("result", runID)
+	if code != 1 || !strings.Contains(stderr, "no result.json") {
+		t.Errorf("result after failed resume: exit %d stderr %q, want the missing-result refusal", code, stderr)
+	}
+}
+
+// ---- drover logs ----
+
+func TestLogsRefusesAmbiguousLabel(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	craftRun(t, e, "run-amb", &meta{Status: "ok"},
+		obsDispatch("k1", "main/a0", "rev", now, 1),
+		obsSettle("k1", "main/a0", now, 1, "ok", "h1", ""),
+		obsDispatch("k2", "main/a1", "rev", now, 1),
+		obsSettle("k2", "main/a1", now, 1, "ok", "h2", ""),
+	)
+	_, stderr, code := e.run("logs", "run-amb", "--call", "rev")
+	if code != 2 {
+		t.Errorf("logs exit %d, want 2 for an ambiguous label", code)
+	}
+	if !strings.Contains(stderr, "main/a0") || !strings.Contains(stderr, "main/a1") {
+		t.Errorf("stderr %q, want both matching paths listed", stderr)
+	}
+	// Exact path and herder run ID still resolve.
+	if _, _, code := e.run("logs", "run-amb", "--call", "main/a0", "--tail", "1"); code == 2 {
+		t.Errorf("logs by path refused as ambiguous")
+	}
+	if _, _, code := e.run("logs", "run-amb", "--call", "h2", "--tail", "1"); code == 2 {
+		t.Errorf("logs by herder run ID refused as ambiguous")
+	}
+}
+
+func TestLogsTail(t *testing.T) {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	tailEnv := json.RawMessage(`{"ok":true,"data":{"tail":{"lines":["line one","line two"]}},"error":null}`)
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{{Cmd: "status", Envelope: tailEnv}}})
+	craftRun(t, e, "run-t", &meta{Status: "ok"},
+		obsDispatch("k1", "main/agent0", "rev", now, 1),
+		obsSettle("k1", "main/agent0", now, 1, "ok", "h1", ""),
+	)
+	stdout, stderr, code := e.run("logs", "run-t", "--call", "rev", "--tail", "5")
+	if code != 0 || stdout != "line one\nline two\n" {
+		t.Errorf("logs --tail 5: exit %d stdout %q stderr %q", code, stdout, stderr)
+	}
+	entries := herdertest.ReadLog(t, e.herderDir)
+	if len(entries) == 0 || entries[len(entries)-1].Command() != "status" || entries[len(entries)-1].Flag("tail") != "5" {
+		t.Errorf("herder log %v, want a status call with --tail 5", entries)
+	}
+	// Default mode is a bounded --tail 40.
+	if _, _, code := e.run("logs", "run-t", "--call", "main/agent0"); code != 0 {
+		t.Fatalf("logs default exit %d", code)
+	}
+	entries = herdertest.ReadLog(t, e.herderDir)
+	if entries[len(entries)-1].Flag("tail") != "40" {
+		t.Errorf("default tail = %q, want 40", entries[len(entries)-1].Flag("tail"))
+	}
+	if _, _, code := e.run("logs", "run-t", "--call", "rev", "--tail", "0"); code != 2 {
+		t.Errorf("logs --tail 0 exit %d, want 2", code)
+	}
+	if _, _, code := e.run("logs", "run-t", "--call", "rev", "--tail", "1001"); code != 2 {
+		t.Errorf("logs --tail 1001 exit %d, want 2", code)
+	}
+}
+
+func TestLogsTailEmptyAndQueued(t *testing.T) {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	t.Run("empty tail gets a plain-English message", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
+			{Cmd: "status", Envelope: json.RawMessage(`{"ok":true,"data":{},"error":null}`)},
+		}})
+		craftRun(t, e, "run-e", &meta{Status: "ok"},
+			obsDispatch("k1", "main/agent0", "rev", now, 1),
+			obsSettle("k1", "main/agent0", now, 1, "ok", "h1", ""),
+		)
+		stdout, _, code := e.run("logs", "run-e", "--call", "rev")
+		if code != 0 || !strings.Contains(stdout, "no output recorded") {
+			t.Errorf("exit %d stdout %q", code, stdout)
+		}
+	})
+	t.Run("call with no herder run yet", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		craftRun(t, e, "run-q", &meta{Status: "running"},
+			obsDispatch("k1", "main/agent0", "rev", now, 1),
+		)
+		stdout, _, code := e.run("logs", "run-q", "--call", "rev")
+		if code != 0 || !strings.Contains(stdout, "no herder run yet") {
+			t.Errorf("exit %d stdout %q", code, stdout)
+		}
+	})
+}
+
+func TestLogsReport(t *testing.T) {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	t.Run("settled report file preferred", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		runDir := craftRun(t, e, "run-r", &meta{Status: "ok"},
+			obsDispatch("k1", "main/agent0", "rev", now, 1),
+			obsSettle("k1", "main/agent0", now, 1, "ok", "h1", `,"report":"reports/k1-1.md"`),
+		)
+		mustMkdir(t, filepath.Join(runDir, "reports"))
+		mustWrite(t, filepath.Join(runDir, "reports", "k1-1.md"), []byte("LOCAL REPORT"))
+		stdout, _, code := e.run("logs", "run-r", "--call", "rev", "--report")
+		if code != 0 || stdout != "LOCAL REPORT\n" {
+			t.Errorf("exit %d stdout %q", code, stdout)
+		}
+		if n := e.logCount("report"); n != 0 {
+			t.Errorf("herder report called %d times, want the local file preferred", n)
+		}
+	})
+	t.Run("herder report fallback", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
+			{Cmd: "report", Envelope: json.RawMessage(`{"ok":true,"data":{"report":{"content":"HERDER BODY"}},"error":null}`)},
+		}})
+		craftRun(t, e, "run-r2", &meta{Status: "ok"},
+			obsDispatch("k1", "main/agent0", "rev", now, 1),
+			obsSettle("k1", "main/agent0", now, 1, "ok", "h1", ""),
+		)
+		stdout, _, code := e.run("logs", "run-r2", "--call", "rev", "--report")
+		if code != 0 || !strings.Contains(stdout, "HERDER BODY") {
+			t.Errorf("exit %d stdout %q", code, stdout)
+		}
+	})
+}
+
+func TestLogsDiffUntracked(t *testing.T) {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	// A worktree with a tracked edit and a new untracked file.
+	wt := filepath.Join(t.TempDir(), "wt")
+	mustMkdir(t, wt)
+	initRepo(t, wt)
+	head := strings.TrimSpace(git(t, wt, "rev-parse", "HEAD"))
+	mustWrite(t, filepath.Join(wt, "file.txt"), []byte("changed\n"))
+	mustWrite(t, filepath.Join(wt, "new.txt"), []byte("brand new\n"))
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	craftRun(t, e, "run-diff", &meta{Status: "ok", Pin: checkout.Pin{Head: head}},
+		obsDispatch("k1", "main/implement0", "impl", now, 1),
+		obsSettle("k1", "main/implement0", now, 1, "ok", "h1", `,"worktree":`+fmt.Sprintf("%q", wt)),
+	)
+	stdout, stderr, code := e.run("logs", "run-diff", "--call", "impl", "--diff")
+	if code != 0 {
+		t.Fatalf("logs --diff exit %d\n%s", code, stderr)
+	}
+	for _, want := range []string{
+		"worktree " + wt, "tracked diff vs " + head, "file.txt", "+changed",
+		"untracked files (1):", "--- new.txt ---", "brand new",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("logs --diff stdout missing %q\n%s", want, stdout)
+		}
+	}
+
+	t.Run("in-flight worktree from run.json only when managed", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		runDir := craftRun(t, e, "run-live-diff", &meta{Status: "running", Pin: checkout.Pin{Head: head}},
+			obsDispatch("k1", "main/implement0", "impl", now, 1),
+		)
+		mustWrite(t, filepath.Join(runDir, "progress.jsonl"), []byte(
+			fmt.Sprintf("{\"type\":\"launched\",\"time\":%q,\"key\":\"k1\",\"attempt\":1,\"run_ref\":\"h9\"}\n", now)))
+		runJSON := filepath.Join(e.herderDir, "runs", "h9", "run.json")
+		mustMkdir(t, filepath.Dir(runJSON))
+		mustWrite(t, runJSON, []byte(fmt.Sprintf(`{"repo":%q,"worktree_managed":true}`, wt)))
+		stdout, _, code := e.run("logs", "run-live-diff", "--call", "impl", "--diff")
+		if code != 0 || !strings.Contains(stdout, "live (herder run.json") || !strings.Contains(stdout, "brand new") {
+			t.Errorf("in-flight --diff exit %d stdout\n%s", code, stdout)
+		}
+		// Unmanaged run.json is refused: meta.Repo is never substituted.
+		mustWrite(t, runJSON, []byte(fmt.Sprintf(`{"repo":%q,"worktree_managed":false}`, wt)))
+		_, stderr, code := e.run("logs", "run-live-diff", "--call", "impl", "--diff")
+		if code != 1 || !strings.Contains(stderr, "no worktree") {
+			t.Errorf("unmanaged --diff exit %d stderr %q", code, stderr)
+		}
+	})
+}
+
+// ---- status --json request_id ----
+
+func TestStatusJSONRequestID(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	craftRun(t, e, "run-j", &meta{Status: "running"},
+		obsDispatch("k1", "main/open0", "a", now, 1),
+		obsDispatch("k2", "main/done0", "b", now, 1),
+		obsSettle("k2", "main/done0", now, 1, "ok", "h2", ""),
+	)
+	stdout, _, code := e.run("status", "run-j", "--json")
+	if code != 0 {
+		t.Fatalf("status --json exit %d", code)
+	}
+	var snap struct {
+		Calls []struct {
+			Path      string `json:"path"`
+			State     string `json:"state"`
+			RequestID string `json:"request_id"`
+		} `json:"calls"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &snap); err != nil {
+		t.Fatalf("unparsable: %v\n%s", err, stdout)
+	}
+	open, settled := 0, 0
+	for _, c := range snap.Calls {
+		switch c.Path {
+		case "main/open0":
+			open++
+			if c.RequestID != "drover:run-j:k1:1" {
+				t.Errorf("open call request_id %q, want drover:run-j:k1:1", c.RequestID)
+			}
+		case "main/done0":
+			settled++
+			if c.RequestID != "" {
+				t.Errorf("settled call carries request_id %q", c.RequestID)
+			}
+		}
+	}
+	if open != 1 || settled != 1 {
+		t.Errorf("calls open=%d settled=%d, want 1 each", open, settled)
+	}
+}
+
+// ---- help ----
+
+func TestObsHelp(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	for _, args := range [][]string{{"ls", "--help"}, {"result", "--help"}, {"logs", "--help"}, {"status", "--help"}} {
+		stdout, stderr, code := e.run(args...)
+		if code != 0 || !strings.Contains(stdout, "usage:") || stderr != "" {
+			t.Errorf("%v: exit %d stdout %q stderr %q", args, code, stdout, stderr)
+		}
+	}
+	stdout, _, code := e.run("--help")
+	if code != 0 {
+		t.Fatalf("--help exit %d", code)
+	}
+	for _, want := range []string{"drover ls", "drover result", "drover logs", "drover status [run]"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("top-level usage missing %q", want)
+		}
+	}
+}

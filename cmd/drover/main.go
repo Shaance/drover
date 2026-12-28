@@ -37,6 +37,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdResume(args[1:], stdout, stderr)
 	case "status":
 		return cmdStatus(args[1:], stdout, stderr)
+	case "ls":
+		return cmdLS(args[1:], stdout, stderr)
+	case "result":
+		return cmdResult(args[1:], stdout, stderr)
+	case "logs":
+		return cmdLogs(args[1:], stdout, stderr)
 	case "land":
 		return cmdLand(args[1:], stdout, stderr)
 	default:
@@ -75,8 +81,11 @@ func usage(w io.Writer) {
       [--max-calls N] [--max-tokens N] [--max-usd F] [--cap N] [--deadline <duration>]
       [--verify-cap N] [--verify-deadline <duration>]
   drover workflows [--repo <dir>] [--json]
+  drover ls [--running] [--repo <dir>] [--limit N | --all] [--json]
   drover resume <run> [--route ...]... [--max-calls N]
-  drover status <run> [--watch] [--all] [--json] [--interval <duration>]
+  drover status [run] [--watch] [--all] [--json] [--interval <duration>] [-v]
+  drover result [run]
+  drover logs [run] --call <id-or-label> [--tail N | --report | --diff]
   drover land <run> [--packet <id>]... [--commit | --squash] [--into <branch>]
       [--create-branch] [--verify | --no-verify] [--clean] [--dry-run]
       [--allow-drift] [--json]
@@ -151,13 +160,17 @@ notes:
 
 func usageStatus(w io.Writer) {
 	fmt.Fprint(w, `usage:
-  drover status <run> [--watch] [--all] [--json] [--interval <duration>]
+  drover status [run] [--watch] [--all] [--json] [--interval <duration>] [-v|--verbose]
 
 notes:
-  Prints the run's status, phases and per-call state, read-only.
+  Prints the run's status, phases and per-call state, read-only. [run] may be
+  omitted when exactly one run is live (in this repo, else globally, shown in
+  the header); with none live, a plain status lists the most recent runs.
   --watch (-w) repaints every --interval (default 2s) until the run finishes or Ctrl-C.
   --all expands completed phases that --watch folds to one line.
   --json prints one self-describing snapshot (NDJSON, one per tick, with --watch).
+  On a TTY the compact human view renders; -v/--verbose keeps the full legacy
+  output (routes, paths, request IDs).
 `)
 }
 

@@ -102,7 +102,7 @@ func (v *liveView) Close() {
 		if v.lines > 0 {
 			v.liftLocked()
 			if s, err := buildSnapshot(v.runDir, v.runID, now, true); err == nil {
-				opts := renderOpts{Run: true, InFlight: v.inFlightIDs()}
+				opts := renderOpts{Run: true, Compact: true, InFlight: v.inFlightIDs()}
 				if f, ok := v.w.(*os.File); ok {
 					opts.Width = termWidth(f)
 				}
@@ -142,7 +142,7 @@ func (v *liveView) drawLocked(now time.Time) {
 	if err != nil {
 		return // keep the last good frame; the next tick retries
 	}
-	opts := renderOpts{Run: true, Watch: true, InFlight: v.inFlightIDs()}
+	opts := renderOpts{Run: true, Watch: true, Compact: true, InFlight: v.inFlightIDs()}
 	if f, ok := v.w.(*os.File); ok {
 		opts.Width = termWidth(f)
 	}

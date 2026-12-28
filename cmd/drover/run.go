@@ -399,6 +399,11 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	}
 	m.RouteFlags = flags
 	m.Routes = table.Snapshot()
+	// Unlink any prior result.json (ENOENT ignored) before marking the run
+	// running: a failed or interrupted resume must not leave a stale result.
+	if err := os.Remove(filepath.Join(runDir, "result.json")); err != nil && !os.IsNotExist(err) {
+		return fail(stderr, 1, "removing stale result.json: %v", err)
+	}
 	m.Status = "running"
 	if err := writeMeta(runDir, m); err != nil {
 		return fail(stderr, 1, "writing meta.json: %v", err)

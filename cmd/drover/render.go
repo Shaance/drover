@@ -11,6 +11,7 @@ type renderOpts struct {
 	All      bool          // expand completed phases that Watch folds
 	Watch    bool          // live repaint: fold completed phases, cap rows
 	Run      bool          // the run/resume own stderr view (run footer)
+	Compact  bool          // TTY human view: label-led rows, no routes wall
 	Interval time.Duration // watch footer
 	Width    int           // truncate lines to this many cells, 0 = unbounded
 	InFlight []string      // run view: live herder run IDs for the footer
@@ -25,7 +26,7 @@ func secs(f float64) time.Duration { return time.Duration(f * float64(time.Secon
 func renderText(s *snapshot, o renderOpts, now time.Time) string {
 	var b strings.Builder
 	b.WriteString(headerLine(s) + "\n")
-	if len(s.Routes) > 0 {
+	if !o.Compact && len(s.Routes) > 0 {
 		b.WriteString("routes: " + strings.Join(s.Routes, " ") + "\n")
 	}
 	if len(s.Calls) == 0 {
@@ -177,6 +178,26 @@ func renderRows(b *strings.Builder, s *snapshot, calls []*callView, diags map[st
 		}
 		return strings.Compare(a.Path, b.Path)
 	})
+	// Compact rows lead with the label; two non-superseded calls in one phase
+	// sharing a label get their path appended so the collision is obvious.
+	dup := map[string]bool{}
+	if o.Compact {
+		seen := map[string]int{}
+		for _, c := range calls {
+			if c.Label != "" {
+				seen[c.Label]++
+			}
+		}
+		for l, n := range seen {
+			dup[l] = n > 1
+		}
+	}
+	row := func(c *callView) string {
+		if o.Compact {
+			return renderCallCompact(c, now, dup[c.Label])
+		}
+		return renderCall(s, c, now)
+	}
 	emitted := 0
 	var overflow []*callView
 	for _, c := range calls {
@@ -184,10 +205,10 @@ func renderRows(b *strings.Builder, s *snapshot, calls []*callView, diags map[st
 			overflow = append(overflow, c)
 			continue
 		}
-		b.WriteString(renderCall(s, c, now) + "\n")
+		b.WriteString(row(c) + "\n")
 		emitted++
 		for _, d := range diags[c.Path] {
-			b.WriteString(renderCall(s, d, now) + "\n")
+			b.WriteString(row(d) + "\n")
 			emitted++
 		}
 	}
@@ -281,4 +302,45 @@ func activityGloss(c *callView, now time.Time) string {
 		return c.LastActivity + " · " + ageString(age) + " ago"
 	}
 	return "output " + ageString(age) + " ago"
+}
+
+// compactGlyphs maps each call state to its width-1 status glyph.
+var compactGlyphs = map[callState]string{
+	stRunning: "●", stCorrecting: "◐", stOK: "✓", stSchemaNull: "◌",
+	stFailed: "✗", stVerifyFailed: "✗", stUnresolved: "!", stQueued: "…",
+}
+
+// renderCallCompact renders one row of the compact TTY view: the label (or
+// path) leads, a width-1 glyph carries the state, and the request ID is
+// hidden on routine rows but always preserved on unresolved and superseded
+// rows, which carry no herder run ID.
+func renderCallCompact(c *callView, now time.Time, dup bool) string {
+	name := c.Label
+	if name == "" {
+		name = c.Path
+	} else if dup {
+		p := c.Path
+		if len(p) > 48 {
+			p = "…" + p[len(p)-47:]
+		}
+		name += " (" + p + ")"
+	}
+	g := compactGlyphs[c.State]
+	if c.Superseded {
+		return fmt.Sprintf("%s %s  superseded (attempt %d, by attempt %d) · request ID %s", g, name, c.Attempt, c.supersededBy, c.reqID)
+	}
+	if c.State == stUnresolved {
+		return fmt.Sprintf("%s %s  %s · attempt %d · request ID %s", g, name, c.State.label(), c.Attempt, c.reqID)
+	}
+	line := fmt.Sprintf("%s %s  %s · %s", g, name, c.State.label(), ageString(secs(c.ElapsedS)))
+	if c.State.isInFlight() {
+		if act := activityGloss(c, now); act != "" {
+			line += " · " + act
+		}
+	}
+	line += callUsageGloss(c)
+	if c.HerderRunID != "" {
+		line += " · herder run " + c.HerderRunID
+	}
+	return line
 }
