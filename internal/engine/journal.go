@@ -45,6 +45,9 @@ type settleLine struct {
 	// review settles keep their v0 bytes.
 	Worktree string         `json:"worktree,omitempty"`
 	Verify   *VerifyReceipt `json:"verify,omitempty"`
+	// Usage is the attempt's reported spend. omitempty, so settles without
+	// usage keep their v0 bytes.
+	Usage *Usage `json:"usage,omitempty"`
 }
 
 type routeJSON struct {
@@ -103,6 +106,7 @@ func (ks keyState) callState(key string) CallState {
 		cs.Status, cs.RunRef = ks.sett.Status, ks.sett.RunRef
 		cs.Error = ks.sett.Error
 		cs.Worktree, cs.Verify = ks.sett.Worktree, ks.sett.Verify
+		cs.Usage = ks.sett.Usage
 	} else {
 		cs.Path, cs.Attempt = ks.disp.Path, ks.disp.Attempt
 	}
@@ -114,6 +118,10 @@ type index struct {
 	keys      map[string]keyState
 	latest    map[string]Status // path -> status of its latest settle line, in journal order
 	dispCount int               // dispatch lines loaded plus appended this run
+	// usage accumulates the spend of EVERY settle line, including superseded
+	// earlier attempts of a retried key: a failed attempt's tokens were spent
+	// all the same, and the budgets and the status totals count them.
+	usage usageTally
 }
 
 // parseIndex parses the complete prefix of data and returns the index with
@@ -250,6 +258,7 @@ func (idx *index) loadLine(ln []byte) error {
 		}
 		ks.sett = &s
 		idx.latest[s.Path] = s.Status
+		idx.usage.add(s.Usage)
 	default:
 		return fmt.Errorf("unknown line type %q", head.Type)
 	}
@@ -289,6 +298,7 @@ func (j *journal) appendSettle(s *settleLine) error {
 		return err
 	}
 	j.idx.latest[s.Path] = s.Status
+	j.idx.usage.add(s.Usage)
 	return nil
 }
 
@@ -317,6 +327,83 @@ func (j *journal) dispatchCount() int {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	return j.idx.dispCount
+}
+
+// usageTally returns a copy of the accumulated spend over all settle lines,
+// loaded plus appended. Callers hold runner.mu first (lock order: runner.mu,
+// then journal.mu).
+func (j *journal) usageTally() usageTally {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.idx.usage
+}
+
+// usageTally accumulates spend over every journaled settle line, superseded
+// attempts of a retried key included: a failed attempt's tokens were spent
+// all the same. The zero tally is a run with no settles yet.
+type usageTally struct {
+	tokens       int64
+	usd          float64
+	knownTokens  bool
+	knownUSD     bool
+	unknownToken string
+	unknownUSD   string
+	present      bool // some settle line carried a usage field
+}
+
+// add charges one settle line's usage; a line without usage marks both
+// spend kinds unknown, so a set budget fails closed against a silent executor.
+func (t *usageTally) add(u *Usage) {
+	if u == nil {
+		// A silent executor: substitute an unknown usage so both spend kinds
+		// mark unknown and the tally stays not-present.
+		u = &Usage{UnknownReason: "no usage reported"}
+	} else {
+		t.present = true
+	}
+	if n, ok := u.TotalTokens(); ok {
+		t.tokens += n
+		t.knownTokens = true
+	} else if t.unknownToken == "" {
+		t.unknownToken = unknownReason(u, "tokens")
+	}
+	if c, ok := u.KnownCostUSD(); ok {
+		t.usd += c
+		t.knownUSD = true
+	} else if t.unknownUSD == "" {
+		t.unknownUSD = unknownReason(u, "cost")
+	}
+}
+
+// unknownReason names why one spend kind is unknown.
+func unknownReason(u *Usage, what string) string {
+	if u.UnknownReason != "" {
+		return u.UnknownReason
+	}
+	return "incomplete " + what + " usage"
+}
+
+// check returns the budget violation for one more dispatch, nil when it may
+// proceed. A zero budget is unlimited; a set budget fails closed on unknown
+// prior spend and stops at the budget, not past it.
+func (t usageTally) check(maxTokens int64, maxUSD float64) error {
+	if maxTokens > 0 {
+		if t.unknownToken != "" {
+			return fmt.Errorf("budget error: prior token usage unknown (%s); fail closed on --max-tokens %d", t.unknownToken, maxTokens)
+		}
+		if t.tokens >= maxTokens {
+			return fmt.Errorf("budget exceeded: %d tokens spent reach --max-tokens %d", t.tokens, maxTokens)
+		}
+	}
+	if maxUSD > 0 {
+		if t.unknownUSD != "" {
+			return fmt.Errorf("budget error: prior cost usage unknown (%s); fail closed on --max-usd %g", t.unknownUSD, maxUSD)
+		}
+		if t.usd >= maxUSD {
+			return fmt.Errorf("budget exceeded: $%.4f spent reach --max-usd %g", t.usd, maxUSD)
+		}
+	}
+	return nil
 }
 
 func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }

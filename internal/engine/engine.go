@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -223,7 +224,13 @@ type Config struct {
 	// resumes: the run stops before writing dispatch line MaxCalls+1. A
 	// re-attached open attempt writes no line and does not count. 0 means no
 	// cap.
-	MaxCalls    int
+	MaxCalls int
+	// MaxTokens and MaxUSD bound the run's total spend across resumes,
+	// counted from every journaled settle line including superseded attempts.
+	// A set budget stops new dispatches before they launch and fails closed
+	// when prior spend is unknown. 0 means unlimited.
+	MaxTokens   int64
+	MaxUSD      float64
 	BaseSHA     string
 	CleanTracks func(context.Context) error
 	Exec        Executor
@@ -301,6 +308,12 @@ func checkConfig(cfg Config) (int, error) {
 	}
 	if cfg.MaxCalls < 0 {
 		return 0, fmt.Errorf("max calls %d out of range (0 means no cap)", cfg.MaxCalls)
+	}
+	if cfg.MaxTokens < 0 {
+		return 0, fmt.Errorf("max tokens %d out of range (0 means no budget)", cfg.MaxTokens)
+	}
+	if cfg.MaxUSD < 0 || math.IsNaN(cfg.MaxUSD) || math.IsInf(cfg.MaxUSD, 0) {
+		return 0, fmt.Errorf("max usd %v out of range (0 means no budget)", cfg.MaxUSD)
 	}
 	if cfg.RunDir == "" || cfg.WorkDir == "" {
 		return 0, fmt.Errorf("RunDir and WorkDir are required")

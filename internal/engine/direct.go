@@ -113,7 +113,7 @@ func (r *runner) dispatchDirect(h *attemptHeader, prompt string, spec DirectSpec
 // uniform receipt dict as its value. Direct calls never run the schema check
 // or a correction.
 func (r *runner) finishDirect(h *attemptHeader, call DirectCall, out DirectOutcome) (json.RawMessage, bool, error) {
-	value, err := r.persistSettle(h, settleOutcome{status: out.status, text: out.Text, runRef: out.RunRef, errText: out.Error}, func(s *settleLine) error {
+	value, err := r.persistSettle(h, settleOutcome{status: out.status, text: out.Text, runRef: out.RunRef, errText: out.Error, usage: out.Usage}, func(s *settleLine) error {
 		v, err := json.Marshal(receiptOf(call, out, s.Report))
 		if err != nil {
 			return fmt.Errorf("implement %s: receipt: %w", call.Path, err)

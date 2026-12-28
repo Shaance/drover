@@ -29,12 +29,14 @@ type attemptHeader struct {
 
 // settleOutcome is the outcome data the shared settle pipeline persists,
 // projected from either an Outcome or a DirectOutcome: the two executor
-// protocols share the settle line's status, report text, run ref and error.
+// protocols share the settle line's status, report text, run ref, error and
+// reported spend.
 type settleOutcome struct {
 	status  Status
 	text    string
 	runRef  string
 	errText string
+	usage   *Usage
 }
 
 // answer answers one agent() invocation: from the journal when the key has
@@ -185,6 +187,19 @@ func (r *runner) validated(call Call, out Outcome, sch *jsonschema.Schema) (Outc
 	if ctxErr := r.ctx.Err(); ctxErr != nil {
 		return out, nil, ctxErr
 	}
+	// Budget gate before the corrective turn: the first turn's spend is known
+	// but not yet journaled, so the check charges it on top of a COPY of the
+	// tally — the settle line later charges the merged total exactly once. A
+	// violation is a workflow stop, never a call failure; the attempt stays open.
+	if r.cfg.MaxTokens > 0 || r.cfg.MaxUSD > 0 {
+		r.mu.Lock()
+		t := r.j.usageTally()
+		r.mu.Unlock()
+		t.add(out.Usage)
+		if err := t.check(r.cfg.MaxTokens, r.cfg.MaxUSD); err != nil {
+			return out, nil, fmt.Errorf("agent %s: %s: refusing the corrective turn", call.Path, err)
+		}
+	}
 	// Telemetry: the attempt enters its corrective turn, so a viewer shows
 	// it as correcting until the settle line lands.
 	r.telemetry.emitCorrecting(call.Key, call.Attempt, out.RunRef)
@@ -237,7 +252,7 @@ func (r *runner) finish(h *attemptHeader, call Call, out Outcome, sch *jsonschem
 		return nil, false, r.fail(err)
 	}
 	none := out.Status() == StatusSchemaNull || out.Status() == StatusFailed
-	if _, err := r.persistSettle(h, settleOutcome{status: out.status, text: out.Text, runRef: out.RunRef, errText: out.Error}, func(s *settleLine) error {
+	if _, err := r.persistSettle(h, settleOutcome{status: out.status, text: out.Text, runRef: out.RunRef, errText: out.Error, usage: out.Usage}, func(s *settleLine) error {
 		s.Value = value
 		return nil
 	}, func(report string) error {
@@ -285,6 +300,7 @@ func (r *runner) persistSettle(h *attemptHeader, out settleOutcome, line func(*s
 	s := &settleLine{
 		Type: "settle", Time: now(), Key: h.Key, Path: h.Path, Attempt: h.Attempt,
 		Status: out.status, RunRef: out.runRef, Report: report, Error: out.errText,
+		Usage: out.usage,
 	}
 	if err := line(s); err != nil {
 		return nil, r.fail(err)
@@ -330,5 +346,9 @@ func mergeOutcome(prev, corr Outcome) Outcome {
 	if corr.Error != "" {
 		prev.Error = corr.Error
 	}
+	// The settle line carries the merged spend of both turns; a side that
+	// reported nothing makes the total unknown (fail closed), and two absent
+	// sides merge to nil so usage-free runs keep their journal bytes.
+	prev.Usage = MergeUsage(prev.Usage, corr.Usage)
 	return prev
 }

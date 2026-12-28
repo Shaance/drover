@@ -109,6 +109,13 @@ func (r *runner) gate(d *dispatchLine, t time.Time) (time.Time, error) {
 	if r.cfg.MaxCalls > 0 && r.j.dispatchCount() >= r.cfg.MaxCalls {
 		return time.Time{}, fmt.Errorf("call cap of %d reached: refusing dispatch of %s attempt %d", r.cfg.MaxCalls, d.Path, d.Attempt)
 	}
+	// Budget gate: a set budget stops new dispatches before they launch,
+	// fail-closed on unknown prior spend. Like the call cap, a re-attached
+	// open attempt writes no line and is not re-charged here. The violation
+	// is a workflow stop (r.fail at the caller), never a call failure.
+	if err := r.j.usageTally().check(r.cfg.MaxTokens, r.cfg.MaxUSD); err != nil {
+		return time.Time{}, fmt.Errorf("%s: refusing dispatch of %s attempt %d", err, d.Path, d.Attempt)
+	}
 	if err := r.j.appendDispatch(d); err != nil {
 		return time.Time{}, err
 	}

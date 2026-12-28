@@ -309,6 +309,7 @@ type journalLine struct {
 	Error    string          `json:"error"`
 	Worktree string          `json:"worktree"`
 	Verify   *VerifyReceipt  `json:"verify"`
+	Usage    *Usage          `json:"usage"`
 }
 
 func readJournal(t *testing.T, runDir string) []journalLine {

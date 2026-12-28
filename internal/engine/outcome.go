@@ -20,10 +20,16 @@ const (
 type Outcome struct {
 	status              Status
 	Text, RunRef, Error string
+	// Usage is the attempt's reported spend, nil when the executor reported
+	// none. Constructors leave it nil; backends attach it with WithUsage.
+	Usage *Usage
 }
 
 // Status is the outcome's settle status; "" on the zero Outcome.
 func (o Outcome) Status() Status { return o.status }
+
+// WithUsage returns the outcome carrying u as its reported spend.
+func (o Outcome) WithUsage(u *Usage) Outcome { o.Usage = u; return o }
 
 // OK builds an ok review outcome carrying the report text and run ref.
 func OK(text, runRef string) Outcome {
@@ -52,10 +58,16 @@ type DirectOutcome struct {
 	Text, RunRef, Error string
 	Worktree            string
 	verify              VerifyReceipt
+	// Usage is the writer attempt's reported spend, nil when none was
+	// reported; attach it with WithUsage.
+	Usage *Usage
 }
 
 // Status is the outcome's settle status; "" on the zero DirectOutcome.
 func (o DirectOutcome) Status() Status { return o.status }
+
+// WithUsage returns the outcome carrying u as its reported spend.
+func (o DirectOutcome) WithUsage(u *Usage) DirectOutcome { o.Usage = u; return o }
 
 // Verify returns the receipt the settle line persists: non-nil exactly on
 // the verified variants (ok, verify_failed), whose constructors always carry
