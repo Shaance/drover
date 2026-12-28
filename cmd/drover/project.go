@@ -89,6 +89,7 @@ func (s *snapshot) projectQueued(e engine.ProgressEvent, now time.Time) *callVie
 	c := &callView{
 		Path: e.Path, Key: e.Key, Label: e.Label, Phase: e.Phase,
 		Route:      routeView{e.Route.Executor, e.Route.Model, e.Route.Effort},
+		Attempt:    e.Attempt,
 		State:      stQueued,
 		StateLabel: stQueued.label(),
 		startedAt:  e.Time,

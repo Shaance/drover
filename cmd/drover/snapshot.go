@@ -59,7 +59,11 @@ func (s callState) isOpen() bool {
 // time keeps a prior attempt's settle while a newer attempt is open, so only
 // settled states may contribute their settle to durations.
 func (s callState) isSettled() bool {
-	return !s.isOpen()
+	switch s {
+	case stOK, stSchemaNull, stFailed, stVerifyFailed, stUnresolved:
+		return true
+	}
+	return false
 }
 
 // isSuccess reports whether the call settled with a usable result: ok or

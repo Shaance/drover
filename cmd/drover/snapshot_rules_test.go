@@ -667,9 +667,18 @@ func TestRulesQueuedDedupByPath(t *testing.T) {
 		fmt.Sprintf(`{"type":"queued","time":%q,"key":"qk-beta","path":"main/shared","label":"new"}`, now.Add(-30*time.Second).Format(time.RFC3339Nano)),
 	)
 	s := rulesBuild(t, runDir, "r1", now, true)
-	if len(s.Calls) != 1 || s.Counts.Queued != 1 || s.Calls[0].Label != "new" {
-		t.Fatalf("got %d calls (queued=%d, calls=%+v), want 1 headline with label=new",
+	if len(s.Calls) != 1 || s.Counts.Queued != 1 || s.Calls[0].Label != "new" || s.Calls[0].Attempt != 0 {
+		t.Fatalf("got %d calls (queued=%d, calls=%+v), want 1 headline with label=new, attempt=0",
 			len(s.Calls), s.Counts.Queued, s.Calls)
+	}
+	// Existing telemetry carrying an explicit nonzero attempt preserves it (PD6).
+	rulesProgress(t, runDir,
+		rulesStart(now.Add(-50*time.Second)),
+		rulesQueued(now.Add(-30*time.Second), "qk-legacy", "main/legacy"),
+	)
+	s2 := rulesBuild(t, runDir, "r1", now, true)
+	if len(s2.Calls) != 1 || s2.Calls[0].Attempt != 1 {
+		t.Fatalf("legacy queued attempt = %+v, want Attempt=1", s2.Calls)
 	}
 }
 

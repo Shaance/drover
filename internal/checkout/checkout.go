@@ -424,6 +424,9 @@ func RequireCleanTracked(ctx context.Context, repo string) error {
 // clean/process program runs and the repo's index is never written. An
 // empty dir (no managed worktree was published) lists nothing.
 func ChangedFiles(ctx context.Context, dir, baseSHA string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if dir == "" {
 		return nil, nil
 	}
@@ -442,7 +445,7 @@ func ChangedFiles(ctx context.Context, dir, baseSHA string) ([]string, error) {
 			}
 		}
 	}
-	diff, err := gitOut(ctx, dir, ro.env, slices.Concat(ro.fa, []string{"diff", "--name-only", "-z", "--no-ext-diff", "--no-renames", baseSHA, "--"})...)
+	diff, err := gitOut(ctx, dir, ro.env, slices.Concat(ro.fa, []string{"diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "--no-renames", baseSHA, "--"})...)
 	if err != nil {
 		return nil, err
 	}
