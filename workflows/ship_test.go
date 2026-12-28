@@ -1,0 +1,474 @@
+package workflows
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/Shaance/drover/internal/engine"
+)
+
+// reviewSchemaJSON and recheckSchemaJSON are the exact compact, sorted-key
+// renderings of ship.star's REVIEW_SCHEMA and RECHECK_SCHEMA that agent()
+// must receive as its schema option (PD3: the script never embeds them).
+const reviewSchemaJSON = `{"properties":{"findings":{"items":{"properties":{"blocking":{"type":"boolean"},"id":{"type":"string"},"location":{"type":"string"},"severity":{"enum":["P0","P1","P2","P3"],"type":"string"},"summary":{"type":"string"}},"required":["id","severity","blocking","location","summary"],"type":"object"},"type":"array"},"verdict":{"enum":["approve","changes_requested","block"],"type":"string"}},"required":["verdict","findings"],"type":"object"}`
+
+const recheckSchemaJSON = `{"properties":{"summary":{"type":"string"},"unresolved":{"items":{"type":"string"},"type":"array"},"verdict":{"enum":["approve","changes_requested"],"type":"string"}},"required":["verdict","unresolved","summary"],"type":"object"}`
+
+func shipOk(run, wt string, files ...string) engine.DirectOutcome {
+	return engine.DirectOK("", run, wt, engine.VerifyReceipt{Verdict: "pass", ScopeOK: true, ChangedFiles: files})
+}
+
+func finding(id, severity string, blocking bool, location, summary string) map[string]any {
+	return map[string]any{"id": id, "severity": severity, "blocking": blocking, "location": location, "summary": summary}
+}
+
+// reviewReport builds a schema-valid review reply carrying the findings.
+func reviewReport(verdict string, findings ...map[string]any) string {
+	if findings == nil {
+		findings = []map[string]any{}
+	}
+	block, err := json.Marshal(map[string]any{"verdict": verdict, "findings": findings})
+	if err != nil {
+		panic(err)
+	}
+	return "Review.\n\n```json\n" + string(block) + "\n```\n"
+}
+
+// recheckReport builds a schema-valid recheck reply.
+func recheckReport(verdict string, unresolved ...string) string {
+	if unresolved == nil {
+		unresolved = []string{}
+	}
+	block, err := json.Marshal(map[string]any{"verdict": verdict, "unresolved": unresolved, "summary": "recheck " + verdict})
+	if err != nil {
+		panic(err)
+	}
+	return "Recheck.\n\n```json\n" + string(block) + "\n```\n"
+}
+
+type shipFinding struct {
+	Reviewer string `json:"reviewer"`
+	ID       string `json:"id"`
+	Severity string `json:"severity"`
+	Blocking bool   `json:"blocking"`
+	Location string `json:"location"`
+	Summary  string `json:"summary"`
+}
+
+type shipPacket struct {
+	ID               string        `json:"id"`
+	Status           string        `json:"status"`
+	InitialReceipt   waveReceipt   `json:"initial_receipt"`
+	FinalReceipt     waveReceipt   `json:"final_receipt"`
+	Reviews          []shipReview  `json:"reviews"`
+	BlockingFindings []shipFinding `json:"blocking_findings"`
+	BacklogFindings  []shipFinding `json:"backlog_findings"`
+	Fixed            bool          `json:"fixed"`
+	Rechecks         []shipRecheck `json:"rechecks"`
+}
+
+type shipReview struct {
+	Model string          `json:"model"`
+	Role  string          `json:"role"`
+	Value json.RawMessage `json:"value"`
+}
+
+type shipRecheck struct {
+	Model string          `json:"model"`
+	Value json.RawMessage `json:"value"`
+}
+
+type shipResult struct {
+	Packets []shipPacket `json:"packets"`
+	Ready   []string     `json:"ready"`
+	Blocked []string     `json:"blocked"`
+}
+
+func decodeShip(t *testing.T, result json.RawMessage) shipResult {
+	t.Helper()
+	var out shipResult
+	if err := json.Unmarshal(result, &out); err != nil {
+		t.Fatalf("result %s: %v", result, err)
+	}
+	return out
+}
+
+func reviewVerdict(t *testing.T, raw json.RawMessage) string {
+	t.Helper()
+	var v struct {
+		Verdict string `json:"verdict"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatalf("review value %s: %v", raw, err)
+	}
+	return v.Verdict
+}
+
+// shipFixArgs is the blocking scenario: one packet, two reviewers, fix
+// overrides, so the fix pass and the scoped recheck both run.
+func shipFixArgs() string {
+	return `{
+		"default_model": "opus",
+		"default_effort": "high",
+		"fix_model": "neon",
+		"fix_effort": "max",
+		"packets": [{"id": "p1", "prompt": "Implement the fee change.", "paths": ["a"], "checks": ["make a"]}],
+		"review": {
+			"members": [{"model": "astra", "role": "Skeptic"}, {"model": "neon", "role": "Advisor", "effort": "max"}],
+			"contract": "Focus on correctness.",
+			"artifact_dir": "review-out"
+		}
+	}`
+}
+
+// shipFixScenario returns the args, outcomes and reports of a run where astra
+// raises a blocking P0 plus a non-blocking P1, neon raises a blocking P1, the
+// fix settles ok and both raising reviewers approve the recheck.
+func shipFixScenario() (string, map[string]engine.DirectOutcome, map[string]string) {
+	outcomes := map[string]engine.DirectOutcome{
+		"p1":     shipOk("run-p1", "/wt/p1", "a/x.go"),
+		"fix-p1": shipOk("run-fix-p1", "/wt/p1-fix", "a/x.go", "a/y.go"),
+	}
+	reports := map[string]string{
+		"review-p1-astra": reviewReport("block",
+			finding("F1", "P0", false, "a/x.go:42", "Fee applied twice"),
+			finding("F2", "P1", false, "a/x.go:87", "Missing refund path")),
+		"review-p1-neon": reviewReport("changes_requested",
+			finding("F3", "P1", true, "a/x.go:50", "Race on counter")),
+		"recheck-p1-astra": recheckReport("approve"),
+		"recheck-p1-neon":  recheckReport("approve"),
+	}
+	return shipFixArgs(), outcomes, reports
+}
+
+// TestShipCleanPass: no blocking findings means zero fix and recheck calls;
+// P2 and non-blocking P1 findings are recorded as backlog and the packets
+// land in ready.
+func TestShipCleanPass(t *testing.T) {
+	argsJSON := `{
+		"default_model": "opus",
+		"default_effort": "high",
+		"packets": [
+			{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["make a"]},
+			{"id": "p2", "prompt": "B.", "paths": ["b"], "checks": ["make b"], "model": "astra", "effort": "max"}
+		],
+		"review": {
+			"members": [{"model": "astra", "role": "Skeptic"}, {"model": "neon", "role": "Advisor", "effort": "max"}],
+			"contract": "Focus on correctness.",
+			"artifact_dir": "review-out"
+		}
+	}`
+	outcomes := map[string]engine.DirectOutcome{
+		"p1": shipOk("run-p1", "/wt/p1", "a/x.go"),
+		"p2": shipOk("run-p2", "/wt/p2", "b/y.go"),
+	}
+	reports := map[string]string{
+		"review-p1-astra": reviewReport("changes_requested", finding("F1", "P2", false, "a/x.go:10", "Unclear naming")),
+		"review-p1-neon":  reviewReport("approve"),
+		"review-p2-astra": reviewReport("approve"),
+		"review-p2-neon":  reviewReport("approve", finding("F2", "P1", false, "b/y.go:5", "Minor style")),
+	}
+	h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
+	res := decodeShip(t, h.run())
+	if strings.Join(res.Ready, ",") != "p1,p2" || len(res.Blocked) != 0 {
+		t.Errorf("ready %v blocked %v, want [p1 p2] and none", res.Ready, res.Blocked)
+	}
+	if len(res.Packets) != 2 {
+		t.Fatalf("packets %+v, want 2 entries", res.Packets)
+	}
+	p1 := res.Packets[0]
+	if p1.Status != "ready" || p1.Fixed || len(p1.BlockingFindings) != 0 || len(p1.BacklogFindings) != 1 ||
+		p1.BacklogFindings[0].ID != "F1" || p1.BacklogFindings[0].Severity != "P2" || p1.BacklogFindings[0].Reviewer != "astra" {
+		t.Errorf("p1 %+v, want ready, unfixed, F1 in backlog", p1)
+	}
+	if len(p1.Reviews) != 2 || reviewVerdict(t, p1.Reviews[0].Value) != "changes_requested" || reviewVerdict(t, p1.Reviews[1].Value) != "approve" {
+		t.Errorf("p1 reviews %+v, want both reviewer values recorded", p1.Reviews)
+	}
+	p2 := res.Packets[1]
+	if p2.Status != "ready" || len(p2.BacklogFindings) != 1 || p2.BacklogFindings[0].ID != "F2" || p2.BacklogFindings[0].Blocking {
+		t.Errorf("p2 %+v, want ready with the non-blocking P1 in backlog", p2)
+	}
+	// No fix or recheck dispatches: only the 2 implement and 4 review calls.
+	if n := len(h.fake.directs); n != 2 {
+		t.Errorf("want 2 implement calls and no fix, got %d directs", n)
+	}
+	for _, c := range h.fake.directs {
+		if strings.HasPrefix(c.Label, "fix-") {
+			t.Errorf("unexpected fix call %s on a clean pass", c.Label)
+		}
+	}
+	if n := len(h.fake.calls); n != 4 {
+		t.Fatalf("want 4 review calls and no recheck, got %d", n)
+	}
+	by := reviewByLabel(h.fake.calls)
+	c := by["review-p1-astra"]
+	if c.Options.Model != "astra" || string(c.Options.Schema) != reviewSchemaJSON || c.Options.Artifact != "review-out/p1-astra.md" {
+		t.Errorf("review-p1-astra options %+v", c.Options)
+	}
+	for _, part := range []string{"Worktree: /wt/p1", "Base SHA: " + waveBaseSHA, "a/x.go", "Focus on correctness.", "You are the Skeptic."} {
+		if !strings.Contains(c.Prompt, part) {
+			t.Errorf("review prompt misses %q:\n%s", part, c.Prompt)
+		}
+	}
+	if strings.Contains(c.Prompt, reviewSchemaJSON) {
+		t.Errorf("review prompt embeds the raw schema (PD3)")
+	}
+	if c := by["review-p1-neon"]; c.Options.Effort != "max" {
+		t.Errorf("review-p1-neon effort %q, want the member override max", c.Options.Effort)
+	}
+	if got := h.artifact(t, "review-out/p1-astra.md"); got != reports["review-p1-astra"] {
+		t.Errorf("review artifact holds %q, want the reviewer's final message", got)
+	}
+	p := h.progress.String()
+	ii, ir := strings.Index(p, "phase: implement\n"), strings.Index(p, "phase: review\n")
+	if ii < 0 || ir < 0 || ii > ir || strings.Contains(p, "phase: fix\n") {
+		t.Errorf("progress %q misses the ordered implement/review phases or shows a fix", p)
+	}
+}
+
+// TestShipBlockingFixRecheck: blocking P0 and blocking P1 findings trigger
+// exactly one fix round on the packet, then a scoped recheck by only the
+// raising reviewers; all approvals land the packet in ready.
+func TestShipBlockingFixRecheck(t *testing.T) {
+	argsJSON, outcomes, reports := shipFixScenario()
+	h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
+	res := decodeShip(t, h.run())
+	if strings.Join(res.Ready, ",") != "p1" || len(res.Blocked) != 0 {
+		t.Errorf("ready %v blocked %v, want [p1] and none", res.Ready, res.Blocked)
+	}
+	p := res.Packets[0]
+	if p.Status != "ready" || !p.Fixed || p.InitialReceipt.Worktree != "/wt/p1" || p.FinalReceipt.Worktree != "/wt/p1-fix" {
+		t.Errorf("packet %+v, want ready and fixed with the replacement receipt final", p)
+	}
+	if len(p.BlockingFindings) != 2 || p.BlockingFindings[0].ID != "F1" || p.BlockingFindings[1].ID != "F3" {
+		t.Errorf("blocking_findings %+v, want F1 (P0) and F3 (blocking P1)", p.BlockingFindings)
+	}
+	if len(p.BacklogFindings) != 1 || p.BacklogFindings[0].ID != "F2" {
+		t.Errorf("backlog_findings %+v, want only the non-blocking P1 F2", p.BacklogFindings)
+	}
+	if len(p.Rechecks) != 2 || reviewVerdict(t, p.Rechecks[0].Value) != "approve" || reviewVerdict(t, p.Rechecks[1].Value) != "approve" {
+		t.Errorf("rechecks %+v, want both raising reviewers approving", p.Rechecks)
+	}
+	// The fix call carries the overrides and only the blocking findings.
+	if n := len(h.fake.directs); n != 2 {
+		t.Fatalf("want 2 direct calls (implement + fix), got %d", n)
+	}
+	by := directByLabel(h.fake.directs)
+	fix, ok := by["fix-p1"]
+	if !ok {
+		t.Fatal("no fix call labeled fix-p1")
+	}
+	if fix.Route.Model != "neon" || fix.Route.Effort != "max" ||
+		strings.Join(fix.Direct.Paths(), ",") != "a" || strings.Join(fix.Direct.Checks(), ",") != "make a" {
+		t.Errorf("fix call %+v, want the fix_model/fix_effort overrides on the packet scope", fix)
+	}
+	for _, part := range []string{"git -C /wt/p1 diff " + waveBaseSHA, "Fee applied twice", "Race on counter", "Resolve ONLY"} {
+		if !strings.Contains(fix.Prompt, part) {
+			t.Errorf("fix prompt misses %q:\n%s", part, fix.Prompt)
+		}
+	}
+	if strings.Contains(fix.Prompt, "Missing refund path") {
+		t.Errorf("fix prompt must not carry the backlog finding:\n%s", fix.Prompt)
+	}
+	// The recheck goes only to the raising reviewers, on the replacement
+	// worktree, with the recheck schema.
+	if n := len(h.fake.calls); n != 4 {
+		t.Fatalf("want 4 agent calls (2 reviews + 2 rechecks), got %d", n)
+	}
+	rby := reviewByLabel(h.fake.calls)
+	for _, label := range []string{"recheck-p1-astra", "recheck-p1-neon"} {
+		c, ok := rby[label]
+		if !ok {
+			t.Errorf("no recheck call labeled %s", label)
+			continue
+		}
+		if string(c.Options.Schema) != recheckSchemaJSON {
+			t.Errorf("%s schema = %s, want the RECHECK literal", label, c.Options.Schema)
+		}
+		for _, part := range []string{"Replacement worktree: /wt/p1-fix", "Fee applied twice", "Race on counter"} {
+			if !strings.Contains(c.Prompt, part) {
+				t.Errorf("%s prompt misses %q:\n%s", label, part, c.Prompt)
+			}
+		}
+	}
+	prog := h.progress.String()
+	ii, ir, ifx, rc := strings.Index(prog, "phase: implement\n"), strings.Index(prog, "phase: review\n"),
+		strings.Index(prog, "phase: fix\n"), strings.Index(prog, "phase: recheck\n")
+	if ii < 0 || ir < 0 || ifx < 0 || rc < 0 || ii > ir || ir > ifx || ifx > rc {
+		t.Errorf("progress %q misses the ordered implement/review/fix/recheck phases", prog)
+	}
+}
+
+// TestShipNonBlockingP1NoFix: a P1 with blocking=false is backlog, never a
+// fix trigger; the packet lands in ready without any fix call.
+func TestShipNonBlockingP1NoFix(t *testing.T) {
+	argsJSON := `{
+		"default_model": "opus",
+		"packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}],
+		"review": {"members": [{"model": "astra"}, {"model": "neon"}]}
+	}`
+	// The fix-p1 outcome and recheck report are only reachable under a
+	// mutation that treats the non-blocking P1 as blocking; with them canned
+	// the mutation fails on the assertions below instead of a missing outcome.
+	outcomes := map[string]engine.DirectOutcome{
+		"p1":     shipOk("run-p1", "/wt/p1", "a/x.go"),
+		"fix-p1": shipOk("run-fix-p1", "/wt/p1-fix", "a/x.go"),
+	}
+	reports := map[string]string{
+		"review-p1-astra":  reviewReport("changes_requested", finding("F1", "P1", false, "a/x.go:9", "Style nit")),
+		"review-p1-neon":   reviewReport("approve", finding("F2", "P3", false, "a/x.go:12", "Typo")),
+		"recheck-p1-astra": recheckReport("approve"),
+	}
+	h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
+	res := decodeShip(t, h.run())
+	if strings.Join(res.Ready, ",") != "p1" || len(res.Blocked) != 0 {
+		t.Errorf("ready %v blocked %v, want [p1] and none", res.Ready, res.Blocked)
+	}
+	p := res.Packets[0]
+	if p.Fixed || len(p.BlockingFindings) != 0 || len(p.BacklogFindings) != 2 {
+		t.Errorf("packet %+v, want unfixed with both findings in backlog", p)
+	}
+	if n := len(h.fake.directs); n != 1 {
+		t.Errorf("want exactly 1 implement call and no fix, got %d directs", n)
+	}
+	if n := len(h.fake.calls); n != 2 {
+		t.Errorf("want 2 review calls and no recheck, got %d", n)
+	}
+}
+
+// TestShipBlocked: every fail-closed path lands the packet in blocked —
+// a failed fix verify, a recheck rejection, a raising reviewer returning no
+// recheck value, and max_fix_rounds=0 leaving blocking findings unresolved.
+func TestShipBlocked(t *testing.T) {
+	t.Run("fix verify failed", func(t *testing.T) {
+		argsJSON, outcomes, reports := shipFixScenario()
+		outcomes["fix-p1"] = engine.DirectVerifyFailed("", "run-fix-p1", "/wt/p1-fix",
+			engine.VerifyReceipt{Verdict: "fail", ScopeOK: true, ChangedFiles: []string{"a/x.go"}}, "check failed")
+		h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
+		res := decodeShip(t, h.run())
+		if len(res.Ready) != 0 || strings.Join(res.Blocked, ",") != "p1" {
+			t.Errorf("ready %v blocked %v, want none and [p1]", res.Ready, res.Blocked)
+		}
+		p := res.Packets[0]
+		if !p.Fixed || p.FinalReceipt.Status != "verify_failed" || len(p.Rechecks) != 0 {
+			t.Errorf("packet %+v, want fixed with a verify_failed final receipt and no recheck", p)
+		}
+		for _, c := range h.fake.calls {
+			if strings.HasPrefix(c.Options.Label, "recheck-") {
+				t.Errorf("unexpected recheck call %s after a failed fix", c.Options.Label)
+			}
+		}
+	})
+	t.Run("recheck rejects", func(t *testing.T) {
+		argsJSON, outcomes, reports := shipFixScenario()
+		reports["recheck-p1-neon"] = recheckReport("changes_requested", "F3")
+		h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
+		res := decodeShip(t, h.run())
+		if len(res.Ready) != 0 || strings.Join(res.Blocked, ",") != "p1" {
+			t.Errorf("ready %v blocked %v, want none and [p1]", res.Ready, res.Blocked)
+		}
+	})
+	t.Run("recheck reviewer returned nothing", func(t *testing.T) {
+		argsJSON, outcomes, reports := shipFixScenario()
+		h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, map[string]engine.Status{"recheck-p1-neon": engine.StatusFailed})
+		res := decodeShip(t, h.run())
+		if len(res.Ready) != 0 || strings.Join(res.Blocked, ",") != "p1" {
+			t.Errorf("ready %v blocked %v, want none and [p1]", res.Ready, res.Blocked)
+		}
+	})
+	t.Run("max_fix_rounds zero", func(t *testing.T) {
+		argsJSON, outcomes, reports := shipFixScenario()
+		argsJSON = strings.Replace(argsJSON, `"fix_model": "neon",`, `"max_fix_rounds": 0,`, 1)
+		h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
+		res := decodeShip(t, h.run())
+		if len(res.Ready) != 0 || strings.Join(res.Blocked, ",") != "p1" {
+			t.Errorf("ready %v blocked %v, want none and [p1]", res.Ready, res.Blocked)
+		}
+		p := res.Packets[0]
+		if p.Fixed || len(p.BlockingFindings) != 2 {
+			t.Errorf("packet %+v, want unfixed with the blocking findings recorded", p)
+		}
+		if n := len(h.fake.directs); n != 1 {
+			t.Errorf("want exactly 1 implement call and no fix, got %d directs", n)
+		}
+	})
+}
+
+// TestShipAllReviewersNone: when every reviewer returns no value the packet
+// fails closed into blocked even with zero findings on record.
+func TestShipAllReviewersNone(t *testing.T) {
+	argsJSON := `{
+		"default_model": "opus",
+		"packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}],
+		"review": {"members": [{"model": "astra"}, {"model": "neon"}]}
+	}`
+	outcomes := map[string]engine.DirectOutcome{"p1": shipOk("run-p1", "/wt/p1", "a/x.go")}
+	statuses := map[string]engine.Status{"review-p1-astra": engine.StatusFailed, "review-p1-neon": engine.StatusFailed}
+	h := newDirectRun(t, "ship.star", argsJSON, outcomes, nil, statuses)
+	res := decodeShip(t, h.run())
+	if len(res.Ready) != 0 || strings.Join(res.Blocked, ",") != "p1" {
+		t.Errorf("ready %v blocked %v, want none and [p1] (fail closed)", res.Ready, res.Blocked)
+	}
+	p := res.Packets[0]
+	if p.Status != "blocked" || len(p.Reviews) != 2 || string(p.Reviews[0].Value) != "null" || string(p.Reviews[1].Value) != "null" {
+		t.Errorf("packet %+v, want blocked with two null review values", p)
+	}
+	if n := len(h.fake.directs); n != 1 {
+		t.Errorf("want exactly 1 implement call and no fix, got %d directs", n)
+	}
+}
+
+// TestShipUpfrontValidation: every manifest error fails before any dispatch.
+func TestShipUpfrontValidation(t *testing.T) {
+	valid := `"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}], "review": {"members": [{"model": "astra"}]}`
+	for _, tc := range []struct{ name, argsJSON, want string }{
+		{"no packets", `{}`, "non-empty packets list"},
+		{"no review", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}]}`, "needs a review"},
+		{"review without members", `{` + valid + `, "review": {}}`, "needs a review"},
+		{"review member without model", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}], "review": {"members": [{"role": "Skeptic"}]}}`, "every review member needs a model"},
+		{"duplicate ids", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}, {"id": "p1", "prompt": "B.", "paths": ["b"], "checks": ["cb"]}], "review": {"members": [{"model": "astra"}]}}`, "duplicate packet id p1"},
+		{"packet without prompt", `{"default_model": "opus", "packets": [{"id": "p1", "paths": ["a"], "checks": ["ca"]}], "review": {"members": [{"model": "astra"}]}}`, "needs a prompt"},
+		{"packet without model", `{"packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}], "review": {"members": [{"model": "astra"}]}}`, "has no model and no default_model"},
+		{"packet without paths", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "checks": ["ca"]}], "review": {"members": [{"model": "astra"}]}}`, "non-empty paths list"},
+		{"packet without checks", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["a"]}], "review": {"members": [{"model": "astra"}]}}`, "non-empty checks list"},
+		{"prefix overlap", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["x"], "checks": ["ca"]}, {"id": "p2", "prompt": "B.", "paths": ["x/y"], "checks": ["cb"]}], "review": {"members": [{"model": "astra"}]}}`, "overlaps packet p1"},
+		{"equal paths overlap", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["x"], "checks": ["ca"]}, {"id": "p2", "prompt": "B.", "paths": ["x"], "checks": ["cb"]}], "review": {"members": [{"model": "astra"}]}}`, "overlaps packet p1"},
+		{"max_fix_rounds too high", `{` + valid + `, "max_fix_rounds": 2}`, "must be 0 or 1"},
+		{"max_fix_rounds negative", `{` + valid + `, "max_fix_rounds": -1}`, "must be 0 or 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDirectRun(t, "ship.star", tc.argsJSON, nil, nil, nil)
+			err := h.runErr()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want it to contain %q", err, tc.want)
+			}
+			if n := h.fake.numCalls(); n != 0 {
+				t.Errorf("invalid manifest dispatched %d calls, want 0", n)
+			}
+		})
+	}
+}
+
+// TestShipReplay: two fresh runs of the full fix scenario return identical
+// bytes, and a resume replays the journal with zero executor calls.
+func TestShipReplay(t *testing.T) {
+	argsJSON, outcomes, reports := shipFixScenario()
+	run := func() (json.RawMessage, *directRun) {
+		h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
+		return h.run(), h
+	}
+	result1, h1 := run()
+	result2, _ := run()
+	if !bytes.Equal(result1, result2) {
+		t.Errorf("two fresh runs differ:\n run1: %s\n run2: %s", result1, result2)
+	}
+	result3 := h1.resume()
+	if n := h1.fake.numCalls(); n != 0 {
+		t.Errorf("resume made %d executor calls, want 0", n)
+	}
+	if !bytes.Equal(result1, result3) {
+		t.Errorf("resume result differs:\n run1: %s\nresume: %s", result1, result3)
+	}
+}
