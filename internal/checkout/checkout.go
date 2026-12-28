@@ -433,14 +433,17 @@ func RequireCleanTracked(ctx context.Context, repo string) error {
 
 // DiffTracked returns the tracked diff of repo's worktree against base, read-only.
 func DiffTracked(ctx context.Context, repo, base string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	ro, err := openReadOnly(ctx, repo)
 	if err != nil {
 		return nil, err
 	}
 	defer ro.cleanup()
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repo, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"},
-		slices.Concat(ro.fa, []string{"diff", "--no-ext-diff", "--no-textconv", "--no-color", base, "--"})...)...)
-	cmd.Env = append(append(slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "GIT_") }), "GIT_OPTIONAL_LOCKS=0"), ro.env...)
+	args := slices.Concat([]string{"-c", "core.hooksPath=/dev/null", "--literal-pathspecs"}, ro.fa,
+		[]string{"diff", "--no-ext-diff", "--no-textconv", "--no-color", base, "--"})
+	cmd := gitCmd(ctx, repo, ro.env, args...)
 	var out, errBuf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errBuf
 	if err := cmd.Run(); err != nil {

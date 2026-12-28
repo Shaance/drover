@@ -234,10 +234,18 @@ func settledReport(runDir string, c *callView) []byte {
 	if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
 		return nil
 	}
-	if fi, err := os.Lstat(filepath.Join(runDir, clean)); err != nil || !fi.Mode().IsRegular() {
+	f, err := os.OpenInRoot(runDir, clean)
+	if err != nil {
 		return nil
 	}
-	data, _ = os.ReadFile(filepath.Join(runDir, clean))
+	defer f.Close()
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		return nil
+	}
+	data, err = io.ReadAll(f)
+	if err != nil {
+		return nil
+	}
 	return data
 }
 
@@ -341,33 +349,48 @@ func logsDiff(m *meta, c *callView, stdout, stderr io.Writer) int {
 		}
 	}
 	fmt.Fprintf(stdout, "untracked files (%d):\n", len(untracked))
+	root, rerr := os.OpenRoot(wt)
+	if rerr != nil {
+		return fail(stderr, 1, "logs --diff: open worktree: %v", rerr)
+	}
+	defer root.Close()
 	for _, p := range untracked {
 		fmt.Fprintf(stdout, "--- %s ---\n", p)
-		full := filepath.Join(wt, filepath.FromSlash(p))
-		info, err := os.Lstat(full)
+		rel := filepath.FromSlash(p)
+		info, err := root.Lstat(rel)
 		if err != nil {
 			fmt.Fprintf(stdout, "(unreadable: %v)\n", err)
 			continue
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			if target, rerr := os.Readlink(full); rerr != nil {
-				fmt.Fprintf(stdout, "(unreadable symlink: %v)\n", rerr)
+			if target, lerr := root.Readlink(rel); lerr != nil {
+				fmt.Fprintf(stdout, "(unreadable symlink: %v)\n", lerr)
 			} else {
 				fmt.Fprintf(stdout, "symlink -> %s\n", target)
 			}
 		} else if !info.Mode().IsRegular() {
 			fmt.Fprintf(stdout, "(%s; skipped)\n", info.Mode())
-		} else if f, err := os.Open(full); err != nil {
+		} else if f, err := root.Open(rel); err != nil {
 			fmt.Fprintf(stdout, "(unreadable: %v)\n", err)
 		} else {
-			buf, _ := io.ReadAll(io.LimitReader(f, 64*1024))
+			fi, serr := f.Stat()
+			if serr != nil || !fi.Mode().IsRegular() {
+				f.Close()
+				fmt.Fprintf(stdout, "(non-regular or changed; skipped)\n")
+				continue
+			}
+			buf, readErr := io.ReadAll(io.LimitReader(f, 64*1024))
 			f.Close()
+			if readErr != nil {
+				fmt.Fprintf(stdout, "(read error: %v)\n", readErr)
+				continue
+			}
 			if bytes.IndexByte(buf, 0) >= 0 {
-				fmt.Fprintf(stdout, "<binary file, %d bytes>\n", info.Size())
+				fmt.Fprintf(stdout, "<binary file, %d bytes>\n", fi.Size())
 			} else {
 				writeBytesLine(stdout, buf)
-				if info.Size() > 64*1024 {
-					fmt.Fprintf(stdout, "(truncated at 64 KiB of %d bytes)\n", info.Size())
+				if fi.Size() > 64*1024 {
+					fmt.Fprintf(stdout, "(truncated at 64 KiB of %d bytes)\n", fi.Size())
 				}
 			}
 		}
