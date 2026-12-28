@@ -287,30 +287,21 @@ func RefIsSymbolicAlias(ctx context.Context, repo, branch string) (bool, error) 
 	return false, fmt.Errorf("checkout %s: %w", repo, err)
 }
 
-// canonicalBranch returns the exact-case name of branch as it exists in
-// refs/heads, or "" when no matching branch exists. Exact match wins first;
-// case-insensitive fallback applies only when core.ignorecase is true.
-func canonicalBranch(ctx context.Context, repo, branch string) (string, error) {
+// exactBranchExists reports whether refs/heads/<branch> exists with that exact
+// spelling in for-each-ref. Used alongside RefOID to reject case-only variant
+// spellings that resolve to an existing ref on case-insensitive filesystems
+// regardless of core.ignorecase.
+func exactBranchExists(ctx context.Context, repo, branch string) (bool, error) {
 	out, err := landGitOut(ctx, repo, nil, "for-each-ref", "--format=%(refname:short)", "refs/heads")
 	if err != nil {
-		return "", fmt.Errorf("checkout %s: %w", repo, err)
+		return false, fmt.Errorf("checkout %s: %w", repo, err)
 	}
-	names := strings.Split(out, "\n")
-	for _, name := range names {
-		if name = strings.TrimSpace(name); name == branch && name != "" {
-			return name, nil
+	for _, name := range strings.Split(out, "\n") {
+		if strings.TrimSpace(name) == branch && branch != "" {
+			return true, nil
 		}
 	}
-	ic, _ := landGitOut(ctx, repo, nil, "config", "--bool", "core.ignorecase")
-	if strings.TrimSpace(ic) != "true" {
-		return "", nil
-	}
-	for _, name := range names {
-		if name = strings.TrimSpace(name); name != "" && strings.EqualFold(name, branch) {
-			return name, nil
-		}
-	}
-	return "", nil
+	return false, nil
 }
 
 // CheckRefFormat validates branch via git check-ref-format --branch. The
@@ -550,35 +541,29 @@ func RevalidateTarget(ctx context.Context, repo, ref, expectedHead, expectedBran
 	} else if alias {
 		return fmt.Errorf("branch %s became a symbolic-ref alias during verification; refusing", branch)
 	}
-	if curBranch != "" {
-		if curBranch == branch {
-			return fmt.Errorf("branch %s is now the checked-out branch %q; refusing", branch, curBranch)
-		}
-		cc, err := canonicalBranch(ctx, repo, curBranch)
+	if curBranch != "" && curBranch == branch {
+		return fmt.Errorf("branch %s is now the checked-out branch %q; refusing", branch, curBranch)
+	}
+	if oid, ok, err := RefOID(ctx, repo, branch); err != nil {
+		return err
+	} else if ok {
+		exact, err := exactBranchExists(ctx, repo, branch)
 		if err != nil {
 			return err
 		}
-		cb, err := canonicalBranch(ctx, repo, branch)
-		if err != nil {
-			return err
+		if !exact {
+			return fmt.Errorf("branch %q resolves to an existing ref with different case; pass the exact branch spelling", branch)
 		}
-		if cc != "" && cc == cb {
-			return fmt.Errorf("branch %s is now the checked-out branch %q; refusing", branch, curBranch)
+		if casOld != strings.Repeat("0", 40) && oid != casOld {
+			return fmt.Errorf("branch %s moved from %s during verification; refusing", branch, casOld)
 		}
+	} else if casOld != strings.Repeat("0", 40) {
+		return fmt.Errorf("branch %s moved from %s during verification; refusing", branch, casOld)
 	}
 	if elsewhere, err := BranchCheckedElsewhere(ctx, repo, branch); err != nil {
 		return err
 	} else if elsewhere {
 		return fmt.Errorf("branch %s became checked out elsewhere during verification; refusing", branch)
-	}
-	if casOld != strings.Repeat("0", 40) {
-		oid, ok, err := RefOID(ctx, repo, branch)
-		if err != nil {
-			return err
-		}
-		if !ok || oid != casOld {
-			return fmt.Errorf("branch %s moved from %s during verification; refusing", branch, casOld)
-		}
 	}
 	return nil
 }
@@ -618,11 +603,16 @@ func ResolveTarget(ctx context.Context, repo, base, into string, commit, squash,
 		} else if alias {
 			return nil, fmt.Errorf("branch %s is a symbolic-ref alias; land onto its target directly", into)
 		}
-		// Canonicalize case-variant names on case-insensitive filesystems.
-		if canon, err := canonicalBranch(ctx, repo, into); err != nil {
+		if _, ok, err := RefOID(ctx, repo, into); err != nil {
 			return nil, err
-		} else if canon != "" && canon != into {
-			into = canon
+		} else if ok {
+			exact, err := exactBranchExists(ctx, repo, into)
+			if err != nil {
+				return nil, err
+			}
+			if !exact {
+				return nil, fmt.Errorf("branch %q resolves to an existing ref with different case; pass the exact branch spelling", into)
+			}
 		}
 		t.Current = into == curBranch
 		t.Ref = "refs/heads/" + into
