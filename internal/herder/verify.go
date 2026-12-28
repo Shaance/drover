@@ -247,6 +247,19 @@ func (b *Backend) settleVerified(ctx context.Context, call engine.DirectCall, ru
 		}
 		receipt.ChangedFiles = local
 	}
+	// Bind the receipt to the verified content: snapshot the worktree's
+	// changed files into a scratch index at the call's base and record the
+	// resulting tree OID, so a later land detects any content, symlink or
+	// mode tamper that kept the same filename set. Best-effort: a snapshot
+	// failure leaves TreeOID empty and land requires combined verification
+	// for that packet instead of trusting the receipt's content.
+	if v.Verdict == "pass" && receipt.ScopeOK && worktree != "" && len(receipt.ChangedFiles) > 0 {
+		if tree, _, err := checkout.Snapshot(ctx, checkout.LandPacket{
+			ID: runID, Worktree: worktree, BaseSHA: call.Direct.BaseSHA(), ChangedFiles: receipt.ChangedFiles,
+		}); err == nil {
+			receipt.TreeOID = tree
+		}
+	}
 	if err := b.checkPin(ctx); err != nil {
 		return engine.DirectOutcome{}, fmt.Errorf("checkout pin: %w", err)
 	}

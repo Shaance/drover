@@ -144,6 +144,13 @@ type VerifyReceipt struct {
 	ScopeOK      bool          `json:"scope_ok"`
 	Checks       []CheckResult `json:"checks,omitempty"`
 	ChangedFiles []string      `json:"changed_files,omitempty"`
+	// TreeOID is the git tree OID of the verified changed files snapshotted
+	// against the call's base at settle time. It binds the receipt to the
+	// exact verified content and modes, so a later land detects any in-place
+	// edit, symlink replacement or +x change that kept the same filename
+	// set. Empty on receipts written before this field existed; land treats
+	// those as unverified content and requires combined verification.
+	TreeOID string `json:"tree_oid,omitempty"`
 }
 
 type Call struct {

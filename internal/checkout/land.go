@@ -30,16 +30,79 @@ func (e *LandConflict) Error() string {
 	return "merge conflict in " + strings.Join(e.Paths, ", ")
 }
 
-// identEnv supplies a fallback author/committer identity through the
-// environment for the keys the repo does not configure, so CommitTree works
-// on a repo without user.name or user.email. A configured key wins.
-func identEnv(ctx context.Context, repo string) []string {
-	var env []string
-	if _, err := gitOut(ctx, repo, nil, "config", "user.name"); err != nil {
-		env = append(env, "GIT_AUTHOR_NAME=drover", "GIT_COMMITTER_NAME=drover")
+// landGitEnvVars lists the repo-selecting GIT_* environment variables that
+// must not leak from the caller's environment into a landing subprocess: an
+// ambient GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE would silently redirect
+// the operation to a foreign repository, checkout or index.
+var landGitEnvVars = []string{
+	"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+	"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"GIT_NAMESPACE", "GIT_PREFIX",
+}
+
+// stripLandGitEnv returns env without the repo-selecting GIT_* variables.
+func stripLandGitEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		key, _, _ := strings.Cut(kv, "=")
+		if slices.Contains(landGitEnvVars, key) {
+			continue
+		}
+		out = append(out, kv)
 	}
-	if _, err := gitOut(ctx, repo, nil, "config", "user.email"); err != nil {
-		env = append(env, "GIT_AUTHOR_EMAIL=drover@localhost", "GIT_COMMITTER_EMAIL=drover@localhost")
+	return out
+}
+
+// landGitCmd builds a git invocation for landing operations. Beyond what
+// gitCmd does, it strips the caller's repo-selecting GIT_* variables, disables
+// repo-configured hooks (core.hooksPath=/dev/null) so no post-index-change,
+// post-checkout or post-merge program runs, and passes --literal-pathspecs so
+// glob metacharacters and magic signatures in a verified filename stage
+// exactly that file and no other.
+func landGitCmd(ctx context.Context, repo string, env []string, args ...string) *exec.Cmd {
+	argv := append([]string{"-C", repo, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "--literal-pathspecs"}, args...)
+	cmd := exec.CommandContext(ctx, "git", argv...)
+	cmd.Env = append(stripLandGitEnv(os.Environ()), "GIT_OPTIONAL_LOCKS=0")
+	cmd.Env = append(cmd.Env, env...)
+	return cmd
+}
+
+// landGitOut runs a land git command and returns its stdout.
+func landGitOut(ctx context.Context, repo string, env []string, args ...string) (string, error) {
+	cmd := landGitCmd(ctx, repo, env, args...)
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(errBuf.String()))
+	}
+	return out.String(), nil
+}
+
+// identEnv supplies a fallback author/committer identity through the
+// environment for the keys the repo does not configure and the caller has not
+// already set, so CommitTree works on a repo without user.name or
+// user.email. A configured key or a caller-set GIT_AUTHOR_*/GIT_COMMITTER_*
+// variable wins.
+func identEnv(ctx context.Context, repo string) []string {
+	_, nameErr := landGitOut(ctx, repo, nil, "config", "user.name")
+	_, emailErr := landGitOut(ctx, repo, nil, "config", "user.email")
+	var env []string
+	if nameErr != nil {
+		if os.Getenv("GIT_AUTHOR_NAME") == "" {
+			env = append(env, "GIT_AUTHOR_NAME=drover")
+		}
+		if os.Getenv("GIT_COMMITTER_NAME") == "" {
+			env = append(env, "GIT_COMMITTER_NAME=drover")
+		}
+	}
+	if emailErr != nil {
+		if os.Getenv("GIT_AUTHOR_EMAIL") == "" {
+			env = append(env, "GIT_AUTHOR_EMAIL=drover@localhost")
+		}
+		if os.Getenv("GIT_COMMITTER_EMAIL") == "" {
+			env = append(env, "GIT_COMMITTER_EMAIL=drover@localhost")
+		}
 	}
 	return env
 }
@@ -49,7 +112,7 @@ func identEnv(ctx context.Context, repo string) []string {
 // snapshot commit whose single parent is p.BaseSHA. The worktree's real
 // index is never opened for writing, and no hook or configured filter runs;
 // untracked files, deletions, symlinks, binary blobs and executable modes
-// are staged with full fidelity.
+// are staged with full fidelity. An empty ChangedFiles skips the git add.
 func Snapshot(ctx context.Context, p LandPacket) (tree, snap string, err error) {
 	fa, _, err := filterArgs(ctx, p.Worktree)
 	if err != nil {
@@ -61,17 +124,19 @@ func Snapshot(ctx context.Context, p LandPacket) (tree, snap string, err error) 
 	}
 	defer os.RemoveAll(dir)
 	env := []string{"GIT_INDEX_FILE=" + filepath.Join(dir, "index")}
-	if _, err := gitOut(ctx, p.Worktree, env, slices.Concat(fa, []string{"read-tree", p.BaseSHA})...); err != nil {
+	if _, err := landGitOut(ctx, p.Worktree, env, slices.Concat(fa, []string{"read-tree", p.BaseSHA})...); err != nil {
 		return "", "", fmt.Errorf("land %s: read-tree: %w", p.ID, err)
 	}
-	cmd := gitCmd(ctx, p.Worktree, env, slices.Concat(fa, []string{"add", "--pathspec-from-file=-", "--pathspec-file-nul", "--all"})...)
-	cmd.Stdin = strings.NewReader(strings.Join(p.ChangedFiles, "\x00") + "\x00")
-	var errBuf bytes.Buffer
-	cmd.Stderr = &errBuf
-	if err := cmd.Run(); err != nil {
-		return "", "", fmt.Errorf("land %s: git add: %w: %s", p.ID, err, strings.TrimSpace(errBuf.String()))
+	if len(p.ChangedFiles) > 0 {
+		cmd := landGitCmd(ctx, p.Worktree, env, slices.Concat(fa, []string{"add", "--pathspec-from-file=-", "--pathspec-file-nul", "--all"})...)
+		cmd.Stdin = strings.NewReader(strings.Join(p.ChangedFiles, "\x00") + "\x00")
+		var errBuf bytes.Buffer
+		cmd.Stderr = &errBuf
+		if err := cmd.Run(); err != nil {
+			return "", "", fmt.Errorf("land %s: git add: %w: %s", p.ID, err, strings.TrimSpace(errBuf.String()))
+		}
 	}
-	out, err := gitOut(ctx, p.Worktree, env, slices.Concat(fa, []string{"write-tree"})...)
+	out, err := landGitOut(ctx, p.Worktree, env, slices.Concat(fa, []string{"write-tree"})...)
 	if err != nil {
 		return "", "", fmt.Errorf("land %s: write-tree: %w", p.ID, err)
 	}
@@ -91,7 +156,7 @@ func CommitTree(ctx context.Context, repo, tree string, parents []string, msg st
 		args = append(args, "-p", p)
 	}
 	args = append(args, "-m", msg)
-	out, err := gitOut(ctx, repo, identEnv(ctx, repo), args...)
+	out, err := landGitOut(ctx, repo, identEnv(ctx, repo), args...)
 	if err != nil {
 		return "", fmt.Errorf("checkout %s: %w", repo, err)
 	}
@@ -101,29 +166,34 @@ func CommitTree(ctx context.Context, repo, tree string, parents []string, msg st
 // MergeOnto composes snap onto cur inside repo's object database with merge
 // base base and returns the merged tree OID. On conflict it returns a
 // *LandConflict naming the conflicting paths; no ref or checkout is touched
-// either way, so a refusal leaves the target exactly as it was.
+// either way, so a refusal leaves the target exactly as it was. The -z output
+// is NUL-delimited, so quoted, UTF-8 or newline-bearing paths survive
+// verbatim in conflict reporting.
 func MergeOnto(ctx context.Context, repo, base, cur, snap string) (string, error) {
-	cmd := gitCmd(ctx, repo, nil, "merge-tree", "--write-tree", "--name-only", "--merge-base="+base, cur, snap)
+	cmd := landGitCmd(ctx, repo, nil, "merge-tree", "--write-tree", "--name-only", "-z", "--merge-base="+base, cur, snap)
 	var out, errBuf bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errBuf
 	err := cmd.Run()
-	lines := strings.Split(out.String(), "\n")
+	tokens := strings.Split(out.String(), "\x00")
 	if err == nil {
-		return strings.TrimSpace(lines[0]), nil
+		if len(tokens) == 0 || tokens[0] == "" {
+			return "", fmt.Errorf("checkout %s: git merge-tree: empty tree OID in output %q", repo, out.String())
+		}
+		return tokens[0], nil
 	}
 	var exitErr *exec.ExitError
 	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
 		return "", fmt.Errorf("checkout %s: git merge-tree: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
 	}
-	// Conflict exit: line 0 is the tree, the lines up to the first blank
-	// line name the conflicting paths (--name-only).
+	// Conflict exit: token 0 is the tree, the tokens up to the first empty
+	// one name the conflicting paths (--name-only -z).
 	var paths []string
-	for _, l := range lines[1:] {
-		if l == "" {
+	for _, t := range tokens[1:] {
+		if t == "" {
 			break
 		}
-		paths = append(paths, l)
+		paths = append(paths, t)
 	}
 	if len(paths) == 0 {
 		return "", fmt.Errorf("checkout %s: git merge-tree: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
@@ -155,7 +225,7 @@ func LandChangedFiles(ctx context.Context, dir, baseSHA string) ([]string, error
 	}
 	defer os.RemoveAll(tmp)
 	env := []string{"GIT_INDEX_FILE=" + filepath.Join(tmp, "index")}
-	if _, err := gitOut(ctx, dir, env, slices.Concat(fa, []string{"read-tree", baseSHA})...); err != nil {
+	if _, err := landGitOut(ctx, dir, env, slices.Concat(fa, []string{"read-tree", baseSHA})...); err != nil {
 		return nil, err
 	}
 	seen := map[string]bool{}
@@ -168,12 +238,12 @@ func LandChangedFiles(ctx context.Context, dir, baseSHA string) ([]string, error
 			}
 		}
 	}
-	diff, err := gitOut(ctx, dir, env, slices.Concat(fa, []string{"diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "--no-renames", baseSHA, "--"})...)
+	diff, err := landGitOut(ctx, dir, env, slices.Concat(fa, []string{"diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "--no-renames", baseSHA, "--"})...)
 	if err != nil {
 		return nil, err
 	}
 	add(diff)
-	others, err := gitOut(ctx, dir, env, slices.Concat(fa, []string{"ls-files", "--others", "--exclude-standard", "-z"})...)
+	others, err := landGitOut(ctx, dir, env, slices.Concat(fa, []string{"ls-files", "--others", "--exclude-standard", "-z"})...)
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +254,7 @@ func LandChangedFiles(ctx context.Context, dir, baseSHA string) ([]string, error
 
 // HeadRev returns the verified HEAD commit OID of repo.
 func HeadRev(ctx context.Context, repo string) (string, error) {
-	out, err := gitOut(ctx, repo, nil, "rev-parse", "--verify", "HEAD")
+	out, err := landGitOut(ctx, repo, nil, "rev-parse", "--verify", "HEAD")
 	if err != nil {
 		return "", notWorkTree(repo, err)
 	}
@@ -192,22 +262,29 @@ func HeadRev(ctx context.Context, repo string) (string, error) {
 }
 
 // CurrentBranch returns the short name of the branch repo has checked out,
-// or "" when HEAD is detached.
+// or "" when HEAD is detached. It resolves HEAD through symbolic-ref so the
+// exact refs/heads/... identity is used, not rev-parse's abbreviation, which
+// can collide with other ref names.
 func CurrentBranch(ctx context.Context, repo string) (string, error) {
-	out, err := gitOut(ctx, repo, nil, "rev-parse", "--abbrev-ref", "HEAD")
+	out, err := landGitOut(ctx, repo, nil, "symbolic-ref", "-q", "HEAD")
 	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return "", nil // detached HEAD
+		}
 		return "", fmt.Errorf("checkout %s: %w", repo, err)
 	}
-	if b := strings.TrimSpace(out); b != "HEAD" {
+	ref := strings.TrimSpace(out)
+	if b, ok := strings.CutPrefix(ref, "refs/heads/"); ok {
 		return b, nil
 	}
-	return "", nil
+	return "", fmt.Errorf("checkout %s: HEAD points at non-branch ref %q", repo, ref)
 }
 
 // RefOID returns the OID refs/heads/branch points at; ok is false when the
 // branch does not exist.
 func RefOID(ctx context.Context, repo, branch string) (oid string, ok bool, err error) {
-	out, err := gitOut(ctx, repo, nil, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch)
+	out, err := landGitOut(ctx, repo, nil, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch)
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
@@ -218,10 +295,36 @@ func RefOID(ctx context.Context, repo, branch string) (oid string, ok bool, err 
 	return strings.TrimSpace(out), true, nil
 }
 
+// RefIsSymbolicAlias reports whether refs/heads/branch is itself a symbolic
+// ref (an alias pointing at another ref). update-ref dereferences symbolic
+// refs by default, so landing onto an alias would advance its target behind
+// the occupancy check's back; callers must refuse such branches.
+func RefIsSymbolicAlias(ctx context.Context, repo, branch string) (bool, error) {
+	err := landGitCmd(ctx, repo, nil, "symbolic-ref", "-q", "refs/heads/"+branch).Run()
+	if err == nil {
+		return true, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return false, nil
+	}
+	return false, fmt.Errorf("checkout %s: %w", repo, err)
+}
+
+// CheckRefFormat validates branch as a branch name via git check-ref-format
+// --branch, refusing refnames like "main@{0}" or "../evil" upfront instead of
+// failing late inside a ref transaction.
+func CheckRefFormat(ctx context.Context, repo, branch string) error {
+	if err := landGitCmd(ctx, repo, nil, "check-ref-format", "--branch", branch).Run(); err != nil {
+		return fmt.Errorf("checkout %s: invalid branch name %q: %w", repo, branch, err)
+	}
+	return nil
+}
+
 // BranchCheckedElsewhere reports whether refs/heads/branch is checked out in
 // a worktree other than repo itself.
 func BranchCheckedElsewhere(ctx context.Context, repo, branch string) (bool, error) {
-	out, err := gitOut(ctx, repo, nil, "worktree", "list", "--porcelain")
+	out, err := landGitOut(ctx, repo, nil, "worktree", "list", "--porcelain")
 	if err != nil {
 		return false, fmt.Errorf("checkout %s: %w", repo, err)
 	}
@@ -251,7 +354,7 @@ func sameDir(a, b string) bool {
 
 // IsAncestor reports whether base is an ancestor of head.
 func IsAncestor(ctx context.Context, repo, base, head string) (bool, error) {
-	err := gitCmd(ctx, repo, nil, "merge-base", "--is-ancestor", base, head).Run()
+	err := landGitCmd(ctx, repo, nil, "merge-base", "--is-ancestor", base, head).Run()
 	if err == nil {
 		return true, nil
 	}
@@ -262,11 +365,47 @@ func IsAncestor(ctx context.Context, repo, base, head string) (bool, error) {
 	return false, fmt.Errorf("checkout %s: git merge-base: %w", repo, err)
 }
 
+// TreeDeltaNames lists the paths that differ between the from and to
+// commits, NUL-delimited and sorted. This is the actual composed tree delta
+// a landing would write, used for untracked/ignored collision checks.
+func TreeDeltaNames(ctx context.Context, repo, from, to string) ([]string, error) {
+	out, err := landGitOut(ctx, repo, nil, "diff", "--name-only", "-z", "--no-renames", from, to, "--")
+	if err != nil {
+		return nil, fmt.Errorf("checkout %s: %w", repo, err)
+	}
+	var paths []string
+	for _, p := range strings.Split(out, "\x00") {
+		if p != "" {
+			paths = append(paths, p)
+		}
+	}
+	slices.Sort(paths)
+	return paths, nil
+}
+
+// UntrackedAndIgnored lists every untracked path in the worktree, ignored
+// files included (no --exclude-standard), NUL-delimited and sorted. A landing
+// must not overwrite any of them, ignored or not.
+func UntrackedAndIgnored(ctx context.Context, repo string) ([]string, error) {
+	out, err := landGitOut(ctx, repo, nil, "ls-files", "--others", "-z")
+	if err != nil {
+		return nil, fmt.Errorf("checkout %s: %w", repo, err)
+	}
+	var paths []string
+	for _, p := range strings.Split(out, "\x00") {
+		if p != "" {
+			paths = append(paths, p)
+		}
+	}
+	slices.Sort(paths)
+	return paths, nil
+}
+
 // MaterializeUncommitted stages finalTree onto the checkout at targetHead
 // and writes the changed files, via a two-tree read-tree -m -u. It refuses
 // when an untracked file would be clobbered, leaving the checkout untouched.
 func MaterializeUncommitted(ctx context.Context, repo, targetHead, finalTree string) error {
-	if _, err := gitOut(ctx, repo, nil, "read-tree", "-m", "-u", targetHead, finalTree); err != nil {
+	if _, err := landGitOut(ctx, repo, nil, "read-tree", "-m", "-u", targetHead, finalTree); err != nil {
 		return fmt.Errorf("checkout %s: %w", repo, err)
 	}
 	return nil
@@ -275,23 +414,36 @@ func MaterializeUncommitted(ctx context.Context, repo, targetHead, finalTree str
 // UpdateRefCAS atomically moves ref to newOID, refusing when ref no longer
 // points at oldOID; the zero OID means ref must not yet exist.
 func UpdateRefCAS(ctx context.Context, repo, ref, newOID, oldOID string) error {
-	if _, err := gitOut(ctx, repo, nil, "update-ref", ref, newOID, oldOID); err != nil {
+	if _, err := landGitOut(ctx, repo, nil, "update-ref", ref, newOID, oldOID); err != nil {
 		return fmt.Errorf("checkout %s: %w", repo, err)
 	}
 	return nil
 }
 
-// MergeFFOnly fast-forwards the checked-out branch to commit.
+// MergeFFOnly fast-forwards the checked-out branch to commit. It passes
+// --no-overwrite-ignore so an ignored local file at a path the landing adds
+// is preserved and the merge refuses, and --no-squash so a repository
+// branch.<name>.mergeOptions=--squash default cannot silently leave HEAD
+// unmoved. After the merge it verifies HEAD actually points at commit, so a
+// configuration that declines the fast-forward cannot be recorded as a
+// successful landing.
 func MergeFFOnly(ctx context.Context, repo, commit string) error {
-	if _, err := gitOut(ctx, repo, nil, "merge", "--ff-only", commit); err != nil {
+	if _, err := landGitOut(ctx, repo, nil, "merge", "--ff-only", "--no-overwrite-ignore", "--no-squash", commit); err != nil {
 		return fmt.Errorf("checkout %s: %w", repo, err)
+	}
+	head, err := HeadRev(ctx, repo)
+	if err != nil {
+		return err
+	}
+	if head != commit {
+		return fmt.Errorf("checkout %s: merge --ff-only exited 0 but HEAD is %s, want %s; refusing to record a landing that did not publish", repo, head, commit)
 	}
 	return nil
 }
 
 // AddDetached creates a detached worktree of repo at dir pinned to commit.
 func AddDetached(ctx context.Context, repo, dir, commit string) error {
-	if _, err := gitOut(ctx, repo, nil, "worktree", "add", "--detach", dir, commit); err != nil {
+	if _, err := landGitOut(ctx, repo, nil, "worktree", "add", "--detach", dir, commit); err != nil {
 		return fmt.Errorf("checkout %s: %w", repo, err)
 	}
 	return nil
@@ -299,7 +451,7 @@ func AddDetached(ctx context.Context, repo, dir, commit string) error {
 
 // RemoveWorktree force-removes the worktree at dir.
 func RemoveWorktree(ctx context.Context, repo, dir string) error {
-	if _, err := gitOut(ctx, repo, nil, "worktree", "remove", "--force", dir); err != nil {
+	if _, err := landGitOut(ctx, repo, nil, "worktree", "remove", "--force", dir); err != nil {
 		return fmt.Errorf("checkout %s: %w", repo, err)
 	}
 	return nil
