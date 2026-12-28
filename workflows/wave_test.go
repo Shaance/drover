@@ -194,6 +194,15 @@ func TestWaveUpfrontValidation(t *testing.T) {
 		{"empty checks", `{"default_model": "opus", "packets": [
 			{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": []}
 		]}`, "non-empty checks list"},
+		{"no checks key and no default", `{"default_model": "opus", "packets": [
+			{"id": "p1", "prompt": "A.", "paths": ["a"]}
+		]}`, "non-empty checks list"},
+		{"empty default_checks", `{"default_model": "opus", "default_checks": [], "packets": [
+			{"id": "p1", "prompt": "A.", "paths": ["a"]}
+		]}`, "default_checks must be a non-empty list"},
+		{"default_checks empty entry", `{"default_model": "opus", "default_checks": [""], "packets": [
+			{"id": "p1", "prompt": "A.", "paths": ["a"]}
+		]}`, "default_checks has an empty check"},
 		{"empty check entry", `{"default_model": "opus", "packets": [
 			{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": [""]}
 		]}`, "has an empty check"},
@@ -505,5 +514,140 @@ func TestWaveTrailingSlashPaths(t *testing.T) {
 	}
 	if got := by["p2"].Direct.Paths(); len(got) != 1 || got[0] != "other" {
 		t.Errorf("p2 dispatched paths = %v, want [other] normalized", got)
+	}
+}
+
+// TestWaveDefaultChecks: packets without their own checks/ignore_globs
+// inherit the top-level default_checks/default_ignore_globs, and a packet
+// with its own values keeps them.
+func TestWaveDefaultChecks(t *testing.T) {
+	argsJSON := `{
+		"default_model": "opus",
+		"default_checks": ["make default"],
+		"default_ignore_globs": ["*.log"],
+		"packets": [
+			{"id": "p1", "prompt": "A.", "paths": ["a"]},
+			{"id": "p2", "prompt": "B.", "paths": ["b"], "checks": ["make b"], "ignore_globs": ["*.tmp"]}
+		]
+	}`
+	okOutcome := func(run, wt string) engine.DirectOutcome {
+		return engine.DirectOK("", run, wt, engine.VerifyReceipt{Verdict: "pass", ScopeOK: true})
+	}
+	outcomes := map[string]engine.DirectOutcome{"p1": okOutcome("run-p1", "/wt/p1"), "p2": okOutcome("run-p2", "/wt/p2")}
+	h := newWaveRun(t, argsJSON, outcomes, nil)
+	res := decodeWave(t, h.run())
+	if len(res.Passed) != 2 {
+		t.Fatalf("passed %v, want both packets", res.Passed)
+	}
+	by := directByLabel(h.fake.directs)
+	if got := by["p1"].Direct.Checks(); len(got) != 1 || got[0] != "make default" {
+		t.Errorf("p1 checks %v, want the inherited [make default]", got)
+	}
+	if got := by["p1"].Direct.IgnoreGlobs(); len(got) != 1 || got[0] != "*.log" {
+		t.Errorf("p1 ignore_globs %v, want the inherited [*.log]", got)
+	}
+	if got := by["p2"].Direct.Checks(); len(got) != 1 || got[0] != "make b" {
+		t.Errorf("p2 checks %v, want its own [make b]", got)
+	}
+	if got := by["p2"].Direct.IgnoreGlobs(); len(got) != 1 || got[0] != "*.tmp" {
+		t.Errorf("p2 ignore_globs %v, want its own [*.tmp]", got)
+	}
+}
+
+// flatReviewArgs is two passing packets with a two-member review panel.
+const flatReviewArgs = `{
+	"default_model": "opus",
+	"packets": [
+		{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]},
+		{"id": "p2", "prompt": "B.", "paths": ["b"], "checks": ["cb"]}
+	],
+	"review": {"members": [{"model": "astra"}, {"model": "neon"}]}
+}`
+
+func flatReviewReports() map[string]string {
+	return map[string]string{
+		"review-p1-astra": "r1a", "review-p1-neon": "r1n",
+		"review-p2-astra": "r2a", "review-p2-neon": "r2n",
+	}
+}
+
+// TestWaveFlatReviews: the post-implement reviews of every passing packet
+// run in ONE flat parallel() with one fixed slot per (packet, member) pair,
+// so all four review calls share the single review frame main/parallel1
+// instead of waiting for one packet's whole panel before the next starts.
+func TestWaveFlatReviews(t *testing.T) {
+	okOutcome := func(run, wt string) engine.DirectOutcome {
+		return engine.DirectOK("", run, wt, engine.VerifyReceipt{Verdict: "pass", ScopeOK: true})
+	}
+	outcomes := map[string]engine.DirectOutcome{"p1": okOutcome("run-p1", "/wt/p1"), "p2": okOutcome("run-p2", "/wt/p2")}
+	h := newWaveRun(t, flatReviewArgs, outcomes, flatReviewReports())
+	res := decodeWave(t, h.run())
+	if len(res.Reviews) != 2 {
+		t.Fatalf("reviews %+v, want one entry per packet", res.Reviews)
+	}
+	wantPath := map[string]string{
+		"review-p1-astra": "main/parallel1[0]/agent0",
+		"review-p1-neon":  "main/parallel1[1]/agent0",
+		"review-p2-astra": "main/parallel1[2]/agent0",
+		"review-p2-neon":  "main/parallel1[3]/agent0",
+	}
+	if len(h.fake.calls) != 4 {
+		t.Fatalf("want 4 review calls, got %d", len(h.fake.calls))
+	}
+	for _, c := range h.fake.calls {
+		if c.Path != wantPath[c.Options.Label] {
+			t.Errorf("call %s path %q, want %q (one flat review frame)", c.Options.Label, c.Path, wantPath[c.Options.Label])
+		}
+	}
+}
+
+// TestWaveResumeReviewStability: when packet p1 fails in the first invocation
+// and recovers on resume, its review calls fill their own fixed slots and
+// p2's journaled review keys never shift, so p2's reviews replay with zero
+// executor calls instead of re-dispatching under moved keys.
+func TestWaveResumeReviewStability(t *testing.T) {
+	okOutcome := func(run, wt string) engine.DirectOutcome {
+		return engine.DirectOK("", run, wt, engine.VerifyReceipt{Verdict: "pass", ScopeOK: true})
+	}
+	outcomes := map[string]engine.DirectOutcome{
+		"p1": engine.DirectFailed("", "run-p1", "/wt/p1", "writer crashed"),
+		"p2": okOutcome("run-p2", "/wt/p2"),
+	}
+	h := newWaveRun(t, flatReviewArgs, outcomes, flatReviewReports())
+	res1 := decodeWave(t, h.run())
+	if len(res1.Passed) != 1 || res1.Passed[0] != "p2" || len(res1.Failed) != 1 || res1.Failed[0] != "p1" {
+		t.Fatalf("run 1 passed %v failed %v, want [p2] [p1]", res1.Passed, res1.Failed)
+	}
+	if len(res1.Reviews) != 1 || res1.Reviews[0].ID != "p2" {
+		t.Fatalf("run 1 reviews %+v, want only p2", res1.Reviews)
+	}
+	if n := len(h.fake.calls); n != 2 {
+		t.Fatalf("run 1 made %d review calls, want 2 (p1's slots are no-ops)", n)
+	}
+	for _, c := range h.fake.calls {
+		if !strings.HasPrefix(c.Options.Label, "review-p2-") {
+			t.Errorf("run 1 call %s, want only p2 reviews", c.Options.Label)
+		}
+	}
+	// p1 recovers: the resume retries its implement at attempt 2.
+	h.fake.outcomes["p1"] = okOutcome("run-p1b", "/wt/p1")
+	res2 := decodeWave(t, h.resume())
+	if len(res2.Passed) != 2 || len(res2.Failed) != 0 || len(res2.Reviews) != 2 {
+		t.Fatalf("resume passed %v failed %v reviews %+v, want both passing with reviews", res2.Passed, res2.Failed, res2.Reviews)
+	}
+	if n := len(h.fake.directs); n != 1 || h.fake.directs[0].Label != "p1" {
+		t.Errorf("resume direct calls %+v, want only p1's retry", h.fake.directs)
+	}
+	if n := len(h.fake.calls); n != 2 {
+		t.Fatalf("resume made %d review calls, want exactly p1's 2 (p2 replays)", n)
+	}
+	wantPath := map[string]string{
+		"review-p1-astra": "main/parallel1[0]/agent0",
+		"review-p1-neon":  "main/parallel1[1]/agent0",
+	}
+	for _, c := range h.fake.calls {
+		if c.Path != wantPath[c.Options.Label] {
+			t.Errorf("resume call %s path %q, want its fixed slot %q", c.Options.Label, c.Path, wantPath[c.Options.Label])
+		}
 	}
 }

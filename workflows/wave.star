@@ -4,8 +4,10 @@
 # review stage runs on every passing packet's worktree afterwards.
 #
 # args: packets: non-empty list of {id, prompt, model?, effort?, paths,
-# checks, ignore_globs?, allow_overlap?}. Omitted model/effort inherit the
-# top-level default_model/default_effort. phase: optional fan-out phase name
+# checks?, ignore_globs?, allow_overlap?}. Omitted model/effort inherit the
+# top-level default_model/default_effort; omitted checks/ignore_globs inherit
+# the top-level default_checks/default_ignore_globs (default_checks must be a
+# non-empty list of non-empty strings when given). phase: optional fan-out phase name
 # (default "implement"). review: optional {members: [{model, effort?, role?}],
 # contract?, artifact_dir?}; after the wave, each passing packet gets a
 # "review" phase parallel() of read-only agent() calls, one per member, with
@@ -48,7 +50,13 @@ def _check_path(pid, p):
         if seg == "" or seg == "." or seg == "..":
             fail("wave: packet " + pid + " path " + p + " has a bad segment " + seg)
 
-def _validate(packets, review):
+def _validate(packets, review, default_checks, default_globs):
+    if default_checks != None:
+        if not default_checks:
+            fail("wave: default_checks must be a non-empty list")
+        for c in default_checks:
+            if not c:
+                fail("wave: default_checks has an empty check")
     if not packets:
         fail("wave: args needs a non-empty packets list")
     seen = {}
@@ -63,14 +71,15 @@ def _validate(packets, review):
             fail("wave: packet " + pid + " needs a prompt")
         if not p.get("paths"):
             fail("wave: packet " + pid + " needs a non-empty paths list")
-        if not p.get("checks"):
+        checks = p.get("checks") or default_checks
+        if not checks:
             fail("wave: packet " + pid + " needs a non-empty checks list")
         for path in p["paths"]:
             _check_path(pid, path)
-        for c in p["checks"]:
+        for c in checks:
             if not c:
                 fail("wave: packet " + pid + " has an empty check")
-        for g in p.get("ignore_globs") or []:
+        for g in p.get("ignore_globs") or default_globs:
             if not g:
                 fail("wave: packet " + pid + " has an empty ignore_globs entry")
     # Pairwise-disjoint paths across the packets that do not allow overlap.
@@ -95,14 +104,14 @@ def _validate(packets, review):
                 fail("wave: duplicate review member model " + m["model"])
             models[m["model"]] = True
 
-def _implement_thunk(p, model, effort):
+def _implement_thunk(p, model, effort, checks, globs):
     return lambda: implement(
         p["prompt"],
         model = model,
         effort = effort,
         paths = p["paths"],
-        checks = p["checks"],
-        ignore_globs = p.get("ignore_globs") or [],
+        checks = checks,
+        ignore_globs = globs,
         label = p["id"],
         allow_overlap = p.get("allow_overlap") or False,
     )
@@ -121,7 +130,9 @@ def main():
     phase(args.get("phase") or "implement")
     packets = args.get("packets")
     review = args.get("review")
-    _validate(packets, review)
+    default_checks = args.get("default_checks")
+    default_globs = args.get("default_ignore_globs") or []
+    _validate(packets, review, default_checks, default_globs)
     default_model = args.get("default_model")
     default_effort = args.get("default_effort") or ""
     thunks = []
@@ -129,7 +140,8 @@ def main():
         model = p.get("model") or default_model
         if not model:
             fail("wave: packet " + p["id"] + " has no model and no default_model")
-        thunks.append(_implement_thunk(p, model, p.get("effort") or default_effort))
+        thunks.append(_implement_thunk(p, model, p.get("effort") or default_effort,
+            p.get("checks") or default_checks, p.get("ignore_globs") or default_globs))
     results = parallel(thunks)
     entries = []
     passed = []
@@ -156,11 +168,20 @@ def main():
         contract = review.get("contract") or ""
         artifact_dir = review.get("artifact_dir") or ""
         phase("review")
+        # One fixed slot per (packet, member) pair in packet order, with a
+        # no-op thunk for each member of a failed packet: a single flat
+        # parallel() reviews every passing packet at once and keeps each
+        # review's call-tree position stable, so a packet that recovers on
+        # resume fills its own slots without shifting any sibling's
+        # journaled review keys (the ship.star C3 pattern).
+        slots = []
         for i in range(len(packets)):
             r = results[i]
-            if r["status"] != "ok":
-                continue
             pid = packets[i]["id"]
+            if r["status"] != "ok":
+                for m in members:
+                    slots.append(lambda: None)
+                continue
             blocks = [
                 "Read-only review of packet " + pid + ": edit no files.",
                 "Worktree: " + r["worktree"],
@@ -171,22 +192,29 @@ def main():
             if contract:
                 blocks.append(contract)
             prompt = "\n".join(blocks)
-            rthunks = []
             for m in members:
                 role = m.get("role") or "Reviewer"
                 artifact = ""
                 if artifact_dir:
                     artifact = artifact_dir + "/" + pid + "-" + m["model"] + ".md"
-                rthunks.append(_review_thunk(pid, prompt + "\n\nYou are the " + role + ".", m, artifact))
-            refs = parallel(rthunks)
+                slots.append(_review_thunk(pid, prompt + "\n\nYou are the " + role + ".", m, artifact))
+        refs = parallel(slots)
+        k = 0
+        for i in range(len(packets)):
+            r = results[i]
+            if r["status"] != "ok":
+                k += len(members)
+                continue
+            pid = packets[i]["id"]
             reviews.append({
                 "id": pid,
                 "worktree": r["worktree"],
                 "reviews": [
-                    {"model": members[j]["model"], "role": members[j].get("role") or "Reviewer", "value": refs[j]}
+                    {"model": members[j]["model"], "role": members[j].get("role") or "Reviewer", "value": refs[k + j]}
                     for j in range(len(members))
                 ],
             })
+            k += len(members)
     return {
         "packets": entries,
         "passed": passed,
