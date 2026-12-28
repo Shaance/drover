@@ -80,7 +80,7 @@ func readMeta(runDir string) (*meta, error) {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, fmt.Errorf("meta.json: %w", err)
 	}
-	if len(raw.MaxUSD) > 0 {
+	if len(raw.MaxUSD) > 0 && string(raw.MaxUSD) != "null" {
 		if _, ok := parseUSDLiteral(string(raw.MaxUSD)); !ok {
 			return nil, fmt.Errorf("meta.json: bad max_usd %s: must be a non-negative finite number within the supported range, and a nonzero literal must not underflow to zero", raw.MaxUSD)
 		}

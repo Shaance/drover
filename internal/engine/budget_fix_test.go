@@ -3,10 +3,12 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -111,6 +113,28 @@ func TestBudgetExactUSDLimits(t *testing.T) {
 		}
 		if n := fake.numCalls(); n != 10 {
 			t.Errorf("executor calls = %d, want 10: ten $0.10 settles reach $1.00 exactly", n)
+		}
+	})
+	t.Run("999999.99 + 0.01 stops at 1000000", func(t *testing.T) {
+		const script = `def main():
+    a = agent("one", model="m", label="a")
+    b = agent("two", model="m", label="b")
+    c = agent("three", model="m", label="c")
+    return [a, b, c]
+`
+		fake := &fakeExec{outcomeFor: map[string]Outcome{
+			"a": OK("ra", "run-a").WithUsage(costUsage(999999.99)),
+			"b": OK("rb", "run-b").WithUsage(costUsage(0.01)),
+			"c": OK("rc", "run-c").WithUsage(costUsage(0.01)),
+		}}
+		cfg := testConfig(t, fake, fakeResolver{})
+		cfg.MaxUSD = 1000000
+		_, err := runScript(t, cfg, script, "")
+		if err == nil || !strings.Contains(err.Error(), "budget exceeded") {
+			t.Fatalf("run error = %v, want a budget exceeded error at exactly $1000000", err)
+		}
+		if n := fake.numCalls(); n != 2 {
+			t.Errorf("executor calls = %d, want 2: $999999.99 + $0.01 reaches $1000000 exactly", n)
 		}
 	})
 	t.Run("genuinely below limit still admits", func(t *testing.T) {
@@ -262,7 +286,7 @@ func TestBudgetAdmissionSerializesOnRunnerMu(t *testing.T) {
 	r.mu.Lock()
 	gateDone := make(chan struct{})
 	go func() {
-		_, _ = r.gate(&dispatchLine{Type: "dispatch", Time: now(), Key: "k1", Path: "p", Attempt: 1}, time.Now())
+		_, _, _ = r.gate(&dispatchLine{Type: "dispatch", Time: now(), Key: "k1", Path: "p", Attempt: 1}, time.Now())
 		close(gateDone)
 	}()
 	settleDone := make(chan struct{})
@@ -317,7 +341,7 @@ func TestDispatchVsSettleAtomicity(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			_, _ = r.gate(&dispatchLine{Type: "dispatch", Time: now(), Key: "new", Path: "p/new", Attempt: 1}, time.Now())
+			_, _, _ = r.gate(&dispatchLine{Type: "dispatch", Time: now(), Key: "new", Path: "p/new", Attempt: 1}, time.Now())
 		}()
 		go func() {
 			defer wg.Done()
@@ -362,10 +386,10 @@ const invalidReport = "Report.\n```json\n{\"x\": \"no\"}\n```\n"
 const validReport = "Fixed.\n```json\n{\"x\": 1}\n```\n"
 
 // TestParallelSiblingCorrectionsBudget: two siblings each spend 60 tokens on
-// turn 1 against --max-tokens 100. The first correction is admitted and
-// reserves its turn-1 spend; the second is refused (settled + pending +
-// thisTurn1 = 120 >= 100) and its turn-1 spend is durably journaled exactly
-// once, surviving a resume without double-counting.
+// turn 1 against --max-tokens 100. The first correction is admitted and its
+// turn-1 spend is durably journaled before the launch; the second is refused
+// (settled + durable turn-1 spend = 120 >= 100) and its turn-1 spend is
+// journaled exactly once, surviving a resume without double-counting.
 func TestParallelSiblingCorrectionsBudget(t *testing.T) {
 	newFake := func() *fakeExec {
 		return &fakeExec{
@@ -424,8 +448,8 @@ func TestParallelSiblingCorrectionsBudget(t *testing.T) {
 		}
 		return n
 	}
-	if n := countTurnUsage(); n != 1 {
-		t.Fatalf("turn_usage lines = %d, want 1 (b's refused turn 1)", n)
+	if n := countTurnUsage(); n != 2 {
+		t.Fatalf("turn_usage lines = %d, want 2 (a's admitted turn 1, b's refused turn 1)", n)
 	}
 	// Resume: b re-attaches, is refused again, and the durable spend is not
 	// double-counted or duplicated.
@@ -435,8 +459,8 @@ func TestParallelSiblingCorrectionsBudget(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "refusing the corrective turn") {
 		t.Fatalf("resume error = %v, want the correction refused again", err)
 	}
-	if n := countTurnUsage(); n != 1 {
-		t.Errorf("turn_usage lines after resume = %d, want still 1", n)
+	if n := countTurnUsage(); n != 2 {
+		t.Errorf("turn_usage lines after resume = %d, want still 2", n)
 	}
 	sum2, err := ReadUsageSummary(cfg.RunDir)
 	if err != nil {
@@ -448,13 +472,15 @@ func TestParallelSiblingCorrectionsBudget(t *testing.T) {
 }
 
 // TestCorrectionRefusedAfterSiblingStop: a corrective turn never bypasses a
-// sibling's workflow stop — b's valid below-limit turn 1 does not launch
-// Exec.Correct after a's refusal stopped the run.
+// sibling's workflow stop — b's turn 1 does not launch Exec.Correct after a's
+// refusal stopped the run — and b's completed 60-token first-turn spend is
+// made durable before the stopped return, so the read-only view reports 160
+// tokens (a's 100 + b's 60), not 100, across a reload.
 func TestCorrectionRefusedAfterSiblingStop(t *testing.T) {
 	fake := &fakeExec{
 		outcomeFor: map[string]Outcome{
-			"a": OK(invalidReport, "run-a").WithUsage(&Usage{UnknownReason: "cli omitted usage"}),
-			"b": OK(invalidReport, "run-b").WithUsage(tokUsage(10, 0)),
+			"a": OK(invalidReport, "run-a").WithUsage(tokUsage(100, 0)),
+			"b": OK(invalidReport, "run-b").WithUsage(tokUsage(60, 0)),
 		},
 		correctOutcomeFor: map[string]Outcome{
 			"a": OK(validReport, "run-a").WithUsage(tokUsage(5, 0)),
@@ -488,6 +514,15 @@ func TestCorrectionRefusedAfterSiblingStop(t *testing.T) {
 	}
 	if len(fake.correctCalls) != 0 {
 		t.Errorf("corrections launched = %d, want 0: no corrective turn bypasses the stop", len(fake.correctCalls))
+	}
+	// B's completed first-turn spend survives the stopped return and a
+	// reload: the summary reads the journal from disk and reports 160.
+	sum, err := ReadUsageSummary(cfg.RunDir)
+	if err != nil {
+		t.Fatalf("ReadUsageSummary: %v", err)
+	}
+	if sum.Tokens == nil || *sum.Tokens != 160 {
+		t.Errorf("summary tokens = %v, want 160 (a's refused 100 + b's stopped 60)", sum.Tokens)
 	}
 }
 
@@ -556,5 +591,178 @@ def main():
 	}
 	if sum2.Tokens == nil || *sum2.Tokens != 60 {
 		t.Errorf("summary tokens after resume = %v, want still 60", sum2.Tokens)
+	}
+}
+
+// TestAdmitCorrectionStoppedJournalsTurnUsage: a corrective admission that
+// observes a sibling's stop still makes the completed first turn's spend
+// durable before returning, so the read-only view counts it after a reload.
+func TestAdmitCorrectionStoppedJournalsTurnUsage(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{RunDir: dir, WorkDir: dir, Exec: &fakeExec{}, Routes: fakeResolver{}, MaxTokens: 100}
+	r, err := openRunner(context.Background(), cfg, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.close()
+	if _, fresh, err := r.gate(&dispatchLine{Type: "dispatch", Time: now(), Key: "k", Path: "p", Attempt: 1}, time.Now()); err != nil || !fresh {
+		t.Fatalf("gate: fresh=%v err=%v", fresh, err)
+	}
+	r.stop(fmt.Errorf("sibling failed"))
+	err = r.admitCorrection("k", "p", 1, tokUsage(60, 0))
+	var se stoppedError
+	if !errors.As(err, &se) {
+		t.Fatalf("admitCorrection error = %v, want a stoppedError", err)
+	}
+	sum, err := ReadUsageSummary(dir)
+	if err != nil {
+		t.Fatalf("ReadUsageSummary: %v", err)
+	}
+	if sum.Tokens == nil || *sum.Tokens != 60 {
+		t.Errorf("summary tokens = %v, want 60 (the stopped attempt's turn-1 spend is durable)", sum.Tokens)
+	}
+}
+
+// TestInterruptedAdmittedCorrectionKeepsTurn1Spend: an admitted correction
+// whose launch is interrupted (no settle line) still has its first-turn spend
+// durable across a reload, and the resume's settle replaces the placeholder
+// with the merged total exactly once.
+func TestInterruptedAdmittedCorrectionKeepsTurn1Spend(t *testing.T) {
+	const script = `
+SCHEMA = {"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]}
+def main():
+    return agent("p", model="m", label="a", schema=SCHEMA)
+`
+	fake := &fakeExec{
+		outcomeFor:     map[string]Outcome{"a": OK(invalidReport, "run-a").WithUsage(tokUsage(60, 0))},
+		correctGoError: map[string]bool{"a": true},
+	}
+	cfg := testConfig(t, fake, fakeResolver{})
+	cfg.MaxTokens = 100
+	if _, err := runScript(t, cfg, script, ""); err == nil {
+		t.Fatal("run error = nil, want the interruption to stop the run")
+	}
+	sum, err := ReadUsageSummary(cfg.RunDir)
+	if err != nil {
+		t.Fatalf("ReadUsageSummary: %v", err)
+	}
+	if sum.Tokens == nil || *sum.Tokens != 60 {
+		t.Fatalf("summary tokens = %v, want 60 (the admitted turn-1 spend survives the interruption)", sum.Tokens)
+	}
+	// Resume: the re-attached attempt re-admits without double-counting and
+	// settles the merged total.
+	fake2 := &fakeExec{
+		outcomeFor:        map[string]Outcome{"a": OK(invalidReport, "run-a").WithUsage(tokUsage(60, 0))},
+		correctOutcomeFor: map[string]Outcome{"a": OK(validReport, "run-a").WithUsage(tokUsage(30, 0))},
+	}
+	cfg.Exec = fake2
+	if _, err := runScript(t, cfg, script, ""); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	sum2, err := ReadUsageSummary(cfg.RunDir)
+	if err != nil {
+		t.Fatalf("ReadUsageSummary: %v", err)
+	}
+	if sum2.Tokens == nil || *sum2.Tokens != 90 {
+		t.Errorf("summary tokens after resume = %v, want 90 (merged settle replaces the placeholder)", sum2.Tokens)
+	}
+	n := 0
+	for _, l := range readJournal(t, cfg.RunDir) {
+		if l.Type == "turn_usage" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("turn_usage lines = %d, want 1 (no duplicate across the resume)", n)
+	}
+}
+
+// TestInFlightReservationBlocksSiblingDispatch: while worker 1 holds its
+// in-flight slot, worker 2's dispatch is refused by the per-call reservation
+// — with the default minimal reserve against 99 spent of 100, and with an
+// explicit ReserveTokens 60 against 100 — and admitted once worker 1 settles
+// with low usage.
+func TestInFlightReservationBlocksSiblingDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		seedTokens    int64
+		reserveTokens int64
+		settleTokens  int64
+	}{
+		{"default reserve, 99 spent of 100", 99, 0, 0},
+		{"explicit reserve 60 of 100", 0, 60, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.seedTokens > 0 {
+				at := time.Now().UTC().Format(time.RFC3339Nano)
+				seed := `{"type":"dispatch","time":"` + at + `","key":"seed","path":"p/seed","attempt":1,"route":{"executor":"e","model":"m","effort":"","profile":""}}` + "\n" +
+					`{"type":"settle","time":"` + at + `","key":"seed","path":"p/seed","attempt":1,"status":"ok","run_ref":"r","value":null,"report":"","error":"","usage":{"input_tokens":` + strconv.FormatInt(tc.seedTokens, 10) + `,"output_tokens":0}}` + "\n"
+				if err := os.WriteFile(filepath.Join(dir, "journal.jsonl"), []byte(seed), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg := Config{RunDir: dir, WorkDir: dir, Exec: &fakeExec{}, Routes: fakeResolver{}, MaxTokens: 100, ReserveTokens: tc.reserveTokens}
+			r, err := openRunner(context.Background(), cfg, 4)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.close()
+			// Worker 1 dispatches fresh and stays in flight (no settle yet).
+			if _, fresh, err := r.gate(&dispatchLine{Type: "dispatch", Time: now(), Key: "k1", Path: "p/1", Attempt: 1}, time.Now()); err != nil || !fresh {
+				t.Fatalf("worker 1 gate: fresh=%v err=%v", fresh, err)
+			}
+			// Worker 2 is blocked by worker 1's in-flight reservation.
+			if _, _, err := r.gate(&dispatchLine{Type: "dispatch", Time: now(), Key: "k2", Path: "p/2", Attempt: 1}, time.Now()); err == nil {
+				t.Fatal("worker 2 admitted while worker 1 holds the in-flight reservation")
+			}
+			// Worker 1 settles with low usage, releasing its slot.
+			h1 := &attemptHeader{Key: "k1", Attempt: 1, inFlight: true}
+			if err := r.appendSettle(h1, &settleLine{Type: "settle", Time: now(), Key: "k1", Path: "p/1", Attempt: 1, Status: StatusOK, Usage: tokUsage(tc.settleTokens, 0)}); err != nil {
+				t.Fatalf("worker 1 settle: %v", err)
+			}
+			// Worker 2 is admitted once worker 1 has settled.
+			if _, fresh, err := r.gate(&dispatchLine{Type: "dispatch", Time: now(), Key: "k2", Path: "p/2", Attempt: 1}, time.Now()); err != nil || !fresh {
+				t.Fatalf("worker 2 gate after settle: fresh=%v err=%v", fresh, err)
+			}
+		})
+	}
+}
+
+// TestAppendSettleFailureStopsAndKeepsReservation: a failed settle append
+// releases nothing — the in-flight slot stays held and the stop is
+// established under the same lock hold, so a waiting sibling cannot admit
+// against the understated tally.
+func TestAppendSettleFailureStopsAndKeepsReservation(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{RunDir: dir, WorkDir: dir, Exec: &fakeExec{}, Routes: fakeResolver{}, MaxTokens: 100}
+	r, err := openRunner(context.Background(), cfg, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.close()
+	if _, fresh, err := r.gate(&dispatchLine{Type: "dispatch", Time: now(), Key: "k1", Path: "p/1", Attempt: 1}, time.Now()); err != nil || !fresh {
+		t.Fatalf("gate: fresh=%v err=%v", fresh, err)
+	}
+	// Break the journal so the settle append fails.
+	if err := r.j.f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	h := &attemptHeader{Key: "k1", Attempt: 1, inFlight: true}
+	err = r.appendSettle(h, &settleLine{Type: "settle", Time: now(), Key: "k1", Path: "p/1", Attempt: 1, Status: StatusOK, Usage: tokUsage(10, 0)})
+	if err == nil {
+		t.Fatal("appendSettle error = nil, want the journal write failure")
+	}
+	if !r.isStopped() {
+		t.Error("the workflow is not stopped after the failed settle append")
+	}
+	if r.inFlight != 1 {
+		t.Errorf("inFlight = %d, want 1 (the reservation is released only after a successful append)", r.inFlight)
+	}
+	if !h.inFlight {
+		t.Error("the attempt header's slot was released despite the failed append")
+	}
+	if _, _, err := r.gate(&dispatchLine{Type: "dispatch", Time: now(), Key: "k2", Path: "p/2", Attempt: 1}, time.Now()); err == nil {
+		t.Error("a sibling dispatch was admitted after the failed settle")
 	}
 }

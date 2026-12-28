@@ -128,17 +128,33 @@ const maxRetries = 3
 
 func (b *Backend) Run(ctx context.Context, call engine.Call) (engine.Outcome, error) {
 	// A turn-1 record means the corrective resume may already have been sent
-	// (it is written before the send): saved bytes win, and herder's report
-	// returns only the latest turn. The outcome is marked AlreadyCorrecting
-	// so the engine collects the corrective turn without a fresh budget
-	// admission — the turn-2 spend is already incurred.
+	// (it is written before the send): saved bytes win. But the record alone
+	// does not prove the send happened — on a re-attached attempt herder must
+	// confirm the corrective request already owns a turn before the outcome
+	// is marked AlreadyCorrecting and bypasses budget admission.
 	rec, ok, err := b.readTurn1(call)
 	if err != nil {
 		return engine.Outcome{}, err
 	}
 	if ok {
+		already := true
+		if call.Reattached {
+			id, err := b.requestID(call.Key, call.Attempt, "/fix")
+			if err != nil {
+				return engine.Outcome{}, err
+			}
+			var st directStatusData
+			if err := b.observe(ctx, opStatus, rec.RunRef, &st); err != nil {
+				return engine.Outcome{}, err
+			}
+			// The corrective request owns a turn when herder reserved one for
+			// its request ID, or the run advanced past the saved first turn
+			// (herder versions without request_attempts in status).
+			_, owns := st.Run.RequestAttempts[id]
+			already = owns || st.Run.Attempt > 1
+		}
 		out := engine.OK(rec.Text, rec.RunRef).WithUsage(rec.Usage)
-		out.AlreadyCorrecting = true
+		out.AlreadyCorrecting = already
 		return out, nil
 	}
 	briefPath, err := b.writeBrief(call)

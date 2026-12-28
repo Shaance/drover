@@ -34,6 +34,8 @@ func TestCLIBudgetFlagValidation(t *testing.T) {
 		{"negative underflow max-usd", []string{"run", script, "--repo", e.repo, "--max-usd", "-1e-350"}},
 		{"negative zero max-usd", []string{"run", script, "--repo", e.repo, "--max-usd", "-0"}},
 		{"above ceiling max-usd", []string{"run", script, "--repo", e.repo, "--max-usd", "9.0000001e9"}},
+		{"above ceiling rounding max-usd", []string{"run", script, "--repo", e.repo, "--max-usd", "1000000.00000000005"}},
+		{"above ceiling literal max-usd", []string{"run", script, "--repo", e.repo, "--max-usd", "1000000.000000001"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, code := e.run(tc.args...)
@@ -338,4 +340,41 @@ func TestStatusUsageTotals(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestParseUSDLiteralExactCeiling: the ceiling is checked against the
+// literal's exact decimal value, so a literal whose true value exceeds
+// $1,000,000 but rounds down to it in float64 is still rejected, while
+// exact-limit and sub-nano positive literals are accepted.
+func TestParseUSDLiteralExactCeiling(t *testing.T) {
+	for _, lit := range []string{"1000000.000000001", "1000000.00000000005", "1000000.0000000001", "1000000.5", "9000000000.0000001"} {
+		if v, ok := parseUSDLiteral(lit); ok {
+			t.Errorf("parseUSDLiteral(%q) = (%v, true), want rejection (exact value above the ceiling)", lit, v)
+		}
+	}
+	for _, lit := range []string{"1000000", "999999.999999999", "0.8", "1e-12", "0", "0.000", "1e6"} {
+		if _, ok := parseUSDLiteral(lit); !ok {
+			t.Errorf("parseUSDLiteral(%q) rejected, want acceptance", lit)
+		}
+	}
+	if _, ok := parseUSDLiteral("1e-350"); ok {
+		t.Error("parseUSDLiteral(1e-350) accepted a nonzero literal underflowing to zero")
+	}
+}
+
+// TestReadMetaNullMaxUSD: a stored "max_usd": null reads as no budget (0),
+// not as a validation failure.
+func TestReadMetaNullMaxUSD(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte(`{"version": 2, "run_id": "r", "repo": "/repo", "max_usd": null}`)
+	if err := os.WriteFile(filepath.Join(dir, "meta.json"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m, err := readMeta(dir)
+	if err != nil {
+		t.Fatalf("readMeta with null max_usd: %v", err)
+	}
+	if m.MaxUSD != 0 {
+		t.Errorf("MaxUSD = %v, want 0 for a null literal", m.MaxUSD)
+	}
 }

@@ -25,6 +25,10 @@ type attemptHeader struct {
 	DispatchedAt time.Time
 	Reattached   bool
 	OnLaunched   func(runRef string)
+	// inFlight marks the attempt's dispatch-gate slot: set when gate admitted
+	// a fresh dispatch, cleared exactly once by appendSettle's success or by
+	// the attempt's release when it returns without settling.
+	inFlight bool
 }
 
 // settleOutcome is the outcome data the shared settle pipeline persists,
@@ -138,7 +142,9 @@ func (r *runner) dispatchReview(h *attemptHeader, prompt string, opts Options) (
 // the queued telemetry, the cap slot, the journaled dispatch line through
 // the gate, and the launched hook. It updates the header's DispatchedAt and
 // OnLaunched in place; the caller must invoke the returned release when the
-// attempt ends.
+// attempt ends. The release frees the cap slot and the in-flight reservation
+// when the attempt returns without settling (appendSettle already released it
+// on a successful settle; the header flag makes the release exactly once).
 func (r *runner) startAttempt(h *attemptHeader) (func(), error) {
 	// Telemetry: the call is queued until it holds a cap slot, so a viewer
 	// sees it now, before any journal line exists. Best-effort only.
@@ -148,19 +154,28 @@ func (r *runner) startAttempt(h *attemptHeader) (func(), error) {
 	case <-r.ctx.Done():
 		return nil, r.fail(r.ctx.Err())
 	}
-	release := func() { <-r.sem }
 	t := time.Now().UTC().Round(0)
 	d := &dispatchLine{
 		Type: "dispatch", Time: t.Format(time.RFC3339Nano), Key: h.Key, Path: h.Path,
 		Attempt: h.Attempt, Route: routeOf(h.Route), Label: h.Label, Phase: h.Phase,
 		Kind: h.Kind,
 	}
-	dispatchedAt, err := r.gate(d, t)
+	dispatchedAt, fresh, err := r.gate(d, t)
 	if err != nil {
-		release()
+		<-r.sem
 		return nil, r.fail(err)
 	}
 	h.DispatchedAt = dispatchedAt
+	h.inFlight = fresh
+	release := func() {
+		<-r.sem
+		r.mu.Lock()
+		if h.inFlight {
+			h.inFlight = false
+			r.inFlight--
+		}
+		r.mu.Unlock()
+	}
 	// The executor reports the live backend run ID through this hook while
 	// the call is in flight (internal/herder wires the call in a follow-up).
 	h.OnLaunched = func(runRef string) {
@@ -189,11 +204,12 @@ func (r *runner) validated(call Call, out Outcome, sch *jsonschema.Schema) (Outc
 	}
 	if out.AlreadyCorrecting {
 		// Collection of a corrective turn the executor already launched
-		// before an interruption (its saved turn-1 record): never budget-
-		// gated — the turn-2 spend is already incurred. On a budgeted run
-		// the first turn's spend is made durable while it collects; the
-		// settle line later replaces that placeholder with the merged total.
-		if r.cfg.MaxTokens > 0 || r.cfg.MaxUSD > 0 {
+		// before an interruption (herder confirmed the corrective request
+		// owns a turn): never budget-gated — the turn-2 spend is already
+		// incurred. The first turn's spend is made durable while it
+		// collects; the settle line later replaces that placeholder with
+		// the merged total.
+		if out.Usage != nil || r.cfg.MaxTokens > 0 || r.cfg.MaxUSD > 0 {
 			if err := r.appendTurnUsage(call.Key, call.Path, call.Attempt, out.Usage); err != nil {
 				return out, nil, r.fail(fmt.Errorf("agent %s: journaling turn usage: %w", call.Path, err))
 			}

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -65,20 +66,35 @@ var zeroUSDLiteral = regexp.MustCompile(`^[+]?(0+(\.0*)?|\.0+)([eE][+-]?[0-9]+)?
 
 // parseUSDLiteral parses and validates a USD budget literal (a --max-usd
 // flag value or a stored meta.json max_usd token): finite, non-negative —
-// Signbit also rejects negative zero (-0, -1e-350) — within the nano-dollar
-// ceiling, and when it parses to zero, actually denoting zero. A nonzero
-// literal that underflows to zero would silently mean "unlimited".
+// Signbit also rejects negative zero (-0, -1e-350) — within the ceiling, and
+// when it parses to zero, actually denoting zero (a nonzero literal
+// underflowing to zero would silently mean "unlimited"). The ceiling is also
+// checked against the literal's exact decimal value, so one whose true value
+// exceeds the ceiling but rounds down to it in float64 (1000000.00000000005)
+// is still rejected.
 func parseUSDLiteral(lit string) (float64, bool) {
 	s := strings.TrimSpace(lit)
 	v, err := strconv.ParseFloat(s, 64)
 	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || math.Signbit(v) || v > engine.MaxUSDCeiling {
 		return 0, false
 	}
-	if v == 0 && !zeroUSDLiteral.MatchString(s) {
+	r, ok := new(big.Rat).SetString(s)
+	if !ok {
+		// Not an exact decimal: only a literal denoting real zero may pass.
+		return v, v == 0 && zeroUSDLiteral.MatchString(s)
+	}
+	if r.Sign() < 0 || r.Cmp(maxUSDCeilingRat) > 0 {
+		return 0, false
+	}
+	if r.Sign() > 0 && v == 0 {
 		return 0, false
 	}
 	return v, true
 }
+
+// maxUSDCeilingRat is engine.MaxUSDCeiling as an exact rational for the
+// literal check in parseUSDLiteral (the constant is finite, so never nil).
+var maxUSDCeilingRat = new(big.Rat).SetFloat64(engine.MaxUSDCeiling)
 
 // usdFlag parses an optional non-negative finite dollar flag.
 func usdFlag(vals map[string][]string, name string, def float64) (float64, error) {

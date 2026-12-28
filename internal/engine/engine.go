@@ -229,13 +229,18 @@ type Config struct {
 	// counted from every journaled settle line including superseded attempts.
 	// A set budget stops new dispatches before they launch and fails closed
 	// when prior spend is unknown. 0 means unlimited.
-	MaxTokens   int64
-	MaxUSD      float64
-	BaseSHA     string
-	CleanTracks func(context.Context) error
-	Exec        Executor
-	Routes      Resolver
-	Progress    io.Writer
+	MaxTokens int64
+	MaxUSD    float64
+	// ReserveTokens and ReserveUSD are the fixed reservation charged per
+	// active in-flight call against the budgets (0 means the minimum: 1 token
+	// / 1 nano-dollar per in-flight call).
+	ReserveTokens int64
+	ReserveUSD    float64
+	BaseSHA       string
+	CleanTracks   func(context.Context) error
+	Exec          Executor
+	Routes        Resolver
+	Progress      io.Writer
 }
 
 // Run executes the workflow script and returns main()'s return value as JSON.
@@ -314,6 +319,12 @@ func checkConfig(cfg Config) (int, error) {
 	}
 	if cfg.MaxUSD < 0 || math.IsNaN(cfg.MaxUSD) || math.IsInf(cfg.MaxUSD, 0) || cfg.MaxUSD > MaxUSDCeiling {
 		return 0, fmt.Errorf("max usd %v out of range (0 means no budget, max %g)", cfg.MaxUSD, MaxUSDCeiling)
+	}
+	if cfg.ReserveTokens < 0 {
+		return 0, fmt.Errorf("reserve tokens %d out of range (0 means the minimal reservation)", cfg.ReserveTokens)
+	}
+	if cfg.ReserveUSD < 0 || math.IsNaN(cfg.ReserveUSD) || math.IsInf(cfg.ReserveUSD, 0) || cfg.ReserveUSD > MaxUSDCeiling {
+		return 0, fmt.Errorf("reserve usd %v out of range (0 means the minimal reservation, max %g)", cfg.ReserveUSD, MaxUSDCeiling)
 	}
 	if cfg.RunDir == "" || cfg.WorkDir == "" {
 		return 0, fmt.Errorf("RunDir and WorkDir are required")

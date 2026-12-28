@@ -409,3 +409,41 @@ func TestUsageJournalCompat(t *testing.T) {
 		}
 	})
 }
+
+// TestUSDToNanosCeilingAndSubNano: the accounting ceiling is $1,000,000,
+// where every integer nano-dollar is exact in float64; above-ceiling,
+// negative and non-finite amounts fail closed, and a positive sub-nano
+// amount charges conservatively as 1 nano-dollar instead of a free zero.
+func TestUSDToNanosCeilingAndSubNano(t *testing.T) {
+	if n, ok := usdToNanos(1e6); !ok || n != 1_000_000_000_000_000 {
+		t.Errorf("usdToNanos(1e6) = (%d, %v), want (1000000000000000, true)", n, ok)
+	}
+	if _, ok := usdToNanos(1000000.000000001); ok {
+		t.Error("usdToNanos accepted an above-ceiling amount")
+	}
+	if _, ok := usdToNanos(-0.5); ok {
+		t.Error("usdToNanos accepted a negative amount")
+	}
+	if _, ok := usdToNanos(math.NaN()); ok {
+		t.Error("usdToNanos accepted NaN")
+	}
+	if _, ok := usdToNanos(math.Inf(1)); ok {
+		t.Error("usdToNanos accepted +Inf")
+	}
+	if n, ok := usdToNanos(1e-12); !ok || n < 1 {
+		t.Errorf("usdToNanos(1e-12) = (%d, %v), want a conservative >= 1 nano-dollar, not a free 0", n, ok)
+	}
+	if n, ok := usdToNanos(0); !ok || n != 0 {
+		t.Errorf("usdToNanos(0) = (%d, %v), want (0, true)", n, ok)
+	}
+	// A sub-nano cost is known spend: a set budget counts it, never free.
+	u := &Usage{CostUSD: float64p(1e-12)}
+	if n, ok := u.KnownCostNanos(); !ok || n < 1 {
+		t.Errorf("KnownCostNanos(1e-12) = (%d, %v), want >= 1", n, ok)
+	}
+	// The ceiling top stays exact through a merge: $999999.99 + $0.01.
+	m := MergeUsage(costUsage(999999.99), costUsage(0.01))
+	if n, ok := m.KnownCostNanos(); !ok || n != 1_000_000_000_000_000 {
+		t.Errorf("merged ceiling cost = (%d, %v), want exactly 1e15 nanos", n, ok)
+	}
+}

@@ -7,18 +7,24 @@ import "math"
 // $0.10 == $0.80 compare exactly, never through binary float drift.
 const usdScale = 1_000_000_000
 
-// maxUSDNanos is the largest accountable amount: $9 billion in nanos.
-const maxUSDNanos int64 = 9_000_000_000_000_000_000
+// maxUSDNanos is the ceiling in nanos: 1e15 < 2^53, so every integer
+// nano-dollar in range is exact in IEEE-754 float64.
+const maxUSDNanos int64 = 1_000_000_000_000_000
 
 // MaxUSDCeiling is the largest USD budget or cost the accounting represents;
 // larger amounts fail closed at every boundary.
-const MaxUSDCeiling = 9e9
+const MaxUSDCeiling = 1e6
 
 // usdToNanos converts a USD amount to exact nano-dollars; non-finite,
-// negative, or above-ceiling amounts are invalid (fail closed).
+// negative, or above-ceiling amounts are invalid (fail closed). A positive
+// amount finer than one nano-dollar charges conservatively as 1 nano-dollar,
+// never a silent free zero.
 func usdToNanos(v float64) (int64, bool) {
 	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > MaxUSDCeiling {
 		return 0, false
+	}
+	if v > 0 && v < 1e-9 {
+		return 1, true
 	}
 	n := math.Round(v * usdScale)
 	if n < 0 || n > float64(maxUSDNanos) {
