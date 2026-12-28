@@ -7,10 +7,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -21,10 +21,28 @@ import (
 // schemaJSON is the exact compact, sorted-key rendering of the REVIEW schema
 // that agent() must receive as its schema option; the backend's brief
 // contract renders it into the prompt, so the script never embeds it (PD3).
-const schemaJSON = `{"properties":{"counts":{"properties":{"p0":{"minimum":0,"type":"integer"},"p1":{"minimum":0,"type":"integer"},"p2":{"minimum":0,"type":"integer"}},"required":["p0","p1","p2"],"type":"object"},"findings":{"items":{"properties":{"id":{"type":"string"},"location":{"type":"string"},"severity":{"enum":["P0","P1","P2","P3"],"type":"string"},"summary":{"type":"string"}},"required":["id","location","severity","summary"],"type":"object"},"type":"array"},"verdict":{"enum":["approve","changes_requested","block","review_incomplete"],"type":"string"}},"required":["counts","findings","verdict"],"type":"object"}`
+const schemaJSON = `{"properties":{"counts":{"properties":{"p0":{"minimum":0,"type":"integer"},"p1":{"minimum":0,"type":"integer"},"p2":{"minimum":0,"type":"integer"}},"required":["p0","p1","p2"],"type":"object"},"findings":{"items":{"properties":{"blocking":{"type":"boolean"},"id":{"type":"string"},"location":{"type":"string"},"severity":{"enum":["P0","P1","P2","P3"],"type":"string"},"summary":{"type":"string"}},"required":["blocking","id","location","severity","summary"],"type":"object"},"type":"array"},"verdict":{"enum":["approve","changes_requested","block","review_incomplete"],"type":"string"}},"required":["counts","findings","verdict"],"type":"object"}`
 
-// checkSchemaJSON is the same independent rendering for the CHECK schema.
-const checkSchemaJSON = `{"properties":{"evidence":{"type":"string"},"verdict":{"enum":["upheld","refuted","unverifiable"],"type":"string"}},"required":["evidence","verdict"],"type":"object"}`
+// rubric is the exact severity/blocking rubric text the member prompt carries.
+const rubric = "Severity and blocking rubric (set blocking on every finding):\n" +
+	"P0: always blocking (critical correctness, security, data loss, core break).\n" +
+	"P1 blocking=true: real correctness bug, security/isolation hole, data loss/corruption, race/deadlock, or broken external/persisted contract reachable from a production caller.\n" +
+	"P1 blocking=false: rare/defensive edge case or non-critical polish; logged to backlog, does not block moving forward.\n" +
+	"P2/P3: always blocking=false (backlog only, never checked)."
+
+const testIdentity = "0123456789abcdef0123456789abcdef01234567"
+
+// batchSchemaJSON is the hand-derived compact sorted-key rendering of the
+// per-batch check schema for one chunk of cids: exact minItems/maxItems and
+// an enum over the chunk's workflow keys.
+func batchSchemaJSON(cids ...string) string {
+	quoted := make([]string, len(cids))
+	for i, c := range cids {
+		quoted[i] = strconv.Quote(c)
+	}
+	n := strconv.Itoa(len(cids))
+	return `{"properties":{"results":{"items":{"properties":{"blocking":{"type":"boolean"},"evidence":{"type":"string"},"id":{"enum":[` + strings.Join(quoted, ",") + `],"type":"string"},"verdict":{"enum":["upheld","refuted","unverifiable"],"type":"string"}},"required":["blocking","evidence","id","verdict"],"type":"object"},"maxItems":` + n + `,"minItems":` + n + `,"type":"array"}},"required":["results"],"type":"object"}`
+}
 
 // fakeExec answers Run and Correct from canned report texts keyed by call
 // label and records every call, read after engine.Run returns. statuses
@@ -84,47 +102,97 @@ func (fakeResolver) Resolve(model, effort string) (engine.Route, error) {
 	return engine.Route{Executor: "fake", Model: model, Effort: effort}, nil
 }
 
-type member struct {
-	Model  string `json:"model"`
-	Effort string `json:"effort"`
-	Role   string `json:"role"`
-	Family string `json:"family"`
-}
+// ---- canned-data builders -------------------------------------------------
 
-type councilArgs struct {
-	Target      string   `json:"target"`
-	Identity    string   `json:"identity"`
-	ArtifactDir string   `json:"artifact_dir"`
-	Contract    string   `json:"contract"`
-	Members     []member `json:"members"`
-}
-
-func (a councilArgs) memberOf(model string) member {
-	for _, m := range a.Members {
-		if m.Model == model {
-			return m
-		}
+func memberJSON(model, effort, role, family string) string {
+	if family == "" {
+		return fmt.Sprintf(`{"model": %q, "effort": %q, "role": %q}`, model, effort, role)
 	}
-	return member{}
+	return fmt.Sprintf(`{"model": %q, "effort": %q, "role": %q, "family": %q}`, model, effort, role, family)
 }
 
-func readFixture(t *testing.T, name string) string {
+// argsJSON builds council args; extra carries optional keys like
+// `, "check": false` or `, "artifact_dir": ".vibe-council/r1"`.
+func argsJSON(target, extra string, members ...string) string {
+	return `{"target": ` + strconv.Quote(target) + `, "identity": "` + testIdentity + `", "contract": "Review contract.", "members": [` + strings.Join(members, ", ") + `]` + extra + `}`
+}
+
+func findingJSON(id, severity, location, summary string, blocking bool) string {
+	return fmt.Sprintf(`{"id": %q, "severity": %q, "location": %q, "summary": %q, "blocking": %t}`, id, severity, location, summary, blocking)
+}
+
+// reviewReport builds a member's final message: the N1 three-line header plus
+// one fenced json block matching REVIEW.
+func reviewReport(verdict string, p0, p1, p2 int, findings ...string) string {
+	return fmt.Sprintf("Identity: %s\nVerdict: %s\nCounts: P0=%d, P1=%d, P2=%d\n\nReview prose.\n\n```json\n{\"verdict\": %q, \"counts\": {\"p0\": %d, \"p1\": %d, \"p2\": %d}, \"findings\": [%s]}\n```\n",
+		testIdentity, verdict, p0, p1, p2, verdict, p0, p1, p2, strings.Join(findings, ", "))
+}
+
+func checkResultJSON(id, verdict string, blocking bool, evidence string) string {
+	return fmt.Sprintf(`{"id": %q, "verdict": %q, "blocking": %t, "evidence": %q}`, id, verdict, blocking, evidence)
+}
+
+// checkReport builds a checker batch's reply: one fenced json block whose
+// results array matches the per-batch schema.
+func checkReport(results ...string) string {
+	return "```json\n{\"results\": [" + strings.Join(results, ", ") + "]}\n```\n"
+}
+
+// ---- result decoding -------------------------------------------------------
+
+type checkRec struct {
+	By       string `json:"by"`
+	Verdict  string `json:"verdict"`
+	Blocking bool   `json:"blocking"`
+	Evidence string `json:"evidence"`
+}
+
+type findingEntry struct {
+	Author   string     `json:"author"`
+	ID       string     `json:"id"`
+	CID      string     `json:"cid"`
+	Severity string     `json:"severity"`
+	Location string     `json:"location"`
+	Summary  string     `json:"summary"`
+	Blocking bool       `json:"blocking"`
+	Checks   []checkRec `json:"checks"`
+	Check    *checkRec  `json:"check"`
+	Survives bool       `json:"survives"`
+	Gate     string     `json:"gate"`
+}
+
+type memberEntry struct {
+	Model    string         `json:"model"`
+	Status   string         `json:"status"`
+	Verdict  string         `json:"verdict"`
+	Counts   map[string]int `json:"counts"`
+	Artifact *string        `json:"artifact"`
+}
+
+type gateInfo struct {
+	Status    string   `json:"status"`
+	Blocking  []string `json:"blocking"`
+	Backlog   []string `json:"backlog"`
+	Refuted   []string `json:"refuted"`
+	Unchecked []string `json:"unchecked"`
+}
+
+type councilResult struct {
+	Members  []memberEntry  `json:"members"`
+	Findings []findingEntry `json:"findings"`
+	Gate     gateInfo       `json:"gate"`
+}
+
+func decodeResult(t *testing.T, raw json.RawMessage) councilResult {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join("..", "testdata", "council", name))
-	if err != nil {
-		t.Fatalf("fixture %s: %v", name, err)
+	var r councilResult
+	if err := json.Unmarshal(raw, &r); err != nil {
+		t.Fatalf("decoding result: %v\n%s", err, raw)
 	}
-	return string(b)
+	return r
 }
 
-func loadArgs(t *testing.T, fixture string) councilArgs {
-	t.Helper()
-	var a councilArgs
-	if err := json.Unmarshal([]byte(readFixture(t, fixture)), &a); err != nil {
-		t.Fatalf("args %s: %v", fixture, err)
-	}
-	return a
-}
+// ---- harness ---------------------------------------------------------------
 
 // harness runs council.star in a temp run dir and work dir.
 type harness struct {
@@ -136,12 +204,7 @@ type harness struct {
 	progress *bytes.Buffer
 }
 
-func newHarness(t *testing.T, argsFixture string, reports, fixes map[string]string) *harness {
-	t.Helper()
-	return newHarnessJSON(t, readFixture(t, argsFixture), reports, fixes)
-}
-
-func newHarnessJSON(t *testing.T, argsJSON string, reports, fixes map[string]string) *harness {
+func newHarness(t *testing.T, argsJSON string, reports, fixes map[string]string, statuses map[string]engine.Status) *harness {
 	t.Helper()
 	script, err := os.ReadFile("council.star")
 	if err != nil {
@@ -149,7 +212,7 @@ func newHarnessJSON(t *testing.T, argsJSON string, reports, fixes map[string]str
 	}
 	dir := t.TempDir()
 	h := &harness{t: t, script: script, args: []byte(argsJSON), progress: &bytes.Buffer{}}
-	h.fake = &fakeExec{reports: reports, fixes: fixes}
+	h.fake = &fakeExec{reports: reports, fixes: fixes, statuses: statuses}
 	h.cfg = engine.Config{
 		RunDir:   filepath.Join(dir, "run"),
 		WorkDir:  filepath.Join(dir, "work"),
@@ -169,6 +232,12 @@ func (h *harness) run() json.RawMessage {
 	return result
 }
 
+func (h *harness) runErr() error {
+	h.t.Helper()
+	_, err := engine.Run(context.Background(), h.cfg, h.script, "council.star", h.args)
+	return err
+}
+
 // resume reruns the same run directory with a fresh executor.
 func (h *harness) resume() json.RawMessage {
 	h.t.Helper()
@@ -177,131 +246,227 @@ func (h *harness) resume() json.RawMessage {
 	return h.run()
 }
 
-func (h *harness) artifact(t *testing.T, a councilArgs, model string) string {
+func (h *harness) artifact(t *testing.T, dir, model string) string {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join(h.cfg.WorkDir, filepath.FromSlash(a.ArtifactDir), model+".md"))
+	b, err := os.ReadFile(filepath.Join(h.cfg.WorkDir, filepath.FromSlash(dir), model+".md"))
 	if err != nil {
 		t.Fatalf("artifact %s: %v", model, err)
 	}
 	return string(b)
 }
 
-// expectedPrompt builds the member prompt from the brief's literals: five
-// parts separated by blank lines, the last one the exact output rule. The
-// rule carries the header lines only; the schema reaches the member through
-// the backend's brief contract, not through the prompt (PD3).
-func expectedPrompt(a councilArgs, role string) string {
+// callsByLabel indexes the recorded executor calls by label; calls inside one
+// parallel frame complete in nondeterministic order, so tests must not rely on
+// slice order within a frame.
+func (h *harness) callsByLabel() map[string]engine.Call {
+	out := map[string]engine.Call{}
+	for _, c := range h.fake.calls {
+		out[c.Options.Label] = c
+	}
+	return out
+}
+
+func (h *harness) checkCallCount() int {
+	n := 0
+	for _, c := range h.fake.calls {
+		if strings.HasPrefix(c.Options.Label, "check:") {
+			n++
+		}
+	}
+	return n
+}
+
+// expectedReviewPrompt rebuilds the member prompt from the brief's literals:
+// six parts separated by blank lines, the rubric and the exact N1 output rule.
+func expectedReviewPrompt(target, role, contract, base, preset string) string {
+	tgt := "Target: " + target
+	if base != "" {
+		tgt += "\nBase: " + base
+	}
+	if preset != "" {
+		tgt += "\nPreset: " + preset
+	}
 	rule := "Drover saves your final message as your review artifact, so do not write any file. Your final message is the complete review. Its first three lines are exactly:\n" +
-		"Identity: " + a.Identity + "\n" +
+		"Identity: " + testIdentity + "\n" +
 		"Verdict: <approve|changes_requested|block|review_incomplete>\n" +
 		"Counts: P0=<n>, P1=<n>, P2=<n>"
 	return strings.Join([]string{
 		"You are a member of a multi-model review council.",
 		"Role: " + role,
-		"Target: " + a.Target,
-		a.Contract,
+		tgt,
+		contract,
+		rubric,
 		rule,
 	}, "\n\n")
 }
 
-type findingData struct{ severity, location, summary string }
-
-// checkCalls asserts the checker calls in the log: the exact label to checker
-// model mapping, no checker sharing the author's family, and each check prompt
-// giving the target, the finding and the file:line instruction.
-func checkCalls(t *testing.T, a councilArgs, fake *fakeExec, want map[string]string, findings map[string]findingData) {
+// assertCheckCall verifies one checker batch call: exact model/effort, no
+// artifact, the per-batch schema, and a prompt carrying the target, every cid
+// line and the file:line instruction.
+func assertCheckCall(t *testing.T, c engine.Call, model, effort string, cids []string, lines []string, target string) {
 	t.Helper()
-	got := map[string]string{}
-	for _, c := range fake.calls {
-		label := c.Options.Label
-		if !strings.HasPrefix(label, "check:") {
-			continue
-		}
-		got[label] = c.Options.Model
-		parts := strings.Split(label, ":")
-		if a.memberOf(parts[1]).Family == a.memberOf(c.Options.Model).Family {
-			t.Errorf("%s: checker %s shares the author's family", label, c.Options.Model)
-		}
-		if c.Options.Effort != a.memberOf(c.Options.Model).Effort {
-			t.Errorf("%s: checker effort = %q, want the member's fixture effort %q", label, c.Options.Effort, a.memberOf(c.Options.Model).Effort)
-		}
-		f := findings[parts[2]]
-		for _, want := range []string{a.Target, f.severity, f.location, f.summary, "file:line"} {
-			if !strings.Contains(c.Prompt, want) {
-				t.Errorf("%s: prompt misses %q", label, want)
-			}
-		}
-		if c.Options.Artifact != "" {
-			t.Errorf("%s: checker call must not set an artifact", label)
-		}
-		if string(c.Options.Schema) != checkSchemaJSON {
-			t.Errorf("%s: checker schema = %s, want the CHECK literal", label, c.Options.Schema)
-		}
+	if c.Options.Model != model || c.Options.Effort != effort {
+		t.Errorf("%s: model %q effort %q, want %q/%q", c.Options.Label, c.Options.Model, c.Options.Effort, model, effort)
 	}
-	if !maps.Equal(got, want) {
-		t.Errorf("checker mapping = %v, want %v", got, want)
+	if c.Options.Artifact != "" {
+		t.Errorf("%s: checker call must not set an artifact", c.Options.Label)
+	}
+	if string(c.Options.Schema) != batchSchemaJSON(cids...) {
+		t.Errorf("%s: schema = %s, want %s", c.Options.Label, c.Options.Schema, batchSchemaJSON(cids...))
+	}
+	for _, want := range append([]string{target, "file:line"}, lines...) {
+		if !strings.Contains(c.Prompt, want) {
+			t.Errorf("%s: prompt misses %q", c.Options.Label, want)
+		}
 	}
 }
 
-// threeFamilyReports are the canned replies for the args-three.json panel.
-func threeFamilyReports(t *testing.T) map[string]string {
+// ---- panel fixture (shared by the panel and determinism tests) -------------
+
+const panelTarget = "src/payments/ledger.go: correctness and security"
+const panelContract = "Review contract line one.\nReview contract line two."
+
+func councilPanelArgs() string {
+	return `{"target": ` + strconv.Quote(panelTarget) + `, "identity": "` + testIdentity + `", "artifact_dir": ".vibe-council/round-1", "contract": "Review contract line one.\nReview contract line two.", "members": [` +
+		memberJSON("opus", "max", "Correctness reviewer", "anthropic") + `, ` +
+		memberJSON("astra", "high", "Security reviewer", "openai") + `, ` +
+		memberJSON("neon", "medium", "Performance reviewer", "google") + `], "check": true}`
+}
+
+func councilPanelReports() map[string]string {
 	return map[string]string{
-		"opus":           readFixture(t, "report-opus.md"),
-		"astra":          readFixture(t, "report-astra.md"),
-		"neon":           readFixture(t, "report-neon.md"),
-		"check:opus:F1":  readFixture(t, "check-opus-F1.md"),
-		"check:opus:F2":  readFixture(t, "check-opus-F2.md"),
-		"check:astra:F4": readFixture(t, "check-astra-F4.md"),
-		"check:neon:F5":  readFixture(t, "check-neon-F5.md"),
+		"opus": reviewReport("changes_requested", 1, 1, 1,
+			findingJSON("F1", "P0", "src/payments/ledger.go:42", "Fee applied twice", true),
+			findingJSON("F2", "P1", "src/payments/ledger.go:87", "Missing refund path", true),
+			findingJSON("F3", "P2", "src/payments/ledger.go:120", "Unclear entry naming", false)),
+		"astra": reviewReport("changes_requested", 0, 1, 0,
+			findingJSON("F4", "P1", "src/payments/ledger.go:95", "Refund query built by string concatenation", true)),
+		"neon": reviewReport("block", 1, 0, 0,
+			findingJSON("F5", "P0", "src/payments/ledger.go:150", "Unbounded retry loop", true)),
+		"check:opus:b1": checkReport(
+			checkResultJSON("C4", "upheld", true, "ev-opus-C4"),
+			checkResultJSON("C5", "refuted", false, "ev-opus-C5")),
+		"check:astra:b1": checkReport(
+			checkResultJSON("C1", "refuted", false, "ev-astra-C1"),
+			checkResultJSON("C2", "upheld", true, "ev-astra-C2"),
+			checkResultJSON("C5", "refuted", false, "ev-astra-C5")),
+		"check:neon:b1": checkReport(
+			checkResultJSON("C1", "upheld", true, "ev-neon-C1")),
 	}
 }
 
-// TestCouncilPanel runs three members on three families: exact result and
-// artifact bytes, exact member prompts, and the checker rotation.
+// TestCouncilPanel runs three members on three families: exact member
+// prompts, artifacts and schemas, the balanced batched checker assignment
+// (P0 double-checked across two other families, blocking P1s round-robin by
+// smallest queue), and the full gate result.
 func TestCouncilPanel(t *testing.T) {
-	a := loadArgs(t, "args-three.json")
-	reports := threeFamilyReports(t)
-	h := newHarness(t, "args-three.json", reports, nil)
-	result := h.run()
-	if want := readFixture(t, "result-three.json"); string(result) != want {
-		t.Errorf("result bytes:\n got: %s\nwant: %s", result, want)
+	reports := councilPanelReports()
+	h := newHarness(t, councilPanelArgs(), reports, nil, nil)
+	res := decodeResult(t, h.run())
+
+	if n := len(h.fake.calls); n != 6 {
+		t.Fatalf("want 6 executor calls (3 reviews + 3 checker batches), got %d", n)
 	}
-	for _, m := range a.Members {
-		if got := h.artifact(t, a, m.Model); got != reports[m.Model] {
-			t.Errorf("artifact %s holds %q, want the member's final message", m.Model, got)
+	calls := h.callsByLabel()
+	roles := map[string]string{"opus": "Correctness reviewer", "astra": "Security reviewer", "neon": "Performance reviewer"}
+	efforts := map[string]string{"opus": "max", "astra": "high", "neon": "medium"}
+	for _, m := range []string{"opus", "astra", "neon"} {
+		c := calls[m]
+		if c.Prompt != expectedReviewPrompt(panelTarget, roles[m], panelContract, "", "") {
+			t.Errorf("prompt of %s:\n got: %q\nwant: %q", m, c.Prompt, expectedReviewPrompt(panelTarget, roles[m], panelContract, "", ""))
 		}
-	}
-	// The log holds the review calls first, then the check calls; every review
-	// prompt is the exact five-part prompt with the output rule and identity.
-	for i, c := range h.fake.calls {
-		if i >= len(a.Members) {
-			continue
-		}
-		m := a.memberOf(c.Options.Label)
-		if c.Prompt != expectedPrompt(a, m.Role) {
-			t.Errorf("prompt of %s:\n got: %q\nwant: %q", c.Options.Label, c.Prompt, expectedPrompt(a, m.Role))
-		}
-		if c.Options.Model != m.Model || c.Options.Effort != m.Effort || c.Options.Artifact != a.ArtifactDir+"/"+m.Model+".md" {
-			t.Errorf("review call %s: model %q effort %q artifact %q", c.Options.Label, c.Options.Model, c.Options.Effort, c.Options.Artifact)
+		if c.Options.Model != m || c.Options.Effort != efforts[m] || c.Options.Artifact != ".vibe-council/round-1/"+m+".md" {
+			t.Errorf("review call %s: model %q effort %q artifact %q", m, c.Options.Model, c.Options.Effort, c.Options.Artifact)
 		}
 		if string(c.Options.Schema) != schemaJSON {
-			t.Errorf("review call %s: schema = %s, want the REVIEW literal", c.Options.Label, c.Options.Schema)
+			t.Errorf("review call %s: schema = %s, want the REVIEW literal", m, c.Options.Schema)
+		}
+		if got := h.artifact(t, ".vibe-council/round-1", m); got != reports[m] {
+			t.Errorf("artifact %s holds %q, want the member's final message", m, got)
 		}
 	}
-	if n := len(h.fake.calls); n != 7 {
-		t.Errorf("want 7 executor calls (3 reviews + 4 checks), got %d", n)
+	// Balanced assignment, computed by hand from the roster order
+	// (opus, astra, neon) and smallest-queue picks:
+	//   C1 (P0, opus)   -> astra + neon (two distinct other families)
+	//   C2 (P1, opus)   -> astra (queue tie broken by roster order)
+	//   C4 (P1, astra)  -> opus
+	//   C5 (P0, neon)   -> opus + astra
+	assertCheckCall(t, calls["check:opus:b1"], "opus", "max", []string{"C4", "C5"}, []string{
+		"- C4 (P1 at src/payments/ledger.go:95): Refund query built by string concatenation",
+		"- C5 (P0 at src/payments/ledger.go:150): Unbounded retry loop",
+	}, panelTarget)
+	assertCheckCall(t, calls["check:astra:b1"], "astra", "high", []string{"C1", "C2", "C5"}, []string{
+		"- C1 (P0 at src/payments/ledger.go:42): Fee applied twice",
+		"- C2 (P1 at src/payments/ledger.go:87): Missing refund path",
+		"- C5 (P0 at src/payments/ledger.go:150): Unbounded retry loop",
+	}, panelTarget)
+	assertCheckCall(t, calls["check:neon:b1"], "neon", "medium", []string{"C1"}, []string{
+		"- C1 (P0 at src/payments/ledger.go:42): Fee applied twice",
+	}, panelTarget)
+	// No checker shares the author's family.
+	family := map[string]string{"opus": "anthropic", "astra": "openai", "neon": "google"}
+	authorOf := map[string]string{"C1": "opus", "C2": "opus", "C3": "opus", "C4": "astra", "C5": "neon"}
+	batchCIDs := map[string][]string{"check:opus:b1": {"C4", "C5"}, "check:astra:b1": {"C1", "C2", "C5"}, "check:neon:b1": {"C1"}}
+	for label, cids := range batchCIDs {
+		for _, cid := range cids {
+			if family[calls[label].Options.Model] == family[authorOf[cid]] {
+				t.Errorf("%s: checker %s shares the author's family for %s", label, calls[label].Options.Model, cid)
+			}
+		}
 	}
-	checkCalls(t, a, h.fake, map[string]string{
-		"check:opus:F1":  "astra",
-		"check:opus:F2":  "neon",
-		"check:astra:F4": "opus",
-		"check:neon:F5":  "astra",
-	}, map[string]findingData{
-		"F1": {"P0", "src/payments/ledger.go:42", "Fee applied twice"},
-		"F2": {"P1", "src/payments/ledger.go:87", "Missing refund path"},
-		"F4": {"P1", "src/payments/ledger.go:95", "Refund query built by string concatenation"},
-		"F5": {"P0", "src/payments/ledger.go:150", "Unbounded retry loop"},
-	})
+
+	// Members.
+	if len(res.Members) != 3 {
+		t.Fatalf("want 3 member entries, got %d", len(res.Members))
+	}
+	wantVerdicts := []string{"changes_requested", "changes_requested", "block"}
+	for i, m := range res.Members {
+		if m.Status != "ok" || m.Verdict != wantVerdicts[i] {
+			t.Errorf("member %d: status %q verdict %q", i, m.Status, m.Verdict)
+		}
+		if m.Artifact == nil || *m.Artifact != ".vibe-council/round-1/"+m.Model+".md" {
+			t.Errorf("member %s: artifact %v", m.Model, m.Artifact)
+		}
+	}
+
+	// Findings, in roster order with workflow cids C1..C5.
+	if len(res.Findings) != 5 {
+		t.Fatalf("want 5 findings, got %d", len(res.Findings))
+	}
+	f := res.Findings
+	if f[0].CID != "C1" || f[0].ID != "F1" || f[0].Author != "opus" || f[0].Severity != "P0" || !f[0].Blocking {
+		t.Errorf("finding 0: %+v", f[0])
+	}
+	// C1: P0 double-checked, split verdict (refuted + upheld) keeps it blocking.
+	wantC1 := []checkRec{{By: "astra", Verdict: "refuted", Blocking: false, Evidence: "ev-astra-C1"}, {By: "neon", Verdict: "upheld", Blocking: true, Evidence: "ev-neon-C1"}}
+	if !slices.Equal(f[0].Checks, wantC1) || f[0].Check != nil || !f[0].Survives || f[0].Gate != "block" {
+		t.Errorf("C1: checks %+v check %+v survives %v gate %q", f[0].Checks, f[0].Check, f[0].Survives, f[0].Gate)
+	}
+	// C2: blocking P1 upheld with blocking=true stays blocking; single check
+	// keeps the backwards-compatible check field.
+	wantC2 := checkRec{By: "astra", Verdict: "upheld", Blocking: true, Evidence: "ev-astra-C2"}
+	if len(f[1].Checks) != 1 || f[1].Checks[0] != wantC2 || f[1].Check == nil || *f[1].Check != wantC2 || f[1].Gate != "block" {
+		t.Errorf("C2: checks %+v check %+v gate %q", f[1].Checks, f[1].Check, f[1].Gate)
+	}
+	// C3: P2 is never checked and always backlogs.
+	if f[2].CID != "C3" || f[2].Severity != "P2" || len(f[2].Checks) != 0 || f[2].Check != nil || f[2].Gate != "backlog" {
+		t.Errorf("C3: %+v", f[2])
+	}
+	// C4: blocking P1 upheld by opus.
+	if f[3].CID != "C4" || f[3].Author != "astra" || len(f[3].Checks) != 1 || f[3].Checks[0].By != "opus" || f[3].Gate != "block" {
+		t.Errorf("C4: %+v", f[3])
+	}
+	// C5: P0 refuted by BOTH assigned checkers is retired.
+	wantC5 := []checkRec{{By: "opus", Verdict: "refuted", Blocking: false, Evidence: "ev-opus-C5"}, {By: "astra", Verdict: "refuted", Blocking: false, Evidence: "ev-astra-C5"}}
+	if !slices.Equal(f[4].Checks, wantC5) || f[4].Survives || f[4].Gate != "refuted" {
+		t.Errorf("C5: checks %+v survives %v gate %q", f[4].Checks, f[4].Survives, f[4].Gate)
+	}
+
+	// Gate.
+	g := res.Gate
+	if g.Status != "block" || !slices.Equal(g.Blocking, []string{"C1", "C2", "C4"}) || !slices.Equal(g.Backlog, []string{"C3"}) || !slices.Equal(g.Refuted, []string{"C5"}) || len(g.Unchecked) != 0 {
+		t.Errorf("gate = %+v", g)
+	}
 	p := h.progress.String()
 	ir, ic := strings.Index(p, "phase: review\n"), strings.Index(p, "phase: check\n")
 	if ir < 0 || ic < 0 || ir > ic {
@@ -309,72 +474,360 @@ func TestCouncilPanel(t *testing.T) {
 	}
 }
 
-// TestCouncilUnchecked runs a single-family panel: no member has another
-// family, so every finding stays unchecked and no check call runs.
-func TestCouncilUnchecked(t *testing.T) {
-	a := loadArgs(t, "args-families.json")
+// TestCouncilDefaults covers the safe defaults: an omitted check key defaults
+// to true, an omitted artifact_dir passes no artifact option and records
+// artifact null, and a member family omitted from args is inferred from the
+// model prefix (two claude-* models share one family, so only the gpt model
+// is an eligible checker).
+func TestCouncilDefaults(t *testing.T) {
+	t.Run("omitted check and artifact_dir with inferred families", func(t *testing.T) {
+		args := argsJSON("src/a.go", "",
+			memberJSON("claude-opus-4", "max", "Reviewer", ""),
+			memberJSON("claude-sonnet-4", "high", "Reviewer", ""),
+			memberJSON("gpt-astra-1", "high", "Reviewer", ""))
+		reports := map[string]string{
+			"claude-opus-4":        reviewReport("changes_requested", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:10", "Bug one", true)),
+			"claude-sonnet-4":      reviewReport("approve", 0, 0, 0),
+			"gpt-astra-1":          reviewReport("approve", 0, 0, 0),
+			"check:gpt-astra-1:b1": checkReport(checkResultJSON("C1", "upheld", true, "ev1")),
+		}
+		h := newHarness(t, args, reports, nil, nil)
+		res := decodeResult(t, h.run())
+		if n := len(h.fake.calls); n != 4 {
+			t.Fatalf("want 4 executor calls (3 reviews + 1 checker batch), got %d", n)
+		}
+		for _, c := range h.fake.calls {
+			if !strings.HasPrefix(c.Options.Label, "check:") && c.Options.Artifact != "" {
+				t.Errorf("review call %s set artifact %q although artifact_dir is omitted", c.Options.Label, c.Options.Artifact)
+			}
+		}
+		// Only gpt-astra-1 is cross-family: the two claude models inferred the
+		// same anthropic family, so claude-sonnet-4 was not eligible.
+		c := h.callsByLabel()["check:gpt-astra-1:b1"]
+		if c.Options.Model == "" {
+			t.Fatalf("no checker batch for gpt-astra-1; calls: %v", h.callsByLabel())
+		}
+		assertCheckCall(t, c, "gpt-astra-1", "high", []string{"C1"}, []string{"- C1 (P1 at src/a.go:10): Bug one"}, "src/a.go")
+		for _, m := range res.Members {
+			if m.Artifact != nil {
+				t.Errorf("member %s: artifact %v, want null when artifact_dir is omitted", m.Model, *m.Artifact)
+			}
+		}
+		if len(res.Findings) != 1 || res.Findings[0].Gate != "block" || res.Gate.Status != "block" || !slices.Equal(res.Gate.Blocking, []string{"C1"}) {
+			t.Errorf("result = %+v", res)
+		}
+	})
+	t.Run("explicit check false skips the check phase", func(t *testing.T) {
+		args := argsJSON("src/a.go", `, "check": false`,
+			memberJSON("opus", "max", "Reviewer", "anthropic"),
+			memberJSON("astra", "high", "Reviewer", "openai"))
+		reports := map[string]string{
+			"opus":  reviewReport("changes_requested", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:10", "Bug one", true)),
+			"astra": reviewReport("approve", 0, 0, 0),
+		}
+		h := newHarness(t, args, reports, nil, nil)
+		res := decodeResult(t, h.run())
+		if n := len(h.fake.calls); n != 2 {
+			t.Fatalf("want 2 executor calls (reviews only), got %d", n)
+		}
+		if strings.Contains(h.progress.String(), "phase: check") {
+			t.Errorf("check phase ran although check is false")
+		}
+		// Unchecked blocking P1 keeps the author's blocking flag.
+		if res.Findings[0].Gate != "block" || res.Gate.Status != "block" || len(res.Findings[0].Checks) != 0 {
+			t.Errorf("result = %+v", res)
+		}
+	})
+	t.Run("non-bool check is rejected upfront", func(t *testing.T) {
+		args := argsJSON("src/a.go", `, "check": "yes"`, memberJSON("opus", "max", "Reviewer", "anthropic"))
+		h := newHarness(t, args, nil, nil, nil)
+		err := h.runErr()
+		if err == nil || !strings.Contains(err.Error(), "council: args.check must be a boolean") {
+			t.Errorf("err = %v, want the non-bool check failure", err)
+		}
+		if n := len(h.fake.calls); n != 0 {
+			t.Errorf("invalid check dispatched %d calls, want 0", n)
+		}
+	})
+}
+
+// TestCouncilBatchedBlockingP1s proves batching: six blocking P1 findings
+// from two authors collapse into TWO checker calls (one per checker), and the
+// workflow cids C1..C6 stay distinct although both authors reused the ids
+// F1..F3.
+func TestCouncilBatchedBlockingP1s(t *testing.T) {
+	args := argsJSON("src/a.go", "",
+		memberJSON("opus", "max", "Reviewer", "anthropic"),
+		memberJSON("astra", "high", "Reviewer", "openai"))
 	reports := map[string]string{
-		"opus":  readFixture(t, "report-b-opus.md"),
-		"astra": readFixture(t, "report-b-astra.md"),
-		"neon":  readFixture(t, "report-b-neon.md"),
+		"opus": reviewReport("changes_requested", 0, 3, 0,
+			findingJSON("F1", "P1", "src/a.go:1", "Bug A", true),
+			findingJSON("F2", "P1", "src/a.go:2", "Bug B", true),
+			findingJSON("F3", "P1", "src/a.go:3", "Bug C", true)),
+		"astra": reviewReport("changes_requested", 0, 3, 0,
+			findingJSON("F1", "P1", "src/a.go:4", "Bug D", true),
+			findingJSON("F2", "P1", "src/a.go:5", "Bug E", true),
+			findingJSON("F3", "P1", "src/a.go:6", "Bug F", true)),
+		"check:opus:b1": checkReport(
+			checkResultJSON("C4", "upheld", true, "ev4"),
+			checkResultJSON("C5", "upheld", true, "ev5"),
+			checkResultJSON("C6", "upheld", true, "ev6")),
+		"check:astra:b1": checkReport(
+			checkResultJSON("C1", "upheld", true, "ev1"),
+			checkResultJSON("C2", "upheld", true, "ev2"),
+			checkResultJSON("C3", "upheld", true, "ev3")),
 	}
-	h := newHarness(t, "args-families.json", reports, nil)
-	result := h.run()
-	if want := readFixture(t, "result-families.json"); string(result) != want {
-		t.Errorf("result bytes:\n got: %s\nwant: %s", result, want)
+	h := newHarness(t, args, reports, nil, nil)
+	res := decodeResult(t, h.run())
+	if n := len(h.fake.calls); n != 4 {
+		t.Fatalf("want 4 executor calls (2 reviews + 2 checker batches, not 6), got %d", n)
 	}
-	if n := len(h.fake.calls); n != len(a.Members) {
-		t.Errorf("want %d executor calls (reviews only), got %d", len(a.Members), n)
+	if n := h.checkCallCount(); n != 2 {
+		t.Fatalf("want 2 checker calls, got %d", n)
 	}
-	if !strings.Contains(h.progress.String(), "phase: check\n") {
-		t.Errorf("check phase not entered although args.check is true")
+	calls := h.callsByLabel()
+	assertCheckCall(t, calls["check:opus:b1"], "opus", "max", []string{"C4", "C5", "C6"}, []string{
+		"- C4 (P1 at src/a.go:4): Bug D", "- C5 (P1 at src/a.go:5): Bug E", "- C6 (P1 at src/a.go:6): Bug F",
+	}, "src/a.go")
+	assertCheckCall(t, calls["check:astra:b1"], "astra", "high", []string{"C1", "C2", "C3"}, []string{
+		"- C1 (P1 at src/a.go:1): Bug A", "- C2 (P1 at src/a.go:2): Bug B", "- C3 (P1 at src/a.go:3): Bug C",
+	}, "src/a.go")
+	if len(res.Findings) != 6 {
+		t.Fatalf("want 6 findings, got %d", len(res.Findings))
+	}
+	// Colliding author ids survive next to unique workflow cids.
+	if res.Findings[0].ID != "F1" || res.Findings[0].CID != "C1" || res.Findings[0].Author != "opus" {
+		t.Errorf("finding 0: %+v", res.Findings[0])
+	}
+	if res.Findings[3].ID != "F1" || res.Findings[3].CID != "C4" || res.Findings[3].Author != "astra" {
+		t.Errorf("finding 3: %+v", res.Findings[3])
+	}
+	for i, f := range res.Findings {
+		wantBy := "astra"
+		if i >= 3 {
+			wantBy = "opus"
+		}
+		if len(f.Checks) != 1 || f.Checks[0].By != wantBy || f.Gate != "block" {
+			t.Errorf("finding %d: checks %+v gate %q", i, f.Checks, f.Gate)
+		}
+	}
+	if res.Gate.Status != "block" || !slices.Equal(res.Gate.Blocking, []string{"C1", "C2", "C3", "C4", "C5", "C6"}) {
+		t.Errorf("gate = %+v", res.Gate)
 	}
 }
 
-// TestCouncilCorrections: with check disabled, a member whose first reply has
-// an invalid json block and whose correction is valid ends ok; a member
-// invalid twice ends review_incomplete with no verdict or counts.
-func TestCouncilCorrections(t *testing.T) {
-	a := loadArgs(t, "args-corrections.json")
+// TestCouncilBatchChunking proves check_batch_size splits one checker's queue
+// into labelled chunks, and that a non-positive or non-int size fails upfront.
+func TestCouncilBatchChunking(t *testing.T) {
+	args := argsJSON("src/a.go", `, "check_batch_size": 2`,
+		memberJSON("opus", "max", "Reviewer", "anthropic"),
+		memberJSON("astra", "high", "Reviewer", "openai"))
 	reports := map[string]string{
-		"opus":  readFixture(t, "report-c-opus-invalid.md"),
-		"astra": readFixture(t, "report-c-astra-invalid.md"),
+		"opus": reviewReport("changes_requested", 0, 5, 0,
+			findingJSON("F1", "P1", "src/a.go:1", "Bug A", true),
+			findingJSON("F2", "P1", "src/a.go:2", "Bug B", true),
+			findingJSON("F3", "P1", "src/a.go:3", "Bug C", true),
+			findingJSON("F4", "P1", "src/a.go:4", "Bug D", true),
+			findingJSON("F5", "P1", "src/a.go:5", "Bug E", true)),
+		"astra":          reviewReport("approve", 0, 0, 0),
+		"check:astra:b1": checkReport(checkResultJSON("C1", "upheld", true, "ev1"), checkResultJSON("C2", "upheld", true, "ev2")),
+		"check:astra:b2": checkReport(checkResultJSON("C3", "upheld", true, "ev3"), checkResultJSON("C4", "upheld", true, "ev4")),
+		"check:astra:b3": checkReport(checkResultJSON("C5", "upheld", true, "ev5")),
 	}
-	fixes := map[string]string{
-		"opus":  readFixture(t, "report-c-opus-fix.md"),
-		"astra": readFixture(t, "report-c-astra-fix.md"),
+	h := newHarness(t, args, reports, nil, nil)
+	res := decodeResult(t, h.run())
+	if n := len(h.fake.calls); n != 5 {
+		t.Fatalf("want 5 executor calls (2 reviews + 3 chunks), got %d", n)
 	}
-	h := newHarness(t, "args-corrections.json", reports, fixes)
-	result := h.run()
-	if want := readFixture(t, "result-corrections.json"); string(result) != want {
-		t.Errorf("result bytes:\n got: %s\nwant: %s", result, want)
+	calls := h.callsByLabel()
+	assertCheckCall(t, calls["check:astra:b1"], "astra", "high", []string{"C1", "C2"}, []string{"- C1 (P1 at src/a.go:1): Bug A", "- C2 (P1 at src/a.go:2): Bug B"}, "src/a.go")
+	assertCheckCall(t, calls["check:astra:b2"], "astra", "high", []string{"C3", "C4"}, []string{"- C3 (P1 at src/a.go:3): Bug C", "- C4 (P1 at src/a.go:4): Bug D"}, "src/a.go")
+	assertCheckCall(t, calls["check:astra:b3"], "astra", "high", []string{"C5"}, []string{"- C5 (P1 at src/a.go:5): Bug E"}, "src/a.go")
+	if !slices.Equal(res.Gate.Blocking, []string{"C1", "C2", "C3", "C4", "C5"}) || res.Gate.Status != "block" {
+		t.Errorf("gate = %+v", res.Gate)
 	}
-	var corrected []string
-	for _, c := range h.fake.corrects {
-		corrected = append(corrected, c.Options.Label)
+	for _, bad := range []string{`0`, `-1`, `"2"`, `2.5`} {
+		t.Run("batch_size "+bad, func(t *testing.T) {
+			h := newHarness(t, argsJSON("src/a.go", `, "check_batch_size": `+bad, memberJSON("opus", "max", "Reviewer", "anthropic")), nil, nil, nil)
+			err := h.runErr()
+			if err == nil || !strings.Contains(err.Error(), "council: args.check_batch_size must be a positive integer") {
+				t.Errorf("err = %v, want the batch-size failure", err)
+			}
+			if n := len(h.fake.calls); n != 0 {
+				t.Errorf("invalid batch size dispatched %d calls, want 0", n)
+			}
+		})
 	}
-	slices.Sort(corrected)
-	if !slices.Equal(corrected, []string{"astra", "opus"}) {
-		t.Errorf("corrections = %v, want one per member", corrected)
+}
+
+// TestCouncilP0DoubleVerification proves the P0 rule on a three-family panel:
+// a split verdict (one refuted, one upheld) keeps the P0 blocking, while two
+// refutations retire it.
+func TestCouncilP0DoubleVerification(t *testing.T) {
+	args := argsJSON("src/a.go", "",
+		memberJSON("opus", "max", "Reviewer", "anthropic"),
+		memberJSON("astra", "high", "Reviewer", "openai"),
+		memberJSON("neon", "medium", "Reviewer", "google"))
+	base := map[string]string{
+		"opus":  reviewReport("block", 1, 0, 0, findingJSON("F1", "P0", "src/a.go:1", "Critical bug", true)),
+		"astra": reviewReport("approve", 0, 0, 0),
+		"neon":  reviewReport("approve", 0, 0, 0),
 	}
-	// Artifacts hold the first turn plus the appended correction, exactly.
-	for _, m := range a.Members {
-		want := reports[m.Model] + "\n\n" + fixes[m.Model]
-		if got := h.artifact(t, a, m.Model); got != want {
-			t.Errorf("artifact %s holds %q, want %q", m.Model, got, want)
+	t.Run("split verdict keeps the P0 blocking", func(t *testing.T) {
+		reports := map[string]string{
+			"opus": base["opus"], "astra": base["astra"], "neon": base["neon"],
+			"check:astra:b1": checkReport(checkResultJSON("C1", "refuted", false, "evA")),
+			"check:neon:b1":  checkReport(checkResultJSON("C1", "upheld", true, "evN")),
 		}
+		h := newHarness(t, args, reports, nil, nil)
+		res := decodeResult(t, h.run())
+		if n := h.checkCallCount(); n != 2 {
+			t.Fatalf("want 2 checker calls (P0 double-verification), got %d", n)
+		}
+		f := res.Findings[0]
+		want := []checkRec{{By: "astra", Verdict: "refuted", Blocking: false, Evidence: "evA"}, {By: "neon", Verdict: "upheld", Blocking: true, Evidence: "evN"}}
+		if !slices.Equal(f.Checks, want) || !f.Survives || f.Gate != "block" || f.Check != nil {
+			t.Errorf("P0: checks %+v survives %v gate %q", f.Checks, f.Survives, f.Gate)
+		}
+		if res.Gate.Status != "block" || !slices.Equal(res.Gate.Blocking, []string{"C1"}) || len(res.Gate.Refuted) != 0 {
+			t.Errorf("gate = %+v", res.Gate)
+		}
+	})
+	t.Run("two refutations retire the P0", func(t *testing.T) {
+		reports := map[string]string{
+			"opus": base["opus"], "astra": base["astra"], "neon": base["neon"],
+			"check:astra:b1": checkReport(checkResultJSON("C1", "refuted", false, "evA")),
+			"check:neon:b1":  checkReport(checkResultJSON("C1", "refuted", false, "evN")),
+		}
+		h := newHarness(t, args, reports, nil, nil)
+		res := decodeResult(t, h.run())
+		f := res.Findings[0]
+		if f.Survives || f.Gate != "refuted" {
+			t.Errorf("P0: survives %v gate %q, want refuted", f.Survives, f.Gate)
+		}
+		if res.Gate.Status != "pass" || len(res.Gate.Blocking) != 0 || !slices.Equal(res.Gate.Refuted, []string{"C1"}) {
+			t.Errorf("gate = %+v", res.Gate)
+		}
+	})
+}
+
+// TestCouncilBlockingRubric proves the blocking rubric end to end: a
+// non-blocking P1 goes straight to the backlog unchecked, a checker can
+// downgrade an upheld P1 to the backlog, and check_all_p1 opts non-blocking
+// P1s into checking.
+func TestCouncilBlockingRubric(t *testing.T) {
+	members := []string{
+		memberJSON("opus", "max", "Reviewer", "anthropic"),
+		memberJSON("astra", "high", "Reviewer", "openai"),
 	}
-	if strings.Contains(h.progress.String(), "phase: check") {
-		t.Errorf("check phase ran although args.check is false")
+	t.Run("non-blocking P1 backlogs unchecked", func(t *testing.T) {
+		reports := map[string]string{
+			"opus":  reviewReport("changes_requested", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:1", "Rare edge case", false)),
+			"astra": reviewReport("approve", 0, 0, 0),
+		}
+		h := newHarness(t, argsJSON("src/a.go", "", members...), reports, nil, nil)
+		res := decodeResult(t, h.run())
+		if n := h.checkCallCount(); n != 0 {
+			t.Fatalf("non-blocking P1 dispatched %d checker calls, want 0", n)
+		}
+		f := res.Findings[0]
+		if f.Gate != "backlog" || !f.Survives || len(f.Checks) != 0 {
+			t.Errorf("finding: %+v", f)
+		}
+		if res.Gate.Status != "pass" || !slices.Equal(res.Gate.Backlog, []string{"C1"}) || len(res.Gate.Blocking) != 0 || len(res.Gate.Unchecked) != 0 {
+			t.Errorf("gate = %+v", res.Gate)
+		}
+	})
+	t.Run("checker downgrades an upheld P1 to backlog", func(t *testing.T) {
+		reports := map[string]string{
+			"opus":           reviewReport("changes_requested", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:1", "Real but minor bug", true)),
+			"astra":          reviewReport("approve", 0, 0, 0),
+			"check:astra:b1": checkReport(checkResultJSON("C1", "upheld", false, "ev1")),
+		}
+		h := newHarness(t, argsJSON("src/a.go", "", members...), reports, nil, nil)
+		res := decodeResult(t, h.run())
+		f := res.Findings[0]
+		want := checkRec{By: "astra", Verdict: "upheld", Blocking: false, Evidence: "ev1"}
+		if len(f.Checks) != 1 || f.Checks[0] != want || f.Check == nil || *f.Check != want || f.Gate != "backlog" || !f.Survives {
+			t.Errorf("finding: %+v", f)
+		}
+		if res.Gate.Status != "pass" || !slices.Equal(res.Gate.Backlog, []string{"C1"}) || len(res.Gate.Blocking) != 0 {
+			t.Errorf("gate = %+v", res.Gate)
+		}
+	})
+	t.Run("check_all_p1 opts non-blocking P1s into checking", func(t *testing.T) {
+		reports := map[string]string{
+			"opus":           reviewReport("changes_requested", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:1", "Rare edge case", false)),
+			"astra":          reviewReport("approve", 0, 0, 0),
+			"check:astra:b1": checkReport(checkResultJSON("C1", "upheld", false, "ev1")),
+		}
+		h := newHarness(t, argsJSON("src/a.go", `, "check_all_p1": true`, members...), reports, nil, nil)
+		res := decodeResult(t, h.run())
+		if n := h.checkCallCount(); n != 1 {
+			t.Fatalf("check_all_p1 dispatched %d checker calls, want 1", n)
+		}
+		if res.Findings[0].Gate != "backlog" || res.Gate.Status != "pass" || !slices.Equal(res.Gate.Backlog, []string{"C1"}) {
+			t.Errorf("result = %+v", res)
+		}
+	})
+}
+
+// TestCouncilFailClosed proves the duplicate/missing-id guard and the None
+// checker response keep findings unchecked and blocking, with gate status
+// incomplete, instead of silently dropping them.
+func TestCouncilFailClosed(t *testing.T) {
+	members := []string{
+		memberJSON("opus", "max", "Reviewer", "anthropic"),
+		memberJSON("astra", "high", "Reviewer", "openai"),
 	}
+	t.Run("duplicate id in one batch", func(t *testing.T) {
+		reports := map[string]string{
+			"opus": reviewReport("changes_requested", 0, 2, 0,
+				findingJSON("F1", "P1", "src/a.go:1", "Bug A", true),
+				findingJSON("F2", "P1", "src/a.go:2", "Bug B", true)),
+			"astra": reviewReport("approve", 0, 0, 0),
+			// Schema-valid (two results, ids inside the enum) but C1 repeats
+			// and C2 is missing: the Starlark guard must fail closed.
+			"check:astra:b1": checkReport(
+				checkResultJSON("C1", "upheld", true, "ev1"),
+				checkResultJSON("C1", "refuted", false, "ev2")),
+		}
+		h := newHarness(t, argsJSON("src/a.go", "", members...), reports, nil, nil)
+		res := decodeResult(t, h.run())
+		for i, f := range res.Findings {
+			if len(f.Checks) != 0 || f.Check != nil || f.Gate != "block" {
+				t.Errorf("finding %d: checks %+v gate %q, want unchecked+blocking", i, f.Checks, f.Gate)
+			}
+		}
+		if res.Gate.Status != "incomplete" || !slices.Equal(res.Gate.Unchecked, []string{"C1", "C2"}) || !slices.Equal(res.Gate.Blocking, []string{"C1", "C2"}) {
+			t.Errorf("gate = %+v", res.Gate)
+		}
+	})
+	t.Run("None checker response", func(t *testing.T) {
+		reports := map[string]string{
+			"opus":  reviewReport("changes_requested", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:1", "Bug A", true)),
+			"astra": reviewReport("approve", 0, 0, 0),
+		}
+		statuses := map[string]engine.Status{"check:astra:b1": engine.StatusFailed}
+		h := newHarness(t, argsJSON("src/a.go", "", members...), reports, nil, statuses)
+		res := decodeResult(t, h.run())
+		f := res.Findings[0]
+		if len(f.Checks) != 0 || f.Gate != "block" {
+			t.Errorf("finding: %+v, want unchecked+blocking", f)
+		}
+		if res.Gate.Status != "incomplete" || !slices.Equal(res.Gate.Unchecked, []string{"C1"}) || !slices.Equal(res.Gate.Blocking, []string{"C1"}) {
+			t.Errorf("gate = %+v", res.Gate)
+		}
+	})
 }
 
 // TestCouncilDeterminism: two fresh runs and a resume of the first return
-// identical result bytes, and the resume makes zero executor calls.
+// identical result bytes, and the resume makes zero executor calls (journal
+// replay covers the batched checker calls too).
 func TestCouncilDeterminism(t *testing.T) {
-	reports := threeFamilyReports(t)
+	reports := councilPanelReports()
 	run := func() (json.RawMessage, *harness) {
-		h := newHarness(t, "args-three.json", reports, nil)
+		h := newHarness(t, councilPanelArgs(), reports, nil, nil)
 		return h.run(), h
 	}
 	result1, h1 := run()
@@ -395,40 +848,32 @@ func TestCouncilDeterminism(t *testing.T) {
 }
 
 // TestCouncilPromptContract (PD3+N1): the member prompt carries the exact
-// Identity: header line and the optional Base:/Preset: context lines, embeds
-// no raw copy of the JSON schema, and agent() still receives schema=REVIEW
-// so the backend's brief contract stays the single schema source.
+// Identity: header line, the rubric and the optional Base:/Preset: context
+// lines, embeds no raw copy of the JSON schema, and agent() still receives
+// schema=REVIEW so the backend's brief contract stays the single schema
+// source.
 func TestCouncilPromptContract(t *testing.T) {
-	argsJSON := `{
-		"target": "src/payments/ledger.go",
-		"identity": "0123456789abcdef0123456789abcdef01234567",
-		"artifact_dir": ".vibe-council/round-1",
-		"contract": "Review contract.",
-		"base": "main",
-		"preset": "council-reviewers",
-		"check": false,
-		"members": [
-			{"model": "opus", "effort": "max", "role": "Correctness reviewer", "family": "anthropic"},
-			{"model": "astra", "effort": "high", "role": "Security reviewer", "family": "openai"}
-		]
-	}`
+	args := `{"target": "src/payments/ledger.go", "identity": "` + testIdentity + `", "artifact_dir": ".vibe-council/round-1", "contract": "Review contract.", "base": "main", "preset": "council-reviewers", "check": false, "members": [` +
+		memberJSON("opus", "max", "Correctness reviewer", "anthropic") + `, ` +
+		memberJSON("astra", "high", "Security reviewer", "openai") + `]}`
 	reports := map[string]string{
-		"opus":  readFixture(t, "report-b-opus.md"),
-		"astra": readFixture(t, "report-b-astra.md"),
+		"opus":  reviewReport("approve", 0, 0, 0),
+		"astra": reviewReport("approve", 0, 0, 0),
 	}
-	h := newHarnessJSON(t, argsJSON, reports, nil)
+	h := newHarness(t, args, reports, nil, nil)
 	h.run()
 	if n := len(h.fake.calls); n != 2 {
 		t.Fatalf("want 2 executor calls (reviews only), got %d", n)
 	}
+	roles := map[string]string{"opus": "Correctness reviewer", "astra": "Security reviewer"}
 	for _, c := range h.fake.calls {
-		for _, want := range []string{
-			"\nIdentity: 0123456789abcdef0123456789abcdef01234567\n",
-			"\nBase: main\n",
-			"\nPreset: council-reviewers\n",
-		} {
-			if !strings.Contains(c.Prompt, want) {
-				t.Errorf("%s: prompt misses %q", c.Options.Label, want)
+		want := expectedReviewPrompt("src/payments/ledger.go", roles[c.Options.Label], "Review contract.", "main", "council-reviewers")
+		if c.Prompt != want {
+			t.Errorf("%s: prompt:\n got: %q\nwant: %q", c.Options.Label, c.Prompt, want)
+		}
+		for _, part := range []string{"\nIdentity: " + testIdentity + "\n", "\nBase: main\n", "\nPreset: council-reviewers\n", "P0: always blocking"} {
+			if !strings.Contains(c.Prompt, part) {
+				t.Errorf("%s: prompt misses %q", c.Options.Label, part)
 			}
 		}
 		if strings.Contains(c.Prompt, schemaJSON) {
@@ -437,5 +882,119 @@ func TestCouncilPromptContract(t *testing.T) {
 		if string(c.Options.Schema) != schemaJSON {
 			t.Errorf("%s: agent() schema = %s, want the REVIEW literal", c.Options.Label, c.Options.Schema)
 		}
+	}
+}
+
+// TestCouncilSingleFamily runs a panel where no member has another family:
+// no checker call runs, the check phase is still entered, and the findings
+// keep blocking without making the gate incomplete (no eligible family
+// existed).
+func TestCouncilSingleFamily(t *testing.T) {
+	args := `{"target": "src/payments/ledger.go", "identity": "` + testIdentity + `", "artifact_dir": ".vibe-council/round-2", "contract": "Review contract.", "members": [` +
+		memberJSON("opus", "max", "Reviewer", "anthropic") + `, ` +
+		memberJSON("astra", "high", "Reviewer", "anthropic") + `, ` +
+		memberJSON("neon", "medium", "Reviewer", "anthropic") + `], "check": true}`
+	reports := map[string]string{
+		"opus":  reviewReport("changes_requested", 1, 0, 0, findingJSON("B1", "P0", "src/payments/ledger.go:42", "Fee applied twice", true)),
+		"astra": reviewReport("changes_requested", 0, 1, 0, findingJSON("B2", "P1", "src/payments/ledger.go:87", "Missing refund path", true)),
+		"neon":  reviewReport("block", 1, 0, 0, findingJSON("B3", "P0", "src/payments/ledger.go:150", "Unbounded retry loop", true)),
+	}
+	h := newHarness(t, args, reports, nil, nil)
+	res := decodeResult(t, h.run())
+	if n := len(h.fake.calls); n != 3 {
+		t.Fatalf("want 3 executor calls (reviews only), got %d", n)
+	}
+	if !strings.Contains(h.progress.String(), "phase: check\n") {
+		t.Errorf("check phase not entered although check is true")
+	}
+	for i, f := range res.Findings {
+		if len(f.Checks) != 0 || f.Check != nil || !f.Survives || f.Gate != "block" {
+			t.Errorf("finding %d: %+v, want unchecked+blocking", i, f)
+		}
+	}
+	if res.Gate.Status != "block" || !slices.Equal(res.Gate.Blocking, []string{"C1", "C2", "C3"}) || len(res.Gate.Unchecked) != 0 {
+		t.Errorf("gate = %+v, want block without incomplete", res.Gate)
+	}
+	for _, m := range []string{"opus", "astra", "neon"} {
+		if got := h.artifact(t, ".vibe-council/round-2", m); got != reports[m] {
+			t.Errorf("artifact %s holds %q, want the member's final message", m, got)
+		}
+	}
+}
+
+// TestCouncilCorrections: with check disabled, a member whose first reply has
+// an invalid json block and whose correction is valid ends ok; a member
+// invalid twice ends review_incomplete and makes the gate incomplete.
+func TestCouncilCorrections(t *testing.T) {
+	args := `{"target": "src/payments/ledger.go", "identity": "` + testIdentity + `", "artifact_dir": ".vibe-council/round-3", "contract": "Review contract.", "members": [` +
+		memberJSON("opus", "max", "Reviewer", "anthropic") + `, ` +
+		memberJSON("astra", "high", "Reviewer", "openai") + `], "check": false}`
+	opusInvalid := "Identity: " + testIdentity + "\nVerdict: approve\nCounts: P0=0, P1=0, P2=0\n\n```json\n{\"verdict\": \"approve\", \"counts\": {\"p0\": 0, \"p1\": 0, \"p2\": 0}, \"findings\": []\n```\n"
+	opusFix := "Corrected block, with the one nit I found.\n\n```json\n{\"verdict\": \"approve\", \"counts\": {\"p0\": 0, \"p1\": 0, \"p2\": 0}, \"findings\": [" + findingJSON("N1", "P2", "src/payments/ledger.go:200", "Comment drift", false) + "]}\n```\n"
+	astraInvalid := "Identity: " + testIdentity + "\nVerdict: block\nCounts: P0=1, P1=0, P2=0\n\n```json\n{\"verdict\": \"block\", \"counts\": {\"p0\": 1, \"p1\": 0, \"p2\": 0,}, \"findings\": []}\n```\n"
+	astraFix := "I still cannot produce a valid block for this review.\n"
+	reports := map[string]string{"opus": opusInvalid, "astra": astraInvalid}
+	fixes := map[string]string{"opus": opusFix, "astra": astraFix}
+	h := newHarness(t, args, reports, fixes, nil)
+	res := decodeResult(t, h.run())
+	var corrected []string
+	for _, c := range h.fake.corrects {
+		corrected = append(corrected, c.Options.Label)
+	}
+	slices.Sort(corrected)
+	if !slices.Equal(corrected, []string{"astra", "opus"}) {
+		t.Errorf("corrections = %v, want one per member", corrected)
+	}
+	if len(res.Members) != 2 || res.Members[0].Status != "ok" || res.Members[0].Verdict != "approve" {
+		t.Errorf("members = %+v", res.Members)
+	}
+	if res.Members[1].Status != "review_incomplete" || res.Members[1].Verdict != "" {
+		t.Errorf("member astra = %+v, want review_incomplete without verdict", res.Members[1])
+	}
+	// Artifacts hold the first turn plus the appended correction, exactly.
+	for m, want := range map[string]string{"opus": opusInvalid + "\n\n" + opusFix, "astra": astraInvalid + "\n\n" + astraFix} {
+		if got := h.artifact(t, ".vibe-council/round-3", m); got != want {
+			t.Errorf("artifact %s holds %q, want %q", m, got, want)
+		}
+	}
+	if strings.Contains(h.progress.String(), "phase: check") {
+		t.Errorf("check phase ran although check is false")
+	}
+	if len(res.Findings) != 1 || res.Findings[0].ID != "N1" || res.Findings[0].CID != "C1" || res.Findings[0].Gate != "backlog" {
+		t.Errorf("findings = %+v", res.Findings)
+	}
+	if res.Gate.Status != "incomplete" || !slices.Equal(res.Gate.Backlog, []string{"C1"}) {
+		t.Errorf("gate = %+v, want incomplete with the P2 backlogged", res.Gate)
+	}
+}
+
+// TestCouncilValidation proves every upfront validation fails before any
+// agent() dispatch.
+func TestCouncilValidation(t *testing.T) {
+	valid := memberJSON("opus", "max", "Reviewer", "anthropic")
+	cases := []struct {
+		name string
+		args string
+		want string
+	}{
+		{"missing target", `{"identity": "` + testIdentity + `", "contract": "x", "members": [` + valid + `]}`, "non-empty target"},
+		{"missing contract", `{"target": "t", "identity": "` + testIdentity + `", "members": [` + valid + `]}`, "non-empty contract"},
+		{"missing identity", `{"target": "t", "contract": "x", "members": [` + valid + `]}`, "non-empty identity"},
+		{"missing members", `{"target": "t", "identity": "` + testIdentity + `", "contract": "x"}`, "non-empty members"},
+		{"empty members", `{"target": "t", "identity": "` + testIdentity + `", "contract": "x", "members": []}`, "non-empty members"},
+		{"duplicate model", argsJSON("t", "", valid, valid), "duplicate member model opus"},
+		{"member missing role", argsJSON("t", "", `{"model": "opus", "effort": "max"}`), "every member needs model, effort and role"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, tc.args, nil, nil, nil)
+			err := h.runErr()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err = %v, want it to contain %q", err, tc.want)
+			}
+			if n := len(h.fake.calls); n != 0 {
+				t.Errorf("invalid args dispatched %d calls, want 0 (rejected upfront)", n)
+			}
+		})
 	}
 }
