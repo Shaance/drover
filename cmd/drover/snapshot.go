@@ -35,6 +35,18 @@ func stateLabel(state string) string {
 	}
 }
 
+// isTerminalState reports the closed set of settled call states; queued,
+// running and correcting are open. A key's Settled time keeps a prior
+// attempt's settle while a newer attempt is open, so only terminal states
+// may contribute their settle to durations.
+func isTerminalState(state string) bool {
+	switch state {
+	case stOK, stSchemaNull, stFailed, stVerifyFailed, stUnresolved:
+		return true
+	}
+	return false
+}
+
 type routeView struct {
 	Executor string `json:"executor"`
 	Model    string `json:"model"`
@@ -173,8 +185,10 @@ func buildSnapshot(runDir, runID string, now time.Time, inProcess bool) (*snapsh
 		byPath[cs.Path] = append(byPath[cs.Path], cs)
 	}
 	journalKeys := map[string]bool{}
+	journalPaths := map[string]bool{}
 	for _, cs := range states {
 		journalKeys[cs.Key] = true
+		journalPaths[cs.Path] = true
 	}
 	for _, path := range slices.Sorted(maps.Keys(byPath)) {
 		group := byPath[path]
@@ -209,15 +223,30 @@ func buildSnapshot(runDir, runID string, now time.Time, inProcess bool) (*snapsh
 			lastStart = i
 		}
 	}
-	queued := map[string]engine.ProgressEvent{}
+	queuedByPath := map[string]engine.ProgressEvent{}
 	for _, e := range events[lastStart+1:] {
-		if e.Type == "queued" && !journalKeys[e.Key] {
-			queued[e.Key] = e
+		// The journal wins over telemetry by key AND by path: a rerouted
+		// path (route change means a new key) whose old key is journaled
+		// shows once, as its journaled headline, until the new dispatch
+		// lands — never as two non-superseded rows. Deduplicating queued
+		// events by path as well preserves the one-headline-per-path rule
+		// when telemetry emits multiple queued keys for one unjournaled path.
+		if e.Type == "queued" && !journalKeys[e.Key] && !journalPaths[e.Path] {
+			slot := e.Path
+			if slot == "" {
+				slot = e.Key
+			}
+			queuedByPath[slot] = e
 		}
 	}
 	if !s.hasMeta || s.Status == "running" {
-		for _, e := range queued {
-			s.Calls = append(s.Calls, s.projectQueued(e, now))
+		queued := make(map[string]engine.ProgressEvent, len(queuedByPath))
+		for _, e := range queuedByPath {
+			queued[e.Key] = e
+		}
+		// Sorted key order: map iteration order must never shuffle calls[].
+		for _, key := range slices.Sorted(maps.Keys(queued)) {
+			s.Calls = append(s.Calls, s.projectQueued(queued[key], now))
 		}
 	}
 	s.noCalls = len(s.Calls) == 0

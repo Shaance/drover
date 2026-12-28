@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
+	"math"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/Shaance/drover/internal/engine"
@@ -96,7 +98,14 @@ func callElapsed(c *callView, now time.Time) float64 {
 	return round1(end.Sub(start).Seconds())
 }
 
-func round1(f float64) float64 { return float64(int(f*10+0.5)) / 10 }
+// round1 rounds half away from zero to 0.1s and clamps negatives to 0, so
+// clock skew never produces a negative duration.
+func round1(f float64) float64 {
+	if f <= 0 {
+		return 0
+	}
+	return math.Round(f*10) / 10
+}
 
 // readActivity samples the herder event stream of an in-flight call: the
 // last event kind and the stream's mtime, zero subprocesses. Claude runs
@@ -118,37 +127,156 @@ func (s *snapshot) readActivity(c *callView, now time.Time) {
 	}
 	defer f.Close()
 	st, err := f.Stat()
-	if err != nil {
+	if err != nil || st.IsDir() {
 		c.noActivity = true
 		return
 	}
 	c.activityAt = st.ModTime()
-	const tail = 16 * 1024
-	off := st.Size() - tail
-	if off < 0 {
-		off = 0
+	c.LastActivity = scanEventTail(f, st.Size())
+	// QuietS is set whenever the mtime was read, even when a concurrent
+	// shrink cut the tail scan short (io.EOF is not an early exit).
+	q := round1(now.Sub(c.activityAt).Seconds())
+	c.QuietS = &q
+}
+
+const (
+	// eventTailCap bounds the backward tail scan of one events.jsonl;
+	// eventTailChunk is the read granularity.
+	eventTailCap   = 256 * 1024
+	eventTailChunk = 8 * 1024
+)
+
+// scanEventTail reads backwards from EOF in bounded chunks, at most
+// eventTailCap bytes total, and returns the kind of the last complete line
+// that parses as JSON with a non-empty eventKind. A line that does not fit
+// the remaining budget is skipped whole, never cut mid-line; a single line
+// larger than the cap yields no kind rather than a truncated parse. io.EOF
+// from a concurrent shrink ends the scan with the bytes read so far.
+//
+// Chunks are kept as read (descending offsets) and a segment's bytes are
+// assembled only when that segment is parsed, so the scan is linear in the
+// bytes read: newline offsets are tracked absolutely, each complete segment
+// is parsed at most once from the EOF side leftward, and nothing is
+// re-copied or re-scanned.
+func scanEventTail(f *os.File, size int64) string {
+	if size <= 0 {
+		return ""
 	}
-	buf := make([]byte, st.Size()-off)
-	if _, err := f.ReadAt(buf, off); err != nil {
-		return
+	type chunk struct {
+		off  int64
+		data []byte
 	}
-	for _, ln := range strings.Split(string(buf), "\n") {
-		ln = strings.TrimSpace(ln)
-		if ln == "" {
-			continue
+	var chunks []chunk // descending offsets, together covering [off, size)
+	var bounds []int64 // absolute offsets of '\n' inside the coverage, ascending
+	off := size
+	tried := 0 // rightmost complete segments already rejected
+	total := int64(0)
+	var scratch []byte
+	// assemble copies [L, R) out of the chunks into scratch.
+	assemble := func(L, R int64) []byte {
+		need := int(R - L)
+		if cap(scratch) < need {
+			scratch = make([]byte, need)
 		}
-		var m map[string]any
-		if json.Unmarshal([]byte(ln), &m) != nil {
-			continue
+		scratch = scratch[:need]
+		pos := L
+		for i := len(chunks) - 1; i >= 0 && pos < R; i-- {
+			c := chunks[i]
+			cs, ce := c.off, c.off+int64(len(c.data))
+			if ce <= pos {
+				continue
+			}
+			if cs >= R {
+				break
+			}
+			from := pos
+			if from < cs {
+				from = cs
+			}
+			to := R
+			if to > ce {
+				to = ce
+			}
+			copy(scratch[from-L:to-L], c.data[from-cs:to-cs])
+			pos = to
 		}
-		if kind := eventKind(m); kind != "" {
-			c.LastActivity = kind
+		return scratch
+	}
+	for off > 0 && total < eventTailCap {
+		n := int64(eventTailChunk)
+		if off < n {
+			n = off
+		}
+		off -= n
+		data := make([]byte, n)
+		read, err := f.ReadAt(data, off)
+		if read > 0 {
+			data = data[:read]
+			total += int64(read)
+			// New offsets are smaller than all recorded ones (we read
+			// backwards), so they prepend to keep bounds ascending.
+			var fresh []int64
+			for i, b := range data {
+				if b == '\n' {
+					fresh = append(fresh, off+int64(i))
+				}
+			}
+			bounds = append(fresh, bounds...)
+			chunks = append(chunks, chunk{off, data})
+		}
+		if err != nil && err != io.EOF {
+			break // real read error: scan what we have
+		}
+		// Try complete segments from the EOF side leftward. Segment j is
+		// bounded right by R_j and left by L_j; the leftmost segment
+		// (L == off) is cut mid-line unless off == 0 and is skipped.
+		for j := tried; ; j++ {
+			if j > len(bounds) {
+				break
+			}
+			var L, R int64
+			if j == 0 {
+				R = size
+				if len(bounds) == 0 {
+					L = off
+				} else {
+					L = bounds[len(bounds)-1] + 1
+				}
+			} else {
+				R = bounds[len(bounds)-j]
+				if j == len(bounds) {
+					L = off
+				} else {
+					L = bounds[len(bounds)-j-1] + 1
+				}
+			}
+			if L == off && off > 0 {
+				break // cut mid-line: wait for its start in a later chunk
+			}
+			if kind := parseEventLine(assemble(L, R)); kind != "" {
+				return kind
+			}
+			tried = j + 1
+		}
+		if err == io.EOF || int64(read) < n {
+			break // concurrent shrink: no reliable bytes behind us
 		}
 	}
-	if !c.activityAt.IsZero() {
-		q := round1(now.Sub(c.activityAt).Seconds())
-		c.QuietS = &q
+	return ""
+}
+
+// parseEventLine returns the event kind of one line, "" when the line is
+// empty, unparseable (torn or mid-line cut) or carries no kind.
+func parseEventLine(ln []byte) string {
+	ln = bytes.TrimSpace(ln)
+	if len(ln) == 0 {
+		return ""
 	}
+	var m map[string]any
+	if json.Unmarshal(ln, &m) != nil {
+		return ""
+	}
+	return eventKind(m)
 }
 
 // eventKind extracts a human-meaningful kind from one herder event line:

@@ -220,12 +220,14 @@ func (v *liveView) emitTransitionsLocked(s *snapshot, now time.Time) {
 			line = fmt.Sprintf("%s ◌ %s null after retry %s", ts, c.Path, ageString(secs(c.ElapsedS)))
 		case stFailed:
 			line = fmt.Sprintf("%s ✗ %s failed %s", ts, c.Path, ageString(secs(c.ElapsedS)))
+		case stVerifyFailed:
+			line = fmt.Sprintf("%s ✗ %s verify failed (terminal) %s", ts, c.Path, ageString(secs(c.ElapsedS)))
 		case stUnresolved:
 			line = fmt.Sprintf("%s ! %s needs check (interrupted launch); not auto-retried on resume", ts, c.Path)
 		default:
 			continue // queued: too noisy to log every wait
 		}
-		if c.HerderRunID != "" && (c.State == stOK || c.State == stSchemaNull || c.State == stFailed) {
+		if c.HerderRunID != "" && (c.State == stOK || c.State == stSchemaNull || c.State == stFailed || c.State == stVerifyFailed) {
 			line += " (herder run " + c.HerderRunID + ")"
 		}
 		fmt.Fprintln(v.w, line)

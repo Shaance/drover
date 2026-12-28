@@ -11,13 +11,24 @@ import (
 )
 
 func summarizeOverflow(rows []*callView) string {
-	var queued, done int
+	var queued, ok, nulls, other int
 	var slowest *callView
 	for _, c := range rows {
-		if c.State == stQueued {
+		switch c.State {
+		case stQueued:
 			queued++
-		} else {
-			done++
+		case stOK:
+			ok++
+			if slowest == nil || c.ElapsedS > slowest.ElapsedS {
+				slowest = c
+			}
+		case stSchemaNull:
+			nulls++
+			if slowest == nil || c.ElapsedS > slowest.ElapsedS {
+				slowest = c
+			}
+		default:
+			other++
 			if slowest == nil || c.ElapsedS > slowest.ElapsedS {
 				slowest = c
 			}
@@ -27,8 +38,14 @@ func summarizeOverflow(rows []*callView) string {
 	if queued > 0 {
 		parts = append(parts, fmt.Sprintf("%d queued", queued))
 	}
-	if done > 0 {
-		parts = append(parts, fmt.Sprintf("%d ok", done))
+	if ok > 0 {
+		parts = append(parts, fmt.Sprintf("%d ok", ok))
+	}
+	if nulls > 0 {
+		parts = append(parts, fmt.Sprintf("%d null after retry", nulls))
+	}
+	if other > 0 {
+		parts = append(parts, fmt.Sprintf("%d other", other))
 	}
 	line := "… " + strings.Join(parts, " · ")
 	if slowest != nil {
@@ -55,18 +72,31 @@ func footerLines(s *snapshot, o renderOpts) []string {
 	if o.Watch {
 		return []string{fmt.Sprintf("watching every %s · ctrl-c exits the watcher · herder stop <id> stops a worker", o.Interval)}
 	}
-	switch {
-	case s.Counts.Unresolved > 0:
+	switch s.action() {
+	case actCheckUnresolved:
 		return []string{fmt.Sprintf("check interrupted launch: herder status %s · unresolved calls are not auto-retried on resume (inspect and start a new run or reroute)", s.firstUnresolvedRef())}
-	case s.orphaned:
+	case actResumeOrphaned:
 		return []string{fmt.Sprintf("run: drover resume %s (drover exited)", s.RunID)}
-	case s.Counts.VerifyFailed > 0 && s.Status != "running":
+	case actInspectDebris:
+		return []string{fmt.Sprintf("inspect crash debris: no meta.json, %d call(s) open or failed in the journal; drover resume needs meta.json", s.debrisCount())}
+	case actResumeInterrupted:
+		line := fmt.Sprintf("run: drover resume %s collects the open calls", s.RunID)
+		if s.Counts.Failed > 0 {
+			line += fmt.Sprintf(" · %d failed", s.Counts.Failed)
+		}
+		if s.Counts.VerifyFailed > 0 {
+			line += fmt.Sprintf(" · %d verify failed (terminal)", s.Counts.VerifyFailed)
+		}
+		return []string{line}
+	case actInspectVerify:
 		return []string{fmt.Sprintf("inspect the failed verification worktree(s) (terminal; not retried on resume): drover status %s", s.RunID)}
-	case s.Counts.Failed > 0 && s.Status != "running":
+	case actInspectVerifyAndResume:
+		return []string{fmt.Sprintf("inspect the failed verification worktree(s) (terminal; not retried on resume): drover status %s · run: drover resume %s retries the failed calls", s.RunID, s.RunID)}
+	case actResumeFailed:
 		return []string{fmt.Sprintf("run: drover resume %s retries the failed calls", s.RunID)}
-	case s.Status == "interrupted":
-		return []string{fmt.Sprintf("run: drover resume %s collects the open calls", s.RunID)}
-	case s.Alive:
+	}
+	// actWaitIdle, actWait and any other live run keep the watch hint.
+	if s.Alive {
 		return []string{fmt.Sprintf("watch: drover status %s --watch · json: drover status %s --json", s.RunID, s.RunID)}
 	}
 	return nil

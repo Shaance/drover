@@ -86,7 +86,11 @@ func (s *snapshot) countAndGroup() {
 			if !start.IsZero() && (minStart.IsZero() || start.Before(minStart)) {
 				minStart = start
 			}
-			if !c.settled.IsZero() && c.settled.After(maxEnd) {
+			// Only a call whose own attempt settled contributes its settle:
+			// a key's Settled keeps a prior attempt's settle while a newer
+			// attempt is open (the stall clock needs it), and that prior
+			// settle must never enter the phase wall time.
+			if isTerminalState(c.State) && !c.settled.IsZero() && c.settled.After(maxEnd) {
 				maxEnd = c.settled
 			}
 		}
@@ -149,6 +153,10 @@ func (s *snapshot) computeStall(states []engine.CallState, held bool, pid int, n
 	}
 }
 
+// runElapsed is the run's duration: live runs count to now; a finished run
+// (meta present with a recorded final status) freezes at the run's last
+// settle, falling back to the start time when nothing ever settled, so a
+// finished run's elapsed_s stops growing.
 func (s *snapshot) runElapsed(now time.Time) float64 {
 	start := s.started
 	if start.IsZero() {
@@ -157,7 +165,14 @@ func (s *snapshot) runElapsed(now time.Time) float64 {
 	if start.IsZero() {
 		return 0
 	}
-	return round1(now.Sub(start).Seconds())
+	end := now
+	if s.hasMeta && (s.Status == "ok" || s.Status == "error" || s.Status == "interrupted") {
+		end = s.lastSettle
+		if end.IsZero() {
+			end = start
+		}
+	}
+	return round1(end.Sub(start).Seconds())
 }
 
 func (s *snapshot) firstDispatch() time.Time {
@@ -172,6 +187,7 @@ func (s *snapshot) firstDispatch() time.Time {
 
 // refresh recomputes the time-derived fields from the stored timestamps, so
 // the watch loop can tick elapsed every second without re-reading disk.
+// Stalled flips in both directions as now crosses stallAfter.
 func (s *snapshot) refresh(now time.Time) {
 	s.ElapsedS = s.runElapsed(now)
 	for _, c := range s.Calls {
@@ -181,35 +197,113 @@ func (s *snapshot) refresh(now time.Time) {
 			c.QuietS = &q
 		}
 	}
+	s.Stalled = s.Alive && !s.stallFrom.IsZero() && now.Sub(s.stallFrom) > stallAfter
 	if s.Stalled {
 		s.StallAgeS = round1(now.Sub(s.stallFrom).Seconds())
+	} else {
+		s.StallAgeS = 0
 	}
+}
+
+// runAction is the single typed classification of what a run needs next.
+// recommend (--json polling agents) and footerLines (human text) both render
+// from it, so the two surfaces cannot drift.
+type runAction int
+
+const (
+	actNone runAction = iota
+	actCheckUnresolved
+	actResumeOrphaned
+	actInspectDebris
+	actResumeInterrupted
+	actInspectVerify
+	actInspectVerifyAndResume
+	actResumeFailed
+	actWaitIdle
+	actWait
+	actCompletedOK
+	actCheckError
+)
+
+// action classifies the run; first match wins. open counts running,
+// correcting and queued calls.
+func (s *snapshot) action() runAction {
+	open := s.Counts.Running + s.Counts.Correcting + s.Counts.Queued
+	switch {
+	case s.Counts.Unresolved > 0:
+		return actCheckUnresolved
+	case s.orphaned:
+		return actResumeOrphaned
+	case !s.hasMeta && s.Status == "unknown" && (open > 0 || s.Counts.Failed > 0 || s.Counts.VerifyFailed > 0):
+		// Crash debris without meta.json: resume refuses at readMeta, so
+		// never recommend it here.
+		return actInspectDebris
+	case s.Status == "interrupted":
+		return actResumeInterrupted
+	case s.Counts.VerifyFailed > 0 && s.Status != "running":
+		if s.Counts.Failed > 0 {
+			return actInspectVerifyAndResume
+		}
+		return actInspectVerify
+	case s.Counts.Failed > 0 && s.Status != "running":
+		return actResumeFailed
+	case s.Alive && s.Status == "running" && open == 0:
+		return actWaitIdle
+	case s.Alive && open > 0:
+		return actWait
+	case s.Status == "ok":
+		return actCompletedOK
+	case s.Status == "error":
+		return actCheckError
+	default:
+		return actNone
+	}
+}
+
+// debrisCount is the number of journaled calls needing attention in crash
+// debris without meta.json: open plus failed plus verify-failed.
+func (s *snapshot) debrisCount() int {
+	return s.Counts.Running + s.Counts.Correcting + s.Counts.Queued +
+		s.Counts.Failed + s.Counts.VerifyFailed
 }
 
 // recommend is the self-describing recommended_action for polling agents: a
 // concrete plain-English next step with its command.
 func (s *snapshot) recommend() string {
 	open := s.Counts.Running + s.Counts.Correcting + s.Counts.Queued
-	switch {
-	case s.Counts.Unresolved > 0:
+	switch s.action() {
+	case actCheckUnresolved:
 		ref := s.firstUnresolvedRef()
 		return fmt.Sprintf("check interrupted launch: herder status %s; unresolved calls are not auto-retried on resume (inspect and start a new run or reroute) (%d call(s) need check)", ref, s.Counts.Unresolved)
-	case s.orphaned:
+	case actResumeOrphaned:
 		return fmt.Sprintf("run: drover resume %s (drover exited; %d call(s) open)", s.RunID, open)
-	case s.Counts.VerifyFailed > 0 && s.Status != "running":
+	case actInspectDebris:
+		return fmt.Sprintf("inspect crash debris: no meta.json; %d call(s) open or failed in the journal (drover resume needs meta.json)", s.debrisCount())
+	case actResumeInterrupted:
+		line := fmt.Sprintf("run: drover resume %s (interrupted; %d call(s) open", s.RunID, open)
+		if s.Counts.Failed > 0 {
+			line += fmt.Sprintf(", %d failed", s.Counts.Failed)
+		}
+		if s.Counts.VerifyFailed > 0 {
+			line += fmt.Sprintf(", %d verify failed (terminal)", s.Counts.VerifyFailed)
+		}
+		return line + ")"
+	case actInspectVerify:
 		return fmt.Sprintf("inspect failed verification worktree(s) (terminal; not retried on resume): drover status %s (%d call(s) verify failed)", s.RunID, s.Counts.VerifyFailed)
-	case s.Counts.Failed > 0 && s.Status != "running":
+	case actInspectVerifyAndResume:
+		return fmt.Sprintf("inspect failed verification worktree(s) (terminal; not retried on resume): drover status %s (%d call(s) verify failed); run: drover resume %s retries the %d failed call(s)", s.RunID, s.Counts.VerifyFailed, s.RunID, s.Counts.Failed)
+	case actResumeFailed:
 		return fmt.Sprintf("run: drover resume %s (%d call(s) failed)", s.RunID, s.Counts.Failed)
-	case s.Status == "interrupted":
-		return fmt.Sprintf("run: drover resume %s (interrupted; %d call(s) open)", s.RunID, open)
-	case s.Alive && open > 0:
+	case actWaitIdle:
+		return "wait (run is live; no calls open yet)"
+	case actWait:
 		if s.Counts.Queued > 0 {
 			return fmt.Sprintf("wait (%d calls running, %d queued)", s.Counts.Running+s.Counts.Correcting, s.Counts.Queued)
 		}
 		return fmt.Sprintf("wait (%d calls running)", s.Counts.Running+s.Counts.Correcting)
-	case s.Status == "ok":
+	case actCompletedOK:
 		return "none (completed ok)"
-	case s.Status == "error":
+	case actCheckError:
 		return fmt.Sprintf("check the run error; drover resume %s retries open calls", s.RunID)
 	default:
 		return "none"
