@@ -42,6 +42,30 @@ func intFlag(vals map[string][]string, name string, def int) (int, error) {
 	return n, nil
 }
 
+// positiveDuration parses raw as a positive duration for a CLI flag or a stored
+// meta.json field. An empty raw returns def; a zero def marks a required value,
+// so empty then fails parsing. stored selects the meta.json wording (which names
+// the parse error); the caller maps the error to exit 1 or 2.
+func positiveDuration(raw, label string, def time.Duration, stored bool) (time.Duration, error) {
+	if raw == "" && def > 0 {
+		return def, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		if stored {
+			return 0, fmt.Errorf("meta.json: bad %s %q: %v", label, raw, err)
+		}
+		return 0, fmt.Errorf("bad %s %q", label, raw)
+	}
+	if d <= 0 {
+		if stored {
+			return 0, fmt.Errorf("meta.json: bad %s %q: must be positive", label, raw)
+		}
+		return 0, fmt.Errorf("bad %s %q: must be positive", label, raw)
+	}
+	return d, nil
+}
+
 func cmdRun(args []string, stdout, stderr io.Writer) int {
 	valueFlags := []string{"args", "repo", "route", "max-calls", "cap", "deadline", "verify-cap", "verify-deadline"}
 	if helpRequested(args, valueFlags) {
@@ -80,14 +104,9 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		// Usage error before any setup: no checkout read, no run directory.
 		return fail(stderr, 2, "cap %d out of range 1..16", capN)
 	}
-	deadline := 30 * time.Minute
-	if v := first(vals, "deadline"); v != "" {
-		if deadline, err = time.ParseDuration(v); err != nil {
-			return fail(stderr, 2, "bad --deadline %q", v)
-		}
-		if deadline <= 0 {
-			return fail(stderr, 2, "bad --deadline %q: must be positive", v)
-		}
+	deadline, err := positiveDuration(first(vals, "deadline"), "--deadline", 30*time.Minute, false)
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
 	}
 	verifyCap, err := intFlag(vals, "verify-cap", 1)
 	if err != nil {
@@ -96,14 +115,9 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	if verifyCap < 1 {
 		return fail(stderr, 2, "verify-cap %d out of range (must be at least 1)", verifyCap)
 	}
-	verifyDeadline := 10 * time.Minute
-	if v := first(vals, "verify-deadline"); v != "" {
-		if verifyDeadline, err = time.ParseDuration(v); err != nil {
-			return fail(stderr, 2, "bad --verify-deadline %q", v)
-		}
-		if verifyDeadline <= 0 {
-			return fail(stderr, 2, "bad --verify-deadline %q: must be positive", v)
-		}
+	verifyDeadline, err := positiveDuration(first(vals, "verify-deadline"), "--verify-deadline", 10*time.Minute, false)
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
 	}
 	repo := first(vals, "repo")
 	if repo == "" {
@@ -183,16 +197,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	// The run ID is durable: print it before the script runs so an operator
 	// can resume after a crash without scanning the state directory.
 	fmt.Fprintf(stderr, "drover: run %s\n", runID)
-	// The live stderr view shares the status renderer: a TTY gets an
-	// in-place progress block, a pipe gets verbatim lines plus timestamped
-	// transitions. It only reads the run directory. The backend is built
-	// first so its InFlight callback is installed in the view before the
-	// view's goroutine starts.
-	backend, engCfg := engineFor(m, runDir, table, deadline, verifyDeadline)
-	view := newLiveView(stderr, runDir, runID, backend.InFlight)
-	defer view.Close()
-	engCfg.Progress = view
-	return execute(runDir, m, backend, engCfg, script, argsJSON, stdout, view)
+	return startAndExecute(m, runDir, table, deadline, verifyDeadline, script, argsJSON, stdout, stderr)
 }
 
 func cmdResume(args []string, stdout, stderr io.Writer) int {
@@ -227,24 +232,16 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	}
 	// The stored deadline is validated before anything else touches the run:
 	// no orphan handling, no meta write, no checkout read.
-	deadline, err := time.ParseDuration(m.Deadline)
+	deadline, err := positiveDuration(m.Deadline, "deadline", 0, true)
 	if err != nil {
-		return fail(stderr, 1, "meta.json: bad deadline %q: %v", m.Deadline, err)
-	}
-	if deadline <= 0 {
-		return fail(stderr, 1, "meta.json: bad deadline %q: must be positive", m.Deadline)
+		return fail(stderr, 1, "%v", err)
 	}
 	// The stored verify settings are validated with the deadline, before
 	// anything else touches the run. An absent verify_deadline or verify_cap
 	// is a v0 run and takes the defaults.
-	verifyDeadline := 10 * time.Minute
-	if m.VerifyDeadline != "" {
-		if verifyDeadline, err = time.ParseDuration(m.VerifyDeadline); err != nil {
-			return fail(stderr, 1, "meta.json: bad verify_deadline %q: %v", m.VerifyDeadline, err)
-		}
-		if verifyDeadline <= 0 {
-			return fail(stderr, 1, "meta.json: bad verify_deadline %q: must be positive", m.VerifyDeadline)
-		}
+	verifyDeadline, err := positiveDuration(m.VerifyDeadline, "verify_deadline", 10*time.Minute, true)
+	if err != nil {
+		return fail(stderr, 1, "%v", err)
 	}
 	if m.VerifyCap < 0 {
 		return fail(stderr, 1, "meta.json: bad verify_cap %d: must be at least 1", m.VerifyCap)
@@ -309,17 +306,11 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if err := writeMeta(runDir, m); err != nil {
 		return fail(stderr, 1, "writing meta.json: %v", err)
 	}
-	backend, engCfg := engineFor(m, runDir, table, deadline, verifyDeadline)
-	view := newLiveView(stderr, runDir, m.RunID, backend.InFlight)
-	defer view.Close()
-	engCfg.Progress = view
-	return execute(runDir, m, backend, engCfg, script, argsJSON, stdout, view)
+	return startAndExecute(m, runDir, table, deadline, verifyDeadline, script, argsJSON, stdout, stderr)
 }
 
-// engineFor builds the herder backend and the engine config. The caller
-// installs the script-facing progress writer (the live view) into
-// engCfg.Progress once the view exists, so the backend's InFlight callback
-// can be passed to the view's constructor.
+// engineFor builds the herder backend and the engine config. startAndExecute
+// installs the live view into engCfg.Progress once the view exists.
 func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDeadline time.Duration) (*herder.Backend, engine.Config) {
 	verifyCap := m.VerifyCap
 	if verifyCap <= 0 {
@@ -332,7 +323,7 @@ func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDead
 	}, func(ctx context.Context) error { return checkout.Verify(ctx, m.Repo, m.Pin) })
 	cfg := engine.Config{
 		RunDir: runDir, WorkDir: m.Repo, Cap: m.Cap, MaxCalls: m.MaxCalls,
-		BaseSHA: m.Pin.Head, VerifyCap: verifyCap,
+		BaseSHA: m.Pin.Head,
 		// CleanTracks refuses a dirty tracked main checkout, but only when a
 		// direct implement() call actually dispatches: review-only runs and
 		// fully replayed resumes keep allowing dirty working trees.
@@ -340,6 +331,18 @@ func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDead
 		Exec:        backend, Routes: table,
 	}
 	return backend, cfg
+}
+
+// startAndExecute builds the backend, starts the live stderr view, and executes.
+// The backend comes first so its InFlight callback is installed before the
+// view's goroutine starts; the deferred Close is a no-op safety net because
+// execute closes the view itself before any final output.
+func startAndExecute(m *meta, runDir string, table *routes.Table, deadline, verifyDeadline time.Duration, script, argsJSON []byte, stdout, stderr io.Writer) int {
+	backend, engCfg := engineFor(m, runDir, table, deadline, verifyDeadline)
+	view := newLiveView(stderr, runDir, m.RunID, backend.InFlight)
+	defer view.Close()
+	engCfg.Progress = view
+	return execute(runDir, m, backend, engCfg, script, argsJSON, stdout, view)
 }
 
 // execute runs the engine with signal handling: 0 with the result JSON on
@@ -363,16 +366,24 @@ func execute(runDir string, m *meta, backend *herder.Backend, engCfg engine.Conf
 		<-sig
 		os.Exit(130) // second SIGINT: exit at once
 	}()
+	// finish persists the final status and returns the exit code: a meta write
+	// failure is reported and upgrades 0 to 1 but never masks a non-zero code.
+	finish := func(status string, code int) int {
+		if err := setStatus(runDir, m, status); err != nil {
+			fmt.Fprintf(stderr, "drover: writing meta.json: %v\n", err)
+			if code == 0 {
+				return 1
+			}
+		}
+		return code
+	}
 	interrupted := func() int {
 		ids := backend.InFlight()
 		for _, id := range ids {
 			fmt.Fprintf(stderr, "drover: herder run %s still in flight\n", id)
 		}
 		fmt.Fprintf(stderr, "drover: interrupted; drover resume %s collects them; herder stop <id> ends them\n", m.RunID)
-		if err := setStatus(runDir, m, "interrupted"); err != nil {
-			fmt.Fprintf(stderr, "drover: writing meta.json: %v\n", err)
-		}
-		return 130
+		return finish("interrupted", 130)
 	}
 	// The per-key journal view before the run, under the run lock the caller
 	// holds: exit 3 counts only keys that settle failed during this invocation.
@@ -393,10 +404,7 @@ func execute(runDir string, m *meta, backend *herder.Backend, engCfg engine.Conf
 			return interrupted()
 		}
 		fmt.Fprintf(stderr, "drover: %s\n", err)
-		if err := setStatus(runDir, m, "error"); err != nil {
-			fmt.Fprintf(stderr, "drover: writing meta.json: %v\n", err)
-		}
-		return 1
+		return finish("error", 1)
 	}
 	// A cancellation observed when the engine returns successfully still
 	// exits 130: script-only work after the last call never checks the
@@ -406,10 +414,7 @@ func execute(runDir string, m *meta, backend *herder.Backend, engCfg engine.Conf
 	}
 	if err := atomicfile.Write(filepath.Join(runDir, "result.json"), result, 0o644); err != nil {
 		fmt.Fprintf(stderr, "drover: writing result.json: %v\n", err)
-		if err := setStatus(runDir, m, "error"); err != nil {
-			fmt.Fprintf(stderr, "drover: writing meta.json: %v\n", err)
-		}
-		return 1
+		return finish("error", 1)
 	}
 	fmt.Fprintln(stdout, string(result))
 	after, err := engine.ReadState(runDir)
@@ -430,16 +435,9 @@ func execute(runDir string, m *meta, backend *herder.Backend, engCfg engine.Conf
 		for _, p := range verifyFailed {
 			fmt.Fprintf(stderr, "drover: %s settled verify_failed: terminal verification failure; inspect the worktree and run drover status %s (not retried on resume)\n", p, m.RunID)
 		}
-		if err := setStatus(runDir, m, "ok"); err != nil {
-			fmt.Fprintf(stderr, "drover: writing meta.json: %v\n", err)
-		}
-		return 3
+		return finish("ok", 3)
 	}
-	if err := setStatus(runDir, m, "ok"); err != nil {
-		fmt.Fprintf(stderr, "drover: writing meta.json: %v\n", err)
-		return 1
-	}
-	return 0
+	return finish("ok", 0)
 }
 
 // failedDuring returns the sorted paths whose key settled failed during this
