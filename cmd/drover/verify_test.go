@@ -193,6 +193,11 @@ func TestExit3ReplayedVerifyFailed(t *testing.T) {
 			StateLabel string `json:"state_label"`
 			Worktree   string `json:"worktree"`
 		} `json:"calls"`
+		Phases []struct {
+			Name   string `json:"name"`
+			Seen   int    `json:"seen"`
+			Failed int    `json:"failed"`
+		} `json:"phases"`
 		RecommendedAction string `json:"recommended_action"`
 	}
 	if err := json.Unmarshal([]byte(stdout), &snap); err != nil {
@@ -200,6 +205,9 @@ func TestExit3ReplayedVerifyFailed(t *testing.T) {
 	}
 	if snap.Counts.VerifyFailed != 1 {
 		t.Errorf("counts.verify_failed = %d, want 1", snap.Counts.VerifyFailed)
+	}
+	if len(snap.Phases) != 1 || snap.Phases[0].Seen != 1 || snap.Phases[0].Failed != 1 {
+		t.Errorf("phases = %+v, want one phase with seen 1 and failed 1 (verify_failed counts as failed)", snap.Phases)
 	}
 	if len(snap.Calls) != 1 || snap.Calls[0].State != "verify_failed" ||
 		snap.Calls[0].StateLabel != "verify failed (terminal)" || snap.Calls[0].Worktree != "/wt/p1" {
@@ -222,7 +230,9 @@ func TestExit3ReplayedVerifyFailed(t *testing.T) {
 
 // TestExitFailuresUnit pins the accounting split directly: failed counts only
 // what settled during this invocation, verify_failed counts even when it
-// settled earlier and was only replayed.
+// settled earlier and was only replayed — but only on a path's headline
+// (latest) attempt, so a superseded verify_failed after a successful reroute
+// exits 0, not 3.
 func TestExitFailuresUnit(t *testing.T) {
 	vf := engine.CallState{Key: "k1", Path: "p1", Attempt: 1, Status: engine.StatusVerifyFailed}
 	failed, verifyFailed := exitFailures([]engine.CallState{vf}, []engine.CallState{vf})
@@ -238,6 +248,38 @@ func TestExitFailuresUnit(t *testing.T) {
 	failed, _ = exitFailures([]engine.CallState{f}, []engine.CallState{f})
 	if len(failed) != 0 {
 		t.Errorf("previously settled failed: failed %v, want none", failed)
+	}
+	// A superseded verify_failed key whose path's headline attempt settled ok
+	// after a reroute does not force exit 3.
+	t1 := time.Now().Add(-time.Hour)
+	t2 := time.Now()
+	old := engine.CallState{Key: "k-old", Path: "p3", Attempt: 1, Status: engine.StatusVerifyFailed, Settled: t1}
+	headline := engine.CallState{Key: "k-new", Path: "p3", Attempt: 1, Status: engine.StatusOK, Settled: t2}
+	failed, verifyFailed = exitFailures(nil, []engine.CallState{old, headline})
+	if len(failed) != 0 || len(verifyFailed) != 0 {
+		t.Errorf("superseded verify_failed + ok reroute: failed %v verifyFailed %v, want both empty (exit 0)", failed, verifyFailed)
+	}
+	// The reverse — the verify_failed key is the headline (later settle) — still counts.
+	vfHeadline := engine.CallState{Key: "k-vf", Path: "p3", Attempt: 2, Status: engine.StatusVerifyFailed, Settled: t2}
+	okOlder := engine.CallState{Key: "k-ok", Path: "p3", Attempt: 1, Status: engine.StatusOK, Settled: t1}
+	failed, verifyFailed = exitFailures(nil, []engine.CallState{okOlder, vfHeadline})
+	if len(verifyFailed) != 1 || verifyFailed[0] != "p3" {
+		t.Errorf("headline verify_failed: failed %v verifyFailed %v, want [p3]", failed, verifyFailed)
+	}
+}
+
+// TestRecommendVerifyFailedGating: the inspect-worktrees recommendation fires
+// only once the run is no longer running; while a wave is live, polling agents
+// are still told to wait.
+func TestRecommendVerifyFailedGating(t *testing.T) {
+	live := &snapshot{RunID: "r1", Status: "running", Alive: true,
+		Counts: countsView{VerifyFailed: 1, Running: 1}}
+	if got := live.recommend(); strings.Contains(got, "inspect failed verification") || !strings.Contains(got, "wait") {
+		t.Errorf("live recommend = %q, want waiting guidance while running", got)
+	}
+	done := &snapshot{RunID: "r1", Status: "ok", Counts: countsView{VerifyFailed: 1}}
+	if got := done.recommend(); !strings.Contains(got, "inspect failed verification worktree(s)") {
+		t.Errorf("finished recommend = %q, want the terminal inspection guidance", got)
 	}
 }
 

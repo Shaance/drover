@@ -473,3 +473,136 @@ func TestImplementV0JournalCompat(t *testing.T) {
 		t.Errorf("resume result differs: %s vs %s", result1, result2)
 	}
 }
+
+// TestImplementTrailingSlashPath: a single trailing slash on a directory path
+// is accepted and normalized away before the call is keyed and dispatched,
+// while doubled slashes, dot segments and absolute paths stay refused.
+func TestImplementTrailingSlashPath(t *testing.T) {
+	fake := &fakeDirect{}
+	cfg := directConfig(t, fake, fakeResolver{})
+	_, err := runScript(t, cfg, `def main():
+    return implement("p", model="m", paths=["pkg/slug/"], checks=["c"], label="a")
+`, "")
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if n := fake.numDirects(); n != 1 {
+		t.Fatalf("direct calls = %d, want 1", n)
+	}
+	if got := fake.directs[0].Direct.Paths; len(got) != 1 || got[0] != "pkg/slug" {
+		t.Errorf("dispatched paths = %v, want [pkg/slug] normalized", got)
+	}
+	for _, bad := range []string{"/", "pkg//", "pkg//slug", "./pkg", "pkg/./slug", "pkg/../slug"} {
+		fake2 := &fakeDirect{}
+		cfg2 := directConfig(t, fake2, fakeResolver{})
+		script := `def main():
+    return implement("p", model="m", paths=["` + bad + `"], checks=["c"])
+`
+		if _, err := runScript(t, cfg2, script, ""); err == nil {
+			t.Errorf("path %q accepted, want refused", bad)
+		}
+		if n := fake2.numDirects(); n != 0 {
+			t.Errorf("path %q dispatched %d calls, want 0", bad, n)
+		}
+	}
+}
+
+// TestPathScopeNestedChain pins the reservation chain directly: a nested
+// parallel() frame's scope checks and registers across all enclosing scopes,
+// so an overlap is refused in either reservation order.
+func TestPathScopeNestedChain(t *testing.T) {
+	root := newPathScope(nil)
+	child := newPathScope(root)
+	grandchild := newPathScope(child)
+	// Outer reserves first, nested second: the nested reserve sees the root.
+	if err := root.reserve("a", []string{"src"}, false); err != nil {
+		t.Fatalf("root reserve: %v", err)
+	}
+	if err := child.reserve("b", []string{"src/a"}, false); err == nil {
+		t.Error("nested reserve after outer: overlap accepted, want refused")
+	}
+	if err := grandchild.reserve("c", []string{"src"}, false); err == nil {
+		t.Error("grandchild reserve after outer: overlap accepted, want refused")
+	}
+	// Nested reserves first, outer second: the outer reserve sees the chain.
+	root2 := newPathScope(nil)
+	child2 := newPathScope(root2)
+	if err := child2.reserve("b", []string{"src/a"}, false); err != nil {
+		t.Fatalf("child reserve: %v", err)
+	}
+	if err := root2.reserve("a", []string{"src"}, false); err == nil {
+		t.Error("outer reserve after nested: overlap accepted, want refused")
+	}
+	// Disjoint paths across the chain still pass, and allow_overlap opts out.
+	root3 := newPathScope(nil)
+	child3 := newPathScope(root3)
+	if err := root3.reserve("a", []string{"src"}, false); err != nil {
+		t.Fatalf("root reserve: %v", err)
+	}
+	if err := child3.reserve("b", []string{"docs"}, false); err != nil {
+		t.Errorf("disjoint nested reserve: %v", err)
+	}
+	if err := child3.reserve("c", []string{"src"}, true); err != nil {
+		t.Errorf("allow_overlap reserve: %v", err)
+	}
+	// The same key re-reserving keeps its own reservation.
+	if err := root3.reserve("a", []string{"src"}, false); err != nil {
+		t.Errorf("same-key re-reserve: %v", err)
+	}
+}
+
+// TestImplementNestedParallelOverlap: an implement() inside a nested
+// parallel() frame cannot bypass the enclosing frame's path reservations.
+func TestImplementNestedParallelOverlap(t *testing.T) {
+	script := `def main():
+    return parallel([
+        lambda: implement("do a", model="m", paths=["src"], checks=["c"], label="a"),
+        lambda: parallel([
+            lambda: implement("do b", model="m", paths=["src/a"], checks=["c"], label="b"),
+        ]),
+    ])
+`
+	fake := &fakeDirect{}
+	cfg := directConfig(t, fake, fakeResolver{})
+	_, err := runScript(t, cfg, script, "")
+	if err == nil || !strings.Contains(err.Error(), "overlap") {
+		t.Fatalf("err = %v, want an overlap refusal across the nested frame", err)
+	}
+	// Whichever sibling reserves second is refused; the stop can also land
+	// before the winner's gate, so the invariant is that the two overlapping
+	// writers never both launch.
+	if n := fake.numDirects(); n > 1 {
+		t.Errorf("direct calls = %d, want at most 1 (overlapping siblings never both launch)", n)
+	}
+}
+
+// TestImplementTerminalReplayReserves: a terminally settled sibling replayed
+// on resume still holds its paths, so a previously refused overlapping sibling
+// is refused again instead of launching — the resume validates the frame
+// exactly like the first invocation.
+func TestImplementTerminalReplayReserves(t *testing.T) {
+	fake1 := &fakeDirect{}
+	cfg := directConfig(t, fake1, fakeResolver{})
+	script1 := `def main():
+    return parallel([
+        lambda: implement("do a", model="m", paths=["x"], checks=["c"], label="a"),
+    ])
+`
+	if _, err := runScript(t, cfg, script1, ""); err != nil {
+		t.Fatalf("run 1: %v", err)
+	}
+	// Resume with a second, overlapping sibling added: the replayed first
+	// sibling must still block it.
+	fake2 := &fakeDirect{}
+	cfg.Exec = fake2
+	script2 := `def main():
+    return parallel([
+        lambda: implement("do a", model="m", paths=["x"], checks=["c"], label="a"),
+        lambda: implement("do b", model="m", paths=["x/y"], checks=["c"], label="b"),
+    ])
+`
+	_, err := runScript(t, cfg, script2, "")
+	if err == nil || !strings.Contains(err.Error(), "overlap") {
+		t.Fatalf("resume err = %v, want the replayed sibling to keep blocking the overlap", err)
+	}
+}

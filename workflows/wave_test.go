@@ -186,6 +186,24 @@ func TestWaveUpfrontValidation(t *testing.T) {
 		{"empty checks", `{"default_model": "opus", "packets": [
 			{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": []}
 		]}`, "non-empty checks list"},
+		{"empty check entry", `{"default_model": "opus", "packets": [
+			{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": [""]}
+		]}`, "has an empty check"},
+		{"absolute path", `{"default_model": "opus", "packets": [
+			{"id": "p1", "prompt": "A.", "paths": ["/a"], "checks": ["c"]}
+		]}`, "is absolute"},
+		{"dotdot path", `{"default_model": "opus", "packets": [
+			{"id": "p1", "prompt": "A.", "paths": ["a/../b"], "checks": ["c"]}
+		]}`, "has a bad segment"},
+		{"empty segment path", `{"default_model": "opus", "packets": [
+			{"id": "p1", "prompt": "A.", "paths": ["a//b"], "checks": ["c"]}
+		]}`, "has a bad segment"},
+		{"doubled trailing slash", `{"default_model": "opus", "packets": [
+			{"id": "p1", "prompt": "A.", "paths": ["a//"], "checks": ["c"]}
+		]}`, "has a bad segment"},
+		{"empty ignore_globs entry", `{"default_model": "opus", "packets": [
+			{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["c"], "ignore_globs": [""]}
+		]}`, "has an empty ignore_globs entry"},
 		{"prefix overlap", `{"default_model": "opus", "packets": [
 			{"id": "p1", "prompt": "A.", "paths": ["x"], "checks": ["c"]},
 			{"id": "p2", "prompt": "B.", "paths": ["x/y"], "checks": ["c"]}
@@ -450,5 +468,38 @@ func TestWaveReplay(t *testing.T) {
 	}
 	if !bytes.Equal(result1, result3) {
 		t.Errorf("resume result differs:\n run1: %s\nresume: %s", result1, result3)
+	}
+}
+
+// TestWaveTrailingSlashPaths: directory paths with a single trailing slash
+// pass the upfront preflight and reach implement(), which normalizes them
+// before keying and dispatch.
+func TestWaveTrailingSlashPaths(t *testing.T) {
+	argsJSON := `{
+		"default_model": "opus",
+		"packets": [
+			{"id": "p1", "prompt": "A.", "paths": ["pkg/slug/"], "checks": ["ca"]},
+			{"id": "p2", "prompt": "B.", "paths": ["other/"], "checks": ["cb"]}
+		]
+	}`
+	outcomes := map[string]engine.Outcome{
+		"p1": {Status: engine.StatusOK, RunRef: "run-p1", Worktree: "/wt/p1", Verify: &engine.VerifyReceipt{
+			Verdict: "pass", ScopeOK: true, ChangedFiles: []string{"pkg/slug/x.go"},
+		}},
+		"p2": {Status: engine.StatusOK, RunRef: "run-p2", Worktree: "/wt/p2", Verify: &engine.VerifyReceipt{
+			Verdict: "pass", ScopeOK: true, ChangedFiles: []string{"other/y.go"},
+		}},
+	}
+	h := newWaveRun(t, argsJSON, outcomes, nil)
+	res := decodeWave(t, h.run())
+	if len(res.Passed) != 2 || len(res.Failed) != 0 {
+		t.Errorf("passed %v failed %v, want both packets passing", res.Passed, res.Failed)
+	}
+	by := directByLabel(h.fake.directs)
+	if got := by["p1"].Direct.Paths; len(got) != 1 || got[0] != "pkg/slug" {
+		t.Errorf("p1 dispatched paths = %v, want [pkg/slug] normalized", got)
+	}
+	if got := by["p2"].Direct.Paths; len(got) != 1 || got[0] != "other" {
+		t.Errorf("p2 dispatched paths = %v, want [other] normalized", got)
 	}
 }

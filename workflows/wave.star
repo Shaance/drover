@@ -34,6 +34,20 @@ def _overlap(a, b):
     b = _norm(b)
     return a == b or b.startswith(a + "/") or a.startswith(b + "/")
 
+# _check_path mirrors the engine's checkRelPath exactly so an invalid manifest
+# fails here, before any launch: relative, no leading slash, no empty, "." or
+# ".." segment. A single trailing "/" on a directory path is allowed (the
+# engine normalizes it away); a doubled one still leaves an empty segment.
+def _check_path(pid, p):
+    if not p:
+        fail("wave: packet " + pid + " has an empty path")
+    if p.startswith("/"):
+        fail("wave: packet " + pid + " path " + p + " is absolute")
+    q = p[:-1] if p.endswith("/") else p
+    for seg in q.split("/"):
+        if seg == "" or seg == "." or seg == "..":
+            fail("wave: packet " + pid + " path " + p + " has a bad segment " + seg)
+
 def _validate(packets, review):
     if not packets:
         fail("wave: args needs a non-empty packets list")
@@ -51,6 +65,14 @@ def _validate(packets, review):
             fail("wave: packet " + pid + " needs a non-empty paths list")
         if not p.get("checks"):
             fail("wave: packet " + pid + " needs a non-empty checks list")
+        for path in p["paths"]:
+            _check_path(pid, path)
+        for c in p["checks"]:
+            if not c:
+                fail("wave: packet " + pid + " has an empty check")
+        for g in p.get("ignore_globs") or []:
+            if not g:
+                fail("wave: packet " + pid + " has an empty ignore_globs entry")
     # Pairwise-disjoint paths across the packets that do not allow overlap.
     reserved = []
     for p in packets:

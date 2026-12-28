@@ -54,7 +54,9 @@ func stringList(v starlark.Value, what string) ([]string, error) {
 
 // checkRelPath validates one implement() path with herder's path rules:
 // relative, no leading slash, and no empty, "." or ".." segment, so a
-// writer can never escape its worktree or address an ambiguous path.
+// writer can never escape its worktree or address an ambiguous path. A
+// single trailing "/" on a directory path is allowed and normalized away by
+// normRelPath; a doubled one still leaves an empty segment and is refused.
 func checkRelPath(p string) error {
 	if p == "" {
 		return fmt.Errorf("empty path")
@@ -62,7 +64,7 @@ func checkRelPath(p string) error {
 	if strings.HasPrefix(p, "/") {
 		return fmt.Errorf("path %q is absolute", p)
 	}
-	for _, seg := range strings.Split(p, "/") {
+	for _, seg := range strings.Split(normRelPath(p), "/") {
 		switch seg {
 		case "":
 			return fmt.Errorf("path %q has an empty segment", p)
@@ -71,6 +73,12 @@ func checkRelPath(p string) error {
 		}
 	}
 	return nil
+}
+
+// normRelPath strips the single trailing slash checkRelPath allows on a
+// directory path, so "pkg/slug/" is stored and dispatched as "pkg/slug".
+func normRelPath(p string) string {
+	return strings.TrimSuffix(p, "/")
 }
 
 // unpackImplementArgs validates one implement() call at call time: exactly
@@ -110,10 +118,11 @@ func unpackImplementArgs(args starlark.Tuple, kwargs []starlark.Tuple) (string, 
 	if len(paths) == 0 {
 		return "", opts, nil, fmt.Errorf("implement: paths must be a non-empty list")
 	}
-	for _, p := range paths {
+	for i, p := range paths {
 		if err := checkRelPath(p); err != nil {
 			return "", opts, nil, fmt.Errorf("implement: %w", err)
 		}
+		paths[i] = normRelPath(p)
 	}
 	checks, err := stringList(checksV, "implement: checks")
 	if err != nil {

@@ -332,13 +332,21 @@ func Verify(ctx context.Context, repo string, want Pin) error {
 // RequireCleanTracked refuses a checkout with uncommitted changes to tracked
 // files: direct worktrees are cut from the pinned HEAD, so dirty tracked
 // files would be silently omitted from a writer's worktree. Untracked files
-// are not checked here; the checkout pin already counts them. Read-only: the
-// diff runs against a scratch index, so the repo's index is never written.
+// are not checked here; the checkout pin already counts them. Both the staged
+// (index vs HEAD) and unstaged (worktree vs index) differences are checked, so
+// a staged modification reverted in the working tree is still caught. Read-
+// only: like Read, every git call carries the filter overrides so no
+// repo-configured clean/process program ever runs, and the diffs run against
+// a scratch index, so the repo's index is never written.
 func RequireCleanTracked(ctx context.Context, repo string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	gitDir, err := gitOut(ctx, repo, nil, "rev-parse", "--absolute-git-dir")
+	fa, _, err := filterArgs(ctx, repo)
+	if err != nil {
+		return err
+	}
+	gitDir, err := gitOut(ctx, repo, fa, "rev-parse", "--absolute-git-dir")
 	if err != nil {
 		return notWorkTree(repo, err)
 	}
@@ -347,17 +355,24 @@ func RequireCleanTracked(ctx context.Context, repo string) error {
 		return fmt.Errorf("checkout %s: %w", repo, err)
 	}
 	defer cleanup()
-	cmd := gitCmd(ctx, repo, env, "diff", "--no-ext-diff", "--no-textconv", "--quiet", "HEAD", "--")
-	var errBuf bytes.Buffer
-	cmd.Stderr = &errBuf
-	err = cmd.Run()
-	var exitErr *exec.ExitError
-	switch {
-	case err == nil:
-		return nil
-	case errors.As(err, &exitErr) && exitErr.ExitCode() == 1:
-		return fmt.Errorf("checkout %s: tracked files have uncommitted changes; commit or stash them before a run with implement() calls", repo)
-	default:
-		return fmt.Errorf("checkout %s: git diff: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
+	// Staged: scratch index vs HEAD. Unstaged: worktree vs scratch index.
+	for _, args := range [][]string{
+		{"diff", "--cached", "--no-ext-diff", "--no-textconv", "--quiet", "HEAD", "--"},
+		{"diff", "--no-ext-diff", "--no-textconv", "--quiet", "--"},
+	} {
+		cmd := gitCmd(ctx, repo, env, slices.Concat(fa, args)...)
+		var errBuf bytes.Buffer
+		cmd.Stderr = &errBuf
+		err = cmd.Run()
+		var exitErr *exec.ExitError
+		switch {
+		case err == nil:
+			continue
+		case errors.As(err, &exitErr) && exitErr.ExitCode() == 1:
+			return fmt.Errorf("checkout %s: tracked files have uncommitted changes; commit or stash them before a run with implement() calls", repo)
+		default:
+			return fmt.Errorf("checkout %s: git %s: %w: %s", repo, strings.Join(args, " "), err, strings.TrimSpace(errBuf.String()))
+		}
 	}
+	return nil
 }

@@ -61,6 +61,13 @@ func (r *runner) answerDirect(call Call, scope *pathScope) (json.RawMessage, err
 		switch s.Status {
 		case StatusOK, StatusVerifyFailed:
 			r.markResolved(call.Path)
+			// A terminal replay still holds its paths: inside a parallel()
+			// frame a replayed sibling must keep blocking an overlapping new
+			// sibling, so a resume validates the frame exactly like the first
+			// invocation did.
+			if err := scope.reserve(call.Key, call.Direct.Paths, call.Direct.AllowOverlap); err != nil {
+				return nil, r.fail(fmt.Errorf("implement %s: %w", call.Path, err))
+			}
 			return s.Value, nil
 		case StatusFailed:
 			call.Attempt = s.Attempt + 1 // a resume retries a failed call

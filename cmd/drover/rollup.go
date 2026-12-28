@@ -48,7 +48,7 @@ func (s *snapshot) countAndGroup() {
 		switch c.State {
 		case stOK, stSchemaNull:
 			p.Done++
-		case stFailed:
+		case stFailed, stVerifyFailed:
 			p.Failed++
 		case stQueued:
 			p.Queued++
@@ -196,7 +196,7 @@ func (s *snapshot) recommend() string {
 		return fmt.Sprintf("check interrupted launch: herder status %s; unresolved calls are not auto-retried on resume (inspect and start a new run or reroute) (%d call(s) need check)", ref, s.Counts.Unresolved)
 	case s.orphaned:
 		return fmt.Sprintf("run: drover resume %s (drover exited; %d call(s) open)", s.RunID, open)
-	case s.Counts.VerifyFailed > 0:
+	case s.Counts.VerifyFailed > 0 && s.Status != "running":
 		return fmt.Sprintf("inspect failed verification worktree(s) (terminal; not retried on resume): drover status %s (%d call(s) verify failed)", s.RunID, s.Counts.VerifyFailed)
 	case s.Counts.Failed > 0 && s.Status != "running":
 		return fmt.Sprintf("run: drover resume %s (%d call(s) failed)", s.RunID, s.Counts.Failed)

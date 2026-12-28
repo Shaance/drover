@@ -466,17 +466,26 @@ func failedDuring(before, after []engine.CallState) []string {
 
 // exitFailures splits the finished run's per-key states into the paths that
 // settled failed during this invocation (a resume retries them) and the
-// paths holding a terminal verify_failed, which count even when they settled
-// in an earlier invocation and this run only replayed their receipts.
+// paths whose headline (latest) attempt holds a terminal verify_failed, which
+// counts even when it settled in an earlier invocation and this run only
+// replayed their receipts. A superseded verify_failed key — an older attempt
+// of a path whose latest attempt settled ok after a reroute — does not count:
+// status hides it, and the exit code must follow the headline like status does.
 func exitFailures(before, after []engine.CallState) (failed, verifyFailed []string) {
 	failed = failedDuring(before, after)
+	headline := map[string]engine.CallState{}
 	for _, cs := range after {
+		h, ok := headline[cs.Path]
+		if !ok || laterAttempt(cs, h) {
+			headline[cs.Path] = cs
+		}
+	}
+	for _, cs := range headline {
 		if cs.Status == engine.StatusVerifyFailed {
 			verifyFailed = append(verifyFailed, cs.Path)
 		}
 	}
 	slices.Sort(verifyFailed)
-	verifyFailed = slices.Compact(verifyFailed)
 	return failed, verifyFailed
 }
 

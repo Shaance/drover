@@ -11,18 +11,26 @@ import (
 // are refused before either launches, unless a call passes allow_overlap.
 // A scope lives exactly as long as its frame: reservations are never
 // released inside it, so a fast first call cannot free its paths out from
-// under a slower sibling still being scheduled.
+// under a slower sibling still being scheduled. A nested parallel() frame
+// gets a scope whose parent is the enclosing frame's scope; a reserve checks
+// and registers across the whole chain, so nesting cannot bypass the guard
+// in either order.
 type pathScope struct {
-	mu    sync.Mutex
-	byKey map[string][]string // call key -> normalized paths
+	mu     sync.Mutex
+	parent *pathScope
+	byKey  map[string][]string // call key -> normalized paths
 }
 
-func newPathScope() *pathScope { return &pathScope{byKey: map[string][]string{}} }
+func newPathScope(parent *pathScope) *pathScope {
+	return &pathScope{parent: parent, byKey: map[string][]string{}}
+}
 
-// reserve registers the call's paths and refuses a pairwise prefix overlap
-// with a different call's reservation in the same frame. A call re-attaching
-// to its own open attempt keeps its reservation; an allow_overlap call
-// neither reserves nor checks, which is what permits best-of-N races.
+// reserve registers the call's paths in every enclosing scope and refuses a
+// pairwise prefix overlap with a different call's reservation in any of them.
+// A call re-attaching to its own open attempt keeps its reservation; an
+// allow_overlap call neither reserves nor checks, which is what permits
+// best-of-N races. The whole chain is locked innermost-first, the order every
+// reserve walks, so concurrent reserves cannot deadlock.
 func (s *pathScope) reserve(key string, paths []string, allowOverlap bool) error {
 	if s == nil || allowOverlap {
 		return nil
@@ -31,21 +39,35 @@ func (s *pathScope) reserve(key string, paths []string, allowOverlap bool) error
 	for i, p := range paths {
 		norm[i] = strings.TrimRight(p, "/")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for other, res := range s.byKey {
-		if other == key {
-			continue
+	var chain []*pathScope
+	for sc := s; sc != nil; sc = sc.parent {
+		chain = append(chain, sc)
+	}
+	for _, sc := range chain {
+		sc.mu.Lock()
+	}
+	defer func() {
+		for _, sc := range chain {
+			sc.mu.Unlock()
 		}
-		for _, a := range norm {
-			for _, b := range res {
-				if pathsOverlap(a, b) {
-					return fmt.Errorf("paths %q and %q overlap across sibling implement() calls in one parallel() (give each call disjoint paths or pass allow_overlap=True to race them)", a, b)
+	}()
+	for _, sc := range chain {
+		for other, res := range sc.byKey {
+			if other == key {
+				continue
+			}
+			for _, a := range norm {
+				for _, b := range res {
+					if pathsOverlap(a, b) {
+						return fmt.Errorf("paths %q and %q overlap across sibling implement() calls in one parallel() (give each call disjoint paths or pass allow_overlap=True to race them)", a, b)
+					}
 				}
 			}
 		}
 	}
-	s.byKey[key] = norm
+	for _, sc := range chain {
+		sc.byKey[key] = norm
+	}
 	return nil
 }
 

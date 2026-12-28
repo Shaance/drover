@@ -664,8 +664,44 @@ func TestRequireCleanTracked(t *testing.T) {
 	if err := RequireCleanTracked(ctx, dir); err == nil || !strings.Contains(err.Error(), "uncommitted changes") {
 		t.Errorf("staged tracked file: err = %v, want an uncommitted-changes refusal", err)
 	}
-	git(t, dir, "commit", "-q", "-m", "change")
+	// A staged modification reverted in the working tree: the worktree matches
+	// HEAD again but the index is still dirty, and the check must catch it.
+	writeFile(t, filepath.Join(dir, "tracked.txt"), "hello\n")
+	if err := RequireCleanTracked(ctx, dir); err == nil || !strings.Contains(err.Error(), "uncommitted changes") {
+		t.Errorf("staged-then-reverted tracked file: err = %v, want an uncommitted-changes refusal", err)
+	}
+	git(t, dir, "restore", "--staged", "tracked.txt")
 	if err := RequireCleanTracked(ctx, dir); err != nil {
-		t.Errorf("after commit: %v", err)
+		t.Errorf("after unstaging: %v", err)
+	}
+}
+
+// TestRequireCleanTrackedRunsNoConfiguredFilters: like Read, the clean-tracked
+// check carries the filter overrides on every git call, so a repo-configured
+// clean program never executes — on a clean checkout and on a dirty one alike.
+// The driver is applied to the tracked file via .gitattributes, so an
+// unoverridden diff would actually run it.
+func TestRequireCleanTrackedRunsNoConfiguredFilters(t *testing.T) {
+	isolateEnv(t)
+	dir := newRepo(t)
+	scratch := t.TempDir()
+	marker := filepath.Join(scratch, "filter_marker")
+	script := filepath.Join(scratch, "filter.sh")
+	writeFile(t, script, "#!/bin/sh\ntouch '"+marker+"'\ncat\n")
+	if err := os.Chmod(script, 0755); err != nil {
+		t.Fatal(err)
+	}
+	git(t, dir, "config", "filter.lfs.clean", script)
+	writeFile(t, filepath.Join(dir, ".gitattributes"), "*.txt filter=lfs\n")
+	ctx := context.Background()
+	if err := RequireCleanTracked(ctx, dir); err != nil {
+		t.Fatalf("clean checkout: %v", err)
+	}
+	writeFile(t, filepath.Join(dir, "tracked.txt"), "changed\n")
+	if err := RequireCleanTracked(ctx, dir); err == nil || !strings.Contains(err.Error(), "uncommitted changes") {
+		t.Fatalf("dirty checkout: err = %v, want an uncommitted-changes refusal", err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("configured filter program ran: %s exists", marker)
 	}
 }
