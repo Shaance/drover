@@ -59,15 +59,17 @@ type shipFinding struct {
 }
 
 type shipPacket struct {
-	ID               string        `json:"id"`
-	Status           string        `json:"status"`
-	InitialReceipt   waveReceipt   `json:"initial_receipt"`
-	FinalReceipt     waveReceipt   `json:"final_receipt"`
-	Reviews          []shipReview  `json:"reviews"`
-	BlockingFindings []shipFinding `json:"blocking_findings"`
-	BacklogFindings  []shipFinding `json:"backlog_findings"`
-	Fixed            bool          `json:"fixed"`
-	Rechecks         []shipRecheck `json:"rechecks"`
+	ID                  string        `json:"id"`
+	Status              string        `json:"status"`
+	InitialReceipt      waveReceipt   `json:"initial_receipt"`
+	FinalReceipt        waveReceipt   `json:"final_receipt"`
+	Reviews             []shipReview  `json:"reviews"`
+	BlockingFindings    []shipFinding `json:"blocking_findings"`
+	BacklogFindings     []shipFinding `json:"backlog_findings"`
+	Fixed               bool          `json:"fixed"`
+	Rechecks            []shipRecheck `json:"rechecks"`
+	MissingMembers      []string      `json:"missing_members"`
+	InconsistentMembers []string      `json:"inconsistent_members"`
 }
 
 type shipReview struct {
@@ -630,5 +632,141 @@ func TestShipFinalReceiptOverlaps(t *testing.T) {
 	want := []shipOverlap{{Packets: []string{"p1", "p2"}, Files: []string{"shared.go"}}}
 	if !reflect.DeepEqual(res.Overlaps, want) {
 		t.Errorf("overlaps %+v, want %+v (from the final receipts)", res.Overlaps, want)
+	}
+}
+
+// TestShipMissingReviewerFailClosed (C4): every configured review member is
+// required. One of two reviewers returning None on an otherwise clean pass
+// must block the packet, not mark it ready (the old fail-open bug).
+func TestShipMissingReviewerFailClosed(t *testing.T) {
+	argsJSON := `{
+		"default_model": "opus",
+		"packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}],
+		"review": {"members": [{"model": "astra"}, {"model": "neon"}]}
+	}`
+	outcomes := map[string]engine.DirectOutcome{"p1": shipOk("run-p1", "/wt/p1", "a/x.go")}
+	t.Run("one of two reviewers returns None on clean pass", func(t *testing.T) {
+		reports := map[string]string{
+			"review-p1-astra": shipReviewReport("approve"),
+		}
+		statuses := map[string]engine.Status{"review-p1-neon": engine.StatusFailed}
+		h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, statuses)
+		res := decodeShip(t, h.run())
+		if len(res.Ready) != 0 || strings.Join(res.Blocked, ",") != "p1" {
+			t.Errorf("ready %v blocked %v, want none and [p1] (missing reviewer fails closed)", res.Ready, res.Blocked)
+		}
+		p := res.Packets[0]
+		if p.Status != "blocked" || len(p.MissingMembers) != 1 || p.MissingMembers[0] != "neon" {
+			t.Errorf("packet %+v, want blocked with missing_members=[neon]", p)
+		}
+	})
+	t.Run("one missing reviewer after fix stays blocked", func(t *testing.T) {
+		argsJSON, outcomes, reports := shipFixScenario()
+		// astra raises the blocking P0; neon returns None during R1.
+		statuses := map[string]engine.Status{"review-p1-neon": engine.StatusFailed}
+		h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, statuses)
+		res := decodeShip(t, h.run())
+		if len(res.Ready) != 0 || strings.Join(res.Blocked, ",") != "p1" {
+			t.Errorf("ready %v blocked %v, want none and [p1] (missing R1 reviewer blocks even after fix)", res.Ready, res.Blocked)
+		}
+		p := res.Packets[0]
+		if p.Status != "blocked" || len(p.MissingMembers) == 0 {
+			t.Errorf("packet %+v, want blocked with non-empty missing_members", p)
+		}
+	})
+}
+
+// TestShipConsistentClearance (C5): _consistent() rejects contradictory
+// verdict-vs-findings replies, and a panel where every member answered
+// consistently with zero blocking findings clears as ready (no deadlock).
+func TestShipConsistentClearance(t *testing.T) {
+	argsJSON := `{
+		"default_model": "opus",
+		"packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}],
+		"review": {"members": [{"model": "astra"}, {"model": "neon"}]}
+	}`
+	outcomes := map[string]engine.DirectOutcome{"p1": shipOk("run-p1", "/wt/p1", "a/x.go")}
+	t.Run("approve with a blocking finding is inconsistent", func(t *testing.T) {
+		// max_fix_rounds=0 isolates the consistency check: the P0 finding would
+		// otherwise trigger a fix round, but the inconsistent approve must block.
+		noFix := strings.Replace(argsJSON, `"packets":`, `"max_fix_rounds": 0, "packets":`, 1)
+		reports := map[string]string{
+			"review-p1-astra": shipReviewReport("approve", finding("F1", "P0", true, "a/x.go:1", "Critical")),
+			"review-p1-neon":  shipReviewReport("approve"),
+		}
+		h := newDirectRun(t, "ship.star", noFix, outcomes, reports, nil)
+		res := decodeShip(t, h.run())
+		if len(res.Ready) != 0 || strings.Join(res.Blocked, ",") != "p1" {
+			t.Errorf("ready %v blocked %v, want none and [p1] (approve+P0 is inconsistent)", res.Ready, res.Blocked)
+		}
+		p := res.Packets[0]
+		if len(p.InconsistentMembers) != 1 || p.InconsistentMembers[0] != "astra" {
+			t.Errorf("packet %+v, want inconsistent_members=[astra]", p)
+		}
+	})
+	t.Run("all non-blocking findings with approve verdicts clears ready", func(t *testing.T) {
+		reports := map[string]string{
+			"review-p1-astra": shipReviewReport("approve", finding("F1", "P2", false, "a/x.go:10", "Naming")),
+			"review-p1-neon":  shipReviewReport("approve", finding("F2", "P1", false, "a/x.go:20", "Minor")),
+		}
+		h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
+		res := decodeShip(t, h.run())
+		if strings.Join(res.Ready, ",") != "p1" || len(res.Blocked) != 0 {
+			t.Errorf("ready %v blocked %v, want [p1] and none (zero blocking + all consistent = clean)", res.Ready, res.Blocked)
+		}
+		p := res.Packets[0]
+		if len(p.MissingMembers) != 0 || len(p.InconsistentMembers) != 0 || len(p.BlockingFindings) != 0 || len(p.BacklogFindings) != 2 {
+			t.Errorf("packet %+v, want ready with 2 backlog findings and no missing/inconsistent", p)
+		}
+	})
+	t.Run("changes_requested with only non-blocking findings is inconsistent", func(t *testing.T) {
+		reports := map[string]string{
+			"review-p1-astra": shipReviewReport("changes_requested", finding("F1", "P2", false, "a/x.go:10", "Naming")),
+			"review-p1-neon":  shipReviewReport("approve"),
+		}
+		h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
+		res := decodeShip(t, h.run())
+		if len(res.Ready) != 0 || strings.Join(res.Blocked, ",") != "p1" {
+			t.Errorf("ready %v blocked %v, want none and [p1] (changes_requested with zero blocking is inconsistent)", res.Ready, res.Blocked)
+		}
+		p := res.Packets[0]
+		if len(p.InconsistentMembers) != 1 || p.InconsistentMembers[0] != "astra" {
+			t.Errorf("packet %+v, want inconsistent_members=[astra]", p)
+		}
+	})
+}
+
+// TestShipRecheckPromptDelta (C6): the recheck prompt instructs the reviewer
+// to inspect the worktree-to-worktree delta across the union of changed
+// files (not a commit range), lists both file sets explicitly, and scopes
+// the audit to modified hunks plus their enclosing functions.
+func TestShipRecheckPromptDelta(t *testing.T) {
+	argsJSON, outcomes, reports := shipFixScenario()
+	h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
+	res := decodeShip(t, h.run())
+	if strings.Join(res.Ready, ",") != "p1" {
+		t.Fatalf("ready %v blocked %v, want [p1]", res.Ready, res.Blocked)
+	}
+	by := reviewByLabel(h.fake.calls)
+	for _, label := range []string{"recheck-p1-astra", "recheck-p1-neon"} {
+		c, ok := by[label]
+		if !ok {
+			t.Fatalf("no recheck call labeled %s", label)
+		}
+		for _, part := range []string{
+			"Prior worktree: /wt/p1",
+			"Replacement worktree: /wt/p1-fix",
+			"uncommitted + untracked files, NOT commits",
+			"Prior worktree changed files: a/x.go",
+			"Replacement worktree changed files: a/x.go, a/y.go",
+			"enclosing function",
+			"Do NOT re-audit untouched files",
+			"Do NOT re-run the full test suite",
+			"never stamps PR merges",
+		} {
+			if !strings.Contains(c.Prompt, part) {
+				t.Errorf("%s prompt misses %q:\n%s", label, part, c.Prompt)
+			}
+		}
 	}
 }

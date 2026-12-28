@@ -25,7 +25,12 @@
 # {model, effort, role, family?}; family inferred from the model prefix when
 # omitted: claude->anthropic, gpt->openai, gemini->google, mistral->mistral,
 # deepseek->deepseek, else the model string). check: optional bool, default
-# true; a non-bool fails upfront. artifact_dir: optional; when set, drover
+# true; a non-bool fails upfront. check_mode: optional "all"|"p0_only"|"off";
+# when omitted, check=False maps to "off" and check=True (or omitted) maps to
+# "all" (full backwards compatibility); when supplied, an unknown value fails
+# upfront, as does check=False combined with check_mode != "off". Under
+# "p0_only" only P0 findings get cross-family checked; blocking P1s stay
+# blocking without a check wave. artifact_dir: optional; when set, drover
 # saves <artifact_dir>/<model>.md per member, else no artifact option is
 # passed and entries record artifact: null. check_batch_size: optional
 # positive int <= 1000, default 6. check_all_p1: optional bool; when true, P1
@@ -72,6 +77,7 @@ def review_prompt(m):
         target,
         args["contract"],
         RUBRIC,
+        "Do not re-run the full test suite when a verification receipt is attached; only <5s probes and targeted single-test repros are acceptable.",
         "Drover saves your final message as your review artifact, so do not write any file. Your final message is the complete review. Its first three lines are exactly:\nIdentity: " + args["identity"] + "\nVerdict: <approve|changes_requested|block|review_incomplete>\nCounts: P0=<n>, P1=<n>, P2=<n>",
     ])
 def batch_prompt(chunk):
@@ -124,6 +130,13 @@ def main():
     check = True if args.get("check") == None else args["check"]
     if type(check) != "bool":
         fail("council: args.check must be a boolean")
+    check_mode = args.get("check_mode")
+    if check_mode == None:
+        check_mode = "all" if check else "off"
+    elif check_mode not in ("all", "p0_only", "off"):
+        fail("council: args.check_mode must be one of \"all\", \"p0_only\", \"off\"")
+    elif not check and check_mode != "off":
+        fail("council: args.check=false conflicts with check_mode=\"" + check_mode + "\"")
     batch_size = args.get("check_batch_size")
     if batch_size == None:
         batch_size = 6
@@ -166,13 +179,16 @@ def main():
             findings.append({"author": m["model"], "id": f["id"], "cid": "C" + str(len(findings) + 1), "severity": f["severity"], "location": f["location"], "summary": f["summary"], "blocking": f["blocking"], "checks": [], "check": None, "survives": True, "gate": ""})
             fams.append(m["family"])
     expected = {}
-    if check:
+    if check_mode != "off":
         phase("check")
         queues = {m["model"]: 0 for m in roster}
         batches = {}
         for i in range(len(findings)):
             e = findings[i]
-            if e["severity"] != "P0" and not (e["severity"] == "P1" and (e["blocking"] or check_all_p1)):
+            if check_mode == "p0_only":
+                if e["severity"] != "P0":
+                    continue
+            elif e["severity"] != "P0" and not (e["severity"] == "P1" and (e["blocking"] or check_all_p1)):
                 continue
             first = pick_checker(roster, queues, fams[i], None)
             if first == None:

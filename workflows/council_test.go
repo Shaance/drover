@@ -278,7 +278,8 @@ func (h *harness) checkCallCount() int {
 }
 
 // expectedReviewPrompt rebuilds the member prompt from the brief's literals:
-// six parts separated by blank lines, the rubric and the exact N1 output rule.
+// seven parts separated by blank lines, the rubric, the no-full-suite-rerun
+// rule and the exact N1 output rule.
 func expectedReviewPrompt(target, role, contract, base, preset string) string {
 	tgt := "Target: " + target
 	if base != "" {
@@ -297,6 +298,7 @@ func expectedReviewPrompt(target, role, contract, base, preset string) string {
 		tgt,
 		contract,
 		rubric,
+		"Do not re-run the full test suite when a verification receipt is attached; only <5s probes and targeted single-test repros are acceptable.",
 		rule,
 	}, "\n\n")
 }
@@ -1048,6 +1050,134 @@ func TestCouncilContradictoryReview(t *testing.T) {
 		}
 		if res.Members[0].Consistent {
 			t.Errorf("opus approve against a P0 finding must be inconsistent: %+v", res.Members[0])
+		}
+	})
+}
+
+// TestCouncilCheckMode proves the check_mode arg: "p0_only" cross-checks only
+// P0 findings (blocking P1s stay blocking without a check wave), "off" skips
+// the check phase entirely, an unknown value fails upfront, and check=false
+// combined with check_mode != "off" fails upfront.
+func TestCouncilCheckMode(t *testing.T) {
+	members := []string{
+		memberJSON("opus", "max", "Reviewer", "anthropic"),
+		memberJSON("astra", "high", "Reviewer", "openai"),
+		memberJSON("neon", "medium", "Reviewer", "google"),
+	}
+	t.Run("p0_only checks only P0 findings", func(t *testing.T) {
+		reports := map[string]string{
+			"opus": reviewReport("changes_requested", 1, 1, 0,
+				findingJSON("F1", "P0", "src/a.go:1", "Critical bug", true),
+				findingJSON("F2", "P1", "src/a.go:2", "Blocking P1", true)),
+			"astra": reviewReport("approve", 0, 0, 0),
+			"neon":  reviewReport("approve", 0, 0, 0),
+			// Only the P0 (C1) gets checked; the blocking P1 (C2) is not.
+			"check:astra:b1": checkReport(checkResultJSON("C1", "upheld", true, "evA")),
+			"check:neon:b1":  checkReport(checkResultJSON("C1", "upheld", true, "evN")),
+		}
+		h := newHarness(t, argsJSON("src/a.go", `, "check_mode": "p0_only"`, members...), reports, nil, nil)
+		res := decodeResult(t, h.run())
+		// 3 reviews + 2 checker batches (P0 double-check); the P1 gets no checker.
+		if n := len(h.fake.calls); n != 5 {
+			t.Fatalf("want 5 executor calls (3 reviews + 2 P0 checkers), got %d", n)
+		}
+		if n := h.checkCallCount(); n != 2 {
+			t.Fatalf("want 2 checker calls (P0 only), got %d", n)
+		}
+		// C1 (P0): checked by two other families, upheld by both, stays blocking.
+		// C2 (blocking P1): NOT checked, stays blocking per the author's flag.
+		if len(res.Findings) != 2 {
+			t.Fatalf("want 2 findings, got %d", len(res.Findings))
+		}
+		if res.Findings[0].CID != "C1" || len(res.Findings[0].Checks) != 2 || res.Findings[0].Gate != "block" {
+			t.Errorf("C1: %+v, want 2 checks and gate=block", res.Findings[0])
+		}
+		if res.Findings[1].CID != "C2" || len(res.Findings[1].Checks) != 0 || res.Findings[1].Gate != "block" {
+			t.Errorf("C2: %+v, want 0 checks and gate=block (unchecked blocking P1)", res.Findings[1])
+		}
+		if res.Gate.Status != "block" || !slices.Equal(res.Gate.Blocking, []string{"C1", "C2"}) || len(res.Gate.Unchecked) != 0 {
+			t.Errorf("gate = %+v, want block with [C1 C2] and no unchecked", res.Gate)
+		}
+	})
+	t.Run("p0_only with only blocking P1s dispatches zero checkers", func(t *testing.T) {
+		reports := map[string]string{
+			"opus":  reviewReport("changes_requested", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:1", "Blocking P1", true)),
+			"astra": reviewReport("approve", 0, 0, 0),
+			"neon":  reviewReport("approve", 0, 0, 0),
+		}
+		h := newHarness(t, argsJSON("src/a.go", `, "check_mode": "p0_only"`, members...), reports, nil, nil)
+		res := decodeResult(t, h.run())
+		if n := h.checkCallCount(); n != 0 {
+			t.Fatalf("p0_only with only P1 findings dispatched %d checker calls, want 0", n)
+		}
+		// The blocking P1 stays blocking without a check wave; the gate is
+		// block (not incomplete, since no check was expected).
+		if res.Findings[0].Gate != "block" || res.Gate.Status != "block" || len(res.Gate.Unchecked) != 0 {
+			t.Errorf("result = %+v, want gate=block with no unchecked", res)
+		}
+	})
+	t.Run("off skips the check phase", func(t *testing.T) {
+		reports := map[string]string{
+			"opus":  reviewReport("changes_requested", 1, 0, 0, findingJSON("F1", "P0", "src/a.go:1", "Critical", true)),
+			"astra": reviewReport("approve", 0, 0, 0),
+			"neon":  reviewReport("approve", 0, 0, 0),
+		}
+		h := newHarness(t, argsJSON("src/a.go", `, "check_mode": "off"`, members...), reports, nil, nil)
+		res := decodeResult(t, h.run())
+		if n := len(h.fake.calls); n != 3 {
+			t.Fatalf("want 3 executor calls (reviews only), got %d", n)
+		}
+		if strings.Contains(h.progress.String(), "phase: check") {
+			t.Errorf("check phase ran although check_mode=off")
+		}
+		// Unchecked P0 keeps blocking; exp=0 so it is not "unchecked".
+		if res.Findings[0].Gate != "block" || res.Gate.Status != "block" || len(res.Gate.Unchecked) != 0 {
+			t.Errorf("result = %+v, want gate=block with no unchecked", res)
+		}
+	})
+	t.Run("invalid check_mode fails upfront", func(t *testing.T) {
+		h := newHarness(t, argsJSON("src/a.go", `, "check_mode": "bogus"`, members...), nil, nil, nil)
+		err := h.runErr()
+		if err == nil || !strings.Contains(err.Error(), "check_mode must be one of") {
+			t.Errorf("err = %v, want the check_mode failure", err)
+		}
+		if n := len(h.fake.calls); n != 0 {
+			t.Errorf("invalid check_mode dispatched %d calls, want 0", n)
+		}
+	})
+	t.Run("check_false with check_mode all fails upfront", func(t *testing.T) {
+		h := newHarness(t, argsJSON("src/a.go", `, "check": false, "check_mode": "all"`, members...), nil, nil, nil)
+		err := h.runErr()
+		if err == nil || !strings.Contains(err.Error(), "conflicts with check_mode") {
+			t.Errorf("err = %v, want the conflict failure", err)
+		}
+		if n := len(h.fake.calls); n != 0 {
+			t.Errorf("conflicting args dispatched %d calls, want 0", n)
+		}
+	})
+	t.Run("check_false with check_mode p0_only fails upfront", func(t *testing.T) {
+		h := newHarness(t, argsJSON("src/a.go", `, "check": false, "check_mode": "p0_only"`, members...), nil, nil, nil)
+		err := h.runErr()
+		if err == nil || !strings.Contains(err.Error(), "conflicts with check_mode") {
+			t.Errorf("err = %v, want the conflict failure", err)
+		}
+		if n := len(h.fake.calls); n != 0 {
+			t.Errorf("conflicting args dispatched %d calls, want 0", n)
+		}
+	})
+	t.Run("check_false with check_mode off is accepted", func(t *testing.T) {
+		reports := map[string]string{
+			"opus":  reviewReport("approve", 0, 0, 0),
+			"astra": reviewReport("approve", 0, 0, 0),
+			"neon":  reviewReport("approve", 0, 0, 0),
+		}
+		h := newHarness(t, argsJSON("src/a.go", `, "check": false, "check_mode": "off"`, members...), reports, nil, nil)
+		res := decodeResult(t, h.run())
+		if n := len(h.fake.calls); n != 3 {
+			t.Fatalf("want 3 executor calls (reviews only), got %d", n)
+		}
+		if res.Gate.Status != "pass" {
+			t.Errorf("gate status %q, want pass", res.Gate.Status)
 		}
 	})
 }

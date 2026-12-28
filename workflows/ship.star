@@ -1,10 +1,11 @@
 # Ship workflow: implement -> cross-family review -> one bounded fix round -> scoped recheck.
 # Each packet is implemented in its own worktree, reviewed read-only by every review member, and
-# lands in "ready" only when its final receipt is ok and either no blocking finding is on record
-# and every answering reviewer approved, or every raising reviewer approved the fix on recheck
-# with nothing left unresolved; anything else lands in "blocked" (fail closed). review.artifact_dir
-# must be git-ignored or excluded (drover's checkout pin counts untracked files that are not
-# ignored); reviews save as <dir>/<packet>-<label>.md.
+# lands in "ready" only when its final receipt is ok and either every review member answered
+# consistently with zero blocking findings on record, or the fix passed and every raising
+# reviewer approved the recheck with nothing left unresolved and no reviewer missing; anything
+# else lands in "blocked" (fail closed). review.artifact_dir must be git-ignored or excluded
+# (drover's checkout pin counts untracked files that are not ignored); reviews save as
+# <dir>/<packet>-<label>.md.
 # args: packets: non-empty [{id, prompt, model?, effort?, paths, checks, ignore_globs?}] with unique
 # ids and pairwise-disjoint paths; default_model, default_effort: optional defaults for packets and
 # the fix pass; review: required {members: [{model, effort?, role?, label?}], contract?, artifact_dir?}
@@ -14,12 +15,14 @@
 # (internal/herder/brief.go renderBrief) appends them on every agent(..., schema=...) call, so
 # REVIEW_SCHEMA and RECHECK_SCHEMA are the single source of truth. A finding blocks iff
 # severity == "P0" or (severity == "P1" and blocking == True); P2/P3 and non-blocking P1
-# findings are backlog and never trigger a fix round.
+# findings are backlog and never trigger a fix round. RUBRIC is rendered into every review
+# prompt; _consistent() rejects contradictory verdict-vs-findings replies (fail closed).
 # Every stage runs as ONE parallel() over a fixed slot per packet (a no-op thunk when the packet
 # has no call in that stage), so call-tree paths and journaled keys stay stable across resume;
 # each stage's own frame keeps implement() path reservations disjoint from every other stage's.
 # Output: {"packets": [{"id", "status", "initial_receipt", "final_receipt", "reviews", "blocking_findings",
-# "backlog_findings", "fixed", "rechecks"}], "ready": [id], "blocked": [id], "overlaps": [{"packets": [a, b], "files": [...]}]}
+# "backlog_findings", "fixed", "rechecks", "missing_members", "inconsistent_members"}],
+# "ready": [id], "blocked": [id], "overlaps": [{"packets": [a, b], "files": [...]}]}
 REVIEW_SCHEMA = {
     "type": "object",
     "properties": {
@@ -38,11 +41,22 @@ RECHECK_SCHEMA = {
         "unresolved": {"type": "array", "items": {"type": "string"}}, "summary": {"type": "string"}},
     "required": ["verdict", "unresolved", "summary"],
 }
+RUBRIC = """Severity and blocking rubric (set blocking on every finding):
+P0: always blocking (critical correctness, security, data loss, core break).
+P1 blocking=true: real correctness bug, security/isolation hole, data loss/corruption, race/deadlock, or broken external/persisted contract reachable from a production caller.
+P1 blocking=false: rare/defensive edge case or non-critical polish; logged to backlog, does not block moving forward.
+P2/P3: always blocking=false (backlog only). When all your findings are non-blocking, your verdict must be approve."""
 def _overlap(a, b):
     a, b = a.rstrip("/"), b.rstrip("/")
     return a == b or b.startswith(a + "/") or a.startswith(b + "/")
 def _blocking(f):
     return f["severity"] == "P0" or (f["severity"] == "P1" and f["blocking"])
+def _consistent(r):
+    # Verdict must reconcile with findings: approve requires zero blocking
+    # findings; block/changes_requested requires at least one blocking finding.
+    # A contradictory reply can never clear a packet (fail closed).
+    nb = len([f for f in r["findings"] if _blocking(f)])
+    return nb == 0 if r["verdict"] == "approve" else nb > 0
 def _ctx(title, r, wt_label):
     return "\n".join([title, wt_label + ": " + r["worktree"], "Base SHA: " + r["base_sha"],
         "Changed files: " + ", ".join(r["changed_files"]), "Checks: " + str(r["checks"])])
@@ -141,6 +155,7 @@ def main():
         pid = packets[i]["id"]
         prompt = _ctx("Read-only review of packet " + pid + ": edit no files.", r, "Worktree")
         if contract: prompt += "\n" + contract
+        prompt += "\n" + RUBRIC
         mins = []
         for m in members:
             artifact = artifact_dir + "/" + pid + "-" + m["label"] + ".md" if artifact_dir else ""
@@ -148,15 +163,18 @@ def main():
         rinputs.append({"mins": mins})
     rvalues = parallel([_agent_slot(s, REVIEW_SCHEMA) for s in rinputs])
     reviews, blocking, backlog = [[] for _ in range(n)], [[] for _ in range(n)], [[] for _ in range(n)]
-    raising, answered, approved = [{} for _ in range(n)], [False] * n, [True] * n
+    raising = [{} for _ in range(n)]
+    missing, inconsistent = [[] for _ in range(n)], [[] for _ in range(n)]
     for i in range(n):
         if rinputs[i] == None: continue
         for j in range(len(members)):
             m, v = members[j], rvalues[i][j]
             reviews[i].append({"model": m["model"], "role": m["role"], "value": v})
-            if v == None: continue
-            answered[i] = True
-            if v["verdict"] != "approve": approved[i] = False
+            if v == None:
+                missing[i].append(m["label"])
+                continue
+            if not _consistent(v):
+                inconsistent[i].append(m["label"])
             for f in v["findings"]:
                 e = {"reviewer": m["label"], "id": f["id"], "severity": f["severity"], "blocking": f["blocking"], "location": f["location"], "summary": f["summary"]}
                 if _blocking(f): blocking[i].append(e); raising[i][m["label"]] = True
@@ -185,6 +203,7 @@ def main():
     # Recheck stage: one fixed slot per packet; only packets whose fix passed get real
     # recheck calls, scoped to the raising reviewers.
     rechecks = [[] for _ in range(n)]
+    recheck_missing = [[] for _ in range(n)]
     ok_fix = [fixes[i] != None and fixes[i]["status"] == "ok" for i in range(n)]
     if any(ok_fix):
         phase("recheck")
@@ -193,34 +212,53 @@ def main():
             if not ok_fix[i]:
                 cinputs.append(None)
                 continue
-            p, fr = packets[i], fixes[i]
-            prompt = _ctx("Read-only recheck of packet " + p["id"] + " after its fix: edit no files.", fr, "Replacement worktree") + "\n" + "\n".join(
-                ["Verify each blocking finding below is closed in the replacement worktree; answer approve only if every one is closed:"]
-                + ["- [" + f["severity"] + "] " + f["location"] + ": " + f["summary"] for f in blocking[i]])
+            p, r, fr = packets[i], receipts[i], fixes[i]
+            prompt = "\n".join([
+                "Read-only recheck of packet " + p["id"] + " after its fix: edit no files.",
+                "Prior worktree: " + r["worktree"],
+                "Replacement worktree: " + fr["worktree"],
+                "implement() worktrees hold uncommitted + untracked files, NOT commits: there is no R1_SHA..R2_SHA range to diff. Inspect the exact delta between the prior and replacement worktrees across the union of their changed files.",
+                "Prior worktree changed files: " + ", ".join(r["changed_files"]),
+                "Replacement worktree changed files: " + ", ".join(fr["changed_files"]),
+                "A file appearing in only one list was added or dropped by the fix; inspect it too so a dropped untracked file cannot hide.",
+                "Verify each blocking finding below is closed in the replacement worktree; answer approve only if every one is closed:",
+            ] + ["- [" + f["severity"] + "] " + f["location"] + ": " + f["summary"] for f in blocking[i]] + [
+                "Also inspect the full enclosing function around each modified hunk for new regressions introduced by the fix.",
+                "Do NOT re-audit untouched files. Do NOT re-run the full test suite: herder verify already passed and its receipt is attached; only <5s probes and targeted single-test repros are acceptable.",
+                "This workflow owns packet readiness (ready/blocked) only; it never stamps PR merges.",
+            ])
             raisers = [m for m in members if m["label"] in raising[i]]
             mins = [[prompt + "\n\nYou are the " + m["role"] + ".", m["model"], m["effort"], "recheck-" + p["id"] + "-" + m["label"], ""] for m in raisers]
-            cinputs.append({"mins": mins, "models": [m["model"] for m in raisers]})
+            cinputs.append({"mins": mins, "models": [m["model"] for m in raisers], "labels": [m["label"] for m in raisers]})
         cvalues = parallel([_agent_slot(s, RECHECK_SCHEMA) for s in cinputs])
         for i in range(n):
             if cinputs[i] == None: continue
             for j in range(len(cinputs[i]["models"])):
                 rechecks[i].append({"model": cinputs[i]["models"][j], "value": cvalues[i][j]})
+                if cvalues[i][j] == None:
+                    recheck_missing[i].append(cinputs[i]["labels"][j])
     # Landing: fail closed unless the final receipt is ok and the review or the recheck clearly
-    # cleared the packet. Clean clearance needs every answering reviewer to approve; recheck
-    # clearance needs every raising reviewer to approve with nothing left unresolved.
+    # cleared the packet. Every review member must have answered consistently in R1 (no missing,
+    # no contradictory verdict-vs-findings); then either zero blocking findings (clean clearance)
+    # or the fix passed and every raising reviewer approved the recheck with nothing unresolved
+    # and no recheck reviewer missing.
     entries, ready, blocked, changed = [], [], [], []
     for i in range(n):
         pid = packets[i]["id"]
         final = fixes[i] if fixes[i] != None else receipts[i]
-        clean = len(blocking[i]) == 0 and answered[i] and approved[i]
+        r1_ok = len(missing[i]) == 0 and len(inconsistent[i]) == 0
+        clean = r1_ok and len(blocking[i]) == 0
         approves = [c for c in rechecks[i] if c["value"] != None and c["value"]["verdict"] == "approve" and len(c["value"]["unresolved"]) == 0]
-        cleared = clean or (fixes[i] != None and fixes[i]["status"] == "ok" and len(rechecks[i]) > 0 and len(approves) == len(rechecks[i]))
+        recheck_ok = (r1_ok and fixes[i] != None and fixes[i]["status"] == "ok" and len(rechecks[i]) > 0
+            and len(recheck_missing[i]) == 0 and len(approves) == len(rechecks[i]))
+        cleared = clean or recheck_ok
         status = "ready" if final["status"] == "ok" and cleared else "blocked"
         (ready if status == "ready" else blocked).append(pid)
         if final["status"] == "ok": changed.append([pid, final["changed_files"]])
         entries.append({"id": pid, "status": status, "initial_receipt": receipts[i], "final_receipt": final,
             "reviews": reviews[i], "blocking_findings": blocking[i], "backlog_findings": backlog[i],
-            "fixed": fixes[i] != None, "rechecks": rechecks[i]})
+            "fixed": fixes[i] != None, "rechecks": rechecks[i],
+            "missing_members": missing[i] + recheck_missing[i], "inconsistent_members": inconsistent[i]})
     # Overlaps reflect the final receipts, after any fix round.
     overlaps = []
     for i in range(len(changed)):
