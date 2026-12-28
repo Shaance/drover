@@ -27,6 +27,8 @@ var turnOneUsage = []herdertest.AttemptUsage{{Attempt: 1, InputTokens: i64(60), 
 // On a resume with an exhausted budget (60 spent against --max-tokens 50) the
 // correction is refused by the budget and no corrective request is sent.
 func TestResumeTurn1WithoutHerderReceiptRefused(t *testing.T) {
+	t.Parallel()
+
 	runDir := t.TempDir()
 	exit1 := 1
 	lost := json.RawMessage(`{"ok":false,"data":null,"error":"reply lost"}`)
@@ -66,6 +68,8 @@ func TestResumeTurn1WithoutHerderReceiptRefused(t *testing.T) {
 // with an exhausted budget (60 spent against --max-tokens 50) the correction
 // is refused by budget admission and no corrective request is sent.
 func TestResumeTurn1AfterManualAdvanceRefused(t *testing.T) {
+	t.Parallel()
+
 	runDir := t.TempDir()
 	exit1 := 1
 	lost := json.RawMessage(`{"ok":false,"data":null,"error":"reply lost"}`)
@@ -115,6 +119,8 @@ func TestResumeTurn1AfterManualAdvanceRefused(t *testing.T) {
 // launching a new turn, even with an exhausted budget — the turn-2 spend is
 // already incurred, so no fresh admission may refuse the collection.
 func TestResumeTurn1WithHerderReceiptCollected(t *testing.T) {
+	t.Parallel()
+
 	runDir := t.TempDir()
 	exit1 := 1
 	lost := json.RawMessage(`{"ok":false,"data":null,"error":"reply lost"}`)

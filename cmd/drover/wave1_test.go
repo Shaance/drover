@@ -33,6 +33,8 @@ func writeRunMeta(t *testing.T, runDir, runID, status string) *meta {
 // transition lines instead of being suppressed as an unchanged state, while
 // a genuine state change within one attempt still emits.
 func TestLiveViewSeenKeyAttempt(t *testing.T) {
+	t.Parallel()
+
 	now := time.Now()
 	mkSnap := func(attempt int, state callState) *snapshot {
 		return &snapshot{Calls: []*callView{{Path: "main/agent0", Key: "k1", Attempt: attempt, State: state}}}
@@ -83,6 +85,8 @@ func TestLiveViewSeenKeyAttempt(t *testing.T) {
 // concurrent script-line writes, ticker ticks and Close all render through
 // the same mutex, with the inFlight callback installed at construction.
 func TestLiveViewConcurrentTickWriteClose(t *testing.T) {
+	t.Parallel()
+
 	runDir := t.TempDir()
 	writeRunMeta(t, runDir, "r1", "running")
 	f, err := os.Create(filepath.Join(t.TempDir(), "tty"))
@@ -121,6 +125,8 @@ func TestLiveViewConcurrentTickWriteClose(t *testing.T) {
 // the terminal width (80 when unknown) so a long row never wraps and breaks
 // the cursor-up repaint accounting, which counts newlines, not physical rows.
 func TestLiveViewDrawTruncatesToTermWidth(t *testing.T) {
+	t.Parallel()
+
 	runDir := t.TempDir()
 	writeRunMeta(t, runDir, "r1", "running")
 	longPath := "main/" + strings.Repeat("x", 200)
@@ -158,6 +164,8 @@ func TestLiveViewDrawTruncatesToTermWidth(t *testing.T) {
 // the engine returns, so in plain mode the flushed transition lines precede
 // the final drover: exit summary instead of following it.
 func TestCLIRunTransitionsPrecedeExitSummary(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "wait", SetState: "failed"},
 	}})
@@ -184,6 +192,8 @@ func TestCLIRunTransitionsPrecedeExitSummary(t *testing.T) {
 // after the first tick; a finished run exits at once with exactly one
 // snapshot even at a 5s interval.
 func TestWatchStatusImmediateFirstFrame(t *testing.T) {
+	t.Parallel()
+
 	runDir := t.TempDir()
 	writeRunMeta(t, runDir, "r1", "ok")
 	var out, errBuf bytes.Buffer
@@ -210,6 +220,8 @@ func TestWatchStatusImmediateFirstFrame(t *testing.T) {
 // --json: one fresh snapshot per interval starting immediately, not one per
 // 1s tick.
 func TestWatchStatusSubSecondIntervalJSON(t *testing.T) {
+	t.Parallel()
+
 	runDir := t.TempDir()
 	m := writeRunMeta(t, runDir, "r1", "running")
 	var out, errBuf bytes.Buffer
@@ -242,6 +254,8 @@ func TestWatchStatusSubSecondIntervalJSON(t *testing.T) {
 // TestWatchStatusJSONNoStaleRepeat: with --interval above 1s, --json emits
 // one fresh snapshot per interval — never extra stale copies on a 1s clock.
 func TestWatchStatusJSONNoStaleRepeat(t *testing.T) {
+	t.Parallel()
+
 	runDir := t.TempDir()
 	m := writeRunMeta(t, runDir, "r1", "running")
 	var out, errBuf bytes.Buffer
@@ -278,6 +292,8 @@ func TestWatchStatusJSONNoStaleRepeat(t *testing.T) {
 // JSON of the wrong shape fails status with exit 1, naming the routes error,
 // instead of silently rendering an empty routes list.
 func TestCLIStatusCorruptRoutesExit1(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	script := e.writeScript("one.star", `def main():
     return agent("review", model="m")
@@ -316,6 +332,8 @@ func TestCLIStatusCorruptRoutesExit1(t *testing.T) {
 // a directory in its place) never breaks status: the authoritative journal
 // still renders.
 func TestCLIStatusUnreadableProgressNonFatal(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	script := e.writeScript("one.star", `def main():
     return agent("review", model="m")
@@ -345,6 +363,8 @@ func TestCLIStatusUnreadableProgressNonFatal(t *testing.T) {
 // an earlier invocation is never resurrected on resume. A progress.jsonl
 // written before the marker existed (no start event) keeps the old behavior.
 func TestSnapshotStaleQueuedAfterStart(t *testing.T) {
+	t.Parallel()
+
 	tm := time.Now().UTC().Format(time.RFC3339Nano)
 	writeProgress := func(t *testing.T, runDir string, lines ...string) {
 		t.Helper()
@@ -399,6 +419,8 @@ func TestSnapshotStaleQueuedAfterStart(t *testing.T) {
 // on resume (the engine refuses to redispatch them), so no rendered surface
 // may recommend plain resume as the fix.
 func TestUnresolvedRecommendationWording(t *testing.T) {
+	t.Parallel()
+
 	c := &callView{Path: "main/agent0", Key: "k1", Attempt: 1, State: stUnresolved, HerderRunID: "hr1", reqID: "req1"}
 	s := &snapshot{RunID: "r1", Status: "running", Alive: true, hasMeta: true, Calls: []*callView{c}}
 	s.Counts.Unresolved = 1
@@ -431,6 +453,8 @@ func TestUnresolvedRecommendationWording(t *testing.T) {
 // TestCLIHelpNotAFlagValue: --help consumed as another flag's value is not a
 // help request; it flows through flag parsing and fails as a bad value.
 func TestCLIHelpNotAFlagValue(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	script := e.writeScript("one.star", `def main():
     return 1
@@ -460,6 +484,8 @@ func TestCLIHelpNotAFlagValue(t *testing.T) {
 // TestCmdStatusDoesNotMutateArgs: the -w to --watch rewrite works on a copy,
 // never on the caller's slice.
 func TestCmdStatusDoesNotMutateArgs(t *testing.T) {
+	t.Parallel()
+
 	args := []string{"20260101-000000-0000", "-w"}
 	orig := append([]string(nil), args...)
 	if code := cmdStatus(args, io.Discard, io.Discard); code != 2 {

@@ -98,6 +98,8 @@ func rulesCallsJSON(t *testing.T, s *snapshot) string {
 // ---------- F1: phase wall_s never uses a prior attempt's settle ----------
 
 func TestRulesF1PhaseWallSkipsPriorAttemptSettle(t *testing.T) {
+	t.Parallel()
+
 	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 	runDir := t.TempDir()
 	t1 := now.Add(-10 * time.Minute)
@@ -126,6 +128,8 @@ func TestRulesF1PhaseWallSkipsPriorAttemptSettle(t *testing.T) {
 // ---------- F2: finished runs freeze elapsed_s ----------
 
 func TestRulesF2FinishedRunElapsedFreezes(t *testing.T) {
+	t.Parallel()
+
 	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 	runDir := t.TempDir()
 	started := now.Add(-2 * time.Hour)
@@ -150,6 +154,8 @@ func TestRulesF2FinishedRunElapsedFreezes(t *testing.T) {
 // ---------- F3: calls[] order is deterministic ----------
 
 func TestRulesF3QueuedCallsDeterministicOrder(t *testing.T) {
+	t.Parallel()
+
 	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 	runDir := t.TempDir()
 	rulesMeta(t, runDir, "r1", "running", now.Add(-time.Hour), "")
@@ -189,6 +195,8 @@ func TestRulesF3QueuedCallsDeterministicOrder(t *testing.T) {
 // ---------- F4: rerouted queued path is deduplicated by path ----------
 
 func TestRulesF4ReroutedQueuedPathDedup(t *testing.T) {
+	t.Parallel()
+
 	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 	runDir := t.TempDir()
 	t0 := now.Add(-10 * time.Minute)
@@ -219,6 +227,8 @@ func TestRulesF4ReroutedQueuedPathDedup(t *testing.T) {
 // ---------- F5a: the tail scan reads lines larger than 16 KiB ----------
 
 func TestRulesF5aTailReadsBigLastLine(t *testing.T) {
+	t.Parallel()
+
 	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 	runDir := t.TempDir()
 	herderDir := t.TempDir()
@@ -255,6 +265,8 @@ func TestRulesF5aTailReadsBigLastLine(t *testing.T) {
 // ---------- F5c: durations are never negative ----------
 
 func TestRulesF5cDurationsNeverNegative(t *testing.T) {
+	t.Parallel()
+
 	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 	runDir := t.TempDir()
 	herderDir := t.TempDir()
@@ -291,6 +303,8 @@ func TestRulesF5cDurationsNeverNegative(t *testing.T) {
 }
 
 func TestRulesRound1ClampsAndRounds(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct{ in, want float64 }{
 		{-5, 0}, {-0.04, 0}, {0, 0}, {0.04, 0}, {0.05, 0.1}, {0.15, 0.2},
 		{2.25, 2.3}, {1.26, 1.3}, {45.04, 45},
@@ -304,6 +318,8 @@ func TestRulesRound1ClampsAndRounds(t *testing.T) {
 // ---------- F6: decision table ----------
 
 func TestRulesF6aLiveZeroOpenWaits(t *testing.T) {
+	t.Parallel()
+
 	s := &snapshot{RunID: "r1", Status: "running", Alive: true, hasMeta: true, Counts: countsView{OK: 1}}
 	got := s.recommend()
 	if got != "wait (run is live; no calls open yet)" {
@@ -312,6 +328,8 @@ func TestRulesF6aLiveZeroOpenWaits(t *testing.T) {
 }
 
 func TestRulesF6bDebrisWithoutMetaNeverRecommendsResume(t *testing.T) {
+	t.Parallel()
+
 	s := &snapshot{RunID: "r1", Status: "unknown", Counts: countsView{Running: 1}}
 	got := s.recommend()
 	if !strings.Contains(got, "inspect crash debris") {
@@ -330,6 +348,8 @@ func TestRulesF6bDebrisWithoutMetaNeverRecommendsResume(t *testing.T) {
 // the error action: footerLines (human text) and recommend (--json) render
 // the same guidance from the one shared classification.
 func TestRulesF6fFooterMatchesRecommendOnCheckError(t *testing.T) {
+	t.Parallel()
+
 	for _, counts := range []countsView{{Running: 1}, {}} {
 		s := &snapshot{RunID: "r1", Status: "error", hasMeta: true, Counts: counts}
 		if got := s.action(); got != actCheckError {
@@ -347,6 +367,8 @@ func TestRulesF6fFooterMatchesRecommendOnCheckError(t *testing.T) {
 }
 
 func TestRulesF6cMixedVerifyFailedAndFailed(t *testing.T) {
+	t.Parallel()
+
 	s := &snapshot{RunID: "r1", Status: "ok", hasMeta: true,
 		Counts: countsView{VerifyFailed: 1, Failed: 1}}
 	got := s.recommend()
@@ -359,6 +381,8 @@ func TestRulesF6cMixedVerifyFailedAndFailed(t *testing.T) {
 }
 
 func TestRulesF6dInterruptedBeatsFailed(t *testing.T) {
+	t.Parallel()
+
 	s := &snapshot{RunID: "r1", Status: "interrupted", hasMeta: true,
 		Counts: countsView{Failed: 1, Running: 1}}
 	got := s.recommend()
@@ -371,6 +395,8 @@ func TestRulesF6dInterruptedBeatsFailed(t *testing.T) {
 }
 
 func TestRulesF6eRefreshFlipsStalledBothWays(t *testing.T) {
+	t.Parallel()
+
 	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 	s := &snapshot{RunID: "r1", Status: "running", Alive: true, hasMeta: true}
 	s.stallFrom = now.Add(-19 * time.Minute)
@@ -392,6 +418,8 @@ func TestRulesF6eRefreshFlipsStalledBothWays(t *testing.T) {
 }
 
 func TestRulesRecommendTable(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name string
 		snap *snapshot
@@ -444,6 +472,8 @@ func TestRulesRecommendTable(t *testing.T) {
 // ---------- D13: verify_failed gets a plain-mode transition line ----------
 
 func TestRulesD13VerifyFailedTransition(t *testing.T) {
+	t.Parallel()
+
 	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 	var buf bytes.Buffer
 	v := &liveView{w: &buf, seen: map[string]callState{}}
@@ -462,6 +492,8 @@ func TestRulesD13VerifyFailedTransition(t *testing.T) {
 // ---------- D15: overflow summary counts schema_null honestly ----------
 
 func TestRulesD15OverflowCountsSchemaNullSeparately(t *testing.T) {
+	t.Parallel()
+
 	rows := []*callView{
 		{Path: "main/a", State: stOK, ElapsedS: 3, Label: "la"},
 		{Path: "main/b", State: stSchemaNull, ElapsedS: 5, Label: "lb"},
@@ -551,6 +583,8 @@ func rulesRandomCase(t *testing.T, rng *rand.Rand, dir string, now time.Time) {
 }
 
 func TestRulesPropertyNonNegativeDurations(t *testing.T) {
+	t.Parallel()
+
 	const seed = 20260214
 	t.Logf("seed=%d", seed)
 	rng := rand.New(rand.NewSource(seed))
@@ -584,6 +618,8 @@ func TestRulesPropertyNonNegativeDurations(t *testing.T) {
 }
 
 func TestRulesPropertyDeterministicCalls(t *testing.T) {
+	t.Parallel()
+
 	const seed = 20260215
 	t.Logf("seed=%d", seed)
 	rng := rand.New(rand.NewSource(seed))
@@ -603,6 +639,8 @@ func TestRulesPropertyDeterministicCalls(t *testing.T) {
 }
 
 func TestRulesPropertyOneHeadlinePerPath(t *testing.T) {
+	t.Parallel()
+
 	const seed = 20260216
 	t.Logf("seed=%d", seed)
 	rng := rand.New(rand.NewSource(seed))
@@ -626,6 +664,8 @@ func TestRulesPropertyOneHeadlinePerPath(t *testing.T) {
 }
 
 func TestRulesPropertyFinishedElapsedFrozen(t *testing.T) {
+	t.Parallel()
+
 	const seed = 20260217
 	t.Logf("seed=%d", seed)
 	rng := rand.New(rand.NewSource(seed))
@@ -657,6 +697,8 @@ func TestRulesPropertyFinishedElapsedFrozen(t *testing.T) {
 // events for the same unjournaled path with different keys collapse to one
 // headline (the latest queued event) rather than duplicating the path.
 func TestRulesQueuedDedupByPath(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	runDir := filepath.Join(dir, "run")
 	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
@@ -687,6 +729,8 @@ func TestRulesQueuedDedupByPath(t *testing.T) {
 // (sorted by key then path), never collapse into one nondeterministic
 // map-entry overwrite.
 func TestRulesQueuedDistinctPathsSharedEmptyKey(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	runDir := filepath.Join(dir, "run")
 	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
@@ -712,6 +756,8 @@ func TestRulesQueuedDistinctPathsSharedEmptyKey(t *testing.T) {
 // is a directory rather than a regular file, readActivity leaves activityAt
 // zero and QuietS nil instead of reporting the directory's mtime as quiet_s.
 func TestRulesEventsDirectoryNoActivity(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	runDir := filepath.Join(dir, "run")
 	herderDir := filepath.Join(dir, "herder")
@@ -736,6 +782,8 @@ func TestRulesEventsDirectoryNoActivity(t *testing.T) {
 // Adding a 9th state to allCallStates without handling it everywhere must
 // fail here.
 func TestCallStateExhaustive(t *testing.T) {
+	t.Parallel()
+
 	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 	for _, state := range allCallStates {
 		if state.label() == "" {

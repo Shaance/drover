@@ -25,6 +25,8 @@ func costUsage(c float64) *Usage {
 // journal reload — so the budget fails closed instead of wrapping negative,
 // and the summary stays JSON-serializable.
 func TestBudgetTokenOverflowFailsClosed(t *testing.T) {
+	t.Parallel()
+
 	const script = `def main():
     a = agent("one", model="m", label="a")
     b = agent("two", model="m", label="b")
@@ -74,6 +76,8 @@ func TestBudgetTokenOverflowFailsClosed(t *testing.T) {
 // accounting — $0.70 + $0.10 stops at --max-usd 0.8 and ten $0.10 settles
 // stop at --max-usd 1.0 — while a genuinely below-limit spend still admits.
 func TestBudgetExactUSDLimits(t *testing.T) {
+	t.Parallel()
+
 	t.Run("0.70 + 0.10 stops at 0.8", func(t *testing.T) {
 		const script = `def main():
     a = agent("one", model="m", label="a")
@@ -164,6 +168,8 @@ func TestBudgetExactUSDLimits(t *testing.T) {
 // unknown spend — a set budget fails closed on them, and an unbudgeted run
 // keeps status JSON serializable (no +Inf aggregate).
 func TestBudgetHugeCostFailsClosed(t *testing.T) {
+	t.Parallel()
+
 	const script = `def main():
     a = agent("one", model="m", label="a")
     b = agent("two", model="m", label="b")
@@ -218,6 +224,8 @@ func TestBudgetHugeCostFailsClosed(t *testing.T) {
 // operand independently — a negative or non-finite or overflowing side never
 // launders into a known total, per spend dimension.
 func TestMergeUsageRejectsInvalidOperands(t *testing.T) {
+	t.Parallel()
+
 	t.Run("negative corrective cost does not launder", func(t *testing.T) {
 		a := &Usage{InputTokens: int64p(10), OutputTokens: int64p(5), CostUSD: float64p(0.75)}
 		b := &Usage{InputTokens: int64p(1), OutputTokens: int64p(1), CostUSD: float64p(-0.50)}
@@ -276,6 +284,8 @@ func TestMergeUsageRejectsInvalidOperands(t *testing.T) {
 // dispatch gate and the settle append both serialize on runner.mu: while the
 // test holds the lock, neither can complete.
 func TestBudgetAdmissionSerializesOnRunnerMu(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	cfg := Config{RunDir: dir, WorkDir: dir, Exec: &fakeExec{}, Routes: fakeResolver{}, MaxTokens: 100}
 	r, err := openRunner(context.Background(), cfg, 4)
@@ -321,6 +331,8 @@ func TestBudgetAdmissionSerializesOnRunnerMu(t *testing.T) {
 // section, so an over-budget settle either lands before the read (refusal) or
 // after the append (legitimate admission).
 func TestDispatchVsSettleAtomicity(t *testing.T) {
+	t.Parallel()
+
 	for i := 0; i < 100; i++ {
 		dir := t.TempDir()
 		at := time.Now().UTC().Format(time.RFC3339Nano)
@@ -391,6 +403,8 @@ const validReport = "Fixed.\n```json\n{\"x\": 1}\n```\n"
 // (settled + durable turn-1 spend = 120 >= 100) and its turn-1 spend is
 // journaled exactly once, surviving a resume without double-counting.
 func TestParallelSiblingCorrectionsBudget(t *testing.T) {
+	t.Parallel()
+
 	newFake := func() *fakeExec {
 		return &fakeExec{
 			outcomeFor: map[string]Outcome{
@@ -477,6 +491,8 @@ func TestParallelSiblingCorrectionsBudget(t *testing.T) {
 // made durable before the stopped return, so the read-only view reports 160
 // tokens (a's 100 + b's 60), not 100, across a reload.
 func TestCorrectionRefusedAfterSiblingStop(t *testing.T) {
+	t.Parallel()
+
 	fake := &fakeExec{
 		outcomeFor: map[string]Outcome{
 			"a": OK(invalidReport, "run-a").WithUsage(tokUsage(100, 0)),
@@ -552,6 +568,8 @@ func TestCorrectionRefusedAfterSiblingStop(t *testing.T) {
 // reload, and a resume re-refusal neither duplicates the line nor
 // double-counts the spend.
 func TestRefusedCorrectionDurableSpend(t *testing.T) {
+	t.Parallel()
+
 	const script = `
 SCHEMA = {"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]}
 def main():
@@ -619,6 +637,8 @@ def main():
 // observes a sibling's stop still makes the completed first turn's spend
 // durable before returning, so the read-only view counts it after a reload.
 func TestAdmitCorrectionStoppedJournalsTurnUsage(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	cfg := Config{RunDir: dir, WorkDir: dir, Exec: &fakeExec{}, Routes: fakeResolver{}, MaxTokens: 100}
 	r, err := openRunner(context.Background(), cfg, 4)
@@ -649,6 +669,8 @@ func TestAdmitCorrectionStoppedJournalsTurnUsage(t *testing.T) {
 // durable across a reload, and the resume's settle replaces the placeholder
 // with the merged total exactly once.
 func TestInterruptedAdmittedCorrectionKeepsTurn1Spend(t *testing.T) {
+	t.Parallel()
+
 	const script = `
 SCHEMA = {"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]}
 def main():
@@ -704,6 +726,8 @@ def main():
 // explicit ReserveTokens 60 against 100 — and admitted once worker 1 settles
 // with low usage.
 func TestInFlightReservationBlocksSiblingDispatch(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name          string
 		seedTokens    int64
@@ -755,6 +779,8 @@ func TestInFlightReservationBlocksSiblingDispatch(t *testing.T) {
 // established under the same lock hold, so a waiting sibling cannot admit
 // against the understated tally.
 func TestAppendSettleFailureStopsAndKeepsReservation(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	cfg := Config{RunDir: dir, WorkDir: dir, Exec: &fakeExec{}, Routes: fakeResolver{}, MaxTokens: 100}
 	r, err := openRunner(context.Background(), cfg, 4)
@@ -794,6 +820,8 @@ func TestAppendSettleFailureStopsAndKeepsReservation(t *testing.T) {
 // admitted (not refused at 110), and with the default minimal reserve a
 // single call spending 99 of 100 can still run its correction.
 func TestAdmitCorrectionFreshAttemptReusesReservation(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name          string
 		reserveTokens int64
@@ -834,6 +862,8 @@ func TestAdmitCorrectionFreshAttemptReusesReservation(t *testing.T) {
 // second is refused (40 spent + 2*40 reserved = 120 > 100) instead of both
 // passing independently at 40 + 40 = 80.
 func TestAdmitCorrectionReattachedConcurrent(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	cfg := Config{RunDir: dir, WorkDir: dir, Exec: &fakeExec{}, Routes: fakeResolver{}, MaxTokens: 100, ReserveTokens: 40}
 	r, err := openRunner(context.Background(), cfg, 4)
@@ -890,6 +920,8 @@ func TestAdmitCorrectionReattachedConcurrent(t *testing.T) {
 // runner.mu before unlocking, so a waiting sibling cannot admit against the
 // understated tally.
 func TestTurnUsageAppendFailureStops(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	cfg := Config{RunDir: dir, WorkDir: dir, Exec: &fakeExec{}, Routes: fakeResolver{}, MaxTokens: 100}
 	r, err := openRunner(context.Background(), cfg, 4)
@@ -924,6 +956,8 @@ func TestTurnUsageAppendFailureStops(t *testing.T) {
 // against --max-usd 0.500000002 and 3 x $0.3333333334 against --max-usd 1.0 —
 // where binary-float rounding down used to admit one more call.
 func TestBudgetFractionalNanoCostsRefused(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name      string
 		cost      float64
@@ -959,6 +993,8 @@ func TestBudgetFractionalNanoCostsRefused(t *testing.T) {
 // nano-dollars, and the merged float cost round-trips through the journal
 // and its replay to the same nano-dollar total.
 func TestMergedFractionalNanoCostRoundTrip(t *testing.T) {
+	t.Parallel()
+
 	// Direct merge: 0.3333333334 + 0.3333333334 charges 333333334 + 333333334.
 	m := MergeUsage(costUsage(0.3333333334), costUsage(0.3333333334))
 	if n, ok := m.KnownCostNanos(); !ok || n != 666_666_668 {

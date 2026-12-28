@@ -67,6 +67,8 @@ const twoImplementScript = `def main():
 // including a nullable exit_code; the journal carries the additive
 // kind/worktree/verify fields and ReadState projects them.
 func TestImplementParallelReceipts(t *testing.T) {
+	t.Parallel()
+
 	fake := &fakeDirect{outcomes: map[string]DirectOutcome{
 		"a": DirectOK("", "run-a", "/wt/a", VerifyReceipt{
 			Verdict: "pass", ScopeOK: true,
@@ -127,6 +129,8 @@ func TestImplementParallelReceipts(t *testing.T) {
 // sibling launches; allow_overlap=True permits the race; calls outside a
 // parallel() frame are not guarded.
 func TestImplementOverlapGuard(t *testing.T) {
+	t.Parallel()
+
 	t.Run("prefix overlap rejected", func(t *testing.T) {
 		script := `def main():
     return parallel([
@@ -193,6 +197,8 @@ func TestImplementOverlapGuard(t *testing.T) {
 // TestImplementValidation: bad implement() arguments fail fast with zero
 // executor calls.
 func TestImplementValidation(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct{ name, script, want string }{
 		{"empty prompt", `def main():
     return implement("", model="m", paths=["a"], checks=["c"])
@@ -255,6 +261,8 @@ func TestImplementValidation(t *testing.T) {
 // first direct dispatch: it refuses a dirty tracked checkout for implement()
 // while agent() ignores it, and a fully replayed resume never runs it.
 func TestImplementCleanTracks(t *testing.T) {
+	t.Parallel()
+
 	dirty := errors.New("dirty tracked checkout")
 	t.Run("implement refused, agent ignored", func(t *testing.T) {
 		var cleans int
@@ -324,6 +332,8 @@ func TestImplementCleanTracks(t *testing.T) {
 // and verify receipt, and a resume replays the identical receipt dict with
 // zero executor calls and no second dispatch line.
 func TestImplementVerifyFailedTerminal(t *testing.T) {
+	t.Parallel()
+
 	script := `def main():
     return implement("p", model="m", paths=["a"], checks=["make"], label="a")
 `
@@ -368,6 +378,8 @@ func TestImplementVerifyFailedTerminal(t *testing.T) {
 // receipt dict in the current run (never None) and is retried at attempt+1
 // on the next run.
 func TestImplementFailedRetried(t *testing.T) {
+	t.Parallel()
+
 	script := `def main():
     return implement("p", model="m", paths=["a"], checks=["c"], label="a")
 `
@@ -407,6 +419,8 @@ func TestImplementFailedRetried(t *testing.T) {
 // dispatch line open; the resume re-attaches with Reattached true and the
 // same attempt, writing no second dispatch line.
 func TestImplementReattachOpenAttempt(t *testing.T) {
+	t.Parallel()
+
 	script := `def main():
     return implement("p", model="m", paths=["a"], checks=["c"], label="a")
 `
@@ -439,6 +453,8 @@ func TestImplementReattachOpenAttempt(t *testing.T) {
 // (no kind/worktree/verify fields) and replay identically, while direct
 // calls write the additive fields.
 func TestImplementV0JournalCompat(t *testing.T) {
+	t.Parallel()
+
 	script := `def main():
     return agent("p", model="m", label="r")
 `
@@ -475,6 +491,8 @@ func TestImplementV0JournalCompat(t *testing.T) {
 // is accepted and normalized away before the call is keyed and dispatched,
 // while doubled slashes, dot segments and absolute paths stay refused.
 func TestImplementTrailingSlashPath(t *testing.T) {
+	t.Parallel()
+
 	fake := &fakeDirect{}
 	cfg := directConfig(t, fake, fakeResolver{})
 	_, err := runScript(t, cfg, `def main():
@@ -508,6 +526,8 @@ func TestImplementTrailingSlashPath(t *testing.T) {
 // parallel() frame's scope checks and registers across all enclosing scopes,
 // so an overlap is refused in either reservation order.
 func TestPathScopeNestedChain(t *testing.T) {
+	t.Parallel()
+
 	root := newPathScope(nil)
 	child := newPathScope(root)
 	grandchild := newPathScope(child)
@@ -552,6 +572,8 @@ func TestPathScopeNestedChain(t *testing.T) {
 // invariant: an executor mutating the slice its own Direct.Paths() call
 // returned must not corrupt the reservation a sibling's overlap check reads.
 func TestDirectSpecMutationCannotBypassOverlap(t *testing.T) {
+	t.Parallel()
+
 	const base = "0123456789abcdef0123456789abcdef01234567"
 	spec, err := NewDirectSpec(base, []string{"src"}, []string{"make"}, []string{"*.tmp"}, false)
 	if err != nil {
@@ -575,6 +597,8 @@ func TestDirectSpecMutationCannotBypassOverlap(t *testing.T) {
 // TestImplementNestedParallelOverlap: an implement() inside a nested
 // parallel() frame cannot bypass the enclosing frame's path reservations.
 func TestImplementNestedParallelOverlap(t *testing.T) {
+	t.Parallel()
+
 	script := `def main():
     return parallel([
         lambda: implement("do a", model="m", paths=["src"], checks=["c"], label="a"),
@@ -602,6 +626,8 @@ func TestImplementNestedParallelOverlap(t *testing.T) {
 // is refused again instead of launching — the resume validates the frame
 // exactly like the first invocation.
 func TestImplementTerminalReplayReserves(t *testing.T) {
+	t.Parallel()
+
 	fake1 := &fakeDirect{}
 	cfg := directConfig(t, fake1, fakeResolver{})
 	script1 := `def main():
@@ -635,6 +661,8 @@ func TestImplementTerminalReplayReserves(t *testing.T) {
 // the ordering is established by the calls, not by timing: an end-to-end
 // choreography cannot order the terminal hit after the sibling's stop.
 func TestStoppedHitVerifyFailedMarksResolved(t *testing.T) {
+	t.Parallel()
+
 	r := &runner{j: &journal{idx: index{latest: map[string]Status{}}}, resolved: map[string]bool{}}
 	// Journal history: the path settled verify_failed under its original
 	// key, then unresolved under a rerouted key, so its latest line is
@@ -665,6 +693,8 @@ func TestStoppedHitVerifyFailedMarksResolved(t *testing.T) {
 // ordering (primary error -> terminal replay -> sibling unresolved) is
 // established by the calls, not by timing.
 func TestStoppedHitTerminalBeforeUnresolvedOpens(t *testing.T) {
+	t.Parallel()
+
 	r := &runner{j: &journal{idx: index{latest: map[string]Status{}}}, resolved: map[string]bool{}}
 	// Journal history: the path settled verify_failed under its original
 	// key, then unresolved under a rerouted key, so its latest line is

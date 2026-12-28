@@ -15,6 +15,8 @@ import (
 // ".." inside the existing prefix is fine: EvalSymlinks resolves it
 // physically.
 func TestPhysicalRootRejectsDotDot(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	if _, err := physicalRoot(dir + "/missing/../real"); err == nil {
 		t.Fatal("want an error for .. in the unresolved suffix")
@@ -80,6 +82,8 @@ func TestStateRootResolvesHome(t *testing.T) {
 // missing component followed by .. is refused with exit 2 before any run
 // directory is reserved.
 func TestCLIStateDirDotDotRefused(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	script := e.writeScript("one.star", `def main():
     return 1
@@ -109,6 +113,8 @@ func TestCLIStateDirDotDotRefused(t *testing.T) {
 // TestCLIHelp: D8. -h and --help print usage to stdout and exit 0, at the top
 // level and per subcommand, and win over every other argument error.
 func TestCLIHelp(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	script := e.writeScript("one.star", `def main():
     return 1

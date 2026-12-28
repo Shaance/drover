@@ -18,6 +18,8 @@ import (
 // C1: a torn final journal line (also a first line without a newline) is
 // truncated on open; the resume works and a second resume works too.
 func TestC1TornJournalTail(t *testing.T) {
+	t.Parallel()
+
 	// Run 1 settles call a and leaves call b's attempt open (executor Go
 	// error), so the resume must append a settle line after the tear.
 	script := `def main():
@@ -149,6 +151,8 @@ func rendezvousSibling(t *testing.T, runDir, firstLabel, secondLabel string) fun
 // reference, and stops siblings; an ok outcome writes no settle line and the
 // next Run re-runs attempt 1.
 func TestC2ReportWriteFailure(t *testing.T) {
+	t.Parallel()
+
 	t.Run("unresolved with report text", func(t *testing.T) {
 		script := `
 def b():
@@ -262,6 +266,8 @@ def main():
 // C2b (fix 2): on replay the run error lists every latest-unresolved path in
 // the journal, not only the first one visited.
 func TestC2bUnresolvedReplayListsAllPaths(t *testing.T) {
+	t.Parallel()
+
 	script := `
 def main():
     return parallel([
@@ -323,6 +329,8 @@ def main():
 // context error; the next Run replays attempt 1. The cancel fires
 // synchronously on entry to the executor method.
 func TestC3CancelledContext(t *testing.T) {
+	t.Parallel()
+
 	script := `
 def main():
     return parallel([
@@ -415,6 +423,8 @@ def main():
 // the same attempt. Statuses outside the outcome constructors (schema_null
 // from the executor, arbitrary strings) are unrepresentable and need no rows.
 func TestC4OpenAttemptOnExecutorError(t *testing.T) {
+	t.Parallel()
+
 	const simple = "def main():\n    return agent(\"p\", model=\"m\", label=\"x\")\n"
 	const withSchema = `
 SCHEMA = {"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]}
@@ -519,6 +529,8 @@ def main():
 // C5: an orphan at attempt 2 replays as attempt 2 and the file keeps exactly
 // one dispatch line for that (key, attempt).
 func TestC5OrphanAttempt2(t *testing.T) {
+	t.Parallel()
+
 	script := "def main():\n    return agent(\"p\", model=\"m\", label=\"x\")\n"
 	fake1 := &fakeExec{failFor: map[string]bool{"x": true}}
 	cfg := testConfig(t, fake1, fakeResolver{})
@@ -565,6 +577,8 @@ func TestC5OrphanAttempt2(t *testing.T) {
 // C6: schema inputs stay in-document: a $ref to a file fails, a #/$defs
 // reference works, and schema=None behaves like no schema, cold and on replay.
 func TestC6SchemaInputs(t *testing.T) {
+	t.Parallel()
+
 	t.Run("file ref fails before dispatch", func(t *testing.T) {
 		dir := t.TempDir()
 		schemaFile := filepath.Join(dir, "s.json")
@@ -637,6 +651,8 @@ def main():
 // combine into a valid answer. Every row also keeps the literal report bytes
 // and replays with zero executor calls.
 func TestC7FenceScanning(t *testing.T) {
+	t.Parallel()
+
 	script := `
 SCHEMA = {"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]}
 def main():
@@ -781,6 +797,8 @@ def main():
 // C8: a value the script cannot read (1e400) is a schema problem: it triggers
 // the one correction, and uncorrected it settles schema_null.
 func TestC8UnreadableValue(t *testing.T) {
+	t.Parallel()
+
 	script := `
 SCHEMA = {"type": "object", "properties": {"x": {"type": "number"}}, "required": ["x"]}
 def main():
@@ -826,6 +844,8 @@ def main():
 // C9: recursion through the flow builtins fails naming the function; the
 // council panel (E1), siblings and sequential reuse of one helper stay allowed.
 func TestC9FlowRecursion(t *testing.T) {
+	t.Parallel()
+
 	t.Run("parallel re-entry", func(t *testing.T) {
 		fake := &fakeExec{}
 		cfg := testConfig(t, fake, fakeResolver{})
@@ -996,6 +1016,8 @@ def main():
 // agent, require a top-level def main(), and run before anything is created
 // in RunDir. Each defect sits behind a valid sentinel call that must not run.
 func TestC10StaticChecks(t *testing.T) {
+	t.Parallel()
+
 	const sentinel = `    ok = agent("sentinel", model="m", label="ok")
 `
 	cases := []struct {
@@ -1109,6 +1131,8 @@ def main():
 // C11: flow arguments are checked before any fanout: only lists or tuples,
 // and every thunk or stage callable.
 func TestC11FlowArguments(t *testing.T) {
+	t.Parallel()
+
 	cases := []struct {
 		name    string
 		script  string
@@ -1163,6 +1187,8 @@ def main():
 // C12: call-time option and route errors keep the Starlark backtrace with
 // file:line.
 func TestC12ErrorFrames(t *testing.T) {
+	t.Parallel()
+
 	t.Run("call-time option error", func(t *testing.T) {
 		fake := &fakeExec{}
 		cfg := testConfig(t, fake, fakeResolver{})
@@ -1261,6 +1287,8 @@ func TestC12ErrorFrames(t *testing.T) {
 // C13: the key encoding matches an independently computed digest, and the
 // journal is read by its literal field names and status strings.
 func TestC13KeyOracle(t *testing.T) {
+	t.Parallel()
+
 	// Computed independently by a reviewer from the canonical key material
 	// {path, prompt, model, effort, schema, route}; it pins the encoding.
 	const wantKey = "f310118a7d20721bd673c87ed40a5882994ec54a3f0744c116d812f72bdbc872"
@@ -1582,6 +1610,8 @@ def main():
 }
 
 func TestFreezeCycle(t *testing.T) {
+	t.Parallel()
+
 	if scenario, runDir, ok := freezeChildArgs(); ok {
 		runFreezeChild(scenario, runDir)
 		return
@@ -1654,6 +1684,8 @@ func runFreezeChild(scenario, runDir string) {
 // leave the new value mutable across child threads: a data race and
 // timing-dependent call keys.
 func TestFreezeReboundCapture(t *testing.T) {
+	t.Parallel()
+
 	fake := &fakeExec{}
 	cfg := testConfig(t, fake, fakeResolver{})
 	_, err := runScript(t, cfg, `def main():
@@ -1676,6 +1708,8 @@ func TestFreezeReboundCapture(t *testing.T) {
 // on resume) is not reported as unresolved forever, and journal history is
 // consulted only when the run ends on an unresolved call.
 func TestStaleUnresolvedPaths(t *testing.T) {
+	t.Parallel()
+
 	script := `
 def main():
     a = agent("a", model="m1", label="a")
@@ -1962,6 +1996,8 @@ def main():
 // Item 11 (round 2): key material includes the route profile. A profile
 // change re-keys exactly the affected call on resume.
 func TestReplayRouteProfile(t *testing.T) {
+	t.Parallel()
+
 	script := `
 SCHEMA = {"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]}
 def main():
@@ -2003,6 +2039,8 @@ def main():
 // material. A replay under all of those changes makes zero executor calls and
 // rewrites the artifact at its new path from the journaled report.
 func TestReplayKeyExclusions(t *testing.T) {
+	t.Parallel()
+
 	script1 := `
 SCHEMA = {"b": {"type": "integer"}, "a": {"type": "integer"}}
 def main():
@@ -2052,6 +2090,8 @@ def main():
 // recorded, because nothing the engine emits after recording a primary is
 // observable mid-run.
 func TestMixedFailureKeepsUnresolvedPath(t *testing.T) {
+	t.Parallel()
+
 	sentinel := errors.New("sentinel failure of c")
 	newRunner := func() *runner {
 		return &runner{j: &journal{idx: index{latest: map[string]Status{}}}, resolved: map[string]bool{}}
@@ -2100,6 +2140,8 @@ func (s sentinelExec) Run(context.Context, Call) (Outcome, error) { return Outco
 // The executor's Go error keeps its identity through Run: the executor-error
 // wrapper must wrap with %w, so errors.Is still finds the sentinel.
 func TestExecutorErrorKeepsIdentityThroughRun(t *testing.T) {
+	t.Parallel()
+
 	sentinel := errors.New("sentinel executor failure")
 	cfg := testConfig(t, sentinelExec{Executor: &fakeExec{}, sentinel: sentinel}, fakeResolver{})
 	script := `def main():

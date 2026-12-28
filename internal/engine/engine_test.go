@@ -14,6 +14,7 @@ import (
 // E1: the spike's council panel port runs against a 100 ms fake: 3 reviews
 // plus their 6 checks, the spike's result shape, wall time well under serial.
 func TestE1CouncilPanel(t *testing.T) {
+	// Serial: asserts wall time well under the serial sum, which needs a quiet system.
 	script, err := os.ReadFile("../../testdata/council-panel.star")
 	if err != nil {
 		t.Fatal(err)
@@ -45,6 +46,8 @@ func TestE1CouncilPanel(t *testing.T) {
 
 // E2: with Cap 2 and 6 parallel calls the fake never sees more than 2 in flight.
 func TestE2ConcurrencyCap(t *testing.T) {
+	t.Parallel()
+
 	script := `
 def make(i):
     return lambda: agent("p%d" % i, model="m", label="c%d" % i)
@@ -69,6 +72,8 @@ def main():
 // E3: a second Run on the same RunDir makes zero executor calls and returns
 // byte-identical JSON.
 func TestE3ReplayZeroCalls(t *testing.T) {
+	t.Parallel()
+
 	script := `
 def main():
     a = agent("one", model="m", label="a")
@@ -102,6 +107,8 @@ def main():
 // orders produce byte-identical results and equal keys per path, and
 // resuming the first run under the opposite order makes zero executor calls.
 func TestE4TimingIndependentKeys(t *testing.T) {
+	t.Parallel()
+
 	script := `
 def make(label, prompt):
     return lambda: agent(prompt, model="m", label=label)
@@ -173,6 +180,8 @@ def main():
 // E6: schema handling: valid block, one correction, schema_null after two
 // invalid attempts, and report text when no schema is set.
 func TestE6Schema(t *testing.T) {
+	t.Parallel()
+
 	script := `
 SCHEMA = {"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]}
 
@@ -332,6 +341,8 @@ def main():
 // E7: a failed call returns None; the next Run dispatches it again with
 // attempt 2.
 func TestE7FailedRetriedOnResume(t *testing.T) {
+	t.Parallel()
+
 	script := `def main():
     return agent("p", model="m", label="f")
 `
@@ -363,6 +374,8 @@ func TestE7FailedRetriedOnResume(t *testing.T) {
 
 // E8: static and call-time failures make zero executor calls.
 func TestE8StaticFailures(t *testing.T) {
+	t.Parallel()
+
 	cases := []struct {
 		name    string
 		script  string
@@ -402,6 +415,8 @@ def main():
 
 // E9: a runaway loop ends with an error naming the step limit.
 func TestE9StepLimit(t *testing.T) {
+	t.Parallel()
+
 	fake := &fakeExec{}
 	cfg := testConfig(t, fake, fakeResolver{})
 	_, err := runScript(t, cfg, `def main():
@@ -423,6 +438,8 @@ func TestE9StepLimit(t *testing.T) {
 // E10: an unresolved outcome ends the workflow with an error listing the
 // unresolved path, after in-flight calls settle; no call starts after it.
 func TestE10Unresolved(t *testing.T) {
+	t.Parallel()
+
 	script := `
 def b():
     agent("b1", model="m", label="b1")
@@ -470,6 +487,8 @@ def main():
 // E11: the artifact file holds the report; deleting it and running again
 // rewrites it without an executor call.
 func TestE11Artifact(t *testing.T) {
+	t.Parallel()
+
 	script := `def main():
     return agent("p", model="m", label="art", artifact="out/report.md")
 `
@@ -518,6 +537,8 @@ func TestE11Artifact(t *testing.T) {
 
 // E11b: an absolute artifact path is used as is.
 func TestE11AbsoluteArtifact(t *testing.T) {
+	t.Parallel()
+
 	fake := &fakeExec{}
 	cfg := testConfig(t, fake, fakeResolver{})
 	abs := filepath.Join(t.TempDir(), "abs.md")
@@ -540,6 +561,8 @@ func TestE11AbsoluteArtifact(t *testing.T) {
 // unresolved call's partial text stays under reports/ and never reaches the
 // artifact path.
 func TestArtifactOnlyForResults(t *testing.T) {
+	t.Parallel()
+
 	script := `def main():
     return agent("p", model="m", label="x", artifact="out/report.md")
 `
@@ -585,6 +608,8 @@ func TestArtifactOnlyForResults(t *testing.T) {
 }
 
 func TestProgressAndArgs(t *testing.T) {
+	t.Parallel()
+
 	t.Run("phase log and print write progress lines", func(t *testing.T) {
 		var buf bytes.Buffer
 		fake := &fakeExec{}
@@ -650,6 +675,8 @@ func TestProgressAndArgs(t *testing.T) {
 // Cap out of range fails before the script runs; the sentinel is a real
 // agent call, so zero executor calls proves the error fired before dispatch.
 func TestCapRange(t *testing.T) {
+	t.Parallel()
+
 	fake := &fakeExec{}
 	cfg := testConfig(t, fake, fakeResolver{})
 	script := "def main():\n    return agent(\"p\", model=\"m\")\n"
@@ -669,6 +696,8 @@ func TestCapRange(t *testing.T) {
 // C15: captured state is frozen before it crosses to flow threads; mutating
 // it from a thunk fails the workflow.
 func TestFreezeMutation(t *testing.T) {
+	t.Parallel()
+
 	fake := &fakeExec{}
 	cfg := testConfig(t, fake, fakeResolver{})
 	_, err := runScript(t, cfg, `def main():
@@ -687,6 +716,8 @@ func TestFreezeMutation(t *testing.T) {
 // C15: a correction holds its cap slot; the fake counts Correct as in-flight,
 // so releasing the slot early would show 2 in flight with cap 1.
 func TestCorrectionHoldsSlot(t *testing.T) {
+	t.Parallel()
+
 	script := `
 SCHEMA = {"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]}
 
@@ -721,6 +752,8 @@ def main():
 
 // C15: a pipeline stage still runs when the previous stage returned None.
 func TestPipelineNoneContinues(t *testing.T) {
+	t.Parallel()
+
 	script := `
 def first(item, i):
     return agent("p", model="m", label="f%d" % i)

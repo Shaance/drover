@@ -495,6 +495,8 @@ var panelRoutes = []string{"rev1=vibe:m1", "rev2=codex:m2", "rev3=claude:m3"}
 // returns a schema-valid result from each executor; meta.json, the journal,
 // the briefs and result.json are all written.
 func TestCLIRunPanel(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	script := e.writeScript("panel.star", panelScript)
 	stdout, stderr, code := e.run("run", script, "--repo", e.repo,
@@ -580,6 +582,8 @@ func TestCLIRunPanel(t *testing.T) {
 // TestCLIDistinctRuns: two identical run invocations produce distinct run
 // IDs, request IDs and herder run IDs.
 func TestCLIDistinctRuns(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	script := e.writeScript("one.star", oneAgentScript)
 	var stdouts []string
@@ -616,6 +620,8 @@ func TestCLIDistinctRuns(t *testing.T) {
 // new --route flags last, and reloads the file layers; meta.json's routes
 // snapshot and recorded flags are the latest invocation's.
 func TestCLIRoutePrecedence(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	// Layer 1: presets.json in HOME.
 	presetsDir := filepath.Join(e.home, ".ai-skills", "skills", "council", "references")
@@ -721,6 +727,8 @@ func TestCLIRoutePrecedence(t *testing.T) {
 // TestCLIMaxCalls: --max-calls 1 stops the run before the second dispatch
 // with a call-cap error.
 func TestCLIMaxCalls(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	script := e.writeScript("two.star", `def main():
     a = agent("one", model="m")
@@ -745,6 +753,8 @@ func TestCLIMaxCalls(t *testing.T) {
 // TestCLIResumeRefusedAfterCheckoutChange: resume refuses after a commit or
 // an uncommitted edit to the reviewed checkout.
 func TestCLIResumeRefusedAfterCheckoutChange(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name   string
 		change func(t *testing.T, e *cliEnv)
@@ -787,6 +797,8 @@ func TestCLIResumeRefusedAfterCheckoutChange(t *testing.T) {
 
 // TestCLIUsageErrors maps usage and environment errors to exit 2.
 func TestCLIUsageErrors(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	script := e.writeScript("one.star", `def main():
     return 1
@@ -819,6 +831,8 @@ func TestCLIUsageErrors(t *testing.T) {
 // TestCLIFlagsEqualsForm: --name=value is accepted for every value flag, and
 // --route stays repeatable across both forms.
 func TestCLIFlagsEqualsForm(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	script := e.writeScript("two.star", `def main():
     a = agent("one", model="m1")
@@ -845,6 +859,8 @@ func TestCLIFlagsEqualsForm(t *testing.T) {
 // positive or is missing refuses the resume right after meta.json is read —
 // before orphan handling, any meta write, or the checkout check.
 func TestCLIResumeBadMeta(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name     string
 		old, new string
@@ -913,6 +929,8 @@ func TestStateDirAbsolute(t *testing.T) {
 // final meta write is reported but the exit code stays 3 (an earlier code
 // applies).
 func TestCLIExit3KeepsCodeOnMetaWriteFailure(t *testing.T) {
+	t.Parallel()
+
 	fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "wait", Limit: 1, Fifo: fifo, SetState: "failed"},
@@ -944,6 +962,8 @@ func TestCLIExit3KeepsCodeOnMetaWriteFailure(t *testing.T) {
 // (the result was already printed) — although the engine itself tolerates
 // the swap because it holds the journal open.
 func TestCLIResumeBadJournalView(t *testing.T) {
+	t.Parallel()
+
 	t.Run("before the run", func(t *testing.T) {
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 		script := e.writeScript("one.star", oneAgentScript)
@@ -999,6 +1019,8 @@ func TestCLIResumeBadJournalView(t *testing.T) {
 // TestCLILockRefusal: a second drover on one run is refused while the first
 // holds the lock.
 func TestCLILockRefusal(t *testing.T) {
+	t.Parallel()
+
 	fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "dispatch", Fifo: fifo},
@@ -1024,6 +1046,8 @@ func TestCLILockRefusal(t *testing.T) {
 // herder succeeded leaves the attempt open; the resume re-attaches under the
 // same request ID with byte-identical inputs and no duplicate launch.
 func TestCLIWriteFailureAfterHerderSucceeded(t *testing.T) {
+	t.Parallel()
+
 	fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "wait", Limit: 1, Fifo: fifo, SetState: "finished", SetReport: stubReport},
@@ -1085,6 +1109,8 @@ func dispatchBriefs(t *testing.T, e *cliEnv) [][]byte {
 // TestCLIStatus: status reads the journal read-only and prints settled, open
 // and unresolved states with request IDs.
 func TestCLIStatus(t *testing.T) {
+	t.Parallel()
+
 	t.Run("settled run", func(t *testing.T) {
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 		script := e.writeScript("one.star", `def main():
@@ -1168,6 +1194,8 @@ func snapshotDir(t *testing.T, dir string) map[string]string {
 // settled exits 1; after restoring the run directory the resume regenerates
 // the final files from the journal without relaunching.
 func TestCLIFinalWriteObstructed(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name     string
 		target   string
@@ -1264,6 +1292,8 @@ func TestMain(m *testing.M) {
 // resume guidance and exits 3; a resume retries the failed call. A
 // schema_null settle is not a failure and exits 0.
 func TestCLIExit3FailedCalls(t *testing.T) {
+	t.Parallel()
+
 	t.Run("failed call exits 3 and resume retries it", func(t *testing.T) {
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 			{Cmd: "wait", Match: map[string]string{"run": "stub-0001"}, SetState: "failed"},
@@ -1393,6 +1423,8 @@ func TestCLIExit3FailedCalls(t *testing.T) {
 // are usage errors (exit 2) before any setup: no run directory, no checkout
 // read, no herder call.
 func TestCLIUsageBeforeSetup(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	script := e.writeScript("one.star", `def main():
     return 1
@@ -1438,6 +1470,8 @@ func TestCLIUsageBeforeSetup(t *testing.T) {
 // TestReserveRunDir: the run directory is reserved by an exclusive mkdir,
 // retrying on collision; an existing directory is never accepted.
 func TestReserveRunDir(t *testing.T) {
+	t.Parallel()
+
 	t.Run("retries on collision", func(t *testing.T) {
 		dir := t.TempDir()
 		if err := os.Mkdir(filepath.Join(dir, "taken"), 0o755); err != nil {
@@ -1483,6 +1517,8 @@ func writeJournalLines(t *testing.T, runDir string, lines ...string) {
 // (or the earliest open dispatch when nothing settled), never from a fresh
 // dispatch.
 func TestCLIStatusHeadlineAndStall(t *testing.T) {
+	t.Parallel()
+
 	dispatchLine := func(key, path, tm string, attempt int) string {
 		return fmt.Sprintf(`{"type":"dispatch","time":%q,"key":%q,"path":%q,"attempt":%d,`+
 			`"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"a"}`, tm, key, path, attempt)

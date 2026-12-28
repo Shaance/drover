@@ -28,6 +28,8 @@ import (
 // orphan; the resume re-attaches with the same attempt and writes no second
 // dispatch line.
 func TestE5KillResume(t *testing.T) {
+	t.Parallel()
+
 	if mode, runDir, ok := e5ChildArgs(); ok {
 		runE5Child(mode, runDir)
 		return

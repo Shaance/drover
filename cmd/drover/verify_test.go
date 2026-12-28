@@ -18,6 +18,8 @@ import (
 // refuses; a newer version fails closed on resume and status; a v0 meta without
 // any version still resumes.
 func TestMetaVersion(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	script := e.writeScript("one.star", oneAgentScript)
 	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1"); code != 0 {
@@ -65,6 +67,8 @@ func TestMetaVersion(t *testing.T) {
 // while an unbudgeted run keeps version 1; resuming with a budget override
 // upgrades a version-1 meta to version 2.
 func TestMetaVersionBudgeted(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	script := e.writeScript("one.star", oneAgentScript)
 	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--max-tokens", "1000"); code != 0 {
@@ -99,6 +103,8 @@ func TestMetaVersionBudgeted(t *testing.T) {
 // TestVerifyFlags: --verify-cap and --verify-deadline parse, validate, persist
 // into meta.json for resume, and appear in the run help.
 func TestVerifyFlags(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	script := e.writeScript("one.star", oneAgentScript)
 	for _, tc := range []struct{ name, flag, value string }{
@@ -197,6 +203,8 @@ func craftVerifyFailedJournal(t *testing.T, runDir string) {
 // invocation still exits 3 on every later resume, with the terminal
 // non-retry guidance, and status renders it in text and --json.
 func TestExit3ReplayedVerifyFailed(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	script := e.writeScript("noop.star", "def main():\n    return 1\n")
 	if _, stderr, code := e.run("run", script, "--repo", e.repo); code != 0 {
@@ -272,6 +280,8 @@ func TestExit3ReplayedVerifyFailed(t *testing.T) {
 // (latest) attempt, so a superseded verify_failed after a successful reroute
 // exits 0, not 3.
 func TestExitFailuresUnit(t *testing.T) {
+	t.Parallel()
+
 	vf := engine.CallState{Key: "k1", Path: "p1", Attempt: 1, Status: engine.StatusVerifyFailed}
 	failed, verifyFailed := exitFailures([]engine.CallState{vf}, []engine.CallState{vf})
 	if len(failed) != 0 || len(verifyFailed) != 1 || verifyFailed[0] != "p1" {
@@ -310,6 +320,8 @@ func TestExitFailuresUnit(t *testing.T) {
 // only once the run is no longer running; while a wave is live, polling agents
 // are still told to wait.
 func TestRecommendVerifyFailedGating(t *testing.T) {
+	t.Parallel()
+
 	live := &snapshot{RunID: "r1", Status: "running", Alive: true,
 		Counts: countsView{VerifyFailed: 1, Running: 1}}
 	if got := live.recommend(); strings.Contains(got, "inspect failed verification") || !strings.Contains(got, "wait") {
@@ -326,6 +338,8 @@ func TestRecommendVerifyFailedGating(t *testing.T) {
 // one passing packet and one terminal verify_failed packet (exit 3 on both run
 // and resume with zero new dispatches on resume).
 func TestCLIImplementE2E(t *testing.T) {
+	t.Parallel()
+
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{
 		{
 			Cmd: "dispatch", Match: map[string]string{"executor": "vibe"}, CreateRun: true, SetState: "finished",

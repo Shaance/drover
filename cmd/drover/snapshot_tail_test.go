@@ -29,6 +29,8 @@ func tailWrite(t *testing.T, content string) *os.File {
 }
 
 func TestScanEventTailReadsWholeBigLine(t *testing.T) {
+	t.Parallel()
+
 	big := `{"type":"tool_call","title":"apply_patch","output":"` + strings.Repeat("A", 20*1024) + `"}`
 	f := tailWrite(t, "{\"title\":\"bash\"}\n"+big+"\n")
 	st, err := f.Stat()
@@ -41,6 +43,8 @@ func TestScanEventTailReadsWholeBigLine(t *testing.T) {
 }
 
 func TestScanEventTailToleratesShrink(t *testing.T) {
+	t.Parallel()
+
 	// The recorded size is larger than the file: ReadAt returns io.EOF and
 	// the scan must still return the kind from the bytes actually read.
 	f := tailWrite(t, "{\"title\":\"x\"}\n")
@@ -50,6 +54,8 @@ func TestScanEventTailToleratesShrink(t *testing.T) {
 }
 
 func TestScanEventTailShrinkNoTrailingNewline(t *testing.T) {
+	t.Parallel()
+
 	// The recorded size is stale (the file shrank concurrently) and the
 	// final valid JSON line has no trailing newline: the scan must parse
 	// the bytes actually read, never zero-pad up to the stale size.
@@ -64,6 +70,8 @@ func TestScanEventTailShrinkNoTrailingNewline(t *testing.T) {
 }
 
 func TestScanEventTailCapSkipsHugeLine(t *testing.T) {
+	t.Parallel()
+
 	// A single line larger than the 256 KiB cap yields no kind rather than
 	// a truncated parse.
 	big := `{"title":"huge","output":"` + strings.Repeat("B", 300*1024) + `"}`
@@ -78,6 +86,8 @@ func TestScanEventTailCapSkipsHugeLine(t *testing.T) {
 }
 
 func TestScanEventTailSkipsTornAndCRLF(t *testing.T) {
+	t.Parallel()
+
 	f := tailWrite(t, "{\"title\":\"z\"}\r\n{\"tit")
 	st, err := f.Stat()
 	if err != nil {
@@ -89,6 +99,8 @@ func TestScanEventTailSkipsTornAndCRLF(t *testing.T) {
 }
 
 func TestScanEventTailEmptyAndMissing(t *testing.T) {
+	t.Parallel()
+
 	f := tailWrite(t, "")
 	if got := scanEventTail(f, 0); got != "" {
 		t.Errorf("scanEventTail empty = %q, want \"\"", got)
@@ -99,6 +111,8 @@ func TestScanEventTailEmptyAndMissing(t *testing.T) {
 }
 
 func TestScanEventTailLastKindWins(t *testing.T) {
+	t.Parallel()
+
 	f := tailWrite(t, "{\"title\":\"first\"}\n{\"a\":1}\n{\"title\":\"last\"}\n")
 	st, err := f.Stat()
 	if err != nil {

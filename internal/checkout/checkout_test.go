@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,9 +16,35 @@ import (
 	"time"
 )
 
+// TestMain strips every ambient GIT_* variable and pins a clean git
+// environment (temporary HOME, global and system config disabled) once for
+// the whole test process, so parallel tests never mutate process-wide state
+// and production gitCmd's os.Environ() reads a clean environment.
+func TestMain(m *testing.M) {
+	home, err := os.MkdirTemp("", "checkout-test-home-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "checkout TestMain:", err)
+		os.Exit(1)
+	}
+	defer os.RemoveAll(home)
+	for _, kv := range os.Environ() {
+		key, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(key, "GIT_") {
+			os.Unsetenv(key)
+		}
+	}
+	os.Setenv("HOME", home)
+	os.Setenv("XDG_CONFIG_HOME", home)
+	os.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+	os.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	os.Exit(m.Run())
+}
+
 // isolateEnv keeps the user's git config, HOME and any inherited GIT_*
 // overrides (GIT_DIR, GIT_INDEX_FILE, GIT_CONFIG_COUNT, …) out of every git
-// command, including the ones Read makes itself.
+// command, including the ones Read makes itself. TestMain already pins a
+// clean environment process-wide; this helper remains only for the serial
+// tests that deliberately set GIT_* or PATH and must restore them.
 func isolateEnv(t *testing.T) {
 	t.Helper()
 	home := t.TempDir()
@@ -78,7 +105,8 @@ func mustRead(t *testing.T, dir string) Pin {
 const emptySHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 func TestReadPinTracksChanges(t *testing.T) {
-	isolateEnv(t)
+	t.Parallel()
+
 	dir := newRepo(t)
 	base := mustRead(t, dir)
 	if want := strings.TrimSpace(git(t, dir, "rev-parse", "HEAD")); base.Head != want {
@@ -143,7 +171,8 @@ func TestReadPinTracksChanges(t *testing.T) {
 }
 
 func TestReadLeavesIndexUntouched(t *testing.T) {
-	isolateEnv(t)
+	t.Parallel()
+
 	dir := newRepo(t)
 	// Dirty the cached stat so an index refresh would want to write.
 	old := time.Unix(1500000000, 0)
@@ -182,7 +211,8 @@ func TestReadLeavesIndexUntouched(t *testing.T) {
 }
 
 func TestReadRunsNoRepoConfiguredPrograms(t *testing.T) {
-	isolateEnv(t)
+	t.Parallel()
+
 	dir := newRepo(t)
 	scratch := t.TempDir()
 	extMarker := filepath.Join(scratch, "ext_marker")
@@ -216,7 +246,8 @@ func TestReadRunsNoRepoConfiguredPrograms(t *testing.T) {
 }
 
 func TestVerify(t *testing.T) {
-	isolateEnv(t)
+	t.Parallel()
+
 	dir := newRepo(t)
 	ctx := context.Background()
 	pinA := mustRead(t, dir)
@@ -253,7 +284,8 @@ func assertChanged(t *testing.T, dir string, err error, want Pin, msg string) {
 }
 
 func TestErrNotWorkTree(t *testing.T) {
-	isolateEnv(t)
+	t.Parallel()
+
 	ctx := context.Background()
 	if _, err := Read(ctx, t.TempDir()); !errors.Is(err, ErrNotWorkTree) {
 		t.Errorf("non-repo: err = %v, want ErrNotWorkTree", err)
@@ -277,7 +309,8 @@ func TestErrNotWorkTree(t *testing.T) {
 // driver with a marker-writing clean command, named by no attribute. Read
 // must ignore it, run no configured program, and pin the raw content.
 func TestReadNeverRunsConfiguredFilters(t *testing.T) {
-	isolateEnv(t)
+	t.Parallel()
+
 	dir := newRepo(t)
 	scratch := t.TempDir()
 	marker := filepath.Join(scratch, "lfs_marker")
@@ -305,12 +338,13 @@ func TestReadNeverRunsConfiguredFilters(t *testing.T) {
 // with ErrFilteredPath naming the driver and the first filtered path in
 // ls-files order, and no configured program runs.
 func TestReadFilteredPath(t *testing.T) {
+	t.Parallel()
+
 	for _, row := range []struct {
 		name     string
 		required bool
 	}{{"non-required", false}, {"required", true}} {
 		t.Run(row.name, func(t *testing.T) {
-			isolateEnv(t)
 			dir := newRepo(t)
 			// A second tracked path sorting before tracked.txt, to pin which
 			// path the error names.
@@ -347,7 +381,8 @@ func TestReadFilteredPath(t *testing.T) {
 }
 
 func TestReadRequiresWorkTreeRoot(t *testing.T) {
-	isolateEnv(t)
+	t.Parallel()
+
 	dir := newRepo(t)
 	root := strings.TrimSpace(git(t, dir, "rev-parse", "--show-toplevel"))
 	ctx := context.Background()
@@ -391,7 +426,8 @@ func TestReadRequiresWorkTreeRoot(t *testing.T) {
 }
 
 func TestReadUntrackedDirectories(t *testing.T) {
-	isolateEnv(t)
+	t.Parallel()
+
 	dir := newRepo(t)
 	base := mustRead(t, dir)
 
@@ -557,7 +593,8 @@ func oracleChanges(t *testing.T, dir string, entries []struct{ name, hashed stri
 }
 
 func TestReadChangesOracle(t *testing.T) {
-	isolateEnv(t)
+	t.Parallel()
+
 	dir := newRepo(t)
 	// A tracked binary change.
 	if err := os.WriteFile(filepath.Join(dir, "blob.bin"), []byte{0x00, 0x01, 0x02, 0x03}, 0644); err != nil {
@@ -583,7 +620,8 @@ func TestReadChangesOracle(t *testing.T) {
 }
 
 func TestReadUntrackedSymlinks(t *testing.T) {
-	isolateEnv(t)
+	t.Parallel()
+
 	dir := newRepo(t)
 	// Two untracked targets with identical content.
 	writeFile(t, filepath.Join(dir, "real1.txt"), "same\n")
@@ -646,7 +684,8 @@ func TestIsolateEnvDropsInheritedGitOverrides(t *testing.T) {
 // tracked file is refused, and an untracked file alone is not (the pin
 // already counts untracked files; this check guards tracked content only).
 func TestRequireCleanTracked(t *testing.T) {
-	isolateEnv(t)
+	t.Parallel()
+
 	dir := newRepo(t)
 	ctx := context.Background()
 	if err := RequireCleanTracked(ctx, dir); err != nil {
@@ -682,7 +721,8 @@ func TestRequireCleanTracked(t *testing.T) {
 // The driver is applied to the tracked file via .gitattributes, so an
 // unoverridden diff would actually run it.
 func TestRequireCleanTrackedRunsNoConfiguredFilters(t *testing.T) {
-	isolateEnv(t)
+	t.Parallel()
+
 	dir := newRepo(t)
 	scratch := t.TempDir()
 	marker := filepath.Join(scratch, "filter_marker")
@@ -785,7 +825,8 @@ func TestRequireCleanTrackedFilterArgsInArgvNotEnv(t *testing.T) {
 // the single trailing one, so the directory bytes survive intact; splitting
 // on every newline rejects the repo as unexpected output.
 func TestReadSeparateGitDirWithNewline(t *testing.T) {
-	isolateEnv(t)
+	t.Parallel()
+
 	dir := t.TempDir()
 	gitDir := filepath.Join(t.TempDir(), "sep\ngitdir")
 	git(t, dir, "init", "-q", "-b", "main", "--separate-git-dir", gitDir)
@@ -811,6 +852,8 @@ func TestReadSeparateGitDirWithNewline(t *testing.T) {
 // TestSplitRevParse pins the helper's edge cases: embedded newlines in the
 // git directory, a CRLF separator, and output with no separator at all.
 func TestSplitRevParse(t *testing.T) {
+	t.Parallel()
+
 	cases := []struct {
 		out  string
 		dir  string
@@ -834,7 +877,8 @@ func TestSplitRevParse(t *testing.T) {
 // untracked files, deduplicated and sorted; an empty dir (no managed
 // worktree published) and a clean checkout list nothing.
 func TestChangedFiles(t *testing.T) {
-	isolateEnv(t)
+	t.Parallel()
+
 	dir := newRepo(t)
 	ctx := context.Background()
 	base := strings.TrimSpace(git(t, dir, "rev-parse", "HEAD"))
@@ -877,7 +921,8 @@ func TestChangedFiles(t *testing.T) {
 // trailing whitespace all survive, where newline-delimited output plus
 // trimming corrupted them.
 func TestChangedFilesVerbatimNames(t *testing.T) {
-	isolateEnv(t)
+	t.Parallel()
+
 	dir := newRepo(t)
 	ctx := context.Background()
 	base := strings.TrimSpace(git(t, dir, "rev-parse", "HEAD"))
@@ -905,7 +950,8 @@ func TestChangedFilesVerbatimNames(t *testing.T) {
 // re-hashes the files whose attributes changed, running the driver outside
 // the code under test.
 func TestChangedFilesRunsNoConfiguredFilters(t *testing.T) {
-	isolateEnv(t)
+	t.Parallel()
+
 	dir := newRepo(t)
 	scratch := t.TempDir()
 	marker := filepath.Join(scratch, "filter_marker")
@@ -934,7 +980,8 @@ func TestChangedFilesRunsNoConfiguredFilters(t *testing.T) {
 // TestChangedFilesLeavesIndexUntouched: the listings run against a scratch
 // index, so a stat-cache refresh never writes the repo's index.
 func TestChangedFilesLeavesIndexUntouched(t *testing.T) {
-	isolateEnv(t)
+	t.Parallel()
+
 	dir := newRepo(t)
 	// Dirty the cached stat so an index refresh would want to write.
 	old := time.Unix(1500000000, 0)

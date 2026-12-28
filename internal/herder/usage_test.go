@@ -14,6 +14,8 @@ func f64(f float64) *float64 { return &f }
 func intp(n int) *int        { return &n }
 
 func TestUsageForTurn(t *testing.T) {
+	t.Parallel()
+
 	if u := usageForTurn(nil, 1); u != nil {
 		t.Errorf("usageForTurn(nil) = %+v, want nil (Herder 0.14.0 absence)", u)
 	}
@@ -43,6 +45,8 @@ func TestUsageForTurn(t *testing.T) {
 // (Herder PR B) settles the review outcome with that spend; a reply without
 // it (Herder 0.14.0) settles with nil usage, byte-compatible.
 func TestRunReportUsageAdoption(t *testing.T) {
+	t.Parallel()
+
 	entries := []herdertest.AttemptUsage{{
 		Attempt: 1, EffectiveModel: "m", InputTokens: i64(100), OutputTokens: i64(50),
 		CostUSD: f64(0), Source: "test",
@@ -81,6 +85,8 @@ func TestRunReportUsageAdoption(t *testing.T) {
 // TestCorrectTurn2UsageAdoption: the corrective turn's own report reply
 // carries its own attempt_usage entry, extracted for turn 2.
 func TestCorrectTurn2UsageAdoption(t *testing.T) {
+	t.Parallel()
+
 	const invalidReport = "Full report without a fenced block.\n"
 	u1 := herdertest.AttemptUsage{Attempt: 1, InputTokens: i64(10), OutputTokens: i64(5)}
 	u2 := herdertest.AttemptUsage{Attempt: 2, InputTokens: i64(1), OutputTokens: i64(2), CostUSD: f64(0.25)}
@@ -116,6 +122,8 @@ func TestCorrectTurn2UsageAdoption(t *testing.T) {
 // stub's own stored entry fails, and the scripted changed_files list differs
 // from the worktree's real diff, so both preferences are decisive.
 func TestRunDirectPRAAdoption(t *testing.T) {
+	t.Parallel()
+
 	repo, head := newDirectRepo(t)
 	changed := []string{"scripted/only.go"}
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{
@@ -166,6 +174,8 @@ func TestRunDirectPRAAdoption(t *testing.T) {
 // TestRunDirectPRAEmptyChangedFiles: an explicit JSON [] for data.changed_files
 // is honoured as an empty list, not confused with an absent field.
 func TestRunDirectPRAEmptyChangedFiles(t *testing.T) {
+	t.Parallel()
+
 	repo, head := newDirectRepo(t)
 	empty := []string{}
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{

@@ -52,6 +52,8 @@ func readDispatches(t *testing.T, runDir string) []dispatchView {
 // only, the title lands on the dispatch line as an additive optional field,
 // and ReadState projects Label, Phase, Route and Error.
 func TestPhaseInheritanceAndProjection(t *testing.T) {
+	t.Parallel()
+
 	fake := &fakeExec{failFor: map[string]bool{"bad": true}}
 	cfg := testConfig(t, fake, fakeResolver{})
 	script := `def main():
@@ -117,6 +119,8 @@ func TestPhaseInheritanceAndProjection(t *testing.T) {
 // TestReadStateOldJournal: a journal written before the phase field existed
 // decodes with Phase "" and still projects label, route and error.
 func TestReadStateOldJournal(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	lines := `{"type":"dispatch","time":"2026-12-27T10:00:00Z","key":"k1","path":"main/agent0","attempt":1,"route":{"executor":"vibe","model":"m1","effort":"","profile":""},"label":"old"}
 {"type":"settle","time":"2026-12-27T10:01:00Z","key":"k1","path":"main/agent0","attempt":1,"status":"failed","run_ref":"r1","value":null,"report":"","error":"boom"}
@@ -142,6 +146,8 @@ func TestReadStateOldJournal(t *testing.T) {
 // needs; the launched event arrives through the executor's OnLaunched hook
 // while the call is in flight.
 func TestProgressEvents(t *testing.T) {
+	t.Parallel()
+
 	fake := &fakeExec{}
 	fake.onRun = func(call Call) {
 		if call.OnLaunched == nil {
@@ -189,6 +195,8 @@ func TestProgressEvents(t *testing.T) {
 // TestCorrectingEvent: a schema call whose first turn is invalid emits a
 // correcting event carrying the attempt and the first turn's run ref.
 func TestCorrectingEvent(t *testing.T) {
+	t.Parallel()
+
 	fake := &fakeExec{invalidFor: map[string]bool{"x": true}}
 	cfg := testConfig(t, fake, fakeResolver{})
 	script := `def main():
@@ -219,6 +227,8 @@ func TestCorrectingEvent(t *testing.T) {
 // progress.jsonl, so a viewer can scope queued events to the latest
 // invocation across resumes (the file appends; it is never truncated).
 func TestStartMarkerPerInvocation(t *testing.T) {
+	t.Parallel()
+
 	fake := &fakeExec{}
 	cfg := testConfig(t, fake, fakeResolver{})
 	script := `def main():
@@ -248,6 +258,8 @@ func TestStartMarkerPerInvocation(t *testing.T) {
 // created; torn and malformed lines are skipped so a partial telemetry write
 // never breaks a viewer.
 func TestReadProgressTolerance(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	if events, err := ReadProgress(dir); err != nil || events != nil {
 		t.Fatalf("missing file: events %v, err %v", events, err)

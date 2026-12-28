@@ -29,6 +29,8 @@ func tokUsage(in, out int64) *Usage {
 }
 
 func TestUsageTotalTokens(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name string
 		u    *Usage
@@ -54,6 +56,8 @@ func TestUsageTotalTokens(t *testing.T) {
 }
 
 func TestUsageKnownCostUSD(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name string
 		u    *Usage
@@ -79,6 +83,8 @@ func TestUsageKnownCostUSD(t *testing.T) {
 }
 
 func TestMergeUsage(t *testing.T) {
+	t.Parallel()
+
 	t.Run("both absent stay absent", func(t *testing.T) {
 		if m := MergeUsage(nil, nil); m != nil {
 			t.Errorf("MergeUsage(nil, nil) = %+v, want nil", m)
@@ -136,6 +142,8 @@ const twoCallScript = `def main():
 // dispatch with a budget error, and the stop persists across a resume from
 // journal.jsonl.
 func TestBudgetSerialTwoCalls(t *testing.T) {
+	t.Parallel()
+
 	newFake := func() *fakeExec {
 		return &fakeExec{outcomeFor: map[string]Outcome{
 			"a": OK("ra", "run-a").WithUsage(tokUsage(60, 0)),
@@ -183,6 +191,8 @@ func TestBudgetSerialTwoCalls(t *testing.T) {
 // missing cost under --max-usd — while a fully reported spend within budget
 // runs to completion.
 func TestBudgetFailClosedUnknown(t *testing.T) {
+	t.Parallel()
+
 	t.Run("no usage reported", func(t *testing.T) {
 		fake := &fakeExec{} // default outcomes carry no usage
 		cfg := testConfig(t, fake, fakeResolver{})
@@ -247,6 +257,8 @@ func TestBudgetFailClosedUnknown(t *testing.T) {
 // survives supersession — two failed attempts of one key total 120 tokens,
 // so a 100-token budget refuses the third dispatch on resume.
 func TestBudgetChargesFailedRetry(t *testing.T) {
+	t.Parallel()
+
 	const script = `def main():
     return agent("one", model="m", label="a")
 `
@@ -287,6 +299,8 @@ func TestBudgetChargesFailedRetry(t *testing.T) {
 // of the first turn and its correction, and the budget gate consults the
 // first turn's known spend before launching the corrective turn.
 func TestBudgetChargesCorrectiveTurn(t *testing.T) {
+	t.Parallel()
+
 	const script = `
 SCHEMA = {"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]}
 def main():
@@ -345,6 +359,8 @@ def main():
 // with usage carry it, ReadState projects it, and the summary aggregates every
 // settle line while a usage-free journal projects the zero summary.
 func TestUsageJournalCompat(t *testing.T) {
+	t.Parallel()
+
 	t.Run("no-usage settle bytes unchanged", func(t *testing.T) {
 		fake := &fakeExec{}
 		cfg := testConfig(t, fake, fakeResolver{})
@@ -416,6 +432,8 @@ func TestUsageJournalCompat(t *testing.T) {
 // negative and non-finite amounts fail closed, and a positive sub-nano
 // amount charges conservatively as 1 nano-dollar instead of a free zero.
 func TestUSDToNanosCeilingAndSubNano(t *testing.T) {
+	t.Parallel()
+
 	if n, ok := usdToNanos(1e6); !ok || n != 1_000_000_000_000_000 {
 		t.Errorf("usdToNanos(1e6) = (%d, %v), want (1000000000000000, true)", n, ok)
 	}
@@ -455,6 +473,8 @@ func TestUSDToNanosCeilingAndSubNano(t *testing.T) {
 // the whole part), and the nano-to-USD float conversion round-trips back
 // through the parser to the same nano-dollars.
 func TestUSDToNanosExactDecimal(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		v    float64
 		want int64

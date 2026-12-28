@@ -27,6 +27,8 @@ func dispatchTimes(t *testing.T, runDir string) []string {
 // TestMaxCallsOpenAttemptReattachesAtCap: at the cap, an open attempt
 // re-attaches (no new dispatch line, no cap error) and settles.
 func TestMaxCallsOpenAttemptReattachesAtCap(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	fx := &fakeExec{goErrorFor: map[string]bool{"a": true}}
 	cfg := Config{RunDir: dir, WorkDir: dir, Exec: fx, Routes: fakeResolver{}, MaxCalls: 1}
@@ -59,6 +61,8 @@ func TestMaxCallsOpenAttemptReattachesAtCap(t *testing.T) {
 // TestMaxCallsCountSurvivesResume: dispatch lines from an earlier run count
 // against the cap on resume; re-attached and replayed calls add none.
 func TestMaxCallsCountSurvivesResume(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	fx := &fakeExec{goErrorFor: map[string]bool{"b": true}}
 	cfg := Config{RunDir: dir, WorkDir: dir, Exec: fx, Routes: fakeResolver{}, MaxCalls: 2}
@@ -91,6 +95,8 @@ func TestMaxCallsCountSurvivesResume(t *testing.T) {
 
 // TestDispatchedAtFresh: the executor sees the dispatch line's journaled time.
 func TestDispatchedAtFresh(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	fx := &fakeExec{}
 	cfg := Config{RunDir: dir, WorkDir: dir, Exec: fx, Routes: fakeResolver{}}
@@ -151,6 +157,8 @@ func rewriteDispatchTime(t *testing.T, runDir, literal string) {
 // literal old timestamp written into the journal, so only a genuine journal
 // read produces it.
 func TestDispatchedAtReattach(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	fx := &fakeExec{goErrorFor: map[string]bool{"a": true}}
 	cfg := Config{RunDir: dir, WorkDir: dir, Exec: fx, Routes: fakeResolver{}}
@@ -193,6 +201,8 @@ func TestDispatchedAtReattach(t *testing.T) {
 // replayed dispatch sends the same --name under the same request ID. The
 // label is not part of the call key, so the script may name it differently.
 func TestReattachRestoresLabel(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	fx := &fakeExec{goErrorFor: map[string]bool{"first": true}}
 	cfg := Config{RunDir: dir, WorkDir: dir, Exec: fx, Routes: fakeResolver{}}
@@ -232,6 +242,8 @@ func TestReattachRestoresLabel(t *testing.T) {
 // keys. Two failed attempts of one key exhaust a cap of 2; the next resume
 // refuses the third dispatch.
 func TestMaxCallsSameKeyRetries(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	fx := &fakeExec{failFor: map[string]bool{"a": true}}
 	cfg := Config{RunDir: dir, WorkDir: dir, Exec: fx, Routes: fakeResolver{}, MaxCalls: 2}
@@ -271,6 +283,8 @@ func TestMaxCallsSameKeyRetries(t *testing.T) {
 // TestReadStateTornTail: on a journal with a torn tail ReadState returns the
 // complete prefix and leaves the file's bytes unchanged.
 func TestReadStateTornTail(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	fx := &fakeExec{}
 	cfg := Config{RunDir: dir, WorkDir: dir, Exec: fx, Routes: fakeResolver{}}
@@ -312,6 +326,8 @@ func TestReadStateTornTail(t *testing.T) {
 // TestReadStateFields: settled, failed and open calls read back with their
 // attempt, times, status and run ref, sorted by path.
 func TestReadStateFields(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	fx := &fakeExec{goErrorFor: map[string]bool{"c": true}, failFor: map[string]bool{"b": true}}
 	cfg := Config{RunDir: dir, WorkDir: dir, Exec: fx, Routes: fakeResolver{}}
@@ -381,6 +397,8 @@ func TestReadStateFields(t *testing.T) {
 
 // TestReadStateMissing: a missing journal reads empty and creates nothing.
 func TestReadStateMissing(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	states, err := ReadState(dir)
 	if err != nil {
@@ -397,6 +415,8 @@ func TestReadStateMissing(t *testing.T) {
 // TestReadStateMalformedLine: a malformed complete line is an error, not a
 // silently truncated state.
 func TestReadStateMalformedLine(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	line := "{\"type\":\"dispatch\",\"key\":\"k\",\"path\":\"p\",\"attempt\":1,\"time\":\"not-a-time\"}\n"
 	if err := os.WriteFile(filepath.Join(dir, "journal.jsonl"), []byte(line), 0o644); err != nil {
@@ -415,6 +435,8 @@ func TestReadStateMalformedLine(t *testing.T) {
 // row here it passed for the wrong reason, its attempt tripping the attempt
 // check.
 func TestReadStateRejectsImpossibleJournal(t *testing.T) {
+	t.Parallel()
+
 	disp := func(attempt int) string {
 		return fmt.Sprintf("{\"type\":\"dispatch\",\"time\":\"2026-12-27T12:00:00Z\",\"key\":\"k\",\"path\":\"p\",\"attempt\":%d}\n", attempt)
 	}
@@ -448,6 +470,8 @@ func TestReadStateRejectsImpossibleJournal(t *testing.T) {
 // attempt-match check alone would not catch it (0 equals the zero dispatch's
 // attempt), so this row pins the existence check itself.
 func TestRunRejectsSettleWithoutDispatch(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	line := "{\"type\":\"settle\",\"time\":\"2026-12-27T12:01:00Z\",\"key\":\"k\",\"path\":\"p\",\"attempt\":0,\"status\":\"ok\"}\n"
 	if err := os.WriteFile(filepath.Join(dir, "journal.jsonl"), []byte(line), 0o644); err != nil {
@@ -462,6 +486,8 @@ func TestRunRejectsSettleWithoutDispatch(t *testing.T) {
 
 // TestMaxCallsNegative: a negative cap is a config error before any dispatch.
 func TestMaxCallsNegative(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	cfg := Config{RunDir: dir, WorkDir: dir, Exec: &fakeExec{}, Routes: fakeResolver{}, MaxCalls: -1}
 	_, err := Run(context.Background(), cfg, []byte(`def main():

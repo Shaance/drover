@@ -10,6 +10,8 @@ import (
 // non-empty checks and non-empty ignore globs, all enforced before any
 // journal write.
 func TestNewDirectSpec(t *testing.T) {
+	t.Parallel()
+
 	const base = "0123456789abcdef0123456789abcdef01234567"
 	t.Run("valid spec normalizes paths", func(t *testing.T) {
 		spec, err := NewDirectSpec(base, []string{"src/", "pkg/slug"}, []string{"make"}, []string{"*.tmp"}, true)

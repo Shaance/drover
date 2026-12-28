@@ -16,6 +16,8 @@ import (
 // TestCLIBudgetFlagValidation: --max-tokens and --max-usd reject negative,
 // unparsable, NaN and infinite values with exit 2 before any setup.
 func TestCLIBudgetFlagValidation(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	script := e.writeScript("one.star", `def main():
     return 1
@@ -53,6 +55,8 @@ func TestCLIBudgetFlagValidation(t *testing.T) {
 // valid unlimited budget; only nonzero literals that underflow to zero are
 // refused.
 func TestCLIUSDZeroLiteralAccepted(t *testing.T) {
+	t.Parallel()
+
 	for _, lit := range []string{"0", "0.0", "0e5", ".0"} {
 		t.Run(lit, func(t *testing.T) {
 			e := newCLIEnv(t, herdertest.Scenario{})
@@ -70,6 +74,8 @@ func TestCLIUSDZeroLiteralAccepted(t *testing.T) {
 // nonzero literal underflows to zero refuses the resume right after
 // meta.json is read, instead of silently meaning unlimited.
 func TestCLIResumeUnderflowBudgetMeta(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	script := e.writeScript("one.star", `def main():
     return 1
@@ -100,6 +106,8 @@ func TestCLIResumeUnderflowBudgetMeta(t *testing.T) {
 // additive omitempty fields and replayed on resume; a run without them keeps
 // its meta.json bytes free of the keys.
 func TestCLIBudgetMetaPersistence(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	script := e.writeScript("one.star", `def main():
     return 1
@@ -132,6 +140,8 @@ func TestCLIBudgetMetaPersistence(t *testing.T) {
 // TestCLIResumeBadBudgetMeta: a stored budget that is negative refuses the
 // resume right after meta.json is read, before orphan handling or any write.
 func TestCLIResumeBadBudgetMeta(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name  string
 		key   string
@@ -176,6 +186,8 @@ func TestCLIResumeBadBudgetMeta(t *testing.T) {
 // the second dispatch with a budget error, and the resume replays the stored
 // budget from meta.json and refuses again with zero new dispatches.
 func TestCLIBudgetEndToEnd(t *testing.T) {
+	t.Parallel()
+
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "wait", SetState: "finished", SetReport: "ok report\n",
 			AttemptUsage: []herdertest.AttemptUsage{{Attempt: 1, InputTokens: int64p(60), OutputTokens: int64p(0)}}},
@@ -215,6 +227,8 @@ func int64p(n int64) *int64 { return &n }
 // settles — superseded attempts included — and the status header and rows
 // render compact totals only when usage is present.
 func TestStatusUsageTotals(t *testing.T) {
+	t.Parallel()
+
 	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	settle := func(key, path string, attempt int, status, usage string) string {
 		return fmt.Sprintf(`{"type":"settle","time":%q,"key":%q,"path":%q,"attempt":%d,"status":%q,"run_ref":"run-%s","value":null,"report":"","error":""%s}`,
@@ -347,6 +361,8 @@ func TestStatusUsageTotals(t *testing.T) {
 // $1,000,000 but rounds down to it in float64 is still rejected, while
 // exact-limit and sub-nano positive literals are accepted.
 func TestParseUSDLiteralExactCeiling(t *testing.T) {
+	t.Parallel()
+
 	for _, lit := range []string{"1000000.000000001", "1000000.00000000005", "1000000.0000000001", "1000000.5", "9000000000.0000001"} {
 		if v, ok := parseUSDLiteral(lit); ok {
 			t.Errorf("parseUSDLiteral(%q) = (%v, true), want rejection (exact value above the ceiling)", lit, v)
@@ -365,6 +381,8 @@ func TestParseUSDLiteralExactCeiling(t *testing.T) {
 // TestReadMetaNullMaxUSD: a stored "max_usd": null reads as no budget (0),
 // not as a validation failure.
 func TestReadMetaNullMaxUSD(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	data := []byte(`{"version": 2, "run_id": "r", "repo": "/repo", "max_usd": null}`)
 	if err := os.WriteFile(filepath.Join(dir, "meta.json"), data, 0o644); err != nil {

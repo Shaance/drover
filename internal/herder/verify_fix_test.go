@@ -19,6 +19,8 @@ func int64p(n int64) *int64 { return &n }
 // writerUsage, matching the fresh-verify path — the reused settlement keeps
 // the spend the report omitted.
 func TestRunDirectPreVerifyReusePrefersStatusUsage(t *testing.T) {
+	t.Parallel()
+
 	repo, head := newDirectRepo(t)
 	stateDir, runDir := t.TempDir(), t.TempDir()
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{
@@ -74,6 +76,8 @@ func TestRunDirectPreVerifyReusePrefersStatusUsage(t *testing.T) {
 // explicit mismatch — it fails closed immediately instead of falling through
 // to the run.verifications scan.
 func TestRunDirectVerifyReplyVerificationTurnMismatch(t *testing.T) {
+	t.Parallel()
+
 	repo, head := newDirectRepo(t)
 	mismatch := fmt.Sprintf(`{"ok": true, "data": {"run": {"id": "{{run_id}}", "attempt": 1, "source_repo": %q}, "verification": {"verdict": "pass", "attempt": 2, "checks": [{"command": "baseline scope", "exit_code": 0}, {"command": "collect_evidence.sh", "exit_code": 0}, {"command": "true", "exit_code": 0}]}, "observation": {"state": "finished"}}}`, repo)
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{
@@ -95,6 +99,8 @@ func TestRunDirectVerifyReplyVerificationTurnMismatch(t *testing.T) {
 // whose report carried no usage keeps its spend from the failure-path status
 // reply's attempt_usage (PR B).
 func TestRunDirectFailedWriterFallsBackToStatusUsage(t *testing.T) {
+	t.Parallel()
+
 	repo, head := newDirectRepo(t)
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "dispatch", WorktreeEdits: []herdertest.FileEdit{{Path: "src/new.txt", Content: "hello\n"}}},

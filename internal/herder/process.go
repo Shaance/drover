@@ -112,6 +112,7 @@ func (b *Backend) run(ctx context.Context, bound time.Duration, o op, args ...st
 	cmd := exec.Command("/bin/sh", argv...)
 	// os/exec keeps the last value of a duplicated Env key, so the recorded root overrides any ambient HERDER_STATE_DIR.
 	cmd.Env = append(os.Environ(), "HERDER_STATE_DIR="+b.cfg.StateDir)
+	cmd.Env = append(cmd.Env, b.cfg.ExtraEnv...)
 	out := &limitWriter{cap: stdoutCap}
 	errBuf := &limitWriter{cap: stderrCap}
 	cmd.Stdout = out

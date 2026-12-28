@@ -6,6 +6,8 @@ import "testing"
 // binary prefix or drover's exact sh wrapper; a shell that merely mentions
 // the binary is not hers, and an op outside the op list is NoClass.
 func TestProcessClassExactPrefix(t *testing.T) {
+	t.Parallel()
+
 	bin := "/usr/local/bin/herder"
 	for _, tc := range []struct {
 		name string

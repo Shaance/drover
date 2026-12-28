@@ -52,13 +52,13 @@ func newDirectRepo(t *testing.T) (string, string) {
 
 // newDirectBackendAt wires a Backend to the stub herder against a real source
 // repo, with caller-chosen state and run directories so checkPin closures can
-// observe the stub log.
+// observe the stub log. The stub environment rides on Config.ExtraEnv (merged
+// onto every child process env) so parallel tests never touch process-wide
+// state.
 func newDirectBackendAt(t *testing.T, repo, head, runDir, stateDir string, sc herdertest.Scenario, checkPin func(context.Context) error, verifyDeadline time.Duration) *Backend {
 	t.Helper()
 	bin := herdertest.BuildStub(t)
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("DROVER_STUB_FIFO_SELF_TIMEOUT", "30s")
-	t.Setenv("DROVER_STUB_SCENARIO", herdertest.WriteScenario(t, stateDir, sc))
+	home := t.TempDir()
 	if checkPin == nil {
 		checkPin = noopCheckPin
 	}
@@ -66,6 +66,11 @@ func newDirectBackendAt(t *testing.T, repo, head, runDir, stateDir string, sc he
 		Bin: bin, Repo: repo, StateDir: stateDir, RunID: "run1", RunDir: runDir,
 		ExpectedHead: head, Deadline: time.Minute,
 		VerifyDeadline: verifyDeadline, VerifyCap: 1, BootID: "test-boot",
+		ExtraEnv: []string{
+			"HOME=" + home,
+			"DROVER_STUB_FIFO_SELF_TIMEOUT=30s",
+			"DROVER_STUB_SCENARIO=" + herdertest.WriteScenario(t, stateDir, sc),
+		},
 	}, checkPin)
 }
 
@@ -162,6 +167,8 @@ func directHappyScenario(edits ...herdertest.FileEdit) herdertest.Scenario {
 }
 
 func TestRenderDirectBriefContract(t *testing.T) {
+	t.Parallel()
+
 	home, err := os.UserHomeDir()
 	if err != nil {
 		t.Skipf("no home directory: %v", err)
@@ -215,6 +222,8 @@ func TestRenderDirectBriefContract(t *testing.T) {
 }
 
 func TestRunDirectHappyPath(t *testing.T) {
+	t.Parallel()
+
 	repo, head := newDirectRepo(t)
 	b, stateDir, runDir := newDirectBackend(t, repo, head, directHappyScenario(), nil, 0)
 	call := directCall(t, head, 1, "true")
@@ -305,6 +314,8 @@ func TestRunDirectHappyPath(t *testing.T) {
 }
 
 func TestRunDirectVerifyFailed(t *testing.T) {
+	t.Parallel()
+
 	repo, head := newDirectRepo(t)
 	b, _, _ := newDirectBackend(t, repo, head, directHappyScenario(), nil, 0)
 	out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "false"))
@@ -329,6 +340,8 @@ func TestRunDirectVerifyFailed(t *testing.T) {
 }
 
 func TestRunDirectScopeViolation(t *testing.T) {
+	t.Parallel()
+
 	repo, head := newDirectRepo(t)
 	sc := directHappyScenario(herdertest.FileEdit{Path: "other/evil.txt", Content: "no\n"})
 	b, _, _ := newDirectBackend(t, repo, head, sc, nil, 0)
@@ -348,6 +361,8 @@ func TestRunDirectScopeViolation(t *testing.T) {
 }
 
 func TestRunDirectNullExitCode(t *testing.T) {
+	t.Parallel()
+
 	repo, head := newDirectRepo(t)
 	b, _, _ := newDirectBackend(t, repo, head, directHappyScenario(), nil, 0)
 	// A check killed by a signal records exit_code null, like herder's
@@ -372,6 +387,8 @@ func TestRunDirectNullExitCode(t *testing.T) {
 }
 
 func TestRunDirectPermanentDispatchRejection(t *testing.T) {
+	t.Parallel()
+
 	repo, head := newDirectRepo(t)
 	two := 2
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{
@@ -416,12 +433,11 @@ func blockingVerifyScenario(t *testing.T, dir string) (herdertest.Scenario, stri
 }
 
 func TestRunDirectVerifyTimeout(t *testing.T) {
+	t.Parallel()
+
 	repo, head := newDirectRepo(t)
 	dir := t.TempDir()
 	sc, pidFile := blockingVerifyScenario(t, dir)
-	old := verifyTermGrace
-	verifyTermGrace = 100 * time.Millisecond
-	defer func() { verifyTermGrace = old }()
 	stateDir, runDir := t.TempDir(), t.TempDir()
 	var pinSawVerify bool
 	checkPin := func(context.Context) error {
@@ -431,6 +447,7 @@ func TestRunDirectVerifyTimeout(t *testing.T) {
 		return nil
 	}
 	b := newDirectBackendAt(t, repo, head, runDir, stateDir, sc, checkPin, 2*time.Second)
+	b.cfg.VerifyTermGrace = 100 * time.Millisecond
 	// Observe the PGID record while the verify is blocked: it must exist
 	// before the gate is released, naming this boot and both run IDs.
 	recCh := make(chan pgidRecord, 1)
@@ -494,21 +511,24 @@ func TestRunDirectVerifyTimeout(t *testing.T) {
 }
 
 func TestRunDirectCtrlC(t *testing.T) {
+	t.Parallel()
+
 	repo, head := newDirectRepo(t)
 	dir := t.TempDir()
 	sc, pidFile := blockingVerifyScenario(t, dir)
-	old := verifyTermGrace
-	verifyTermGrace = 100 * time.Millisecond
-	defer func() { verifyTermGrace = old }()
 	stateDir, runDir := t.TempDir(), t.TempDir()
 	b := newDirectBackendAt(t, repo, head, runDir, stateDir, sc, nil, 30*time.Second)
+	b.cfg.VerifyTermGrace = 100 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
 		// Cancel once the verify is blocked with its grandchild spawned.
+		// Wait for the PID file to have content, not just exist: the stub
+		// creates the file before writing the PID, and reading it empty
+		// would fail the later readPID parse.
 		deadline := time.Now().Add(10 * time.Second)
 		for time.Now().Before(deadline) {
-			if _, err := os.Stat(pidFile); err == nil {
+			if data, err := os.ReadFile(pidFile); err == nil && len(strings.TrimSpace(string(data))) > 0 {
 				cancel()
 				return
 			}
@@ -532,6 +552,8 @@ func TestRunDirectCtrlC(t *testing.T) {
 }
 
 func TestRunDirectPinDriftAfterVerify(t *testing.T) {
+	t.Parallel()
+
 	repo, head := newDirectRepo(t)
 	stateDir, runDir := t.TempDir(), t.TempDir()
 	drift := errors.New("checkout drifted")
@@ -552,6 +574,8 @@ func TestRunDirectPinDriftAfterVerify(t *testing.T) {
 }
 
 func TestRunDirectPreVerifyReuse(t *testing.T) {
+	t.Parallel()
+
 	repo, head := newDirectRepo(t)
 	stateDir, runDir := t.TempDir(), t.TempDir()
 	sc := directHappyScenario()
@@ -600,6 +624,8 @@ func TestRunDirectPreVerifyReuse(t *testing.T) {
 // dispatch, so Claude profile routing and gateway isolation apply to
 // implement() calls too.
 func TestRunDirectProfileDispatch(t *testing.T) {
+	t.Parallel()
+
 	repo, head := newDirectRepo(t)
 	b, stateDir, _ := newDirectBackend(t, repo, head, directHappyScenario(), nil, 0)
 	call := directCall(t, head, 1, "true")
@@ -630,6 +656,8 @@ func TestRunDirectProfileDispatch(t *testing.T) {
 // the managed worktree herder published at launch, so operators can inspect
 // it or herder clean it; the worktree is validated against the source repo.
 func TestRunDirectFailedKeepsWorktree(t *testing.T) {
+	t.Parallel()
+
 	repo, head := newDirectRepo(t)
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "dispatch", WorktreeEdits: []herdertest.FileEdit{{Path: "src/new.txt", Content: "hello\n"}}},
@@ -657,6 +685,8 @@ func TestRunDirectFailedKeepsWorktree(t *testing.T) {
 // bytes all survive the NUL-delimited listings, where newline-delimited
 // output plus trimming corrupted them.
 func TestRunDirectChangedFilesVerbatim(t *testing.T) {
+	t.Parallel()
+
 	repo, head := newDirectRepo(t)
 	sc := directHappyScenario(
 		herdertest.FileEdit{Path: "src/my file.txt", Content: "a\n"},
@@ -681,6 +711,8 @@ func TestRunDirectChangedFilesVerbatim(t *testing.T) {
 // run already advanced past this attempt's turn is rejected; the attempt
 // stays open instead of verifying a stale turn's worktree.
 func TestRunDirectPreVerifyStatusTurnMismatch(t *testing.T) {
+	t.Parallel()
+
 	repo, head := newDirectRepo(t)
 	stale := fmt.Sprintf(`{"ok": true, "data": {"run": {"id": "{{run_id}}", "attempt": 2, "source_repo": %q}, "observation": {"state": "finished"}}}`, repo)
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{
@@ -702,6 +734,8 @@ func TestRunDirectPreVerifyStatusTurnMismatch(t *testing.T) {
 // advanced past this call's turn is rejected even when the appended
 // verification entry itself names the right turn and commands.
 func TestRunDirectVerifyReplyTurnMismatch(t *testing.T) {
+	t.Parallel()
+
 	repo, head := newDirectRepo(t)
 	advanced := fmt.Sprintf(`{"ok": true, "data": {"run": {"id": "{{run_id}}", "attempt": 2, "source_repo": %q, "verifications": [{"verdict": "pass", "attempt": 1, "checks": [{"command": "baseline scope", "exit_code": 0}, {"command": "collect_evidence.sh", "exit_code": 0}, {"command": "true", "exit_code": 0}]}]}, "observation": {"state": "finished"}}}`, repo)
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{
@@ -725,6 +759,8 @@ func TestRunDirectVerifyReplyTurnMismatch(t *testing.T) {
 // shape, so the call re-verifies fresh instead of settling from ambiguous
 // evidence.
 func TestRunDirectReuseRejectsStrippedBuiltins(t *testing.T) {
+	t.Parallel()
+
 	repo, head := newDirectRepo(t)
 	stateDir, runDir := t.TempDir(), t.TempDir()
 	sc := directHappyScenario()
@@ -770,6 +806,8 @@ func TestRunDirectReuseRejectsStrippedBuiltins(t *testing.T) {
 // exact row shape, valid verdict, matching checks and a worktree that still
 // exists on disk are all required.
 func TestReusableVerification(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	zero := 0
 	row := func(cmd string) verifyCheck { return verifyCheck{Command: cmd, ExitCode: &zero} }
@@ -805,6 +843,8 @@ func TestReusableVerification(t *testing.T) {
 // normal-exit path reaps the group and confirms its death before the PGID
 // record comes down.
 func TestRunDirectVerifyReapsGrandchildOnExit(t *testing.T) {
+	t.Parallel()
+
 	repo, head := newDirectRepo(t)
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "grandchild.pid")
@@ -813,10 +853,8 @@ func TestRunDirectVerifyReapsGrandchildOnExit(t *testing.T) {
 		{Cmd: "wait", SetState: "finished"},
 		{Cmd: "verify", SpawnGrandchild: "sleep 300", GrandchildPIDFile: pidFile},
 	}}
-	old := verifyTermGrace
-	verifyTermGrace = 100 * time.Millisecond
-	defer func() { verifyTermGrace = old }()
 	b, _, runDir := newDirectBackend(t, repo, head, sc, nil, 0)
+	b.cfg.VerifyTermGrace = 100 * time.Millisecond
 	out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)

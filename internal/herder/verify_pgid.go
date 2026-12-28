@@ -50,9 +50,10 @@ var errVerifyTimeout = errors.New("herder verify deadline exceeded")
 // the reply bytes are still returned and decoded (exit 1 is a fail verdict).
 var errVerifyExit = errors.New("herder verify exited non-zero")
 
-// verifyTermGrace bounds the SIGTERM grace before SIGKILL, both in
-// runVerifyProcess and ReapOrphanVerifies. Tests shrink it.
-var verifyTermGrace = 2 * time.Second
+// defaultVerifyTermGrace bounds the SIGTERM grace before SIGKILL, both in
+// runVerifyProcess and ReapOrphanVerifies, when Config.VerifyTermGrace is
+// not set. Tests shrink it through Config.VerifyTermGrace.
+const defaultVerifyTermGrace = 2 * time.Second
 
 // verifyGateCommand builds the gated verify wrapper: /bin/sh -c <gate> <bin>
 // --json verify <args...> with fd 3 attached to r and its own process group.
@@ -100,9 +101,9 @@ func waitGroupDeadWith(pgid int, bound time.Duration, alive func(int) bool) bool
 // child leader's Wait result after the signals so the leader is always
 // reaped before return. The caller decides what a surviving group means; the
 // record must not come down while it lives.
-func reapGroupWith(pgid int, reap func()) bool {
+func reapGroupWith(pgid int, grace time.Duration, reap func()) bool {
 	syscall.Kill(-pgid, syscall.SIGTERM)
-	dead := waitGroupDead(pgid, verifyTermGrace)
+	dead := waitGroupDead(pgid, grace)
 	if !dead {
 		syscall.Kill(-pgid, syscall.SIGKILL)
 	}
@@ -110,7 +111,7 @@ func reapGroupWith(pgid int, reap func()) bool {
 		reap()
 	}
 	if !dead {
-		dead = waitGroupDead(pgid, verifyTermGrace)
+		dead = waitGroupDead(pgid, grace)
 	}
 	return dead
 }
@@ -118,8 +119,8 @@ func reapGroupWith(pgid int, reap func()) bool {
 // reapGroup signals -pgid (SIGTERM, grace, SIGKILL) and waits out the bound
 // for the group to die, reporting whether it did. The caller decides what a
 // surviving group means; the record must not come down while it lives.
-func reapGroup(pgid int) bool {
-	return reapGroupWith(pgid, nil)
+func reapGroup(pgid int, grace time.Duration) bool {
+	return reapGroupWith(pgid, grace, nil)
 }
 
 // looksLikeVerifyArgv reports whether argv is the recorded herder verify
@@ -230,6 +231,7 @@ type verifyGate struct {
 	outFile    *os.File
 	errFile    *os.File
 	recordPath string
+	termGrace  time.Duration
 	reaped     bool
 }
 
@@ -278,7 +280,8 @@ func (b *Backend) startVerifyGate(ctx context.Context, recordPath, herderRunID s
 	}
 	cmd := verifyGateCommand(r, b.cfg.Bin, args...)
 	cmd.Env = append(os.Environ(), "HERDER_STATE_DIR="+b.cfg.StateDir)
-	g := &verifyGate{done: make(chan error, 1), recordPath: recordPath}
+	cmd.Env = append(cmd.Env, b.cfg.ExtraEnv...)
+	g := &verifyGate{done: make(chan error, 1), recordPath: recordPath, termGrace: b.verifyTermGrace()}
 	if g.outFile, err = os.CreateTemp(b.cfg.RunDir, ".verify-out-"); err != nil {
 		r.Close()
 		w.Close()
@@ -327,7 +330,7 @@ func (b *Backend) startVerifyGate(ctx context.Context, recordPath, herderRunID s
 // concurrent verify can start under a forgotten PGID.
 func (g *verifyGate) finishVerify(werr error) ([]byte, error) {
 	g.reaped = true // the caller already received the Wait result from done.
-	if groupAlive(g.pgid) && !reapGroup(g.pgid) {
+	if groupAlive(g.pgid) && !reapGroup(g.pgid, g.termGrace) {
 		return nil, fmt.Errorf("herder verify process group %d still alive after cleanup; the PGID record stays for the next resume", g.pgid)
 	}
 	os.Remove(g.recordPath)
@@ -348,7 +351,7 @@ func (g *verifyGate) finishVerify(werr error) ([]byte, error) {
 // cancellation and errVerifyTimeout on deadline expiry. A group that refuses
 // to die keeps its record and returns an error refusing a concurrent verify.
 func (g *verifyGate) killVerify(ctx context.Context) ([]byte, error) {
-	if !reapGroupWith(g.pgid, g.reap) {
+	if !reapGroupWith(g.pgid, g.termGrace, g.reap) {
 		// The group refused to die: keep the record so the next resume
 		// reaps it before any new verify, and refuse to settle.
 		if ctx.Err() != nil {
@@ -408,13 +411,13 @@ func (b *Backend) runVerifyProcess(ctx context.Context, recordPath, herderRunID 
 // is gone. Records from dead PGIDs, older boots or unreadable files are
 // deleted without signaling anything.
 func ReapOrphanVerifies(runDir, bootID string, stderr io.Writer) error {
-	return reapOrphanVerifies(runDir, bootID, stderr, proc.Group)
+	return reapOrphanVerifies(runDir, bootID, stderr, defaultVerifyTermGrace, proc.Group)
 }
 
 // reapOrphanVerifies is ReapOrphanVerifies with the process-group lister
 // injected, so the fail-closed read-error and inconclusive-listing paths are
 // exercisable in a test.
-func reapOrphanVerifies(runDir, bootID string, stderr io.Writer, groupOf func(int) ([]proc.Process, error)) error {
+func reapOrphanVerifies(runDir, bootID string, stderr io.Writer, grace time.Duration, groupOf func(int) ([]proc.Process, error)) error {
 	dir := VerifyPGIDDir(runDir)
 	ents, err := os.ReadDir(dir)
 	if err != nil {
@@ -466,7 +469,7 @@ func reapOrphanVerifies(runDir, bootID string, stderr io.Writer, groupOf func(in
 		}
 		fmt.Fprintf(stderr, "drover: reaping orphan herder verify process group %d (run %s, herder run %s, started %s)\n",
 			rec.PGID, rec.RunID, rec.HerderRunID, rec.Started.Format(time.RFC3339))
-		if !reapGroup(rec.PGID) {
+		if !reapGroup(rec.PGID, grace) {
 			return fmt.Errorf("reap orphan verifies: process group %d (run %s, herder run %s) still alive after SIGKILL; keeping the record and refusing a concurrent verify",
 				rec.PGID, rec.RunID, rec.HerderRunID)
 		}

@@ -13,6 +13,8 @@ import (
 // top-level rollup, per-call state enums and plain-English labels, and reads
 // the run directory without writing to it.
 func TestCLIStatusJSON(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	script := e.writeScript("one.star", `def main():
     phase("Review")
@@ -90,6 +92,8 @@ func TestCLIStatusJSON(t *testing.T) {
 // TestCLIStatusHeaderShowsMetaStatus: PD7. The one-shot status header shows
 // the recorded meta.status, which status never printed before.
 func TestCLIStatusHeaderShowsMetaStatus(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	script := e.writeScript("one.star", `def main():
     return agent("review", model="m")
@@ -110,6 +114,8 @@ func TestCLIStatusHeaderShowsMetaStatus(t *testing.T) {
 // TestCLIStatusWatchJSONFinished: --watch --json on a finished run prints
 // NDJSON snapshots and exits 0 on its own.
 func TestCLIStatusWatchJSONFinished(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	script := e.writeScript("one.star", `def main():
     return agent("review", model="m")
@@ -139,6 +145,8 @@ func TestCLIStatusWatchJSONFinished(t *testing.T) {
 // TestCLIStatusWatchExitsOnCompletion: --watch follows a live run and exits
 // 0 when the run finishes, without signalling it.
 func TestCLIStatusWatchExitsOnCompletion(t *testing.T) {
+	t.Parallel()
+
 	fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "wait", Fifo: fifo, Limit: 1, SetState: "finished", SetReport: stubReport},
@@ -169,6 +177,8 @@ func TestCLIStatusWatchExitsOnCompletion(t *testing.T) {
 // TestCLIStatusQueuedCall: a call waiting on the cap semaphore has no journal
 // line yet; progress.jsonl makes it visible as queued next to the running one.
 func TestCLIStatusQueuedCall(t *testing.T) {
+	t.Parallel()
+
 	fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "wait", Fifo: fifo, Limit: 1, SetState: "finished", SetReport: stubReport},
@@ -221,6 +231,8 @@ func TestCLIStatusQueuedCall(t *testing.T) {
 // a one-second tick produces a timestamped transition line, while the pinned
 // drover: run line stays verbatim.
 func TestCLIRunTransitionLines(t *testing.T) {
+	t.Parallel()
+
 	fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "wait", Fifo: fifo, Limit: 1, SetState: "finished", SetReport: stubReport},
@@ -248,6 +260,8 @@ func TestCLIRunTransitionLines(t *testing.T) {
 
 // TestCLIStatusBadInterval: a non-positive --interval is a usage error.
 func TestCLIStatusBadInterval(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	if _, _, code := e.run("status", "20260101-000000-0000", "--interval", "0s"); code != 2 {
 		t.Errorf("exit %d, want 2", code)

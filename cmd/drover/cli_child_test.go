@@ -84,6 +84,7 @@ func (e *cliEnv) observerPID(t *testing.T) int {
 // internal/engine/kill_test.go) and resuming produces exactly one new herder
 // run; the first two are not relaunched.
 func TestCLIKillDuringThirdDispatch(t *testing.T) {
+	// Serial: 10s waitForCondition timeouts are tight under full parallel load.
 	fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "dispatch", Limit: 1, Match: map[string]string{"executor": "claude"}, Fifo: fifo},
@@ -153,6 +154,8 @@ func TestCLIKillDuringThirdDispatch(t *testing.T) {
 // accepted dispatches zero new runs on resume; the stale waits are ended and
 // the receipts replay.
 func TestCLIKillAfterAllAccepted(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	f1 := herdertest.Mkfifo(t, dir, "w1")
 	f2 := herdertest.Mkfifo(t, dir, "w2")
@@ -201,6 +204,8 @@ func TestCLIKillAfterAllAccepted(t *testing.T) {
 // in-flight run IDs printed, and a resume collects both results with no new
 // launch.
 func TestCLISigint(t *testing.T) {
+	t.Parallel()
+
 	e, c, fifoA := sigintPair(t)
 	c.sigintGroup(t)
 	// The cancel's observed effect: drover killed the observer wait. Only
@@ -246,6 +251,8 @@ func TestCLISigint(t *testing.T) {
 // TestCLISecondSigint: a second SIGINT exits 130 at once, without waiting for
 // the in-flight mutator's bound; the shielded dispatch survives both signals.
 func TestCLISecondSigint(t *testing.T) {
+	t.Parallel()
+
 	e, c, fifoA := sigintPair(t)
 	c.sigintGroup(t)
 	// The first SIGINT's observed effect: the observer wait is killed, so the
@@ -271,6 +278,8 @@ func TestCLISecondSigint(t *testing.T) {
 // blocking and publishes after, so the kill lands in the claimed-but-not-
 // published interval.
 func TestCLIRule4Orphan(t *testing.T) {
+	t.Parallel()
+
 	t.Run("the orphan publishes, the replay reuses its receipt", func(t *testing.T) {
 		fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
@@ -372,6 +381,8 @@ func TestCLIRule4Orphan(t *testing.T) {
 // before the settle; two resumes return the same result, the saved report
 // holds both turns exactly once, and there is one launch per turn.
 func TestCLICorrectionCrash(t *testing.T) {
+	t.Parallel()
+
 	fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 	const turnOne = "turn one without a json block"
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
@@ -472,6 +483,8 @@ func TestCLICorrectionCrash(t *testing.T) {
 // TestCLIEditDuringRun: an edit to the reviewed checkout while a run is live
 // stops it before its next dispatch.
 func TestCLIEditDuringRun(t *testing.T) {
+	t.Parallel()
+
 	fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "wait", Match: map[string]string{"run": "stub-0001"}, Fifo: fifo, SetState: "finished", SetReport: stubReport},
@@ -507,6 +520,8 @@ func TestCLIEditDuringRun(t *testing.T) {
 // bound, announces the wait on stderr, never waits on or signals a process
 // the recorded metadata excludes, and ignores a herder op it does not know.
 func TestWaitOrphansUnit(t *testing.T) {
+	t.Parallel()
+
 	stubBin := herdertest.BuildStub(t)
 	stateDir := t.TempDir()
 
@@ -664,6 +679,8 @@ func TestWaitOrphansUnit(t *testing.T) {
 // line on stdin and then exits 0; after waitOrphans the test releases it and
 // requires a bounded, clean wait — a signal death fails the test.
 func TestWaitOrphansLeavesUnrelated(t *testing.T) {
+	t.Parallel()
+
 	stubBin := herdertest.BuildStub(t)
 	for _, tc := range []struct {
 		name string
@@ -710,6 +727,8 @@ func TestWaitOrphansLeavesUnrelated(t *testing.T) {
 // journaled attempt log the same rounded-up timeout, never the 30-minute
 // default.
 func TestCLIDeadlinePreservedAcrossResume(t *testing.T) {
+	t.Parallel()
+
 	fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "wait", Limit: 1, Fifo: fifo},
@@ -746,6 +765,8 @@ func TestCLIDeadlinePreservedAcrossResume(t *testing.T) {
 // never substitutes {}, which would run different work under the same run.
 // With the bytes restored, the resume replays the original inputs.
 func TestCLIArgsJSONReadFailure(t *testing.T) {
+	t.Parallel()
+
 	fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "wait", Limit: 1, Fifo: fifo},
@@ -818,6 +839,8 @@ func TestCLIArgsJSONReadFailure(t *testing.T) {
 // agent call checks the context), so the engine finishes normally under a
 // cancelled context.
 func TestCLICancelOnSuccess(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	script := e.writeScript("loop.star", `def main():
     s = ""
@@ -847,6 +870,8 @@ func TestCLICancelOnSuccess(t *testing.T) {
 // processed during the loop; the call after it fails to resolve its dynamic
 // model — a real error under a cancelled context.
 func TestCLIInterruptKeepsErrorCause(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	script := e.writeScript("loop.star", `def main():
     s = ""
@@ -882,6 +907,8 @@ func TestCLIInterruptKeepsErrorCause(t *testing.T) {
 // (symlinks resolved) and every herder call uses it, whatever path the
 // invocation passed; resume uses the recorded repo.
 func TestCLICanonicalRepoRecorded(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	link := filepath.Join(t.TempDir(), "repo-link")
 	if err := os.Symlink(e.repo, link); err != nil {
@@ -916,6 +943,8 @@ func TestCLICanonicalRepoRecorded(t *testing.T) {
 // canonical, every herder argv carries it absolute, and a resume from another
 // working directory re-attaches the open attempt under its single receipt.
 func TestCLIRelativeRepoCanonical(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "wait", Limit: 1, Crash: 70},
 		finishedWaitRule(),
@@ -969,6 +998,8 @@ func TestCLIRelativeRepoCanonical(t *testing.T) {
 // on the store, not the shell. The recorded root is physical, so retargeting
 // a symlink in its spelling cannot reach a second store either.
 func TestCLIRecordedStoreRootOnResume(t *testing.T) {
+	t.Parallel()
+
 	runWithRoot := func(t *testing.T, e *cliEnv, root string, args ...string) *child {
 		t.Helper()
 		cmd := e.cmd(args...)
@@ -1016,6 +1047,8 @@ func TestCLIRecordedStoreRootOnResume(t *testing.T) {
 // suffix — so link/../data lands under the link's target, not the lexical
 // parent, and a later invocation with the same value reads the run back.
 func TestCLIPhysicalStateRoot(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	root := t.TempDir()
 	mustMkdir(t, filepath.Join(root, "local", "target"))
@@ -1046,6 +1079,8 @@ func TestCLIPhysicalStateRoot(t *testing.T) {
 // TestCLIHerderStateDirMadeAbsolute: a relative HERDER_STATE_DIR is recorded
 // as an absolute path, resolved against the run's working directory.
 func TestCLIHerderStateDirMadeAbsolute(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	script := e.writeScript("one.star", oneAgentScript)
 	cmd := e.cmd("run", script, "--repo", e.repo, "--route", "m=vibe:m1")

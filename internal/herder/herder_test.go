@@ -34,14 +34,16 @@ func newTestBackend(t *testing.T, sc herdertest.Scenario, checkPin func(context.
 func noopCheckPin(context.Context) error { return nil }
 
 // newTestBackendAt is newTestBackend with a caller-chosen run directory. The fixture pins the stub
-// environment: the scenario lives in the state dir, the FIFO self-timeout is explicit (an ambient value must not shrink it) and HOME is temporary. BuildStub runs before HOME is pinned: the go build cache lives under it.
+// environment through Config.ExtraEnv (merged onto every child process env, so
+// parallel tests never touch process-wide state): the scenario lives in the
+// state dir, the FIFO self-timeout is explicit (an ambient value must not
+// shrink it) and HOME is temporary. BuildStub runs before HOME is pinned: the
+// go build cache lives under it.
 func newTestBackendAt(t *testing.T, runDir string, sc herdertest.Scenario, checkPin func(context.Context) error) (*Backend, string, string) {
 	t.Helper()
 	bin := herdertest.BuildStub(t)
 	stateDir := t.TempDir()
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("DROVER_STUB_FIFO_SELF_TIMEOUT", "30s")
-	t.Setenv("DROVER_STUB_SCENARIO", herdertest.WriteScenario(t, stateDir, sc))
+	home := t.TempDir()
 	if checkPin == nil {
 		checkPin = noopCheckPin
 	}
@@ -53,6 +55,11 @@ func newTestBackendAt(t *testing.T, runDir string, sc herdertest.Scenario, check
 		RunDir:       runDir,
 		ExpectedHead: "abc123",
 		Deadline:     time.Minute,
+		ExtraEnv: []string{
+			"HOME=" + home,
+			"DROVER_STUB_FIFO_SELF_TIMEOUT=30s",
+			"DROVER_STUB_SCENARIO=" + herdertest.WriteScenario(t, stateDir, sc),
+		},
 	}
 	return New(cfg, checkPin), stateDir, runDir
 }
@@ -172,6 +179,8 @@ End it with one fenced json block matching this schema:
 // TestShieldScriptLiteral: the wrapper ignores INT, HUP and QUIT so a hangup or
 // Ctrl-\ cannot kill a herder process mid-launch; orphan matching reads it too.
 func TestShieldScriptLiteral(t *testing.T) {
+	t.Parallel()
+
 	const want = `trap "" INT HUP QUIT; exec "$0" "$@"`
 	if shieldScript != want {
 		t.Fatalf("shieldScript = %q, want %q", shieldScript, want)
@@ -183,6 +192,8 @@ func TestShieldScriptLiteral(t *testing.T) {
 // its PID, blocks on a FIFO and then prints completed; the signals are sent
 // while it is blocked and the fake must still print completed.
 func TestShieldSurvivesExec(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	ready := filepath.Join(dir, "ready")
 	fifo := herdertest.Mkfifo(t, dir, "gate")
@@ -224,6 +235,8 @@ func TestShieldSurvivesExec(t *testing.T) {
 // TestRunOKPath: dispatch, wait finished, report; the brief is persisted byte-identical to the
 // independent literal and every invocation carries its exact argv — the scoped wait with --repo and its timeout, the dispatch with --name and --profile.
 func TestRunOKPath(t *testing.T) {
+	t.Parallel()
+
 	b, stateDir, runDir := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWait(validReport)}}, nil)
 	call := testCall(1)
 	call.Route.Executor = "claude"
@@ -278,6 +291,8 @@ func TestRunOKPath(t *testing.T) {
 // wait timeout, the default branch for a timed-out running worker, and a stop
 // that fails because the run finished first, settled by the fresh read.
 func TestRunStopFlows(t *testing.T) {
+	t.Parallel()
+
 	exit1 := 1
 	tests := []struct {
 		name  string
@@ -327,6 +342,8 @@ func TestRunStopFlows(t *testing.T) {
 // TestRunStopFailsStillLive: an unsuccessful stop followed by a still-live
 // state is a Go error; the attempt stays open.
 func TestRunStopFailsStillLive(t *testing.T) {
+	t.Parallel()
+
 	exit1 := 1
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "wait", Limit: 1, SetState: "blocked"},
@@ -345,6 +362,8 @@ func TestRunStopFailsStillLive(t *testing.T) {
 // TestRunIsolatedRepo: a definite refusal on a fresh call's first launch settles failed with the
 // error text built from the structured executor and matched fields.
 func TestRunIsolatedRepo(t *testing.T) {
+	t.Parallel()
+
 	exit1 := 1
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "dispatch", Exit: &exit1, Envelope: json.RawMessage(
@@ -368,6 +387,8 @@ func TestRunIsolatedRepo(t *testing.T) {
 // TestRunIsolatedRepoReattachRefused: an isolated_repo refusal on a re-attached call is a Go error
 // — herder checks admission before it looks up the receipt, so the refusal proves nothing about the original launch. The attempt stays open, and normal replies later collect the first valid report with one published run.
 func TestRunIsolatedRepoReattachRefused(t *testing.T) {
+	t.Parallel()
+
 	exit1 := 1
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "dispatch", Limit: 1, CreateRun: true, Envelope: json.RawMessage(
@@ -409,6 +430,8 @@ func TestRunIsolatedRepoReattachRefused(t *testing.T) {
 // admitted the first try before the receipt lookup, so the attempt stays open;
 // normal replies later collect the original result with one published run.
 func TestRunIsolatedRepoRetryRefused(t *testing.T) {
+	t.Parallel()
+
 	exit1 := 1
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "dispatch", Limit: 1, CreateRun: true, SetState: "finished", SetReport: validReport, Crash: 70},
@@ -438,6 +461,8 @@ func TestRunIsolatedRepoRetryRefused(t *testing.T) {
 // before admission, so a refused correction reserved no turn and settles failed
 // whether or not the call was re-attached.
 func TestCorrectIsolatedRepoSettlesFailed(t *testing.T) {
+	t.Parallel()
+
 	exit1 := 1
 	for _, reattached := range []bool{false, true} {
 		sc := herdertest.Scenario{Rules: []herdertest.Rule{
@@ -465,6 +490,8 @@ func TestCorrectIsolatedRepoSettlesFailed(t *testing.T) {
 // reserved and settles failed on every try: no Go error, no wait or stop,
 // and the run unregistered from InFlight.
 func TestCorrectIsolatedRepoRetryRefused(t *testing.T) {
+	t.Parallel()
+
 	exit1 := 1
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{
 		finishedWaitOnce("turn one without a json block"),
@@ -498,6 +525,8 @@ func TestCorrectIsolatedRepoRetryRefused(t *testing.T) {
 // TestRunRefusalErrors: checkout_mismatch and request_conflict are Go errors
 // naming the outcome, with no retry; the attempt stays open.
 func TestRunRefusalErrors(t *testing.T) {
+	t.Parallel()
+
 	exit1 := 1
 	for _, tc := range []struct {
 		name     string
@@ -528,6 +557,8 @@ func TestRunRefusalErrors(t *testing.T) {
 // TestRunCheckoutBusyRetry: a transient refusal retries under the same
 // request ID; a persistent one errors after the bounded retries.
 func TestRunCheckoutBusyRetry(t *testing.T) {
+	t.Parallel()
+
 	exit1 := 1
 	busy := json.RawMessage(`{"ok":false,"data":{"outcome":"checkout_busy","run_id":null,"message":"busy"},"error":null}`)
 	t.Run("recovers", func(t *testing.T) {
@@ -569,6 +600,8 @@ func TestRunCheckoutBusyRetry(t *testing.T) {
 // the same request ID, bounded — whether the process crashed or the error
 // text merely mentions a run ID (classification is never by substring).
 func TestRunUnknownOutcomeRetry(t *testing.T) {
+	t.Parallel()
+
 	exit1 := 1
 	for _, tc := range []struct {
 		name string
@@ -594,6 +627,8 @@ func TestRunUnknownOutcomeRetry(t *testing.T) {
 // TestRunNotFound (statechart rule 4): not_found settles unresolved only
 // after a replayed dispatch; after a fresh dispatch it is a Go error.
 func TestRunNotFound(t *testing.T) {
+	t.Parallel()
+
 	exit1 := 1
 	notFound := herdertest.Rule{Cmd: "wait", Exit: &exit1, Envelope: json.RawMessage(
 		`{"ok":false,"data":{"outcome":"not_found"},"error":null}`)}
@@ -621,6 +656,8 @@ func TestRunNotFound(t *testing.T) {
 // TestRunObserverDataNull: a wait or report invocation that returns no usable data (data null) is a
 // Go error carrying herder's error text, and never triggers a stop or a settle.
 func TestRunObserverDataNull(t *testing.T) {
+	t.Parallel()
+
 	exit1 := 1
 	nullData := json.RawMessage(`{"ok":false,"data":null,"error":"operational read error"}`)
 	for _, tc := range []struct {
@@ -659,6 +696,8 @@ func TestRunObserverDataNull(t *testing.T) {
 // error naming the run. Non-blank content settles ok with its exact untrimmed
 // text either way.
 func TestRunFinishedWithoutReport(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name, envelope, wantText string
 		noSchema                 bool
@@ -704,6 +743,8 @@ func TestRunFinishedWithoutReport(t *testing.T) {
 // (the engine then settles schema_null), not failed — Correct passes the
 // call's schema flag to the settle, like Run does.
 func TestCorrectBlankReportKeepsSchemaSettle(t *testing.T) {
+	t.Parallel()
+
 	b, _, _ := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{
 		finishedWaitOnce("turn one without a json block"),
 		{Cmd: "resume", SetReport: " \n"},
@@ -720,6 +761,8 @@ func TestCorrectBlankReportKeepsSchemaSettle(t *testing.T) {
 // owns is a Go error, not a settle and not a stop. Report rows vary one turn name
 // at a time; the stale wait entry stops nothing.
 func TestRunTurnMismatch(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name, wantErr, wantCmds string
 		rules                   []herdertest.Rule
@@ -751,6 +794,8 @@ func TestRunTurnMismatch(t *testing.T) {
 // TestCorrectMissingReservation: a resume reply reserving no turn for the request
 // ID is a Go error before any wait or stop, driven through Correct.
 func TestCorrectMissingReservation(t *testing.T) {
+	t.Parallel()
+
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "resume", Envelope: json.RawMessage(
 			`{"ok":true,"data":{"run":{"id":"stub-0001","attempt":1,"request_attempts":{}},"observed_attempt":1,"observation":{"state":"finished"},"report":null},"error":null}`)},
@@ -769,6 +814,8 @@ func TestCorrectMissingReservation(t *testing.T) {
 // TestCorrectSavesTurn1BeforeResume: the turn-1 record exists when the stub sees the resume (the
 // rule's require_file_glob fails the invocation otherwise), the delta carries the problem and the schema, and the correction's own reply is returned.
 func TestCorrectSavesTurn1BeforeResume(t *testing.T) {
+	t.Parallel()
+
 	runDir := t.TempDir()
 	b, stateDir, _ := newTestBackendAt(t, runDir, herdertest.Scenario{Rules: []herdertest.Rule{
 		finishedWaitOnce("turn one without a json block"),
@@ -824,6 +871,8 @@ func TestCorrectSavesTurn1BeforeResume(t *testing.T) {
 // makes the valid reservation 3; the correction takes its turn from the reservation
 // and collects the correction's report.
 func TestCorrectAfterManualAdvance(t *testing.T) {
+	t.Parallel()
+
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{
 		finishedWaitOnce("turn one without a json block"),
 		{Cmd: "resume", SetReport: "turn three report"},
@@ -841,6 +890,8 @@ func TestCorrectAfterManualAdvance(t *testing.T) {
 // TestCorrectReplayAfterCrash: after a crash between the correction and the settle, a new backend
 // returns the saved first turn without any herder call, and Correct resends the saved delta byte-identical under the same request ID, which the stub replays without a second launch.
 func TestCorrectReplayAfterCrash(t *testing.T) {
+	t.Parallel()
+
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{
 		finishedWaitOnce("turn one without a json block"),
 		{Cmd: "resume", SetReport: validReport},
@@ -897,6 +948,8 @@ func TestCorrectReplayAfterCrash(t *testing.T) {
 // TestCorrectReplayKeepsReservedTurn: turn 1 invalid, /fix reserved for turn 2, the post-correction
 // wait failed, and an ordinary herder resume advanced the run independently to turn 3. The replayed resume replies with request_attempts[fix]=2 and observed_attempt 3: the expected turn stays the reserved 2, so the wait observing 3 is a Go error — no stop, no report accepted.
 func TestCorrectReplayKeepsReservedTurn(t *testing.T) {
+	t.Parallel()
+
 	exit1 := 1
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{
 		finishedWaitOnce("turn one without a json block"),
@@ -933,6 +986,8 @@ func TestCorrectReplayKeepsReservedTurn(t *testing.T) {
 // decoded is a Go error — not a fresh dispatch — and the attempt stays open.
 // Restoring the record recovers the saved first turn and the correction.
 func TestRunUnreadableTurn1(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name    string
 		breakIt func(t *testing.T, path string)
@@ -1023,6 +1078,8 @@ func advanceResume(t *testing.T, stateDir, runID string) {
 // TestPinChecked: the pin is checked before every launch (including each
 // retry) and after the settle; a pin callback that cancels stops the launch.
 func TestPinChecked(t *testing.T) {
+	t.Parallel()
+
 	exit1 := 1
 	busy := json.RawMessage(`{"ok":false,"data":{"outcome":"checkout_busy"},"error":null}`)
 	pinErr := errors.New("checkout changed")
@@ -1104,6 +1161,8 @@ func TestPinChecked(t *testing.T) {
 // mutator op). The fake herder writes a marker when it runs, so a start under
 // cancellation is observable.
 func TestRunRefusesCanceledContextBeforeStart(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "started")
 	fake := filepath.Join(dir, "herder")
@@ -1123,6 +1182,8 @@ func TestRunRefusesCanceledContextBeforeStart(t *testing.T) {
 
 // TestCancelBoundDoesNotReadBuffer: on the mutator bound's expiry the context error returns without reading the captured output — the pipe copy may still be writing it. The fake records its PID and blocks on a FIFO past the bound; the FIFO is released only after the timer branch returns, with bounded exit, reaping and a joined goroutine on the normal and cleanup paths.
 func TestCancelBoundDoesNotReadBuffer(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	ready := filepath.Join(dir, "ready")
 	fifo := herdertest.Mkfifo(t, dir, "gate")
@@ -1190,6 +1251,8 @@ func waitForFile(t *testing.T, path string) {
 // TestCancelDuringWait: a cancelled context kills the observer wait and
 // returns the context error; the run stays registered for the CLI.
 func TestCancelDuringWait(t *testing.T) {
+	t.Parallel()
+
 	fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 	b, stateDir, _ := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "wait", Fifo: fifo},
@@ -1210,6 +1273,8 @@ func TestCancelDuringWait(t *testing.T) {
 // TestCancelDuringStopMutator: a cancellation while a FIFO-gated stop is in flight leaves the stop
 // a mutator (not killed), returns the context error and starts no further observer.
 func TestCancelDuringStopMutator(t *testing.T) {
+	t.Parallel()
+
 	fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 	b, stateDir, _ := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "wait", Limit: 1, SetState: "blocked"},
@@ -1233,6 +1298,8 @@ func TestCancelDuringStopMutator(t *testing.T) {
 
 // TestCancelDuringDispatchMutator: a mutator is never killed on cancel. The dispatch finishes within the bound and its run ID is registered; when the bound expires the process is left running for the next resume.
 func TestCancelDuringDispatchMutator(t *testing.T) {
+	t.Parallel()
+
 	t.Run("finishes within the bound", func(t *testing.T) {
 		fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 		b, stateDir, _ := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{
@@ -1300,6 +1367,8 @@ func TestCancelDuringDispatchMutator(t *testing.T) {
 // TestWaitSecondsClamp: the scoped-wait floor is 1 second (herder rejects
 // --timeout 0 with --repo), and positive fractions round up.
 func TestWaitSecondsClamp(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		d    time.Duration
 		want string
@@ -1319,6 +1388,8 @@ func TestWaitSecondsClamp(t *testing.T) {
 // TestRemainingFromDispatchedAt: the wait timeout counts from the journaled
 // dispatch time and clamps at the floor.
 func TestRemainingFromDispatchedAt(t *testing.T) {
+	t.Parallel()
+
 	b, stateDir := okBackend(t)
 	call := testCall(1)
 	call.DispatchedAt = time.Now().Add(-2 * time.Minute) // past the 1m deadline
@@ -1334,6 +1405,8 @@ func TestRemainingFromDispatchedAt(t *testing.T) {
 
 // TestLimitWriterCap bounds captured output.
 func TestLimitWriterCap(t *testing.T) {
+	t.Parallel()
+
 	w := &limitWriter{cap: 4}
 	if _, err := w.Write([]byte("abcdef")); err != nil {
 		t.Fatal(err)
@@ -1346,6 +1419,8 @@ func TestLimitWriterCap(t *testing.T) {
 // TestBriefContract: the brief Backend.Run actually sends passes herder's
 // check_brief.sh in review mode, with and without a schema.
 func TestBriefContract(t *testing.T) {
+	t.Parallel()
+
 	script := filepath.Join("..", "..", "testdata", "herder", "check_brief.sh")
 	if _, err := os.Stat(script); err != nil {
 		t.Fatal(err)
@@ -1382,6 +1457,8 @@ func TestBriefContract(t *testing.T) {
 // TestEngineRunOnBackend (statechart rule 2 tests 1 and 2): engine.Run on the herder backend; the
 // stub asserts the dispatch line is durable in journal.jsonl before it sees the dispatch, the dispatch exits 1 with a run ID and a launch_error and still goes on to wait (no stop), and a second engine.Run replays from the journal with zero stub calls.
 func TestEngineRunOnBackend(t *testing.T) {
+	t.Parallel()
+
 	runDir := t.TempDir()
 	journalPath := filepath.Join(runDir, "journal.jsonl")
 	exit1 := 1
@@ -1427,6 +1504,8 @@ func TestEngineRunOnBackend(t *testing.T) {
 // check sends its one correction, and the valid correction ends the call ok
 // with the corrected value — the finished-without-report rule end to end.
 func TestEngineRunEmptyFirstReportCorrected(t *testing.T) {
+	t.Parallel()
+
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{
 		finishedWaitOnce("\n"),
 		{Cmd: "resume", SetReport: validReport},
@@ -1551,6 +1630,8 @@ func waitForLog(t *testing.T, stateDir, cmd string) {
 // the briefs directory not writable) leaves the attempt open with no herder
 // call; after permissions are restored the retry sends byte-identical bytes.
 func TestRunBriefWriteFailure(t *testing.T) {
+	t.Parallel()
+
 	b, stateDir, runDir := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWait(validReport)}}, nil)
 	call := testCall(1)
 	briefs := filepath.Join(runDir, "briefs")
@@ -1583,6 +1664,8 @@ func TestRunBriefWriteFailure(t *testing.T) {
 // TestRunRequestIDTooLong: a request ID over herder's 200-byte limit is
 // refused before any herder call.
 func TestRunRequestIDTooLong(t *testing.T) {
+	t.Parallel()
+
 	b, stateDir := okBackend(t)
 	call := testCall(1)
 	call.Key = strings.Repeat("k", 200)
@@ -1596,6 +1679,8 @@ func TestRunRequestIDTooLong(t *testing.T) {
 
 // TestRunBriefMismatchRefused: a persisted brief whose bytes differ from the rendered ones is a determinism bug — a Go error before any herder call, not a silently different payload under the same request ID.
 func TestRunBriefMismatchRefused(t *testing.T) {
+	t.Parallel()
+
 	b, stateDir, runDir := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWait(validReport)}}, nil)
 	briefPath := filepath.Join(runDir, "briefs", testKey+"-1.md")
 	if err := os.MkdirAll(filepath.Dir(briefPath), 0o755); err != nil {
@@ -1612,6 +1697,8 @@ func TestRunBriefMismatchRefused(t *testing.T) {
 
 // TestCorrectTurn1WriteFailure: a real turn-1 record creation failure happens before the corrective resume is sent, so no herder mutator runs; after permissions are restored the retry persists the exact record bytes.
 func TestCorrectTurn1WriteFailure(t *testing.T) {
+	t.Parallel()
+
 	b, stateDir, runDir := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{
 		finishedWaitOnce("turn one without a json block"),
 		{Cmd: "resume", SetReport: validReport},
@@ -1642,6 +1729,8 @@ func TestCorrectTurn1WriteFailure(t *testing.T) {
 // TestCorrectDeltaWriteFailure: with the turn-1 record already saved, a real delta-creation failure
 // sends no resume; after permissions are restored the retry persists the exact delta bytes.
 func TestCorrectDeltaWriteFailure(t *testing.T) {
+	t.Parallel()
+
 	b, stateDir, runDir := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{
 		finishedWaitOnce("turn one without a json block"),
 		{Cmd: "resume", SetReport: validReport},
@@ -1669,6 +1758,8 @@ func TestCorrectDeltaWriteFailure(t *testing.T) {
 
 // TestCancelDuringCorrect: a cancelled context during the corrective resume returns the context error; the turn-1 record was already saved, and the mutator is not killed (it finishes once released).
 func TestCancelDuringCorrect(t *testing.T) {
+	t.Parallel()
+
 	fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 	b, stateDir, runDir := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{
 		finishedWaitOnce("turn one without a json block"),
@@ -1700,6 +1791,8 @@ func TestCancelDuringCorrect(t *testing.T) {
 // TestCorrectInFlightDuringResume: the previous run is registered before the corrective resume is
 // sent, so an interrupt during the resume — here the resume answers data null after the cancel, so no run ID can be registered from the envelope — still lists it in InFlight.
 func TestCorrectInFlightDuringResume(t *testing.T) {
+	t.Parallel()
+
 	exit1 := 1
 	fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 	b, stateDir, _ := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{

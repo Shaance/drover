@@ -25,6 +25,8 @@ func writeDeep(t *testing.T, path, content string) {
 // TestResolveWorkflowExplicitPath: an explicit path reads strictly from the
 // filesystem and never falls back to a built-in on a typo.
 func TestResolveWorkflowExplicitPath(t *testing.T) {
+	t.Parallel()
+
 	repo := t.TempDir()
 	var stderr bytes.Buffer
 	// ./panel.star does not exist on disk, but panel is a built-in: the
@@ -189,6 +191,8 @@ func argsOf(t *testing.T, vals map[string][]string, stdin string, repo string) m
 }
 
 func TestBuildArgsStdin(t *testing.T) {
+	t.Parallel()
+
 	repo := t.TempDir()
 	// --args - sniffs JSON...
 	m := argsOf(t, map[string][]string{"args": {"-"}}, `{"a": 1, "b": "x"}`, repo)
@@ -207,6 +211,8 @@ func TestBuildArgsStdin(t *testing.T) {
 }
 
 func TestBuildArgsFiles(t *testing.T) {
+	t.Parallel()
+
 	repo := t.TempDir()
 	// A .toml file with a triple-quoted prompt.
 	tomlPath := filepath.Join(repo, "args.toml")
@@ -234,6 +240,8 @@ func TestBuildArgsFiles(t *testing.T) {
 }
 
 func TestBuildArgsFlags(t *testing.T) {
+	t.Parallel()
+
 	repo := t.TempDir()
 	// --arg keeps the literal string, never coerced; --arg-json types it.
 	m := argsOf(t, map[string][]string{
@@ -270,6 +278,8 @@ func TestBuildArgsFlags(t *testing.T) {
 // TestBuildArgsDefaultsToml: .drover/defaults.toml merges as the lowest
 // precedence layer, under --args and under --arg/--arg-json.
 func TestBuildArgsDefaultsToml(t *testing.T) {
+	t.Parallel()
+
 	repo := t.TempDir()
 	writeDeep(t, filepath.Join(repo, ".drover", "defaults.toml"),
 		"default_model = \"opus\"\ndefault_checks = [\"make test\"]\nshared = \"default\"\n")
@@ -300,6 +310,8 @@ func TestBuildArgsDefaultsToml(t *testing.T) {
 // TestCLIArgUsageErrors: bad --arg/--arg-json/--args values exit 2 before any
 // run directory is created.
 func TestCLIArgUsageErrors(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	script := e.writeScript("one.star", "def main():\n    return 1\n")
 	for _, args := range [][]string{
@@ -320,6 +332,8 @@ func TestCLIArgUsageErrors(t *testing.T) {
 // TestCLIRunBuiltinPanel: drover run panel with --arg/--arg-json and no
 // script path and no args file runs the embedded built-in end to end.
 func TestCLIRunBuiltinPanel(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	stdout, stderr, code := e.run("run", "panel", "--repo", e.repo,
 		"--arg", "prompt=Decide: ship the retry policy?",

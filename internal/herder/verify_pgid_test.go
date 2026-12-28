@@ -20,6 +20,8 @@ import (
 // wrapper never execs the verify binary until the parent writes the magic
 // line, so a drover killed before releasing the gate leaves no verify behind.
 func TestVerifyGateBlocksExecWithoutMagic(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "executed")
 	bin := filepath.Join(dir, "herder")
@@ -113,9 +115,8 @@ func readyGroup(t *testing.T, ready string) (int, int, chan error) {
 // PGIDs, older boots and corrupt records are cleaned without signaling
 // anything, and another boot's live group is never touched.
 func TestReapOrphanVerifies(t *testing.T) {
-	old := verifyTermGrace
-	verifyTermGrace = 100 * time.Millisecond
-	defer func() { verifyTermGrace = old }()
+	t.Parallel()
+
 	runDir := t.TempDir()
 	dir := VerifyPGIDDir(runDir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -148,8 +149,8 @@ func TestReapOrphanVerifies(t *testing.T) {
 	mustWrite(t, filepath.Join(dir, "corrupt-1.json"), []byte("{not json"), 0o644)
 
 	var stderr bytes.Buffer
-	if err := ReapOrphanVerifies(runDir, "boot1", &stderr); err != nil {
-		t.Fatalf("ReapOrphanVerifies: %v", err)
+	if err := reapOrphanVerifies(runDir, "boot1", &stderr, 100*time.Millisecond, proc.Group); err != nil {
+		t.Fatalf("reapOrphanVerifies: %v", err)
 	}
 	if !waitDead(livePGID) {
 		t.Errorf("orphan verify group %d still alive after reaping", livePGID)
@@ -190,9 +191,8 @@ func TestReapOrphanVerifies(t *testing.T) {
 // and carry no herder verify argv is an unrelated reused process group — its
 // stale record is logged and removed without signaling anything.
 func TestReapOrphanVerifiesIdentityMismatch(t *testing.T) {
-	old := verifyTermGrace
-	verifyTermGrace = 100 * time.Millisecond
-	defer func() { verifyTermGrace = old }()
+	t.Parallel()
+
 	runDir := t.TempDir()
 	dir := VerifyPGIDDir(runDir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -213,8 +213,8 @@ func TestReapOrphanVerifiesIdentityMismatch(t *testing.T) {
 	mustWrite(t, filepath.Join(dir, "stranger-1.json"), data, 0o644)
 
 	var stderr bytes.Buffer
-	if err := ReapOrphanVerifies(runDir, "boot1", &stderr); err != nil {
-		t.Fatalf("ReapOrphanVerifies: %v", err)
+	if err := reapOrphanVerifies(runDir, "boot1", &stderr, 100*time.Millisecond, proc.Group); err != nil {
+		t.Fatalf("reapOrphanVerifies: %v", err)
 	}
 	if !groupAlive(pgid) {
 		t.Errorf("unrelated group %d was signaled; the identity check failed", pgid)
@@ -235,6 +235,8 @@ func TestReapOrphanVerifiesIdentityMismatch(t *testing.T) {
 // record stays, the group is never signaled, and the returned error refuses a
 // concurrent verify.
 func TestReapOrphanVerifiesGroupReadErrorFailsClosed(t *testing.T) {
+	t.Parallel()
+
 	runDir := t.TempDir()
 	dir := VerifyPGIDDir(runDir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -256,7 +258,7 @@ func TestReapOrphanVerifiesGroupReadErrorFailsClosed(t *testing.T) {
 
 	readErr := errors.New("process table unreadable")
 	var stderr bytes.Buffer
-	err = reapOrphanVerifies(runDir, "boot1", &stderr, func(int) ([]proc.Process, error) {
+	err = reapOrphanVerifies(runDir, "boot1", &stderr, defaultVerifyTermGrace, func(int) ([]proc.Process, error) {
 		return nil, readErr
 	})
 	if !errors.Is(err, readErr) {
@@ -281,6 +283,8 @@ func TestReapOrphanVerifiesGroupReadErrorFailsClosed(t *testing.T) {
 // processes) is inconclusive, not an identity mismatch. The record stays, the
 // group is never signaled, and the returned error refuses a concurrent verify.
 func TestReapOrphanVerifiesEmptyListingFailsClosed(t *testing.T) {
+	t.Parallel()
+
 	runDir := t.TempDir()
 	dir := VerifyPGIDDir(runDir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -300,7 +304,7 @@ func TestReapOrphanVerifiesEmptyListingFailsClosed(t *testing.T) {
 	mustWrite(t, recordPath, data, 0o644)
 
 	var stderr bytes.Buffer
-	err = reapOrphanVerifies(runDir, "boot1", &stderr, func(int) ([]proc.Process, error) {
+	err = reapOrphanVerifies(runDir, "boot1", &stderr, defaultVerifyTermGrace, func(int) ([]proc.Process, error) {
 		return nil, nil
 	})
 	if err == nil {
@@ -330,9 +334,8 @@ func TestReapOrphanVerifiesEmptyListingFailsClosed(t *testing.T) {
 // leader's start time postdates the record's window, so the record is removed
 // without signaling anything.
 func TestReapOrphanVerifiesStaleRecordReusedPGID(t *testing.T) {
-	old := verifyTermGrace
-	verifyTermGrace = 100 * time.Millisecond
-	defer func() { verifyTermGrace = old }()
+	t.Parallel()
+
 	runDir := t.TempDir()
 	dir := VerifyPGIDDir(runDir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -353,8 +356,8 @@ func TestReapOrphanVerifiesStaleRecordReusedPGID(t *testing.T) {
 	mustWrite(t, filepath.Join(dir, "stale-1.json"), data, 0o644)
 
 	var stderr bytes.Buffer
-	if err := ReapOrphanVerifies(runDir, "boot1", &stderr); err != nil {
-		t.Fatalf("ReapOrphanVerifies: %v", err)
+	if err := reapOrphanVerifies(runDir, "boot1", &stderr, 100*time.Millisecond, proc.Group); err != nil {
+		t.Fatalf("reapOrphanVerifies: %v", err)
 	}
 	if !groupAlive(pgid) {
 		t.Errorf("unrelated reused group %d was signaled; the ownership check failed", pgid)
@@ -375,6 +378,8 @@ func TestReapOrphanVerifiesStaleRecordReusedPGID(t *testing.T) {
 // postdate the record's window are inconclusive (never signaled), while a
 // present leader decides ownership by its start time alone.
 func TestClassifyGroupLeaderlessPostWindow(t *testing.T) {
+	t.Parallel()
+
 	now := time.Now()
 	rec := pgidRecord{PGID: 4242, Started: now.Add(-time.Hour), HerderRunID: "run-A"}
 	member := func(pid int, start time.Time, args ...string) proc.Process {
@@ -415,6 +420,8 @@ func TestClassifyGroupLeaderlessPostWindow(t *testing.T) {
 // waitGroupDeadWith returns true immediately without re-checking liveness, so
 // a rapid PGID reuse cannot make reapGroup send SIGKILL to the replacement.
 func TestWaitGroupDeadLatchesFirstDeath(t *testing.T) {
+	t.Parallel()
+
 	calls := 0
 	seq := []bool{true, false, true}
 	alive := func(int) bool {

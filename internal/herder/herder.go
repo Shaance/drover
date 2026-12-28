@@ -18,16 +18,18 @@ import (
 )
 
 type Config struct {
-	Bin            string        // absolute herder path, symlinks not resolved
-	Repo           string        // canonical checkout under review
-	StateDir       string        // recorded absolute herder state root; every command runs with HERDER_STATE_DIR set to it
-	RunID          string        // drover run ID
-	RunDir         string        // drover run directory; briefs/ lives under it
-	ExpectedHead   string        // pinned HEAD for --expected-head
-	Deadline       time.Duration // per call, counted from Call.DispatchedAt
-	VerifyDeadline time.Duration // per herder verify run (default 10m when <= 0)
-	VerifyCap      int           // max concurrent herder verify runs (default 1 when <= 0)
-	BootID         string        // current boot ID for verify PGID persistence
+	Bin             string        // absolute herder path, symlinks not resolved
+	Repo            string        // canonical checkout under review
+	StateDir        string        // recorded absolute herder state root; every command runs with HERDER_STATE_DIR set to it
+	RunID           string        // drover run ID
+	RunDir          string        // drover run directory; briefs/ lives under it
+	ExpectedHead    string        // pinned HEAD for --expected-head
+	Deadline        time.Duration // per call, counted from Call.DispatchedAt
+	VerifyDeadline  time.Duration // per herder verify run (default 10m when <= 0)
+	VerifyCap       int           // max concurrent herder verify runs (default 1 when <= 0)
+	VerifyTermGrace time.Duration // SIGTERM grace before SIGKILL in verify reaping (default 2s when <= 0)
+	BootID          string        // current boot ID for verify PGID persistence
+	ExtraEnv        []string      // extra KEY=VALUE entries merged onto every child process env (tests)
 }
 
 type Backend struct {
@@ -68,6 +70,15 @@ func (b *Backend) verifyDeadline() time.Duration {
 		return b.cfg.VerifyDeadline
 	}
 	return 10 * time.Minute
+}
+
+// verifyTermGrace returns the SIGTERM grace before SIGKILL when reaping a
+// verify process group, defaulting to 2 seconds.
+func (b *Backend) verifyTermGrace() time.Duration {
+	if b.cfg.VerifyTermGrace > 0 {
+		return b.cfg.VerifyTermGrace
+	}
+	return defaultVerifyTermGrace
 }
 
 // RequestID is "drover:<run id>:<key>:<attempt>"; the corrective resume
