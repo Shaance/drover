@@ -60,6 +60,56 @@ func TestResumeTurn1WithoutHerderReceiptRefused(t *testing.T) {
 	}
 }
 
+// TestResumeTurn1AfterManualAdvanceRefused: an independent Herder resume that
+// advanced the run past the saved first turn under its own request ID (no
+// /fix receipt) must not mark the outcome AlreadyCorrecting. On a resume
+// with an exhausted budget (60 spent against --max-tokens 50) the correction
+// is refused by budget admission and no corrective request is sent.
+func TestResumeTurn1AfterManualAdvanceRefused(t *testing.T) {
+	runDir := t.TempDir()
+	exit1 := 1
+	lost := json.RawMessage(`{"ok":false,"data":null,"error":"reply lost"}`)
+	sc := herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "wait", Limit: 1, SetState: "finished", SetReport: turnOneInvalid, AttemptUsage: turnOneUsage},
+		// Every corrective send fails before herder accepts it: no receipt,
+		// no turn advance — the turn-1 record alone stays on disk.
+		{Cmd: "resume", Exit: &exit1, Envelope: lost},
+	}}
+	b, stateDir, _ := newTestBackendAt(t, runDir, sc, nil)
+	cfg := engine.Config{RunDir: runDir, WorkDir: t.TempDir(), Exec: b, Routes: fakeResolver{}, MaxTokens: 100}
+	if _, err := engine.Run(context.Background(), cfg, []byte(resumeBudgetScript), "test.star", nil); err == nil {
+		t.Fatal("run 1 error = nil, want the resume failure to stop the run")
+	}
+	records, err := filepath.Glob(filepath.Join(runDir, "briefs", "*-turn1.json"))
+	if err != nil || len(records) != 1 {
+		t.Fatalf("turn-1 records = %v, err %v; want exactly one on disk", records, err)
+	}
+	// An independent manual resume advances the run to turn 2 under its own
+	// request ID: status reports attempt 2 with no /fix receipt.
+	runID := herdertest.RunIDs(t, stateDir)[0]
+	advanceResume(t, stateDir, runID)
+	out, err := runStubStatus(t, stateDir, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, `"attempt":2`) || !strings.Contains(out, `"manual:2"`) {
+		t.Fatalf("status = %s, want attempt 2 advanced under manual:2", out)
+	}
+	logLen := len(herdertest.ReadLog(t, stateDir))
+	// Resume with the exhausted budget: the missing /fix receipt keeps
+	// AlreadyCorrecting false, so admission enforces the budget.
+	cfg.MaxTokens = 50
+	_, err = engine.Run(context.Background(), cfg, []byte(resumeBudgetScript), "test.star", nil)
+	if err == nil || !strings.Contains(err.Error(), "refusing the corrective turn") {
+		t.Fatalf("resume error = %v, want the corrective turn refused by the budget", err)
+	}
+	for _, e := range herdertest.ReadLog(t, stateDir)[logLen:] {
+		if e.Command() == "resume" {
+			t.Errorf("a corrective request was sent despite the exhausted budget")
+		}
+	}
+}
+
 // TestResumeTurn1WithHerderReceiptCollected: a saved turn-1 record whose
 // corrective request herder DID accept is collected on resume without
 // launching a new turn, even with an exhausted budget — the turn-2 spend is

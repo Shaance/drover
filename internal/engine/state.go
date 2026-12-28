@@ -45,11 +45,11 @@ type runner struct {
 	primary    error
 	unresolved []string
 	resolved   map[string]bool // paths whose terminal replay hit returned a result this run
-	// inFlight counts fresh dispatches admitted by gate and not yet released:
-	// incremented under mu on a fresh admission, decremented under mu on
-	// appendSettle success or the attempt's release — exactly once per slot
-	// (the attempt header's inFlight flag). Every admission charges a fixed
-	// reservation per in-flight call (reserveCheck).
+	// inFlight counts the attempts holding a reservation slot: fresh
+	// dispatches admitted by gate and re-attached attempts whose corrective
+	// turn admitCorrection admitted — incremented and decremented under mu
+	// exactly once per slot (the attempt header's reserved flag). Every
+	// admission charges a fixed reservation per in-flight call (reserveCheck).
 	inFlight int
 
 	// cleanOnce/cleanErr latch the one CleanTracks check per invocation: it
@@ -128,7 +128,7 @@ func (r *runner) gate(d *dispatchLine, t time.Time) (time.Time, bool, error) {
 	if err := tal.check(r.cfg.MaxTokens, r.cfg.MaxUSD); err != nil {
 		return time.Time{}, false, fmt.Errorf("%s: refusing dispatch of %s attempt %d", err, d.Path, d.Attempt)
 	}
-	if err := r.reserveCheck(tal); err != nil {
+	if err := r.reserveCheck(tal, r.inFlight); err != nil {
 		return time.Time{}, false, fmt.Errorf("%s: refusing dispatch of %s attempt %d", err, d.Path, d.Attempt)
 	}
 	if err := r.j.appendDispatch(d); err != nil {
@@ -149,22 +149,24 @@ func reserveAdd(spent, n, eff int64) (int64, bool) {
 
 // reserveCheck enforces the in-flight reservation under r.mu: spent plus a
 // fixed reservation per active in-flight call must fit the budget before
-// another dispatch or corrective turn is admitted. The per-call reservation is
+// another dispatch or corrective turn is admitted. inFlight counts the calls
+// already holding a slot, excluding the incoming one (a corrective turn of a
+// slotted attempt passes only its other holders). The per-call reservation is
 // the configured reserve when set, else the minimum (1 token / 1 nano-dollar);
-// with an explicit reserve the incoming call's own reservation must fit too.
-func (r *runner) reserveCheck(t usageTally) error {
+// with an explicit reserve the incoming call's own must fit too.
+func (r *runner) reserveCheck(t usageTally, inFlight int) error {
 	if r.cfg.MaxTokens > 0 {
 		eff := r.cfg.ReserveTokens
 		if eff == 0 {
 			eff = 1
 		}
 		// Overflow fails closed through the same refusal.
-		if v, ok := reserveAdd(t.tokens, int64(r.inFlight), eff); !ok || v >= r.cfg.MaxTokens {
-			return fmt.Errorf("budget reservation: %d tokens spent plus %d in-flight calls reach --max-tokens %d", t.tokens, r.inFlight, r.cfg.MaxTokens)
+		if v, ok := reserveAdd(t.tokens, int64(inFlight), eff); !ok || v >= r.cfg.MaxTokens {
+			return fmt.Errorf("budget reservation: %d tokens spent plus %d in-flight calls reach --max-tokens %d", t.tokens, inFlight, r.cfg.MaxTokens)
 		}
 		if r.cfg.ReserveTokens > 0 {
-			if v, ok := reserveAdd(t.tokens, int64(r.inFlight)+1, r.cfg.ReserveTokens); !ok || v > r.cfg.MaxTokens {
-				return fmt.Errorf("budget reservation: %d tokens spent plus %d in-flight calls at %d tokens each exceed --max-tokens %d", t.tokens, r.inFlight+1, r.cfg.ReserveTokens, r.cfg.MaxTokens)
+			if v, ok := reserveAdd(t.tokens, int64(inFlight)+1, r.cfg.ReserveTokens); !ok || v > r.cfg.MaxTokens {
+				return fmt.Errorf("budget reservation: %d tokens spent plus %d in-flight calls at %d tokens each exceed --max-tokens %d", t.tokens, inFlight+1, r.cfg.ReserveTokens, r.cfg.MaxTokens)
 			}
 		}
 	}
@@ -181,12 +183,12 @@ func (r *runner) reserveCheck(t usageTally) error {
 				eff = e
 			}
 		}
-		if v, ok := reserveAdd(t.usdNanos, int64(r.inFlight), eff); !ok || v >= maxNanos {
-			return fmt.Errorf("budget reservation: $%.4f spent plus %d in-flight calls reach --max-usd %g", float64(t.usdNanos)/usdScale, r.inFlight, r.cfg.MaxUSD)
+		if v, ok := reserveAdd(t.usdNanos, int64(inFlight), eff); !ok || v >= maxNanos {
+			return fmt.Errorf("budget reservation: $%.4f spent plus %d in-flight calls reach --max-usd %g", float64(t.usdNanos)/usdScale, inFlight, r.cfg.MaxUSD)
 		}
 		if r.cfg.ReserveUSD > 0 {
-			if v, ok := reserveAdd(t.usdNanos, int64(r.inFlight)+1, eff); !ok || v > maxNanos {
-				return fmt.Errorf("budget reservation: $%.4f spent plus %d in-flight calls exceed --max-usd %g", float64(t.usdNanos)/usdScale, r.inFlight+1, r.cfg.MaxUSD)
+			if v, ok := reserveAdd(t.usdNanos, int64(inFlight)+1, eff); !ok || v > maxNanos {
+				return fmt.Errorf("budget reservation: $%.4f spent plus %d in-flight calls exceed --max-usd %g", float64(t.usdNanos)/usdScale, inFlight+1, r.cfg.MaxUSD)
 			}
 		}
 	}
@@ -198,44 +200,63 @@ func (r *runner) reserveCheck(t usageTally) error {
 // first — a sibling stop, a refusal, an admission or an interruption never
 // loses it; the journal no-ops when the (key, attempt) spend is already
 // durable or settled, and the settle line later replaces the placeholder, so
-// the spend is charged exactly once. Then r.stopped, then the budgets with the
-// in-flight reservation. A run without budgets and without reported usage
-// writes nothing, keeping its journal byte-identical.
-func (r *runner) admitCorrection(key, path string, attempt int, u *Usage) error {
+// the spend is charged exactly once. A persistence failure latches the stop
+// under the same lock hold. Then r.stopped, then the budgets with the
+// in-flight reservation: a slotted attempt (alreadyReserved) reuses its slot
+// instead of double-counting it; an unslotted attempt acquires its slot
+// atomically here when admitted. It returns whether the attempt holds a slot
+// after the call. A run without budgets and without reported usage writes
+// nothing, keeping its journal byte-identical.
+func (r *runner) admitCorrection(key, path string, attempt int, u *Usage, alreadyReserved bool) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	nowReserved := alreadyReserved
 	budgeted := r.cfg.MaxTokens > 0 || r.cfg.MaxUSD > 0
 	if u != nil || budgeted {
 		if err := r.j.appendTurnUsage(&turnUsageLine{Type: "turn_usage", Time: now(), Key: key, Path: path, Attempt: attempt, Usage: u}); err != nil {
-			return fmt.Errorf("agent %s: journaling turn usage: %w", path, err)
+			r.stopped = true
+			return nowReserved, fmt.Errorf("agent %s: journaling turn usage: %w", path, err)
 		}
 	}
 	if r.stopped {
 		if r.primary != nil {
-			return stoppedError{fmt.Sprintf("agent %s: workflow already stopping: %s", path, errText(r.primary))}
+			return nowReserved, stoppedError{fmt.Sprintf("agent %s: workflow already stopping: %s", path, errText(r.primary))}
 		}
-		return stoppedError{fmt.Sprintf("agent %s: workflow already stopping (unresolved call)", path)}
+		return nowReserved, stoppedError{fmt.Sprintf("agent %s: workflow already stopping (unresolved call)", path)}
 	}
 	if !budgeted {
-		return nil
+		return nowReserved, nil
 	}
 	t, _ := r.j.admissionTally(attemptID{key, attempt})
 	if err := t.check(r.cfg.MaxTokens, r.cfg.MaxUSD); err != nil {
-		return fmt.Errorf("agent %s: %s: refusing the corrective turn", path, err)
+		return nowReserved, fmt.Errorf("agent %s: %s: refusing the corrective turn", path, err)
 	}
-	if err := r.reserveCheck(t); err != nil {
-		return fmt.Errorf("agent %s: %s: refusing the corrective turn", path, err)
+	otherInFlight := r.inFlight
+	if alreadyReserved {
+		otherInFlight--
 	}
-	return nil
+	if err := r.reserveCheck(t, otherInFlight); err != nil {
+		return nowReserved, fmt.Errorf("agent %s: %s: refusing the corrective turn", path, err)
+	}
+	if !alreadyReserved {
+		r.inFlight++
+		nowReserved = true
+	}
+	return nowReserved, nil
 }
 
 // appendTurnUsage durably journals one attempt's first-turn spend under
 // r.mu, for collecting a corrective turn already launched before an
-// interruption; the journal no-ops when the spend is already durable.
+// interruption; the journal no-ops when the spend is already durable. A
+// persistence failure latches the stop under the same lock hold.
 func (r *runner) appendTurnUsage(key, path string, attempt int, u *Usage) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.j.appendTurnUsage(&turnUsageLine{Type: "turn_usage", Time: now(), Key: key, Path: path, Attempt: attempt, Usage: u})
+	if err := r.j.appendTurnUsage(&turnUsageLine{Type: "turn_usage", Time: now(), Key: key, Path: path, Attempt: attempt, Usage: u}); err != nil {
+		r.stopped = true
+		return err
+	}
+	return nil
 }
 
 // appendSettle appends the settle line under r.mu — the lock every budget
@@ -250,8 +271,8 @@ func (r *runner) appendSettle(h *attemptHeader, s *settleLine) error {
 		r.stopped = true
 		return err
 	}
-	if h.inFlight {
-		h.inFlight = false
+	if h.reserved {
+		h.reserved = false
 		r.inFlight--
 	}
 	return nil

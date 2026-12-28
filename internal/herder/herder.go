@@ -147,11 +147,11 @@ func (b *Backend) Run(ctx context.Context, call engine.Call) (engine.Outcome, er
 			if err := b.observe(ctx, opStatus, rec.RunRef, &st); err != nil {
 				return engine.Outcome{}, err
 			}
-			// The corrective request owns a turn when herder reserved one for
-			// its request ID, or the run advanced past the saved first turn
-			// (herder versions without request_attempts in status).
-			_, owns := st.Run.RequestAttempts[id]
-			already = owns || st.Run.Attempt > 1
+			// The corrective request owns a turn only when herder reserved
+			// one for its request ID. An independent advance (a manual
+			// resume under another request ID) must not mark the outcome
+			// AlreadyCorrecting and bypass budget admission.
+			_, already = st.Run.RequestAttempts[id]
 		}
 		out := engine.OK(rec.Text, rec.RunRef).WithUsage(rec.Usage)
 		out.AlreadyCorrecting = already

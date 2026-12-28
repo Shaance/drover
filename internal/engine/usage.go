@@ -1,6 +1,10 @@
 package engine
 
-import "math"
+import (
+	"math"
+	"strconv"
+	"strings"
+)
 
 // usdScale is the nano-dollar scale: USD amounts are accounted as exact
 // int64 nano-dollars (9 decimal places), so decimal limits like $0.70 +
@@ -16,21 +20,47 @@ const maxUSDNanos int64 = 1_000_000_000_000_000
 const MaxUSDCeiling = 1e6
 
 // usdToNanos converts a USD amount to exact nano-dollars; non-finite,
-// negative, or above-ceiling amounts are invalid (fail closed). A positive
-// amount finer than one nano-dollar charges conservatively as 1 nano-dollar,
-// never a silent free zero.
+// negative, or above-ceiling amounts are invalid (fail closed). It parses the
+// shortest exact decimal string of v: up to 9 fractional digits are taken
+// exactly (right-padded with zeros), and any nonzero digit beyond the 9th
+// rounds the charge UP to the next nano-dollar — a conservative ceiling that
+// never undercharges fractional nanos and preserves every already-exact
+// decimal value. A positive sub-nano amount charges 1 nano-dollar, never a
+// silent free zero.
 func usdToNanos(v float64) (int64, bool) {
 	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > MaxUSDCeiling {
 		return 0, false
 	}
-	if v > 0 && v < 1e-9 {
-		return 1, true
+	s := strconv.FormatFloat(v, 'f', -1, 64)
+	whole, frac := s, ""
+	if dot := strings.IndexByte(s, '.'); dot >= 0 {
+		whole, frac = s[:dot], s[dot+1:]
 	}
-	n := math.Round(v * usdScale)
-	if n < 0 || n > float64(maxUSDNanos) {
+	w, err := strconv.ParseInt(whole, 10, 64)
+	if err != nil {
 		return 0, false
 	}
-	return int64(n), true
+	digits := frac
+	if len(digits) > 9 {
+		digits = digits[:9]
+	}
+	digits += strings.Repeat("0", 9-len(digits))
+	f, err := strconv.ParseInt(digits, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	if len(frac) > 9 && strings.Trim(frac[9:], "0") != "" {
+		f++
+		if f == usdScale {
+			f = 0
+			w++
+		}
+	}
+	n := w*usdScale + f
+	if n < 0 || n > maxUSDNanos {
+		return 0, false
+	}
+	return n, true
 }
 
 // Usage is the resource spend one attempt reported, as the executor's CLI

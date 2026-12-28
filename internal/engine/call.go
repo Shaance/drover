@@ -25,10 +25,11 @@ type attemptHeader struct {
 	DispatchedAt time.Time
 	Reattached   bool
 	OnLaunched   func(runRef string)
-	// inFlight marks the attempt's dispatch-gate slot: set when gate admitted
-	// a fresh dispatch, cleared exactly once by appendSettle's success or by
+	// reserved marks the attempt's reservation slot: set when gate admitted
+	// a fresh dispatch or admitCorrection admitted a re-attached attempt's
+	// corrective turn, cleared exactly once by appendSettle's success or by
 	// the attempt's release when it returns without settling.
-	inFlight bool
+	reserved bool
 }
 
 // settleOutcome is the outcome data the shared settle pipeline persists,
@@ -166,12 +167,12 @@ func (r *runner) startAttempt(h *attemptHeader) (func(), error) {
 		return nil, r.fail(err)
 	}
 	h.DispatchedAt = dispatchedAt
-	h.inFlight = fresh
+	h.reserved = fresh
 	release := func() {
 		<-r.sem
 		r.mu.Lock()
-		if h.inFlight {
-			h.inFlight = false
+		if h.reserved {
+			h.reserved = false
 			r.inFlight--
 		}
 		r.mu.Unlock()
@@ -186,8 +187,9 @@ func (r *runner) startAttempt(h *attemptHeader) (func(), error) {
 
 // validated runs the schema check and the one correction. It returns the
 // final outcome and the value JSON; a non-nil error means the attempt stays
-// open (no settle line) and the workflow stops.
-func (r *runner) validated(call Call, out Outcome, sch *jsonschema.Schema) (Outcome, json.RawMessage, error) {
+// open (no settle line) and the workflow stops. The header carries the
+// attempt's reservation slot through the corrective admission.
+func (r *runner) validated(h *attemptHeader, call Call, out Outcome, sch *jsonschema.Schema) (Outcome, json.RawMessage, error) {
 	if out.Status() != StatusOK {
 		return out, nil, nil
 	}
@@ -214,10 +216,14 @@ func (r *runner) validated(call Call, out Outcome, sch *jsonschema.Schema) (Outc
 				return out, nil, r.fail(fmt.Errorf("agent %s: journaling turn usage: %w", call.Path, err))
 			}
 		}
-	} else if err := r.admitCorrection(call.Key, call.Path, call.Attempt, out.Usage); err != nil {
-		// A refused correction is a workflow stop, never a call failure;
-		// the attempt stays open and its first-turn spend is already durable.
-		return out, nil, err
+	} else {
+		var err error
+		h.reserved, err = r.admitCorrection(call.Key, call.Path, call.Attempt, out.Usage, h.reserved)
+		if err != nil {
+			// A refused correction is a workflow stop, never a call failure;
+			// the attempt stays open and its first-turn spend is already durable.
+			return out, nil, err
+		}
 	}
 	// Telemetry: the attempt enters its corrective turn, so a viewer shows
 	// it as correcting until the settle line lands.
@@ -266,7 +272,7 @@ func checkReport(sch *jsonschema.Schema, text string) (json.RawMessage, string) 
 // correction, then the shared settle pipeline with the artifact publish as
 // its post-settle hook.
 func (r *runner) finish(h *attemptHeader, call Call, out Outcome, sch *jsonschema.Schema) (json.RawMessage, bool, error) {
-	out, value, err := r.validated(call, out, sch)
+	out, value, err := r.validated(h, call, out, sch)
 	if err != nil {
 		return nil, false, r.fail(err)
 	}

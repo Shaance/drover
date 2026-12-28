@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -445,5 +446,45 @@ func TestUSDToNanosCeilingAndSubNano(t *testing.T) {
 	m := MergeUsage(costUsage(999999.99), costUsage(0.01))
 	if n, ok := m.KnownCostNanos(); !ok || n != 1_000_000_000_000_000 {
 		t.Errorf("merged ceiling cost = (%d, %v), want exactly 1e15 nanos", n, ok)
+	}
+}
+
+// TestUSDToNanosExactDecimal: the conversion parses the shortest exact
+// decimal string — already-exact nano-dollar values stay exact, any nonzero
+// digit beyond the 9th fractional digit rounds the charge up (carrying into
+// the whole part), and the nano-to-USD float conversion round-trips back
+// through the parser to the same nano-dollars.
+func TestUSDToNanosExactDecimal(t *testing.T) {
+	for _, tc := range []struct {
+		v    float64
+		want int64
+	}{
+		{0.1, 100_000_000},
+		{0.500000002, 500_000_002},    // 9 decimals: exact
+		{0.1000000004, 100_000_001},   // 10th digit nonzero: rounds up
+		{0.3333333334, 333_333_334},   // rounds up
+		{0.9999999996, 1_000_000_000}, // rounds up, carrying into the whole part
+		{1e-12, 1},                    // positive sub-nano charges 1 nano
+		{999999.99, 999_999_990_000_000},
+	} {
+		if n, ok := usdToNanos(tc.v); !ok || n != tc.want {
+			t.Errorf("usdToNanos(%v) = (%d, %v), want (%d, true)", tc.v, n, ok, tc.want)
+		}
+	}
+	// The merged-cost float formats back to its exact decimal string.
+	if s := strconv.FormatFloat(float64(666_666_668)/usdScale, 'f', -1, 64); s != "0.666666668" {
+		t.Errorf("FormatFloat(666666668 nanos in USD) = %q, want %q", s, "0.666666668")
+	}
+	// Round-trip: every integer nano-dollar in range survives the float
+	// conversion and re-parses to itself (boundaries plus a wide stride).
+	for _, n := range []int64{0, 1, 2, 999_999_999, 1_000_000_001, 666_666_668, 500_000_002, 123_456_789_012_345, 999_999_999_999_999, maxUSDNanos} {
+		if got, ok := usdToNanos(float64(n) / usdScale); !ok || got != n {
+			t.Errorf("round-trip usdToNanos(float64(%d)/1e9) = (%d, %v), want (%d, true)", n, got, ok, n)
+		}
+	}
+	for n := int64(0); n <= maxUSDNanos; n += 99_999_999_977 {
+		if got, ok := usdToNanos(float64(n) / usdScale); !ok || got != n {
+			t.Fatalf("round-trip usdToNanos(float64(%d)/1e9) = (%d, %v), want (%d, true)", n, got, ok, n)
+		}
 	}
 }

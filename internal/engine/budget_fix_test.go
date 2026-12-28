@@ -489,10 +489,31 @@ func TestCorrectionRefusedAfterSiblingStop(t *testing.T) {
 	}
 	cfg := testConfig(t, fake, fakeResolver{})
 	cfg.MaxTokens = 100
-	// Determinism: b's turn-1 return waits until a's refused spend is
-	// durable in the journal (written before a's stop).
+	// Determinism: a start barrier confirms both A and B entered the
+	// executor before either returns, so A cannot dispatch, return, journal
+	// its 100 tokens and stop the workflow before B reaches the dispatch
+	// gate; then b's turn-1 return waits until a's refused spend is durable
+	// in the journal (written before a's stop).
+	aEntered := make(chan struct{})
+	bEntered := make(chan struct{})
 	fake.onRun = func(call Call) {
-		if call.Options.Label != "b" {
+		switch call.Options.Label {
+		case "a":
+			close(aEntered)
+			select {
+			case <-bEntered:
+			case <-time.After(10 * time.Second):
+				t.Error("b never entered the executor before a returned")
+			}
+			return
+		case "b":
+			close(bEntered)
+			select {
+			case <-aEntered:
+			case <-time.After(10 * time.Second):
+				t.Error("a never entered the executor before b returned")
+			}
+		default:
 			return
 		}
 		deadline := time.Now().Add(10 * time.Second)
@@ -609,7 +630,7 @@ func TestAdmitCorrectionStoppedJournalsTurnUsage(t *testing.T) {
 		t.Fatalf("gate: fresh=%v err=%v", fresh, err)
 	}
 	r.stop(fmt.Errorf("sibling failed"))
-	err = r.admitCorrection("k", "p", 1, tokUsage(60, 0))
+	_, err = r.admitCorrection("k", "p", 1, tokUsage(60, 0), true)
 	var se stoppedError
 	if !errors.As(err, &se) {
 		t.Fatalf("admitCorrection error = %v, want a stoppedError", err)
@@ -717,7 +738,7 @@ func TestInFlightReservationBlocksSiblingDispatch(t *testing.T) {
 				t.Fatal("worker 2 admitted while worker 1 holds the in-flight reservation")
 			}
 			// Worker 1 settles with low usage, releasing its slot.
-			h1 := &attemptHeader{Key: "k1", Attempt: 1, inFlight: true}
+			h1 := &attemptHeader{Key: "k1", Attempt: 1, reserved: true}
 			if err := r.appendSettle(h1, &settleLine{Type: "settle", Time: now(), Key: "k1", Path: "p/1", Attempt: 1, Status: StatusOK, Usage: tokUsage(tc.settleTokens, 0)}); err != nil {
 				t.Fatalf("worker 1 settle: %v", err)
 			}
@@ -748,7 +769,7 @@ func TestAppendSettleFailureStopsAndKeepsReservation(t *testing.T) {
 	if err := r.j.f.Close(); err != nil {
 		t.Fatal(err)
 	}
-	h := &attemptHeader{Key: "k1", Attempt: 1, inFlight: true}
+	h := &attemptHeader{Key: "k1", Attempt: 1, reserved: true}
 	err = r.appendSettle(h, &settleLine{Type: "settle", Time: now(), Key: "k1", Path: "p/1", Attempt: 1, Status: StatusOK, Usage: tokUsage(10, 0)})
 	if err == nil {
 		t.Fatal("appendSettle error = nil, want the journal write failure")
@@ -759,10 +780,213 @@ func TestAppendSettleFailureStopsAndKeepsReservation(t *testing.T) {
 	if r.inFlight != 1 {
 		t.Errorf("inFlight = %d, want 1 (the reservation is released only after a successful append)", r.inFlight)
 	}
-	if !h.inFlight {
+	if !h.reserved {
 		t.Error("the attempt header's slot was released despite the failed append")
 	}
 	if _, _, err := r.gate(&dispatchLine{Type: "dispatch", Time: now(), Key: "k2", Path: "p/2", Attempt: 1}, time.Now()); err == nil {
 		t.Error("a sibling dispatch was admitted after the failed settle")
+	}
+}
+
+// TestAdmitCorrectionFreshAttemptReusesReservation: a fresh attempt already
+// holds its in-flight slot, so its corrective turn reuses that slot instead
+// of double-counting it — 30 spent plus one 40-token reserve = 70 <= 100 is
+// admitted (not refused at 110), and with the default minimal reserve a
+// single call spending 99 of 100 can still run its correction.
+func TestAdmitCorrectionFreshAttemptReusesReservation(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		reserveTokens int64
+		spent         int64
+	}{
+		{"explicit reserve 40, 30 spent of 100", 40, 30},
+		{"default reserve, 99 spent of 100", 0, 99},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := Config{RunDir: dir, WorkDir: dir, Exec: &fakeExec{}, Routes: fakeResolver{}, MaxTokens: 100, ReserveTokens: tc.reserveTokens}
+			r, err := openRunner(context.Background(), cfg, 4)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.close()
+			// The fresh dispatch holds the attempt's single slot.
+			if _, fresh, err := r.gate(&dispatchLine{Type: "dispatch", Time: now(), Key: "k", Path: "p", Attempt: 1}, time.Now()); err != nil || !fresh {
+				t.Fatalf("gate: fresh=%v err=%v", fresh, err)
+			}
+			nowReserved, err := r.admitCorrection("k", "p", 1, tokUsage(tc.spent, 0), true)
+			if err != nil {
+				t.Fatalf("correction refused: %v", err)
+			}
+			if !nowReserved {
+				t.Error("nowReserved = false, want the reused slot")
+			}
+			if r.inFlight != 1 {
+				t.Errorf("inFlight = %d, want 1 (the slot is reused, not double-counted)", r.inFlight)
+			}
+		})
+	}
+}
+
+// TestAdmitCorrectionReattachedConcurrent: two re-attached attempts with 20
+// durable turn-1 tokens each, --max-tokens 100 and a 40-token reserve. The
+// first admitted correction acquires its slot atomically under r.mu, so the
+// second is refused (40 spent + 2*40 reserved = 120 > 100) instead of both
+// passing independently at 40 + 40 = 80.
+func TestAdmitCorrectionReattachedConcurrent(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{RunDir: dir, WorkDir: dir, Exec: &fakeExec{}, Routes: fakeResolver{}, MaxTokens: 100, ReserveTokens: 40}
+	r, err := openRunner(context.Background(), cfg, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.close()
+	// Two re-attached attempts: dispatch lines plus durable 20-token turn-1
+	// spend each, no reservation slots held.
+	for _, k := range []string{"ka", "kb"} {
+		if err := r.j.appendDispatch(&dispatchLine{Type: "dispatch", Time: now(), Key: k, Path: "p/" + k, Attempt: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.j.appendTurnUsage(&turnUsageLine{Type: "turn_usage", Time: now(), Key: k, Path: "p/" + k, Attempt: 1, Usage: tokUsage(20, 0)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	type result struct {
+		reserved bool
+		err      error
+	}
+	results := make(chan result, 2)
+	start := make(chan struct{})
+	for _, k := range []string{"ka", "kb"} {
+		go func(k string) {
+			<-start
+			reserved, err := r.admitCorrection(k, "p/"+k, 1, tokUsage(20, 0), false)
+			results <- result{reserved, err}
+		}(k)
+	}
+	close(start)
+	admitted := 0
+	for i := 0; i < 2; i++ {
+		res := <-results
+		if res.err == nil {
+			admitted++
+			if !res.reserved {
+				t.Error("admitted correction returned nowReserved = false, want the acquired slot")
+			}
+		} else if !strings.Contains(res.err.Error(), "refusing the corrective turn") {
+			t.Errorf("correction error = %v, want a budget refusal", res.err)
+		}
+	}
+	if admitted != 1 {
+		t.Errorf("admitted corrections = %d, want exactly 1", admitted)
+	}
+	if r.inFlight != 1 {
+		t.Errorf("inFlight = %d, want 1 (only the admitted correction holds a slot)", r.inFlight)
+	}
+}
+
+// TestTurnUsageAppendFailureStops: a failed turn_usage append — in
+// admitCorrection or in the collection wrapper — latches the stop under
+// runner.mu before unlocking, so a waiting sibling cannot admit against the
+// understated tally.
+func TestTurnUsageAppendFailureStops(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{RunDir: dir, WorkDir: dir, Exec: &fakeExec{}, Routes: fakeResolver{}, MaxTokens: 100}
+	r, err := openRunner(context.Background(), cfg, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.close()
+	// Break the journal so the turn_usage append fails.
+	if err := r.j.f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.admitCorrection("k", "p", 1, tokUsage(60, 0), false); err == nil {
+		t.Fatal("admitCorrection error = nil, want the journal write failure")
+	}
+	if !r.isStopped() {
+		t.Error("the workflow is not stopped after the failed turn_usage append in admitCorrection")
+	}
+	if err := r.appendTurnUsage("k", "p", 1, tokUsage(60, 0)); err == nil {
+		t.Fatal("appendTurnUsage error = nil, want the journal write failure")
+	}
+	if !r.isStopped() {
+		t.Error("the workflow is not stopped after the failed turn_usage append in appendTurnUsage")
+	}
+	if _, _, err := r.gate(&dispatchLine{Type: "dispatch", Time: now(), Key: "k2", Path: "p/2", Attempt: 1}, time.Now()); err == nil {
+		t.Error("a sibling dispatch was admitted after the failed turn_usage append")
+	}
+}
+
+// TestBudgetFractionalNanoCostsRefused: costs with fractional nano-dollar
+// precision round UP to the next nano-dollar, so repeated spends that truly
+// exceed the limit are refused at the next dispatch — 5 x $0.1000000004
+// against --max-usd 0.500000002 and 3 x $0.3333333334 against --max-usd 1.0 —
+// where binary-float rounding down used to admit one more call.
+func TestBudgetFractionalNanoCostsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		cost      float64
+		maxUSD    float64
+		calls     int
+		wantCalls int
+	}{
+		{"5 x 0.1000000004 vs 0.500000002", 0.1000000004, 0.500000002, 6, 5},
+		{"3 x 0.3333333334 vs 1.0", 0.3333333334, 1.0, 4, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := fmt.Sprintf("def main():\n    return [agent(\"t%%d\" %% i, model=\"m\", label=\"t%%d\" %% i) for i in range(%d)]\n", tc.calls)
+			outcomes := map[string]Outcome{}
+			for i := 0; i < tc.calls; i++ {
+				label := fmt.Sprintf("t%d", i)
+				outcomes[label] = OK("r", "run-"+label).WithUsage(costUsage(tc.cost))
+			}
+			fake := &fakeExec{outcomeFor: outcomes}
+			cfg := testConfig(t, fake, fakeResolver{})
+			cfg.MaxUSD = tc.maxUSD
+			_, err := runScript(t, cfg, script, "")
+			if err == nil || !strings.Contains(err.Error(), "budget exceeded") {
+				t.Fatalf("run error = %v, want a budget exceeded error", err)
+			}
+			if n := fake.numCalls(); n != tc.wantCalls {
+				t.Errorf("executor calls = %d, want %d: the spend past the limit refuses the next dispatch", n, tc.wantCalls)
+			}
+		})
+	}
+}
+
+// TestMergedFractionalNanoCostRoundTrip: a corrective merge sums exact
+// nano-dollars, and the merged float cost round-trips through the journal
+// and its replay to the same nano-dollar total.
+func TestMergedFractionalNanoCostRoundTrip(t *testing.T) {
+	// Direct merge: 0.3333333334 + 0.3333333334 charges 333333334 + 333333334.
+	m := MergeUsage(costUsage(0.3333333334), costUsage(0.3333333334))
+	if n, ok := m.KnownCostNanos(); !ok || n != 666_666_668 {
+		t.Fatalf("merged cost = (%d, %v), want (666666668, true)", n, ok)
+	}
+	// End to end: turn 1 and its correction each cost $0.3333333334; the
+	// settle line carries the merged cost and a reload reads the same nanos.
+	const script = `
+SCHEMA = {"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]}
+def main():
+    return agent("p", model="m", label="a", schema=SCHEMA)
+`
+	fake := &fakeExec{
+		outcomeFor:        map[string]Outcome{"a": OK(invalidReport, "run-a").WithUsage(costUsage(0.3333333334))},
+		correctOutcomeFor: map[string]Outcome{"a": OK(validReport, "run-a").WithUsage(costUsage(0.3333333334))},
+	}
+	cfg := testConfig(t, fake, fakeResolver{})
+	if _, err := runScript(t, cfg, script, ""); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	_, sum, err := ReadStateAndUsage(cfg.RunDir)
+	if err != nil {
+		t.Fatalf("ReadStateAndUsage: %v", err)
+	}
+	if sum.CostUSD == nil {
+		t.Fatal("summary cost = nil, want the merged cost")
+	}
+	if n, ok := usdToNanos(*sum.CostUSD); !ok || n != 666_666_668 {
+		t.Errorf("reloaded cost nanos = (%d, %v), want (666666668, true)", n, ok)
 	}
 }
