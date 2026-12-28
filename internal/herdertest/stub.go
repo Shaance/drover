@@ -102,6 +102,13 @@ func printEnvelope(v any) {
 	fmt.Println(string(b))
 }
 
+// printNotFound prints the scoped not_found reply envelope and returns its
+// exit code.
+func printNotFound() int {
+	printEnvelope(map[string]any{"ok": false, "data": map[string]any{"outcome": "not_found"}, "error": nil})
+	return 1
+}
+
 type receipt struct {
 	RunID    string `json:"run_id"`
 	BriefB64 string `json:"brief_b64"`
@@ -146,19 +153,8 @@ func (s *stub) run() int {
 	if rule == nil {
 		return s.defaults(runID, haveRun)
 	}
-	if rule.RequireFileGlob != "" {
-		matches, err := filepath.Glob(rule.RequireFileGlob)
-		if err != nil || len(matches) == 0 {
-			printEnvelope(map[string]any{"ok": false, "data": nil, "error": "require_file_glob " + rule.RequireFileGlob + " matched nothing"})
-			return 90
-		}
-	}
-	if rc := rule.RequireContains; rc != nil {
-		data, err := os.ReadFile(rc.Path)
-		if err != nil || !strings.Contains(string(data), rc.Substr) {
-			printEnvelope(map[string]any{"ok": false, "data": nil, "error": "require_contains " + rc.Path + " missing " + rc.Substr})
-			return 90
-		}
+	if code := checkRulePreconditions(rule); code != 0 {
+		return code
 	}
 	if rule.SpawnGrandchild != "" {
 		// A background child inside the stub's own process group, for the
@@ -221,29 +217,60 @@ func (s *stub) run() int {
 	if rule.Crash != 0 {
 		return rule.Crash
 	}
-	if len(rule.Envelope) > 0 && string(rule.Envelope) != "null" {
-		out := rule.Envelope
-		if haveRun {
-			out = json.RawMessage(strings.ReplaceAll(string(out), "{{run_id}}", runID))
-		} else if strings.Contains(string(out), "{{run_id}}") {
-			printEnvelope(map[string]any{"ok": false, "data": nil, "error": "stub: {{run_id}} in envelope but no run resolves"})
-			return 93
-		}
-		var v any
-		if err := json.Unmarshal(out, &v); err != nil {
-			printEnvelope(map[string]any{"ok": false, "data": nil, "error": "stub: bad rule envelope: " + err.Error()})
-			return 94
-		}
-		printEnvelope(v)
-		if rule.Exit != nil {
-			return *rule.Exit
-		}
-		if ok, _ := v.(map[string]any)["ok"].(bool); ok {
-			return 0
-		}
-		return 1
+	if code, rendered := renderRuleEnvelope(rule, runID, haveRun); rendered {
+		return code
 	}
 	return s.defaults(runID, haveRun)
+}
+
+// checkRulePreconditions enforces the rule's require_file_glob and
+// require_contains gates, printing the failure envelope. It returns 0 when
+// both pass, else the exit code 90.
+func checkRulePreconditions(rule *Rule) int {
+	if rule.RequireFileGlob != "" {
+		matches, err := filepath.Glob(rule.RequireFileGlob)
+		if err != nil || len(matches) == 0 {
+			printEnvelope(map[string]any{"ok": false, "data": nil, "error": "require_file_glob " + rule.RequireFileGlob + " matched nothing"})
+			return 90
+		}
+	}
+	if rc := rule.RequireContains; rc != nil {
+		data, err := os.ReadFile(rc.Path)
+		if err != nil || !strings.Contains(string(data), rc.Substr) {
+			printEnvelope(map[string]any{"ok": false, "data": nil, "error": "require_contains " + rc.Path + " missing " + rc.Substr})
+			return 90
+		}
+	}
+	return 0
+}
+
+// renderRuleEnvelope answers with the rule's scripted envelope when one is
+// set, substituting {{run_id}}. It reports whether an envelope was rendered
+// and the exit code to return.
+func renderRuleEnvelope(rule *Rule, runID string, haveRun bool) (int, bool) {
+	if len(rule.Envelope) == 0 || string(rule.Envelope) == "null" {
+		return 0, false
+	}
+	out := rule.Envelope
+	if haveRun {
+		out = json.RawMessage(strings.ReplaceAll(string(out), "{{run_id}}", runID))
+	} else if strings.Contains(string(out), "{{run_id}}") {
+		printEnvelope(map[string]any{"ok": false, "data": nil, "error": "stub: {{run_id}} in envelope but no run resolves"})
+		return 93, true
+	}
+	var v any
+	if err := json.Unmarshal(out, &v); err != nil {
+		printEnvelope(map[string]any{"ok": false, "data": nil, "error": "stub: bad rule envelope: " + err.Error()})
+		return 94, true
+	}
+	printEnvelope(v)
+	if rule.Exit != nil {
+		return *rule.Exit, true
+	}
+	if ok, _ := v.(map[string]any)["ok"].(bool); ok {
+		return 0, true
+	}
+	return 1, true
 }
 
 // defaults answers with the herder-like default behavior.
@@ -290,6 +317,22 @@ func (s *stub) runJSON(runID string) map[string]any {
 		out["verifications"] = s.readVerifications(runID)
 	}
 	return out
+}
+
+// printRunEnvelope prints the Output::Run reply envelope (data.run with the
+// observation, observed_attempt and report fields) that status, report, stop
+// and verify share, and returns the exit code: 0 when ok, else 1.
+func (s *stub) printRunEnvelope(ok bool, runID, state string, report any) int {
+	printEnvelope(map[string]any{"ok": ok, "data": map[string]any{
+		"run":              s.runJSON(runID),
+		"observation":      map[string]any{"state": state, "evidence": "stub"},
+		"observed_attempt": s.readMeta(runID).Attempt,
+		"report":           report,
+	}, "error": nil})
+	if ok {
+		return 0
+	}
+	return 1
 }
 
 func (s *stub) defaultDispatch() int {
@@ -426,10 +469,9 @@ func (s *stub) defaultWait(runID string, haveRun bool) int {
 	scoped := s.inv.flags["repo"] != ""
 	if !haveRun {
 		if scoped {
-			printEnvelope(map[string]any{"ok": false, "data": map[string]any{"outcome": "not_found"}, "error": nil})
-		} else {
-			printEnvelope(map[string]any{"ok": false, "data": nil, "error": "run " + runID + ": 0 matches"})
+			return printNotFound()
 		}
+		printEnvelope(map[string]any{"ok": false, "data": nil, "error": "run " + runID + ": 0 matches"})
 		return 1
 	}
 	st := s.readState(runID)
@@ -460,25 +502,15 @@ func (s *stub) defaultWait(runID string, haveRun bool) int {
 
 func (s *stub) defaultStatus(runID string, haveRun bool) int {
 	if !haveRun {
-		printEnvelope(map[string]any{"ok": false, "data": map[string]any{"outcome": "not_found"}, "error": nil})
-		return 1
+		return printNotFound()
 	}
-	m := s.readMeta(runID)
-	printEnvelope(map[string]any{"ok": true, "data": map[string]any{
-		"run":              s.runJSON(runID),
-		"observation":      map[string]any{"state": s.readState(runID), "evidence": "stub"},
-		"observed_attempt": m.Attempt,
-		"report":           nil,
-	}, "error": nil})
-	return 0
+	return s.printRunEnvelope(true, runID, s.readState(runID), nil)
 }
 
 func (s *stub) defaultReport(runID string, haveRun bool) int {
 	if !haveRun {
-		printEnvelope(map[string]any{"ok": false, "data": map[string]any{"outcome": "not_found"}, "error": nil})
-		return 1
+		return printNotFound()
 	}
-	m := s.readMeta(runID)
 	path := filepath.Join(s.dir, "runs", runID, "report.md")
 	data, err := os.ReadFile(path)
 	report := map[string]any{"path": path, "message": "no report yet"}
@@ -487,13 +519,7 @@ func (s *stub) defaultReport(runID string, haveRun bool) int {
 		report = map[string]any{"path": path, "content": string(data)}
 		code = 0
 	}
-	printEnvelope(map[string]any{"ok": code == 0, "data": map[string]any{
-		"run":              s.runJSON(runID),
-		"observation":      map[string]any{"state": s.readState(runID), "evidence": "stub"},
-		"observed_attempt": m.Attempt,
-		"report":           report,
-	}, "error": nil})
-	return code
+	return s.printRunEnvelope(code == 0, runID, s.readState(runID), report)
 }
 
 func (s *stub) defaultStop(runID string, haveRun bool) int {
@@ -507,14 +533,7 @@ func (s *stub) defaultStop(runID string, haveRun bool) int {
 		return 1
 	}
 	s.writeFile(filepath.Join("runs", runID), "state", []byte("stopped"))
-	m := s.readMeta(runID)
-	printEnvelope(map[string]any{"ok": true, "data": map[string]any{
-		"run":              s.runJSON(runID),
-		"observation":      map[string]any{"state": "stopped", "evidence": "stub"},
-		"observed_attempt": m.Attempt,
-		"report":           nil,
-	}, "error": nil})
-	return 0
+	return s.printRunEnvelope(true, runID, "stopped", nil)
 }
 
 func (s *stub) defaultResume(runID string, haveRun bool) int {
@@ -630,22 +649,33 @@ func (s *stub) writeJSON(rel, name string, v any) {
 	s.writeFile(rel, name, data)
 }
 
-// nextRunID allocates the next run ID under an flock, so parallel stub
-// processes never collide.
-func (s *stub) nextRunID() string {
-	path := filepath.Join(s.dir, "seq")
+// withFlock runs fn while holding an exclusive flock on the named state file
+// (created when missing), so parallel stub processes never collide on it.
+// When the file cannot be opened fn never runs.
+func (s *stub) withFlock(name string, fn func(path string)) {
+	path := filepath.Join(s.dir, name)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
-		return fmt.Sprintf("stub-%d", os.Getpid())
+		return
 	}
 	defer f.Close()
 	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
 	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-	data, _ := os.ReadFile(path)
-	n, _ := strconv.Atoi(strings.TrimSpace(string(data)))
-	n++
-	_ = os.WriteFile(path, []byte(strconv.Itoa(n)), 0o644)
-	return fmt.Sprintf("stub-%04d", n)
+	fn(path)
+}
+
+// nextRunID allocates the next run ID under an flock, so parallel stub
+// processes never collide.
+func (s *stub) nextRunID() string {
+	id := fmt.Sprintf("stub-%d", os.Getpid())
+	s.withFlock("seq", func(path string) {
+		data, _ := os.ReadFile(path)
+		n, _ := strconv.Atoi(strings.TrimSpace(string(data)))
+		n++
+		_ = os.WriteFile(path, []byte(strconv.Itoa(n)), 0o644)
+		id = fmt.Sprintf("stub-%04d", n)
+	})
+	return id
 }
 
 // ---- scenario ----
@@ -672,33 +702,29 @@ func (s *stub) matchRule(sc *Scenario, runID string) *Rule {
 	if len(sc.Rules) == 0 {
 		return nil
 	}
-	path := filepath.Join(s.dir, "rulecounts.json")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
-	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-	counts := map[string]int{}
-	if data, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(data, &counts)
-	}
-	for i := range sc.Rules {
-		r := &sc.Rules[i]
-		if r.Cmd != s.inv.cmd || !s.matchAll(r.Match, runID) {
-			continue
+	var matched *Rule
+	s.withFlock("rulecounts.json", func(path string) {
+		counts := map[string]int{}
+		if data, err := os.ReadFile(path); err == nil {
+			_ = json.Unmarshal(data, &counts)
 		}
-		key := strconv.Itoa(i)
-		if r.Limit > 0 && counts[key] >= r.Limit {
-			continue
+		for i := range sc.Rules {
+			r := &sc.Rules[i]
+			if r.Cmd != s.inv.cmd || !s.matchAll(r.Match, runID) {
+				continue
+			}
+			key := strconv.Itoa(i)
+			if r.Limit > 0 && counts[key] >= r.Limit {
+				continue
+			}
+			counts[key]++
+			data, _ := json.Marshal(counts)
+			_ = os.WriteFile(path, data, 0o644)
+			matched = r
+			return
 		}
-		counts[key]++
-		data, _ := json.Marshal(counts)
-		_ = os.WriteFile(path, data, 0o644)
-		return r
-	}
-	return nil
+	})
+	return matched
 }
 
 func (s *stub) matchAll(match map[string]string, runID string) bool {

@@ -115,8 +115,7 @@ func (s *stub) defaultVerify(runID string, haveRun bool) int {
 		return 2
 	}
 	if !haveRun {
-		printEnvelope(map[string]any{"ok": false, "data": map[string]any{"outcome": "not_found"}, "error": nil})
-		return 1
+		return printNotFound()
 	}
 	m := s.readMeta(runID)
 	paths := nonEmpty(inv.multi["path"])
@@ -150,13 +149,7 @@ func (s *stub) defaultVerify(runID string, haveRun bool) int {
 		Verdict: verdict, Checks: rows, Attempt: m.Attempt,
 		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
 	})
-	printEnvelope(map[string]any{"ok": code == 0, "data": map[string]any{
-		"run":              s.runJSON(runID),
-		"observation":      map[string]any{"state": s.readState(runID), "evidence": "stub"},
-		"observed_attempt": m.Attempt,
-		"report":           nil,
-	}, "error": nil})
-	return code
+	return s.printRunEnvelope(code == 0, runID, s.readState(runID), nil)
 }
 
 // runCheck executes one verify check command in the worktree and returns its
@@ -204,13 +197,11 @@ func (s *stub) scopeCheck(m runMeta, paths, ignores []string) (int, string) {
 	for _, p := range linesOf(tracked) {
 		changed[p] = true
 	}
-	var ignored []string
 	for _, p := range linesOf(untracked) {
 		if changed[p] {
 			continue
 		}
 		if ignoredArtifact(p, ignores) {
-			ignored = append(ignored, p)
 			continue
 		}
 		changed[p] = true
