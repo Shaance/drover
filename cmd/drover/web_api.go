@@ -38,6 +38,7 @@ type runSummary struct {
 	Seen       int                `json:"seen"`
 	Failed     int                `json:"failed"`
 	Stalled    bool               `json:"stalled"`
+	StallAgeS  float64            `json:"stall_age_s,omitempty"`
 	Phases     []*phaseView       `json:"phases,omitempty"`
 	Plan       []planStage        `json:"plan,omitempty"`
 	Landed     []landedRecord     `json:"landed,omitempty"`
@@ -203,6 +204,7 @@ func (s *webServer) summarize(row runRow, now time.Time) runSummary {
 	sum.Queued, sum.Running, sum.Correcting = snap.Counts.Queued, snap.Counts.Running, snap.Counts.Correcting
 	sum.Failed = snap.Counts.Failed + snap.Counts.VerifyFailed + snap.Counts.Unresolved
 	sum.Stalled = snap.Stalled
+	sum.StallAgeS = snap.StallAgeS
 	sum.Phases = snap.Phases
 	sum.Plan = snap.Plan
 	sum.Landed, _ = readLandedForWeb(wr.dir)
@@ -229,7 +231,7 @@ func deref[T any](p *T) T {
 // (mtime, size) cache, so repeat 1s ticks stay O(1) per run.
 func (s *webServer) finishedPhases(dir string, m *meta, row runRow) []*phaseView {
 	rollup := m.Phases
-	if len(rollup) == 0 && row.Status != "running" { // orphaned rows have no terminal rollup
+	if len(rollup) == 0 {
 		rollup = s.cachedLegacyPhases(dir, row.RunID)
 	}
 	return phasePointers(rollup)

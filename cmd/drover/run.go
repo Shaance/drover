@@ -790,7 +790,7 @@ func rollupCalls(states []engine.CallState) (done, seen, failed int) {
 		switch cs.Status {
 		case engine.StatusOK, engine.StatusSchemaNull:
 			done++
-		case engine.StatusFailed, engine.StatusVerifyFailed:
+		case engine.StatusFailed, engine.StatusVerifyFailed, engine.StatusUnresolved:
 			failed++
 		}
 	}

@@ -391,6 +391,61 @@ func TestStatusFallbackKeepsExactScriptName(t *testing.T) {
 	}
 }
 
+// TestKongShortValueFlag: a short value flag (-m = --message) goes through
+// the same pipeline as its long spelling: empty and repeated values (in any
+// mix of short and long forms) are exit-2 usage errors, attached and = forms
+// bind the value, and a dash-prefixed or --help value is consumed as text
+// rather than triggering help or kong's short-flag errors.
+func TestKongShortValueFlag(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	for _, args := range [][]string{
+		{"land", "r1", "-m", ""},
+		{"land", "r1", "-m="},
+		{"land", "r1", "-m", "a", "-m", "b"},
+		{"land", "r1", "-m", "a", "--message", "b"},
+		{"land", "r1", "--message", "a", "-m", "b"},
+		{"land", "r1", "-ma", "-m", "b"},
+	} {
+		_, stderr, code := e.run(args...)
+		if code != 2 {
+			t.Errorf("%v: exit %d, want 2 (stderr %q)", args, code, stderr)
+			continue
+		}
+		want := "needs a non-empty value"
+		if len(args) > 4 {
+			want = "given more than once"
+		}
+		if !strings.Contains(stderr, want) {
+			t.Errorf("%v: stderr %q, want %q", args, stderr, want)
+		}
+	}
+	// A dash-prefixed or --help value is the message, not a flag or help:
+	// the token reaches cmdLand's own --message validation instead.
+	for _, args := range [][]string{
+		{"land", "r1", "-m", "-dash", "--dry-run"},
+		{"land", "r1", "-m", "--help", "--dry-run"},
+		{"land", "r1", "-m=--help", "--dry-run"},
+		{"land", "r1", "-m-dash", "--dry-run"},
+	} {
+		stdout, stderr, code := e.run(args...)
+		if code == 0 && strings.Contains(stdout, "Usage:") {
+			t.Errorf("%v: printed help instead of consuming the value\n%s", args, stdout)
+		}
+		if !strings.Contains(stderr, "--message requires --commit or --squash") {
+			t.Errorf("%v: stderr %q, want the consumed value to reach land's own validation", args, stderr)
+		}
+	}
+	// Boolean short flag bundles keep working untouched.
+	if _, stderr, code := e.run("run", e.writeScript("one.star", "def main():\n    return 1\n"),
+		"--repo", e.repo, "-qw"); code == 0 {
+		t.Errorf("run -qw succeeded, want a non-zero exit")
+	} else if strings.Contains(stderr, "unknown short flag") {
+		t.Errorf("boolean short flag bundle broke: %q", stderr)
+	}
+}
+
 // TestKongNewErgonomicFlags: the new grammar bits are documented in --help
 // (land -m/--message, run --plain/-q/--quiet, workflows [<name>]) and a
 // repeated short/long alias stays the exit-2 duplicate-flag error.

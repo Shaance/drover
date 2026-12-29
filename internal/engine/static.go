@@ -77,16 +77,19 @@ func fileUsesImplement(src []byte, filename string, predeclared func(string) boo
 	return astUsesImplement(file)
 }
 
-// astUsesImplement walks the resolved file for any call whose callee resolves
-// to the predeclared implement builtin.
+// astUsesImplement walks the resolved file for any identifier that resolves to
+// the predeclared implement builtin, not only a direct call's callee: an
+// alias (`fn = implement; fn(...)`) or a load-level reference stamps the same
+// v4 metaVersion, while a local shadow never resolves to Predeclared and stays
+// excluded.
 func astUsesImplement(f *syntax.File) bool {
 	found := false
 	syntax.Walk(f, func(n syntax.Node) bool {
-		call, ok := n.(*syntax.CallExpr)
+		ident, ok := n.(*syntax.Ident)
 		if !ok {
 			return true
 		}
-		if ident, ok := unparen(call.Fn).(*syntax.Ident); ok && flowBuiltin(ident) == "implement" {
+		if flowBuiltin(ident) == "implement" {
 			found = true
 			return false
 		}

@@ -8,9 +8,11 @@ on:
 permissions:
   contents: read
 
-# Superseded pull request runs cancel; master runs are never cancelled.
+# Superseded pull request runs cancel; master runs are never cancelled, and a
+# new master push never displaces a pending master run (each run gets its own
+# concurrency group while cancel-in-progress stays false there).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/master' && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:

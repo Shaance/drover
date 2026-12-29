@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Shaance/drover/internal/engine"
@@ -220,6 +221,149 @@ func TestDirectRepairRecoveryBoundaries(t *testing.T) {
 			t.Errorf("reused turn-2 receipt TreeOID = %q, want empty (fail closed for land)", states[0].Verify.TreeOID)
 		}
 	})
+}
+
+// TestCorrectDirectInFlightDuringResume: an interrupt during the repair
+// resume leaves the live run registered so backend.InFlight lists it in the
+// Ctrl-C pause message; the settled paths (ok, failed, unresolved) clear it.
+func TestCorrectDirectInFlightDuringResume(t *testing.T) {
+	t.Parallel()
+
+	repo, head := newDirectRepo(t)
+	stateDir, runDir := t.TempDir(), t.TempDir()
+	fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
+	one := 1
+	sc := herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "dispatch", WorktreeEdits: []herdertest.FileEdit{{Path: "src/new.txt", Content: "hello\n"}}},
+		{Cmd: "wait", SetState: "finished"},
+		{Cmd: "verify"},
+		// The repair resume blocks on the FIFO; the cancel kills the mutator
+		// and the reply is an error envelope, so no run ID can be registered
+		// from it — only the pre-send prev.RunRef is registered.
+		{Cmd: "resume", Fifo: fifo, Exit: &one,
+			Envelope: json.RawMessage(`{"ok":false,"data":null,"error":"reply lost"}`)},
+	}}
+	b := newDirectBackendAt(t, repo, head, runDir, stateDir, sc, nil, 0)
+	call := directCall(t, head, 1, "false")
+	prev, err := b.RunDirect(context.Background(), call)
+	if err != nil {
+		t.Fatalf("RunDirect: %v", err)
+	}
+	if prev.Status() != engine.StatusVerifyFailed {
+		t.Fatalf("turn-1 status = %s, want verify_failed", prev.Status())
+	}
+	err = cancelDuring(t, stateDir, fifo, "resume", true, func(ctx context.Context) error {
+		_, err := b.CorrectDirect(ctx, call, prev, "check failed")
+		return err
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("CorrectDirect err = %v, want context.Canceled", err)
+	}
+	if got := b.InFlight(); len(got) != 1 || got[0] != prev.RunRef {
+		t.Fatalf("InFlight %v, want the live repair run %s", got, prev.RunRef)
+	}
+}
+
+// TestCorrectDirectSettledClearsInFlight: a settled repair return (the saved
+// turn-1 record wins on a replayed outcome, so no resume is sent) unregisters
+// the run it registered before the send.
+func TestCorrectDirectSettledClearsInFlight(t *testing.T) {
+	t.Parallel()
+
+	repo, head := newDirectRepo(t)
+	stateDir, runDir := t.TempDir(), t.TempDir()
+	sc := herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "dispatch", WorktreeEdits: []herdertest.FileEdit{{Path: "src/new.txt", Content: "hello\n"}}},
+		{Cmd: "wait", SetState: "finished"},
+		{Cmd: "verify"},
+		{Cmd: "resume", SetState: "finished"},
+		{Cmd: "wait", SetState: "finished"},
+		{Cmd: "verify"},
+	}}
+	b := newDirectBackendAt(t, repo, head, runDir, stateDir, sc, nil, 0)
+	call := directCall(t, head, 1, "false")
+	prev, err := b.RunDirect(context.Background(), call)
+	if err != nil {
+		t.Fatalf("RunDirect: %v", err)
+	}
+	if prev.Status() != engine.StatusVerifyFailed {
+		t.Fatalf("turn-1 status = %s, want verify_failed", prev.Status())
+	}
+	if got := b.InFlight(); len(got) != 0 {
+		t.Fatalf("InFlight %v after turn 1 settled, want empty", got)
+	}
+	// The repair turn settles, so the run registered before the send is
+	// cleared again.
+	out, err := b.CorrectDirect(context.Background(), call, prev, "check failed")
+	if err != nil {
+		t.Fatalf("CorrectDirect: %v", err)
+	}
+	if out.Status() != engine.StatusVerifyFailed && out.Status() != engine.StatusOK {
+		t.Fatalf("repair status = %s, want a settled status", out.Status())
+	}
+	if got := b.InFlight(); len(got) != 0 {
+		t.Errorf("InFlight %v after a settled return, want empty", got)
+	}
+}
+
+// TestCorrectDirectDeltaSurvivesCrashBetweenLocalWrites: the delta brief is
+// written before the turn-1 record, so a crash after the delta and before the
+// resume (the turn-1 record wins recovery and reports no repair outstanding)
+// can never lose the <failure_output> block: it is already on disk.
+func TestCorrectDirectDeltaSurvivesCrashBetweenLocalWrites(t *testing.T) {
+	t.Parallel()
+
+	repo, head := newDirectRepo(t)
+	stateDir, runDir := t.TempDir(), t.TempDir()
+	two := 2
+	sc := herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "dispatch", WorktreeEdits: []herdertest.FileEdit{{Path: "src/new.txt", Content: "hello\n"}}},
+		{Cmd: "wait", SetState: "finished"},
+		{Cmd: "verify"},
+		// The resume is a permanent rejection, so the first run stops with the
+		// turn-1 record saved and the delta bytes already durable.
+		{Cmd: "resume", Exit: &two,
+			Envelope: json.RawMessage(`{"ok":false,"data":null,"error":"brief rejected"}`)},
+	}}
+	cfg := directRepairConfig(t, newDirectBackendAt(t, repo, head, runDir, stateDir, sc, nil, 0), runDir, head)
+	if _, err := engine.Run(context.Background(), cfg, []byte(directRepairScript), "test.star", nil); err == nil {
+		t.Fatal("run error = nil, want the rejected repair resume to stop the run")
+	}
+	key := testKeyOf(t, runDir)
+	delta := string(mustRead(t, filepath.Join(runDir, "briefs", key16(key)+"-1-fix.md")))
+	if !strings.Contains(delta, "<failure_output>") {
+		t.Fatalf("delta brief lost <failure_output> after the crash:\n%s", delta)
+	}
+}
+
+// TestCorrectDirectDeltaWrittenBeforeTurn1Record: a failed delta write leaves
+// no turn-1 record behind, so a crash between the two local writes can never
+// present the repair as already sent without its <failure_output> brief.
+func TestCorrectDirectDeltaWrittenBeforeTurn1Record(t *testing.T) {
+	t.Parallel()
+
+	repo, head := newDirectRepo(t)
+	stateDir, runDir := t.TempDir(), t.TempDir()
+	b := newDirectBackendAt(t, repo, head, runDir, stateDir, directHappyScenario(), nil, 0)
+	call := directCall(t, head, 1, "false")
+	prev, err := b.RunDirect(context.Background(), call)
+	if err != nil {
+		t.Fatalf("RunDirect: %v", err)
+	}
+	if prev.Status() != engine.StatusVerifyFailed {
+		t.Fatalf("turn-1 status = %s, want verify_failed", prev.Status())
+	}
+	// A directory at the delta path makes the delta write fail.
+	deltaPath := filepath.Join(runDir, "briefs", key16(call.Key)+"-1-fix.md")
+	if err := os.MkdirAll(deltaPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.CorrectDirect(context.Background(), call, prev, "check failed"); err == nil {
+		t.Fatal("CorrectDirect = nil, want the delta write failure")
+	}
+	if _, err := os.Stat(filepath.Join(runDir, "briefs", key16(call.Key)+"-1-turn1.json")); !os.IsNotExist(err) {
+		t.Errorf("turn-1 record exists after the delta write failed (stat err %v); the delta must be written first", err)
+	}
 }
 
 // testKeyOf returns the one call key journaled in runDir.

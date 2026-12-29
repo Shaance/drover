@@ -534,7 +534,7 @@
     prevStageStatus: new Map(), prevHeartbeat: new Map(),
     justDoneStages: new Set(), swappedHeartbeats: new Set(),
     liveCache: new Map(), diffCounts: new Map(), sse: null,
-    drawer: { open: false, mode: 'call', callKey: null, tab: 'tail', resultTab: 'summary', tailRaw: false, findingFilter: 'all', highlightFile: null }
+    drawer: { open: false, mode: 'call', callKey: null, tab: 'tail', resultTab: 'summary', tailRaw: false, findingFilter: 'all', highlightFile: null, diffRenderKey: null }
   };
 
   const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -648,7 +648,13 @@
       status: row.status, live: !!row.live, started: row.started, finished: row.finished,
       pin: prev?.meta?.pin || { Head: '' }
     };
-    const keepDetail = !row.live && prev?.snapshot?.calls?.length > 0 && prev?.meta?.started === row.started;
+    // Only a finished run that stays finished in the same incarnation may
+    // reuse the previously loaded detail snapshot. A live run, or one that
+    // just transitioned live -> finished, always takes the overview row's
+    // fresh fields (phases, counts, elapsed, stall, active_call — absence
+    // included) as authoritative.
+    const keepDetail = !row.live && !prev?.meta?.live && Boolean(prev?.snapshot?.calls?.length) &&
+      prev?.meta?.started === row.started && prev?.meta?.finished === row.finished;
     const sameFinish = !row.live && row.status === 'ok' && prev?.meta?.started === row.started && prev?.meta?.finished === row.finished && prev?.result_loaded;
     const snapshot = row.live
       ? {
@@ -656,17 +662,23 @@
           run_id: row.run_id, script: row.script, status: row.status, alive: true,
           elapsed_s: row.elapsed_s ?? 0, slots_used: row.slots_used ?? 0, slots_cap: row.slots_cap ?? 0,
           counts: { queued: row.queued ?? 0, running: row.running ?? 0, correcting: row.correcting ?? 0, ok: row.done ?? 0, failed: row.failed ?? 0, verify_failed: 0, unresolved: 0, schema_null: 0 },
-          stalled: !!row.stalled, phases: row.phases || [],
+          stalled: !!row.stalled, stall_age_s: row.stall_age_s ?? 0, phases: row.phases || [],
+          active_call: row.active_call || null,
           calls: prev?.snapshot?.calls || [],
           total_tokens: row.total_tokens ?? null, total_cost_usd: row.total_cost_usd ?? null
         }
       : keepDetail
-        ? { ...prev.snapshot, status: row.status, alive: false }
+        ? {
+            ...prev.snapshot, status: row.status, alive: false,
+            elapsed_s: row.elapsed_s ?? 0, stalled: !!row.stalled, stall_age_s: row.stall_age_s ?? 0,
+            phases: row.phases || [], active_call: null
+          }
         : {
             run_id: row.run_id, script: row.script, status: row.status, alive: false,
             elapsed_s: row.elapsed_s ?? 0, slots_used: 0, slots_cap: 0,
             counts: { queued: 0, running: 0, correcting: 0, ok: row.done ?? 0, failed: row.failed ?? 0, verify_failed: 0, unresolved: 0, schema_null: 0 },
-            stalled: false, phases: row.phases || [], calls: [],
+            stalled: !!row.stalled, stall_age_s: row.stall_age_s ?? 0, phases: row.phases || [], calls: [],
+            active_call: null,
             total_tokens: null, total_cost_usd: null
           };
     return {
@@ -781,7 +793,7 @@
                 if (state.drawer.open && state.drawer.callKey === c.key) renderDrawer();
               });
             }
-            renderDrawer();
+            renderDrawer({ fromSSE: true });
           }
         }
       } catch {}
@@ -836,16 +848,26 @@
   // carries the lead in-flight call as summary.active_call, so the card has a
   // real heartbeat before the run's snapshot has ever loaded.
   function leadHeartbeatCall(run) {
+    // On the overview the /api/runs row is authoritative: its active_call (or
+    // its absence) is fresher than any cached detail snapshot's calls, so a
+    // settled call can never show as still running there.
+    const summaryCall = run?.summary?.active_call || null;
+    if (state.view === 'overview' && run?.summary) return summaryCall;
     const calls = run?.snapshot?.calls || [];
     const live = calls.filter((c) => !c.superseded && (c.state === 'running' || c.state === 'correcting'));
     const correcting = live.filter((c) => c.state === 'correcting');
     if (correcting.length) return correcting[0];
-    return live.sort((a, b) => (b.elapsed_s || 0) - (a.elapsed_s || 0))[0] || run?.summary?.active_call || null;
+    return live.sort((a, b) => (b.elapsed_s || 0) - (a.elapsed_s || 0))[0] || summaryCall || null;
   }
 
   function buildHeartbeatText(run) {
     const s = run.snapshot;
-    if (s.stalled) return { tone: 'warn', key: 'stalled', html: `<span class="heartbeat-actor">Stalled</span> — no progress for ${fmtDur(s.stall_age_s)}` };
+    if (s.stalled) {
+      // A missing stall_age_s omits the duration rather than printing a dash.
+      const age = s.stall_age_s;
+      const dur = age > 0 ? fmtDur(age) : '';
+      return { tone: 'warn', key: 'stalled', html: `<span class="heartbeat-actor">Stalled</span> — no progress${dur ? ` for ${esc(dur)}` : ''}` };
+    }
     const lead = leadHeartbeatCall(run);
     if (!lead) {
       const done = (s.phases || []).reduce((a, p) => a + p.done, 0);
@@ -1206,12 +1228,21 @@
     const v = c.state === 'verify_failed' ? (verifyOverride || callVerify(c)) : null;
     if (!v) return '';
     const oos = v.out_of_scope || [];
-    const emptyScope = !v.scope_ok && (v.changed_files || []).length === 0;
+    // A timeout is its own verdict: render the timeout callout, never an
+    // "out of scope" inference from an absent diff.
+    if (v.verdict === 'timeout') {
+      const err = c.error ? `<div class="vd-check"><span>${esc(c.error)}</span><span class="badge b-fail">timeout</span></div>` : '<div class="vd-check"><span>verification timed out</span><span class="badge b-fail">timeout</span></div>';
+      return `<div class="vd-block ${variant === 'card' ? 'vd-card' : ''}">${err}</div>`;
+    }
     const failed = (v.checks || []).filter((ch) => !ch.passed);
-    if (!oos.length && !emptyScope && !failed.length) return '';
+    // Only an explicit out_of_scope list names files; otherwise the receipt's
+    // own error is the honest message (an absent changed_files proves nothing).
     const scope = oos.length
       ? `<div class="vd-scope"><span class="vd-label">Out of scope</span>${oos.map((f) => `<code>${esc(f)}</code>`).join('')}</div>`
-      : emptyScope ? '<div class="vd-scope"><span class="vd-label">Out of scope</span><em>No changes under allowed paths</em></div>' : '';
+      : !v.scope_ok
+        ? `<div class="vd-scope"><span class="vd-label">Scope check failed</span>${c.error ? `<span>${esc(c.error)}</span>` : ''}</div>`
+        : '';
+    if (!scope && !failed.length) return '';
     const checks = failed.map((ch) => {
       const badge = ch.exit_code == null ? 'killed' : `exit ${ch.exit_code}`;
       return `<div class="vd-check"><span>✗ ${esc(ch.cmd)}</span><span class="badge b-fail">${esc(badge)}</span></div>`;
@@ -1252,7 +1283,7 @@
     if (!c) return;
     const def = (c.state === 'running' || c.state === 'correcting') ? 'tail' : c._findings?.length ? 'report' : c._diff ? 'diff' : 'report';
     const wasOpen = state.drawer.open;
-    state.drawer = { ...state.drawer, open: true, mode: 'call', callKey, highlightFile: null, tab: forceTab || def };
+    state.drawer = { ...state.drawer, open: true, mode: 'call', callKey, highlightFile: null, tab: forceTab || def, diffRenderKey: null };
     renderRunDetail();
     renderDrawer({ instantTab: !wasOpen });
     if (!DEMO_MODE) {
@@ -1317,13 +1348,26 @@
           ).join('')}
         </div>` : '';
       const showSummary = schema && state.drawer.resultTab === 'summary';
+      let summaryHTML = '';
+      if (showSummary) {
+        // A malformed or unfamiliar result must never break the drawer: fall
+        // back to Raw JSON when the summary renderer throws.
+        try {
+          summaryHTML = renderResultSummary(schema, r.result_json);
+        } catch {
+          state.drawer.resultTab = 'json';
+          summaryHTML = `<div class="json-tree">${renderJsonNode('result', r.result_json, true)}</div>`;
+        }
+      } else {
+        summaryHTML = `<div class="json-tree">${renderJsonNode('result', r.result_json, true)}</div>`;
+      }
       body.innerHTML = `
         <div class="res-toolbar">
           <span style="font-size:12px;color:var(--ink-2)">Persisted run output</span>
           ${pills}
           <button class="btn" id="copyJsonBtn" type="button">Copy JSON</button>
         </div>
-        ${showSummary ? renderResultSummary(schema, r.result_json) : `<div class="json-tree">${renderJsonNode('result', r.result_json, true)}</div>`}`;
+        ${summaryHTML}`;
       document.getElementById('copyJsonBtn')?.addEventListener('click', () => copyText(JSON.stringify(r.result_json, null, 2), 'result.json'));
       body.querySelectorAll('[data-result-tab]').forEach((b) => b.addEventListener('click', () => {
         state.drawer.resultTab = b.dataset.resultTab;
@@ -1365,8 +1409,14 @@
 
     if (state.drawer.tab === 'tail') renderTabTail(body, r, c);
     else if (state.drawer.tab === 'report') renderTabReport(body, r, c);
-    else if (state.drawer.tab === 'diff') renderTabDiff(body, r, c);
-    else renderTabJson(body, r, c);
+    else if (state.drawer.tab === 'diff') {
+      // An SSE tick that changes nothing about the diff must not rebuild the
+      // body: a rebuild would reset the user's manual collapse overrides.
+      const ident = `${r.meta.run_id}:${state.drawer.callKey}:${tabCacheKey(r.meta.run_id, c, 'diff')}:${state.drawer.highlightFile || ''}`;
+      if (opts.fromSSE && state.drawer.diffRenderKey === ident) return;
+      state.drawer.diffRenderKey = ident;
+      renderTabDiff(body, r, c);
+    } else renderTabJson(body, r, c);
   }
 
   function renderTabTail(body, run, c) {
@@ -1578,8 +1628,12 @@
     ];
     const total = entries.length;
     entries.forEach((en) => {
-      const content = en.tracked ? en.node.hunks.join('\n') : (en.node.content || en.node.target || '');
-      en.key = `${run.meta.run_id}:${c.key}:${en.path}:${simpleHash(content)}`;
+      const content = en.tracked
+        ? `${en.node.hunks.join('\n')}\u0000${en.node.additions}:${en.node.deletions}`
+        : `${en.node.kind}:${en.node.size}:${en.node.content || en.node.target || ''}`;
+      // attempt and herder run ID join the key so a retried attempt or a
+      // changed binary/truncated file never inherits a prior Viewed check.
+      en.key = `${run.meta.run_id}:${c.key}:${c.attempt ?? ''}:${c.herder_run_id || ''}:${en.path}:${simpleHash(content)}`;
       en.viewed = readViewed(en.key);
     });
     const viewedN = entries.filter((en) => en.viewed).length;
@@ -1635,14 +1689,16 @@
         let k = j;
         while (k < hunks.length && hunks[k].startsWith('+')) k++;
         const delN = j - i, addN = k - j;
-        if (delN > 0 && delN === addN && delN <= 8) {
+        if (delN === addN && delN <= 8) {
           for (let d = 0; d < delN; d++) {
             const pair = wordDiffPair(hunks[i + d].slice(1), hunks[j + d].slice(1), lang);
             if (pair) { paired.set(i + d, pair.oldHTML); paired.set(j + d, pair.newHTML); }
           }
-          i = k;
-          continue;
         }
+        // Consume the whole maximal -/+ run whether or not it paired, so the
+        // outer loop never rescans its additions as a fresh deletion block.
+        i = k;
+        continue;
       }
       i++;
     }
@@ -1771,6 +1827,11 @@
     return null;
   }
 
+  // asObjects keeps the array-of-objects entries a result.json field may hold
+  // (guarding null/non-object rows), empty when the field is absent or not an
+  // array, so a malformed custom result cannot break summary rendering.
+  const asObjects = (v) => (Array.isArray(v) ? v : []).filter((x) => x && typeof x === 'object');
+
   function chipRow(items) {
     const shown = items.filter((x) => x != null);
     return shown.length ? `<div class="res-chips">${shown.join('')}</div>` : '';
@@ -1785,8 +1846,10 @@
   }
 
   function renderCouncilResult(r) {
-    const g = r.gate, tone = g.status === 'pass' ? 'b-ok' : g.status === 'block' ? 'b-fail' : 'b-warn';
-    const members = r.members.map((m) => {
+    if (!r || typeof r !== 'object') return '';
+    const g = r.gate || {};
+    const tone = g.status === 'pass' ? 'b-ok' : g.status === 'block' ? 'b-fail' : 'b-warn';
+    const members = asObjects(r.members).map((m) => {
       const c = m.counts || {};
       const counts = m.counts ? `P0=${c.p0 ?? 0} P1=${c.p1 ?? 0} P2=${c.p2 ?? 0}` : '—';
       return `<tr>
@@ -1796,7 +1859,8 @@
         <td>${m.consistent == null ? '—' : m.consistent ? '<span class="res-ok">yes</span>' : '<span class="res-bad">no</span>'}</td>
       </tr>`;
     }).join('');
-    const findings = r.findings.map((f) => `
+    const findingsList = asObjects(r.findings);
+    const findings = findingsList.map((f) => `
       <div class="res-finding">
         <span class="mono" style="font-weight:700">${esc(f.cid || f.id)}</span>
         <span class="sev sev-${esc(f.severity)}">${esc(f.severity)}</span>
@@ -1817,15 +1881,19 @@
         ])}
         <div class="res-table-wrap"><table class="res-table"><thead><tr><th>Member</th><th>Verdict</th><th>Counts</th><th>Consistent</th></tr></thead><tbody>${members}</tbody></table></div>
       </div>
-      ${findings ? `<div class="res-card"><div class="res-card-head"><span class="res-title">Findings</span><span class="count-chip num">${r.findings.length}</span></div>${findings}</div>` : ''}`;
+      ${findings ? `<div class="res-card"><div class="res-card-head"><span class="res-title">Findings</span><span class="count-chip num">${findingsList.length}</span></div>${findings}</div>` : ''}`;
   }
 
   function renderShipResult(r) {
-    const overlapsByPacket = {};
-    (r.overlaps || []).forEach((o) => (o.packets || []).forEach((p) => {
+    if (!r || typeof r !== 'object') return '';
+    // A null-prototype map keeps packet ids like "constructor" or
+    // "__proto__" out of Object.prototype's own properties.
+    const overlapsByPacket = Object.create(null);
+    asObjects(r.overlaps).forEach((o) => (o.packets || []).forEach((p) => {
       overlapsByPacket[p] = (overlapsByPacket[p] || []).concat(o.files || []);
     }));
-    const rows = r.packets.map((p) => `<tr>
+    const packets = asObjects(r.packets);
+    const rows = packets.map((p) => `<tr>
       <td class="mono">${esc(p.id)}</td>
       <td><span class="badge ${p.status === 'ready' ? 'b-ok' : 'b-fail'}">${esc(p.status)}</span></td>
       <td>${p.fixed ? '<span class="res-ok">yes</span>' : '—'}</td>
@@ -1833,12 +1901,14 @@
       <td class="mono">${(p.missing_members || []).length ? esc((p.missing_members || []).join(', ')) : '—'}</td>
       <td class="mono">${(overlapsByPacket[p.id] || []).length ? esc([...new Set(overlapsByPacket[p.id])].join(', ')) : '—'}</td>
     </tr>`).join('');
+    const readyN = (Array.isArray(r.ready) ? r.ready : []).length;
+    const blockedN = (Array.isArray(r.blocked) ? r.blocked : []).length;
     return `
       <div class="res-card">
         <div class="res-card-head"><span class="res-title">Ship packets</span></div>
         ${chipRow([
-          chip('b-ok', `ready ${r.ready.length}`),
-          chip(r.blocked.length ? 'b-fail' : '', `blocked ${r.blocked.length}`),
+          chip('b-ok', `ready ${readyN}`),
+          chip(blockedN ? 'b-fail' : '', `blocked ${blockedN}`),
         ])}
       </div>
       <div class="res-card">
@@ -1850,8 +1920,9 @@
   }
 
   function renderAbEvalResult(r) {
-    const s = r.summary;
-    const rows = r.rows.map((row) => {
+    if (!r || typeof r !== 'object') return '';
+    const s = r.summary || {};
+    const rows = asObjects(r.rows).map((row) => {
       const c = row.control || {}, t = row.treatment || {};
       return `<tr>
         <td class="mono">${esc(row.id)}</td>

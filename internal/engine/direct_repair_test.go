@@ -423,13 +423,20 @@ func TestDirectRepairAlreadyCorrectingSkipsBudgetAdmission(t *testing.T) {
 }
 
 // TestDirectRepairReusesAttemptSlot: the repair turn reuses the attempt's
-// single in-flight slot, so inFlight never double-counts and the slot stays
-// held for the settle.
+// single in-flight slot under budget admission, so inFlight never
+// double-counts and the slot stays held for the settle. DirectRepair must be
+// on, or repairDirect returns before touching the slot at all and proves
+// nothing; turn-1 usage is set so admission actually runs.
 func TestDirectRepairReusesAttemptSlot(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	cfg := Config{RunDir: dir, WorkDir: dir, Exec: &fakeRepairDirect{}, Routes: fakeResolver{}, MaxTokens: 1000}
+	// MaxTokens 61 against 60 spent admits the repair only when the
+	// reservation is reused: a double-counted slot (in-flight 1) reaches 61
+	// and is refused, so this test proves the slot reuse, not just that the
+	// admission path ran.
+	cfg := Config{RunDir: dir, WorkDir: dir, Exec: &fakeRepairDirect{}, Routes: fakeResolver{},
+		MaxTokens: 61, DirectRepair: true}
 	r, err := openRunner(context.Background(), cfg, 4)
 	if err != nil {
 		t.Fatal(err)
@@ -439,13 +446,18 @@ func TestDirectRepairReusesAttemptSlot(t *testing.T) {
 		t.Fatalf("gate: fresh=%v err=%v", fresh, err)
 	}
 	h := &attemptHeader{Key: "k", Path: "p", Attempt: 1, reserved: true}
-	out := DirectVerifyFailed("", "run-a", "/wt/a", failedCheckReceipt("p/x.go"), "check failed")
+	out := DirectVerifyFailed("", "run-a", "/wt/a", failedCheckReceipt("p/x.go"), "check failed").
+		WithUsage(tokUsage(60, 0))
 	spec, err := NewDirectSpec(strings.Repeat("1", 40), []string{"p"}, []string{"make"}, nil, false)
 	if err != nil {
 		t.Fatalf("NewDirectSpec: %v", err)
 	}
-	if _, err := r.repairDirect(h, DirectCall{Key: "k", Path: "p", Attempt: 1, Direct: spec}, out); err != nil {
+	res, err := r.repairDirect(h, DirectCall{Key: "k", Path: "p", Attempt: 1, Direct: spec}, out)
+	if err != nil {
 		t.Fatalf("repairDirect: %v", err)
+	}
+	if res.Status() != StatusOK {
+		t.Errorf("repair status = %s, want ok (the repair actually ran)", res.Status())
 	}
 	if r.inFlight != 1 {
 		t.Errorf("inFlight = %d, want 1 (the repair reuses the attempt's slot)", r.inFlight)

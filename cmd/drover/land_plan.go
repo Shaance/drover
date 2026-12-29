@@ -68,9 +68,14 @@ func writeLanded(runDir string, recs []landedRecord) error {
 	return atomicfile.Write(landedPath(runDir), append(data, '\n'), 0o644)
 }
 
-// landPacket is one selected packet ready to land.
+// landPacket is one selected packet ready to land. origPacketID names the
+// packet this one replaces when a ship fix round landed fix-<id>; it carries
+// the superseded packet's identity so its commit_message still applies. It is
+// set only from result.json's authoritative final_receipt mapping, never by
+// guessing from the packet name.
 type landPacket struct {
 	id, runRef, worktree string
+	origPacketID         string
 	callPath             string
 	files, checks        []string
 	verify               *engine.VerifyReceipt
@@ -146,6 +151,10 @@ func selectPackets(runDir, metaStatus string, states []engine.CallState, landed 
 	}
 	seen := map[string]bool{}
 	var chosen []engine.CallState
+	// origOf maps a chosen call's path to the packet it replaces, carrying the
+	// superseded packet's identity so its args.json commit_message still
+	// applies after a ship fix round lands fix-<id>.
+	origOf := map[string]string{}
 	if len(want) > 0 {
 		for _, id := range want {
 			if seen[id] {
@@ -175,10 +184,11 @@ func selectPackets(runDir, metaStatus string, states []engine.CallState, landed 
 		// unfixed original. The relationship is structural, never name
 		// inference alone: unrelated packets that merely share a "fix-"
 		// prefix keep the pairwise overlap refusal below.
-		superseded, err := shipResultSupersession(runDir, metaStatus, heads, doneCallPaths, doneLegacyLabels)
+		superseded, shipOrig, err := shipResultSupersession(runDir, metaStatus, heads, doneCallPaths, doneLegacyLabels)
 		if err != nil {
 			return nil, err
 		}
+		origOf = shipOrig
 		var skipped []string
 		for _, cs := range heads {
 			if doneCallPaths[cs.Path] || doneLegacyLabels[packetID(cs)] || landableErr(cs) != nil {
@@ -223,7 +233,8 @@ func selectPackets(runDir, metaStatus string, states []engine.CallState, landed 
 		for _, c := range cs.Verify.Checks {
 			checks = append(checks, c.Cmd)
 		}
-		out = append(out, landPacket{id: packetID(cs), runRef: cs.RunRef, worktree: cs.Worktree,
+		out = append(out, landPacket{id: packetID(cs), origPacketID: origOf[cs.Path],
+			runRef: cs.RunRef, worktree: cs.Worktree,
 			callPath: cs.Path, files: files, checks: checks, verify: cs.Verify})
 	}
 	return out, nil
@@ -234,16 +245,22 @@ func selectPackets(runDir, metaStatus string, states []engine.CallState, landed 
 // superseded by a cleared fix (status == "ready" && fixed == true). Any
 // blocked ship packet with a fix refuses automatic landing of BOTH the
 // unfixed initial packet and the blocked fix packet. Non-ship runs or runs
-// without a matching result.json return an empty map so normal pairwise
+// without a matching result.json return empty maps so normal pairwise
 // overlap rules apply unchanged. Explicit --packet selection never calls this.
-func shipResultSupersession(runDir, metaStatus string, heads []engine.CallState, doneCallPaths, doneLegacyLabels map[string]bool) (map[string]bool, error) {
+//
+// Alongside the superseded set it returns origOf: the fix call's path to the
+// superseded packet's id, from the final_receipt mapping in result.json, so a
+// fix-round land keeps the original packet's args.json commit_message without
+// guessing from names.
+func shipResultSupersession(runDir, metaStatus string, heads []engine.CallState, doneCallPaths, doneLegacyLabels map[string]bool) (map[string]bool, map[string]string, error) {
 	superseded := map[string]bool{}
+	origOf := map[string]string{}
 	if runDir == "" || metaStatus != "ok" {
-		return superseded, nil
+		return superseded, origOf, nil
 	}
 	data, err := os.ReadFile(filepath.Join(runDir, "result.json"))
 	if err != nil {
-		return superseded, nil
+		return superseded, origOf, nil
 	}
 	var res struct {
 		Ready   []string `json:"ready"`
@@ -261,7 +278,7 @@ func shipResultSupersession(runDir, metaStatus string, heads []engine.CallState,
 		} `json:"packets"`
 	}
 	if json.Unmarshal(data, &res) != nil || (res.Ready == nil && res.Blocked == nil) || len(res.Packets) == 0 {
-		return superseded, nil
+		return superseded, origOf, nil
 	}
 	byRun := make(map[string]engine.CallState, len(heads))
 	for _, cs := range heads {
@@ -281,15 +298,18 @@ func shipResultSupersession(runDir, metaStatus string, heads []engine.CallState,
 		}
 		if p.Status == "ready" {
 			superseded[orig.Path] = true
+			if orig.Path != fix.Path {
+				origOf[fix.Path] = packetID(orig)
+			}
 			continue
 		}
 		origUnlanded := !doneCallPaths[orig.Path] && !doneLegacyLabels[packetID(orig)]
 		fixUnlanded := !doneCallPaths[fix.Path] && !doneLegacyLabels[packetID(fix)]
 		if origUnlanded || fixUnlanded {
-			return nil, fmt.Errorf("packet %s is blocked by ship review (status %q); fix it or pass --packet explicitly", p.ID, p.Status)
+			return nil, nil, fmt.Errorf("packet %s is blocked by ship review (status %q); fix it or pass --packet explicitly", p.ID, p.Status)
 		}
 	}
-	return superseded, nil
+	return superseded, origOf, nil
 }
 
 // landPlan is the immutable composition result.
@@ -328,7 +348,7 @@ func composeLand(ctx context.Context, m *meta, base string, target *checkout.Tar
 		finalTree = merged
 		msg := "drover: land tmp " + p.id
 		if target.CommitMode && !o.squash {
-			msg = o.packetCommitMsg(p.id, runID)
+			msg = o.packetCommitMsg(*p, runID)
 		}
 		if cur, err = checkout.CommitTree(ctx, m.Repo, merged, []string{cur}, msg); err != nil {
 			return nil, err
@@ -386,15 +406,22 @@ func readPacketCommitMessages(runDir string) map[string]string {
 
 // packetCommitMsg resolves the commit message for one --commit packet:
 // the explicit --message (single-packet landing only, enforced by cmdLand),
-// else the packet's own commit_message from args.json, else the default.
-func (o landOpts) packetCommitMsg(packetID, runID string) string {
+// else the packet's own commit_message from args.json, else the superseded
+// packet's commit_message when a ship fix round landed fix-<id>, else the
+// default.
+func (o landOpts) packetCommitMsg(p landPacket, runID string) string {
 	if o.message != "" {
 		return o.message
 	}
-	if msg := o.packetMsg[packetID]; msg != "" {
+	if msg := o.packetMsg[p.id]; msg != "" {
 		return msg
 	}
-	return landCommitMsg(packetID, runID)
+	if p.origPacketID != "" {
+		if msg := o.packetMsg[p.origPacketID]; msg != "" {
+			return msg
+		}
+	}
+	return landCommitMsg(p.id, runID)
 }
 
 // validRunID reports whether runID is a single clean path segment.

@@ -1134,6 +1134,76 @@ func TestWebRunsActiveCallPreference(t *testing.T) {
 	}
 }
 
+// TestWebRunsStallAgeS: a stalled live run's overview row carries stall_age_s
+// (the time since the last settle), distinct from elapsed_s, so the overview
+// heartbeat can render the stall duration before any detail snapshot loads.
+func TestWebRunsStallAgeS(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	now := time.Now().UTC()
+	at := func(d time.Duration) string { return now.Add(-d).UTC().Format(time.RFC3339Nano) }
+	dir := webCraftRun(t, e, "run-stalled", &meta{
+		Status: "running", ScriptName: "ship.star", Repo: e.repo, Cap: 8,
+		Pin:     checkout.Pin{Head: "0123456789abcdef0123456789abcdef01234567"},
+		Started: at(60 * time.Minute),
+	},
+		`{"type":"dispatch","time":`+fmt.Sprintf("%q", at(55*time.Minute))+`,"key":"k1","path":"main/implement0","attempt":1,"route":{"executor":"vibe","model":"m1","effort":"high","profile":""},"label":"impl","phase":"implement"}`,
+		// Last settle 40 minutes ago: past stallAfter (20m), so the run is stalled.
+		obsSettle("k1", "main/implement0", at(40*time.Minute), 1, "ok", "h1", ``),
+		`{"type":"dispatch","time":`+fmt.Sprintf("%q", at(5*time.Minute))+`,"key":"k2","path":"main/review0","attempt":1,"route":{"executor":"vibe","model":"m2","effort":"","profile":""},"label":"rev","phase":"review"}`,
+	)
+	lock, err := proc.TryLock(lockPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { lock.Close() })
+	srv := webTestServer(t, e)
+	row := webRunsByID(t, srv)["run-stalled"]
+	if row["stalled"] != true {
+		t.Fatalf("stalled = %v, want true", row["stalled"])
+	}
+	age, ok := row["stall_age_s"].(float64)
+	if !ok || age <= 0 {
+		t.Fatalf("stall_age_s = %v, want a positive duration", row["stall_age_s"])
+	}
+	if elapsed, _ := row["elapsed_s"].(float64); elapsed == age {
+		t.Errorf("stall_age_s = %v equals elapsed_s; want the time since the last settle", age)
+	}
+	if age < 1200 || age > 3600 {
+		t.Errorf("stall_age_s = %v, want roughly 2400 (40m since the last settle)", age)
+	}
+}
+
+// TestWebRunsPhasesCacheCapKeepsWarm: past phaseCacheCap distinct legacy runs
+// the cache keeps its warmed entries instead of clearing the whole map every
+// scan, and a run already cached still has its own entry replaced when its
+// meta/journal changes.
+func TestWebRunsPhasesCacheCapKeepsWarm(t *testing.T) {
+	t.Parallel()
+
+	s := &webServer{}
+	first := phaseCacheKey{runID: "run-0", metaMod: 1}
+	s.storePhases(first, []metaPhase{{Name: "implement", Done: 1, Seen: 1, Complete: true}})
+	for i := 1; i < phaseCacheCap; i++ {
+		s.storePhases(phaseCacheKey{runID: fmt.Sprintf("run-%d", i), metaMod: 1}, []metaPhase{{Name: "p"}})
+	}
+	// At the cap: a new run is skipped, the warmed entry stays served.
+	s.storePhases(phaseCacheKey{runID: "run-overflow", metaMod: 1}, []metaPhase{{Name: "overflow"}})
+	if got, ok := s.cachedPhases(first); !ok || len(got) != 1 || got[0].Name != "implement" {
+		t.Errorf("cachedPhases(run-0) = %+v (ok=%v), want the warmed entry to survive the cap", got, ok)
+	}
+	if _, ok := s.cachedPhases(phaseCacheKey{runID: "run-overflow", metaMod: 1}); ok {
+		t.Error("run-overflow was admitted past the cap")
+	}
+	// An already-cached run still replaces its entry when the key changes.
+	s.storePhases(phaseCacheKey{runID: "run-0", metaMod: 2}, []metaPhase{{Name: "review", Done: 2, Seen: 2, Complete: true}})
+	if got := s.phaseCache[phaseCacheKey{runID: "run-0", metaMod: 2}]; len(got) != 1 || got[0].Name != "review" {
+		t.Errorf("replaced entry = %+v, want the review phase under the new key", got)
+	}
+	if _, stale := s.cachedPhases(first); stale {
+		t.Error("stale key for run-0 survived the in-place replacement")
+	}
+}
+
 // TestWebVendorAssets: the vendored highlight.js and jsdiff bundle serve 200
 // with a JS content type under the same security boundaries as every asset.
 func TestWebVendorAssets(t *testing.T) {

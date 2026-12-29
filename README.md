@@ -143,8 +143,9 @@ calls. A `verify_failed` call is terminal and is not retried.
 `127.0.0.1` or `[::1]` Host headers, and serves GET and HEAD only, so it cannot mutate a run.
 
 **Read-only steps stay side-effect-free.** `status`, `ls` and `logs --diff` never touch your
-checkout or run repo-controlled programs. `drover land` composes inside Git's object database and
-verifies in an ephemeral detached worktree before touching HEAD, index or working tree.
+checkout or run repo-controlled programs. `drover land` composes inside Git's object database and,
+when combined verification is needed or requested, verifies in an ephemeral detached worktree before
+touching HEAD, index or working tree.
 
 **Artifacts must be git-ignored.** A run pins the checkout's tracked and untracked files, so an
 `artifact_dir` written inside the reviewed repo has to be ignored (for example `.vibe-council/` in

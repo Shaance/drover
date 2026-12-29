@@ -33,10 +33,11 @@ var (
 	errNoSuchRun = errors.New("no such run")
 )
 
-// phaseCacheCap bounds the finished-run phase cache. Overflow clears the whole
-// map: the cache is a warm-up optimisation over legacy runs, never a
-// correctness store, so evicting everything costs one extra journal read per
-// entry and never grows without bound.
+// phaseCacheCap bounds the finished-run phase cache. A cache at the cap keeps
+// its warm entries: storing either replaces the existing entry for the same
+// run ID or skips admitting a new one, so 513+ historical runs never thrash
+// the whole cache into misses on every scan. The cache is a warm-up
+// optimisation over legacy runs, never a correctness store.
 const phaseCacheCap = 512
 
 // phaseCacheKey fingerprints one legacy finished run's phase projection by the
@@ -70,16 +71,27 @@ func (s *webServer) cachedPhases(key phaseCacheKey) ([]metaPhase, bool) {
 	return slices.Clone(phases), true
 }
 
-// storePhases records one run's phase projection, clearing the map when it is
-// full.
+// storePhases records one run's phase projection. A cached entry for the same
+// run is replaced in place (its key moved with a rewrite of meta.json or
+// journal.jsonl); a brand-new run at the cap is skipped so the warmed entries
+// stay served instead of every scan thrashing into misses.
 func (s *webServer) storePhases(key phaseCacheKey, phases []metaPhase) {
 	s.phaseMu.Lock()
 	defer s.phaseMu.Unlock()
 	if s.phaseCache == nil {
 		s.phaseCache = map[phaseCacheKey][]metaPhase{}
 	}
-	if len(s.phaseCache) >= phaseCacheCap {
-		clear(s.phaseCache)
+	if _, ok := s.phaseCache[key]; !ok && len(s.phaseCache) >= phaseCacheCap {
+		replaced := false
+		for k := range s.phaseCache {
+			if k.runID == key.runID {
+				delete(s.phaseCache, k)
+				replaced = true
+			}
+		}
+		if !replaced {
+			return
+		}
 	}
 	s.phaseCache[key] = slices.Clone(phases)
 }

@@ -1091,6 +1091,20 @@ func TestLandAutoPrefersFixPacket(t *testing.T) {
 			t.Errorf("status = %q, want only the fix's file.txt modification", status)
 		}
 	})
+	t.Run("fix round keeps the original packet commit_message", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		packets, agents := shipFixPair("p1", "")
+		runDir, _, _ := fabricateRun(t, e, "land-fix-msg", packets, agents)
+		writeShipResult(t, runDir, "p1", "ready")
+		mustWrite(t, filepath.Join(runDir, "args.json"),
+			[]byte(`{"packets":[{"id":"p1","commit_message":"p1 subject from args"}]}`))
+		if _, stderr, code := e.run("land", "land-fix-msg", "--commit"); code != 0 {
+			t.Fatalf("land --commit exit %d\n%s", code, stderr)
+		}
+		if got := strings.TrimSpace(git(t, e.repo, "log", "--format=%s", "-1")); got != "p1 subject from args" {
+			t.Errorf("fix-round commit subject = %q, want the superseded packet's args.json commit_message", got)
+		}
+	})
 	t.Run("re-land never resurrects the superseded original", func(t *testing.T) {
 		e := newCLIEnv(t, herdertest.Scenario{})
 		packets, agents := shipFixPair("p1", "")

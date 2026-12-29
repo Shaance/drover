@@ -201,28 +201,61 @@ func detectHelp(args []string, meta *flagMeta) bool {
 			if meta.valueFlags[name] && i+1 < len(args) {
 				i++ // next arg is this flag's value, not a help request
 			}
+			continue
+		}
+		// A short value flag (-m) consumes the next argument as its value,
+		// so `-m --help` is a message, not a help request. An attached value
+		// (-m=... or -m<val>) consumes nothing.
+		if _, ok := shortValueFlag(a, meta); ok && len(a) == 2 && i+1 < len(args) {
+			i++
 		}
 	}
 	return false
 }
 
+// shortValueFlag reports the canonical long name of a short flag token whose
+// first char is a known short value flag (a short alias of a value flag).
+func shortValueFlag(arg string, meta *flagMeta) (string, bool) {
+	if len(arg) < 2 || arg[0] != '-' || arg[1] == '-' {
+		return "", false
+	}
+	canon, ok := meta.shortFlags[arg[1:2]]
+	if !ok || !meta.valueFlags[canon] {
+		return "", false
+	}
+	return canon, true
+}
+
 // --- Arg pre-processing ---
 
 // preProcessArgs rewrites `--flag value` to `--flag=value` for known value
-// flags so kong never pops a bare token that looks like a flag. It rejects:
+// flags so kong never pops a bare token that looks like a flag. Short value
+// flags (-m, the short alias of a value flag) go through the exact same
+// pipeline: `-m value`, `-m=value` and attached `-mvalue` all rewrite to
+// `--message=value`, sharing the repeat and empty-value rejections with the
+// long spelling. It rejects:
 //   - a value flag with no following argument (missing value)
 //   - a value flag with an empty value (--flag= or --flag "")
 //   - a repeated single-valued (non-slice) flag, in any mix of short and
 //     long forms (-v --verbose is as much a repeat as --verbose --verbose)
 //
-// Short flag tokens (-w, -wv) pass through for kong to parse; only their
-// canonical names are recorded for the repeat check.
+// Boolean short flag tokens (-w, -wv) pass through for kong to parse; only
+// their canonical names are recorded for the repeat check.
 func preProcessArgs(args []string, meta *flagMeta) ([]string, error) {
 	out := make([]string, 0, len(args))
 	seen := map[string]bool{}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if !strings.HasPrefix(a, "--") {
+			if canon, ok := shortValueFlag(a, meta); ok {
+				rewritten, consumed, err := rewriteShortValue(a, canon, args[i+1:], meta, seen)
+				if err != nil {
+					return nil, err
+				}
+				i += consumed
+				out = append(out, rewritten)
+				continue
+			}
 			if len(a) > 1 && a[0] == '-' {
 				if err := trackShortFlags(a[1:], meta, seen); err != nil {
 					return nil, err
@@ -265,6 +298,30 @@ func preProcessArgs(args []string, meta *flagMeta) ([]string, error) {
 		out = append(out, "--"+name+"="+value)
 	}
 	return out, nil
+}
+
+// rewriteShortValue rewrites one short value flag token (-m value, -m=value
+// or attached -mvalue) into the `--<canon>=<value>` form, applying the same
+// repeat and empty-value rules as the long spelling. It returns the rewritten
+// token and how many following arguments it consumed.
+func rewriteShortValue(a, canon string, rest []string, meta *flagMeta, seen map[string]bool) (string, int, error) {
+	if seen[canon] && !meta.repeatable[canon] {
+		return "", 0, fmt.Errorf("flag --%s given more than once", canon)
+	}
+	seen[canon] = true
+	attached, consumed := a[2:], 0
+	if attached == "" {
+		if len(rest) == 0 {
+			return "", 0, fmt.Errorf("flag --%s needs a value", canon)
+		}
+		attached, consumed = rest[0], 1
+	} else {
+		attached = strings.TrimPrefix(attached, "=")
+	}
+	if attached == "" {
+		return "", 0, fmt.Errorf("flag --%s needs a non-empty value", canon)
+	}
+	return "--" + canon + "=" + attached, consumed, nil
 }
 
 // trackShortFlags records each char of a short-flag token (-w, or combined

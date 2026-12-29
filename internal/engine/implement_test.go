@@ -601,7 +601,7 @@ func TestDirectSpecMutationCannotBypassOverlap(t *testing.T) {
 func TestCheckRelPathRejectsGlobs(t *testing.T) {
 	t.Parallel()
 
-	for _, p := range []string{"src/*.go", "src/**", "a?b", "a?b", "pkg/[ab]/x.go", "*.tmp"} {
+	for _, p := range []string{"src/*.go", "src/**", "a?b", "pkg/[ab]/x.go", "*.tmp"} {
 		t.Run(p, func(t *testing.T) {
 			err := checkRelPath(p)
 			if err == nil {
@@ -655,6 +655,8 @@ func TestScriptUsesImplement(t *testing.T) {
 	reviewOnly := []byte("def main():\n    return agent(\"p\", model=\"m\")\n")
 	direct := []byte("def main():\n    return implement(\"p\", model=\"m\", paths=[\"a\"], checks=[\"c\"])\n")
 	local := []byte("def implement(x):\n    return x\ndef main():\n    return implement(1)\n")
+	alias := []byte("def main():\n    fn = implement\n    return fn(\"p\", model=\"m\", paths=[\"a\"], checks=[\"c\"])\n")
+	shadowAlias := []byte("def main():\n    implement = 1\n    fn = implement\n    return fn\n")
 	helper := []byte("def run(m):\n    return implement(\"p\", model=m, paths=[\"a\"], checks=[\"c\"])\n")
 	rootLoading := []byte("load(\"@drover/helper\", \"run\")\ndef main():\n    return run(\"m\")\n")
 
@@ -667,6 +669,8 @@ func TestScriptUsesImplement(t *testing.T) {
 		{"review only", reviewOnly, nil, false},
 		{"root implement", direct, nil, true},
 		{"local named implement", local, nil, false},
+		{"aliased implement", alias, nil, true},
+		{"aliased local shadow", shadowAlias, nil, false},
 		{"module implement", rootLoading, map[string][]byte{"@drover/helper": helper}, true},
 		{"module without implement", rootLoading, map[string][]byte{"@drover/helper": reviewOnly}, false},
 	} {

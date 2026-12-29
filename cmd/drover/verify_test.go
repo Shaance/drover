@@ -421,27 +421,67 @@ func TestCLIImplementE2E(t *testing.T) {
 	}
 }
 
-// TestCLIImplementMetaVersion4: a script calling implement() writes
-// meta.json version 4 (a v3 drover would skip the repair turn), while
-// review-only scripts keep their pre-v4 versions, and a legacy v3 run resumes
-// with DirectRepair off.
+// directRepairPhase1Rules is the stub scenario for a direct implement() call
+// whose turn-1 check fails (a/check.txt is absent) and whose repair resume is
+// permanently rejected (exit 2, data null): the attempt stays open with the
+// turn-1 verify_failed outcome and the delta brief saved, the exact crash
+// window a resume re-enters.
+func directRepairPhase1Rules() []herdertest.Rule {
+	two := 2
+	return []herdertest.Rule{
+		{Cmd: "dispatch", CreateRun: true, SetState: "finished",
+			WorktreeEdits: []herdertest.FileEdit{{Path: "a/one.txt", Content: "ok\n"}}},
+		{Cmd: "wait"},
+		{Cmd: "verify"},
+		{Cmd: "resume", Exit: &two,
+			Envelope: json.RawMessage(`{"ok":false,"data":null,"error":"brief rejected"}`)},
+	}
+}
+
+// directRepairPhase2Rules is the recovery scenario: the repair resume writes
+// a/check.txt so the turn-2 verify passes.
+func directRepairPhase2Rules() []herdertest.Rule {
+	return []herdertest.Rule{
+		{Cmd: "resume", SetReport: "fixed\n",
+			WorktreeEdits: []herdertest.FileEdit{{Path: "a/check.txt", Content: "ok\n"}}},
+		{Cmd: "verify"},
+	}
+}
+
+const directRepairImplementScript = `def main():
+    return implement("edit a", model="m", paths=["a"], checks=["test -f a/check.txt"], label="p1")
+`
+
+// TestCLIImplementMetaVersion4: a script calling implement() writes meta.json
+// version 4 and actually executes the one-turn verify repair: the attempt is
+// parked after a rejected resume, and the v4 resume re-sends the repair, whose
+// worktree edit makes turn-2 verify pass and settles ok (exit 0). Flipping the
+// DirectRepair version gate in engineFor to either constant breaks this test.
 func TestCLIImplementMetaVersion4(t *testing.T) {
 	t.Parallel()
 
-	// An implement() script gets version 4 even without budgets or modules.
-	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
-		{Cmd: "dispatch", WorktreeEdits: []herdertest.FileEdit{{Path: "a/one.txt", Content: "ok\n"}}},
-		{Cmd: "wait", SetState: "finished"},
-		{Cmd: "verify"},
-	}})
-	script := e.writeScript("impl.star", `def main():
-    return implement("edit a", model="m", paths=["a"], checks=["true"], label="p1")
-`)
-	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:v1"); code != 0 {
-		t.Fatalf("run exit %d\n%s", code, stderr)
-	}
+	e := newCLIEnv(t, herdertest.Scenario{Rules: directRepairPhase1Rules()})
+	script := e.writeScript("impl.star", directRepairImplementScript)
+	_, stderr, _ := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:v1")
+	runID := runIDFrom(t, stderr)
 	if got := e.readMeta(t, e.runDir())["version"]; got != float64(4) {
 		t.Errorf("implement() meta.json version = %v, want 4", got)
+	}
+	resumesBefore := e.logCount("resume")
+	verifiesBefore := e.logCount("verify")
+	e.scenario = herdertest.WriteScenario(t, t.TempDir(), herdertest.Scenario{Rules: directRepairPhase2Rules()})
+	if _, stderr, code := e.run("resume", runID); code != 0 {
+		t.Fatalf("v4 repair resume exit %d, want 0 (repair settles ok)\n%s", code, stderr)
+	}
+	if got := e.logCount("resume"); got != resumesBefore+1 {
+		t.Errorf("v4 repair resumes = %d, want %d (one repair turn executed)", got, resumesBefore+1)
+	}
+	if got := e.logCount("verify"); got != verifiesBefore+1 {
+		t.Errorf("v4 verifies = %d, want %d (turn-2 verify ran)", got, verifiesBefore+1)
+	}
+	// The repair settled ok, so result.json is on disk.
+	if _, err := os.Stat(filepath.Join(e.runDir(), "result.json")); err != nil {
+		t.Errorf("result.json missing after the settled repair: %v", err)
 	}
 	// A review-only script keeps version 1 (no budgets, no modules).
 	e2 := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
@@ -462,33 +502,36 @@ func TestCLIImplementMetaVersion4(t *testing.T) {
 }
 
 // TestCLIResumeLegacyVersionKeepsNoRepair: resuming a stored v3 run never
-// upgrades it into the v4 repair lifecycle; the run's DirectRepair stays off.
+// upgrades it into the v4 repair lifecycle. The same parked attempt is pinned
+// to legacy v3 and resumed against the scenario whose repair resume WOULD make
+// the check pass: with DirectRepair off the run executes ZERO repair turns and
+// settles terminal verify_failed (exit 3). Flipping the DirectRepair version
+// gate in engineFor to either constant breaks this test.
 func TestCLIResumeLegacyVersionKeepsNoRepair(t *testing.T) {
 	t.Parallel()
 
-	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
-	script := e.writeScript("one.star", oneAgentScript)
-	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1"); code != 0 {
-		t.Fatalf("run exit %d\n%s", code, stderr)
-	}
+	e := newCLIEnv(t, herdertest.Scenario{Rules: directRepairPhase1Rules()})
+	script := e.writeScript("impl.star", directRepairImplementScript)
+	_, stderr, _ := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:v1")
+	runID := runIDFrom(t, stderr)
 	runDir := e.runDir()
-	// Pin the stored meta to a legacy v3 (no repair lifecycle) and resume.
-	mp := metaPath(runDir)
-	data, err := os.ReadFile(mp)
+	// Pin the stored meta to legacy v3 (no repair lifecycle) and resume.
+	m, err := readMeta(runDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacy := bytes.Replace(data, []byte(`"version": 1`), []byte(`"version": 3`), 1)
-	if bytes.Equal(legacy, data) {
-		t.Fatal(`"version": 1 not found in meta.json`)
-	}
-	if err := os.WriteFile(mp, legacy, 0o644); err != nil {
+	m.Version = 3
+	if err := writeMeta(runDir, m); err != nil {
 		t.Fatal(err)
 	}
-	if _, stderr, code := e.run("resume", e.runs()[0]); code != 0 {
-		t.Fatalf("legacy resume exit %d\n%s", code, stderr)
+	resumesBefore := e.logCount("resume")
+	e.scenario = herdertest.WriteScenario(t, t.TempDir(), herdertest.Scenario{Rules: directRepairPhase2Rules()})
+	if _, stderr, code := e.run("resume", runID); code != 3 {
+		t.Fatalf("legacy v3 resume exit %d, want 3 (terminal verify_failed, no repair)\n%s", code, stderr)
 	}
-	// A v3 run with no modules and no budget stays at version 3 (never 4).
+	if got := e.logCount("resume"); got != resumesBefore {
+		t.Errorf("legacy v3 repair resumes = %d, want %d (zero new repair turns)", got, resumesBefore)
+	}
 	if got := e.readMeta(t, runDir)["version"]; got != float64(3) {
 		t.Errorf("legacy v3 resume meta version = %v, want 3 (never silently upgraded to 4)", got)
 	}
@@ -563,6 +606,10 @@ func TestMetaPhasesStampedAndCleared(t *testing.T) {
 	// unresolved counts in Failed, so the Fix phase is incomplete.
 	if got[2].Name != "Fix" || got[2].Failed != 1 || got[2].Complete {
 		t.Errorf("phase 2 = %+v, want the unresolved call counted in Failed", got[2])
+	}
+	// rollupCalls agrees with meta.Phases: unresolved counts as failed there too.
+	if _, _, failed := rollupCalls(states); failed != 2 {
+		t.Errorf("rollupCalls failed = %d, want 2 (verify_failed + unresolved)", failed)
 	}
 
 	// End to end: the finished run's meta.json carries phases; resume clears them.

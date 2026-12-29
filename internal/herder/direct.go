@@ -110,11 +110,14 @@ func (b *Backend) RunDirect(ctx context.Context, call engine.DirectCall) (engine
 // exact same request. A permanent rejection fast-fails; a Go error leaves
 // the attempt open.
 func (b *Backend) CorrectDirect(ctx context.Context, call engine.DirectCall, prev engine.DirectOutcome, problem string) (engine.DirectOutcome, error) {
-	if err := b.writeDirectTurn1(call, prev); err != nil {
-		return engine.DirectOutcome{}, err
-	}
+	// The delta brief is written before the turn-1 record so a crash between
+	// the two local writes can never lose the <failure_output> block on
+	// recovery: the record's presence is what marks the repair as sent.
 	fixPath, err := b.writeDirectDelta(call, problem, prev.RepairOutput)
 	if err != nil {
+		return engine.DirectOutcome{}, err
+	}
+	if err := b.writeDirectTurn1(call, prev); err != nil {
 		return engine.DirectOutcome{}, err
 	}
 	fixID, err := b.requestID(call.Key, call.Attempt, "/fix")
@@ -124,17 +127,16 @@ func (b *Backend) CorrectDirect(ctx context.Context, call engine.DirectCall, pre
 	// Register the known run before the send so an interrupt during the
 	// resume still lists it.
 	b.register(prev.RunRef)
-	defer b.unregister(prev.RunRef)
 	args := []string{prev.RunRef, "--brief", fixPath, "--request-id", fixID}
 	launch, err := b.sendLaunch(ctx, directResumeLaunch(fixID), args)
 	if err != nil {
 		return engine.DirectOutcome{}, err
 	}
 	if launch.failed != nil {
+		b.unregister(prev.RunRef)
 		return engine.DirectFailed("", launch.failed.RunRef, prev.Worktree, launch.failed.Error), nil
 	}
 	b.register(launch.runID)
-	defer b.unregister(launch.runID)
 	if call.OnLaunched != nil {
 		call.OnLaunched(launch.runID)
 	}
@@ -142,14 +144,23 @@ func (b *Backend) CorrectDirect(ctx context.Context, call engine.DirectCall, pre
 	// empty report never fails the turn.
 	out, err := b.waitSettled(ctx, launch.runID, b.cfg.Deadline, false, launch.turn, true)
 	if err != nil {
+		// The attempt stays open and the live run stays registered so the
+		// Ctrl-C pause message lists it.
 		return engine.DirectOutcome{}, err
 	}
 	switch out.Status() {
 	case engine.StatusOK:
-		return b.verifyDirect(ctx, call, launch, out.Text, out.Usage)
+		verified, err := b.verifyDirect(ctx, call, launch, out.Text, out.Usage)
+		if err != nil {
+			return engine.DirectOutcome{}, err
+		}
+		b.unregister(launch.runID)
+		return verified, nil
 	case engine.StatusFailed:
+		b.unregister(launch.runID)
 		return b.failedDirectOutcome(ctx, call, launch, out), nil
 	case engine.StatusUnresolved:
+		b.unregister(launch.runID)
 		return engine.DirectUnresolved(out.RunRef), nil
 	}
 	return engine.DirectOutcome{}, fmt.Errorf("direct call %s: repair turn settled with no usable state; the attempt stays open", call.Path)
