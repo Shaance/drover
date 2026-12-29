@@ -5,7 +5,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/Shaance/drover/internal/engine"
@@ -51,13 +50,36 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "drover: %v\n", err)
 			return 2
 		}
+		// An explicit <run> combined with --repo must belong to that repo.
+		if cli.Repo != "" {
+			if m, merr := readMeta(res.dir); merr == nil && m.Repo != "" {
+				if canon, cerr := canonicalRepo(cli.Repo); cerr == nil && m.Repo != canon {
+					return fail(stderr, 2, "run %s belongs to repo %s, not %s", res.id, m.Repo, cli.Repo)
+				}
+			}
+		}
 		if watch {
 			return watchStatusV(res.dir, res.id, interval, all, jsonOut, verbose, stdout, stderr)
 		}
 		return renderOneRun(res.dir, res.id, res.repo, all, jsonOut, verbose, stdout, stderr)
 	}
 
-	// No run argument: the multi-run matrix.
+	// No run argument with --json: resolve one run with the caller's repo
+	// precedence (--repo, else cwd) exactly like resolveRun always has; -w
+	// streams NDJSON frames until the run settles, never a one-shot exit.
+	if jsonOut {
+		res, err := resolveRun("", false, cli.Repo, stateDir)
+		if err != nil {
+			fmt.Fprintf(stderr, "drover: %v\n", err)
+			return 2
+		}
+		if watch {
+			return watchStatusV(res.dir, res.id, interval, all, true, verbose, stdout, stderr)
+		}
+		return renderOneRun(res.dir, res.id, res.repo, all, true, verbose, stdout, stderr)
+	}
+
+	// No run argument, human output: the multi-run matrix.
 	live, err := scanLiveRuns(stateDir, cli.Repo)
 	if err != nil {
 		fmt.Fprintf(stderr, "drover: %v\n", err)
@@ -65,14 +87,10 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	}
 	switch len(live) {
 	case 0:
-		if jsonOut {
-			fmt.Fprintf(stderr, "drover: no live runs anywhere; pass a run ID explicitly (drover ls lists runs)\n")
-			return 2
-		}
 		if watch {
 			return watchWaitForRun(stateDir, cli.Repo, interval, all, verbose, stdout, stderr)
 		}
-		return showRecentRuns(stateDir, stdout, stderr)
+		return showRecentRuns(stateDir, cli.Repo, stdout, stderr)
 	case 1:
 		row := live[0]
 		dir := runDirPath(stateDir, row.RunID)
@@ -85,24 +103,13 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		if canon, cerr := canonicalRepo(scope); cerr == nil && row.Repo != canon {
 			repo = row.Repo
 		}
-		if jsonOut {
-			return renderOneRun(dir, row.RunID, repo, all, true, verbose, stdout, stderr)
-		}
 		if watch {
-			return watchMultiRun(stateDir, cli.Repo, interval, all, verbose, stdout, stderr)
+			return watchMultiRun(stateDir, cli.Repo, live, interval, all, verbose, stdout, stderr)
 		}
 		return renderOneRun(dir, row.RunID, repo, all, false, verbose, stdout, stderr)
 	default:
-		if jsonOut {
-			ids := make([]string, 0, len(live))
-			for _, r := range live {
-				ids = append(ids, r.RunID)
-			}
-			fmt.Fprintf(stderr, "drover: multiple live runs: %s; pass one explicitly\n", strings.Join(ids, " "))
-			return 2
-		}
 		if watch {
-			return watchMultiRun(stateDir, cli.Repo, interval, all, verbose, stdout, stderr)
+			return watchMultiRun(stateDir, cli.Repo, live, interval, all, verbose, stdout, stderr)
 		}
 		return renderMultiRun(stateDir, live, all, verbose, stdout, stderr)
 	}
@@ -153,11 +160,26 @@ func renderMultiRun(stateDir string, live []runRow, all, verbose bool, stdout, s
 }
 
 // showRecentRuns renders the recent-runs table for a no-argument status when
-// no run is live anywhere (the matrix's zero-live case).
-func showRecentRuns(stateDir string, stdout, stderr io.Writer) int {
+// no run is live anywhere (the matrix's zero-live case). A non-empty
+// repoFilter restricts the history to that one canonical repo BEFORE the
+// table is capped at 10 rows, so --repo never shows another repo's runs.
+func showRecentRuns(stateDir, repoFilter string, stdout, stderr io.Writer) int {
 	rows, err := scanRuns(stateDir)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
+	}
+	if repoFilter != "" {
+		canon, cerr := canonicalRepo(repoFilter)
+		if cerr != nil {
+			return fail(stderr, 2, "%v", cerr)
+		}
+		var scoped []runRow
+		for _, r := range rows {
+			if r.Repo == canon {
+				scoped = append(scoped, r)
+			}
+		}
+		rows = scoped
 	}
 	if len(rows) == 0 {
 		fmt.Fprintln(stdout, "no runs yet; drover run <script> starts one")

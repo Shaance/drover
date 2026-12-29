@@ -216,37 +216,46 @@ func renderPlanTree(b *strings.Builder, s *snapshot, byPhase map[string][]*callV
 			nameWidth = w
 		}
 	}
-	for _, ps := range s.Plan {
-		glyph := planGlyphs[ps.Status]
-		var hint string
+	// Stage hint column: counts for stages with calls, a word hint for the
+	// rest (skipped optional stages say so explicitly). Hints pad to the
+	// widest one so the elapsed column stays aligned across mixed count
+	// widths like 1/1 vs 19/32.
+	hints := make([]string, len(s.Plan))
+	hintWidth := 0
+	for i, ps := range s.Plan {
 		switch ps.Status {
 		case planDone, planActive, planFailed:
-			hint = fmt.Sprintf("%d/%d", ps.Done, ps.Seen)
+			hints[i] = fmt.Sprintf("%d/%d", ps.Done, ps.Seen)
 		case planPending:
 			if ps.Optional {
-				hint = "(if needed)"
+				hints[i] = "(if needed)"
 			} else {
-				hint = "(pending)"
+				hints[i] = "(pending)"
 			}
+		case planSkipped:
+			hints[i] = "(skipped)"
 		}
+		if w := cellWidth(hints[i]); w > hintWidth {
+			hintWidth = w
+		}
+	}
+	for i, ps := range s.Plan {
+		glyph := planGlyphs[ps.Status]
+		hint := hints[i]
 		elapsed := ""
 		if ps.WallS > 0 {
 			elapsed = ageString(secs(ps.WallS))
 		}
 		if o.Compact {
 			line := fmt.Sprintf("%s %s", glyph, padRight(ps.Name, nameWidth))
-			if hint != "" {
-				line += "  " + hint
-			}
 			if elapsed != "" {
-				line += "  " + elapsed
+				line += "  " + padRight(hint, hintWidth) + "  " + elapsed
+			} else {
+				line += "  " + hint
 			}
 			b.WriteString(line + "\n")
 		} else {
-			line := fmt.Sprintf("%s %s", glyph, ps.Name)
-			if hint != "" {
-				line += "  " + hint
-			}
+			line := fmt.Sprintf("%s %s  %s", glyph, ps.Name, hint)
 			if elapsed != "" {
 				line += " · " + elapsed
 			}
@@ -304,6 +313,26 @@ func cellWidth(s string) int {
 		}
 	}
 	return w
+}
+
+// ellipsize shortens s to at most width display cells, ending with an
+// ellipsis, so an over-long label cannot push the state column out of
+// alignment.
+func ellipsize(s string, width int) string {
+	if width < 1 || cellWidth(s) <= width {
+		return s
+	}
+	var b strings.Builder
+	w := 0
+	for _, r := range s {
+		cw := cellWidth(string(r))
+		if w+cw > width-1 {
+			break
+		}
+		b.WriteRune(r)
+		w += cw
+	}
+	return b.String() + "…"
 }
 
 // padRight pads s with spaces to the given display cell width.
@@ -510,6 +539,9 @@ var compactGlyphs = map[callState]string{
 // align cleanly.
 func renderCallCompact(c *callView, now time.Time, dup bool, labelWidth, stateWidth, elapsedWidth int) string {
 	name := compactDisplayName(c, dup)
+	if cellWidth(name) > labelWidth {
+		name = ellipsize(name, labelWidth)
+	}
 	g := compactGlyphs[c.State]
 	if c.Superseded {
 		return fmt.Sprintf("%s %s  superseded (attempt %d, by attempt %d) · request ID %s", g, name, c.Attempt, c.supersededBy, c.reqID)

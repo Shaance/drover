@@ -1197,3 +1197,178 @@ func TestStatusWatchWaitsForNextRun(t *testing.T) {
 		t.Errorf("status -w exit %d, want 0 on Ctrl-C\nstdout:\n%s\nstderr:\n%s", code, c.stdout, c.stderr)
 	}
 }
+
+// TestStatusWatchJSONStreamsNDJSON: "drover status -w --json" with one live
+// run in the cwd repo (while another repo also has a live run) resolves the
+// cwd run with resolveRun precedence and streams NDJSON frames until Ctrl-C;
+// it never exits after a single one-shot snapshot.
+func TestStatusWatchJSONStreamsNDJSON(t *testing.T) {
+	t.Parallel()
+	e := newCLIEnv(t, herdertest.Scenario{})
+	now := time.Now().UTC()
+	at := func(d time.Duration) string { return now.Add(-d).UTC().Format(time.RFC3339Nano) }
+	canon, err := canonicalRepo(e.repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := t.TempDir()
+	otherCanon, err := canonicalRepo(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := craftRun(t, e, "run-j1", &meta{Status: "running", Repo: canon, Started: at(time.Minute), ScriptName: "ship.star"})
+	lock, err := proc.TryLock(lockPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	// A second live run in a different repo must not steal the resolution.
+	dir2 := craftRun(t, e, "run-j2", &meta{Status: "running", Repo: otherCanon, Started: at(time.Minute), ScriptName: "ship.star"})
+	lock2, err := proc.TryLock(lockPath(dir2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock2.Close()
+
+	c := e.startChildDir(e.repo, "status", "-w", "--json", "--interval", "100ms")
+	// Two or more NDJSON lines prove a stream, not a one-shot exit.
+	waitForCondition(t, "2 NDJSON frames", func() bool {
+		return strings.Count(c.stdout.String(), "\n") >= 2
+	})
+	for _, ln := range strings.Split(strings.TrimSpace(c.stdout.String()), "\n") {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(ln), &m); err != nil || m["run_id"] != "run-j1" {
+			t.Errorf("line not a snapshot of the cwd run run-j1: %v %s", err, ln)
+		}
+	}
+	if err := c.cmd.Process.Signal(syscall.SIGINT); err != nil {
+		t.Fatalf("signalling: %v", err)
+	}
+	if code := c.wait(t); code != 0 {
+		t.Errorf("status -w --json exit %d, want 0 on Ctrl-C\nstdout:\n%s\nstderr:\n%s", code, c.stdout, c.stderr)
+	}
+}
+
+// TestStatusRepoFiltersRecentFallback: "drover status --repo <dir>" with no
+// live runs in <dir> (while another repo has live and recent runs) filters
+// the recent-runs fallback to <dir> strictly, before the 10-row cap.
+func TestStatusRepoFiltersRecentFallback(t *testing.T) {
+	t.Parallel()
+	e := newCLIEnv(t, herdertest.Scenario{})
+	now := time.Now().UTC()
+	at := func(d time.Duration) string { return now.Add(-d).UTC().Format(time.RFC3339Nano) }
+	canon, err := canonicalRepo(e.repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := t.TempDir()
+	otherCanon, err := canonicalRepo(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 12 newer settled runs in the other repo would fill the whole 10-row
+	// table if the repo filter ran after the cap.
+	for i := 0; i < 12; i++ {
+		craftRun(t, e, fmt.Sprintf("run-other-%02d", i), &meta{Status: "ok", Repo: otherCanon, Started: at(time.Duration(i) * time.Minute), ScriptName: "ship.star"})
+	}
+	// One live run in the other repo: --repo must still fall back to the
+	// target repo's own recent history.
+	dirLive := craftRun(t, e, "run-other-live", &meta{Status: "running", Repo: otherCanon, Started: at(time.Minute), ScriptName: "ship.star"})
+	lock, err := proc.TryLock(lockPath(dirLive))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	// Two older settled runs in the target repo.
+	for _, id := range []string{"run-mine-1", "run-mine-2"} {
+		craftRun(t, e, id, &meta{Status: "ok", Repo: canon, Started: at(30 * time.Minute), ScriptName: "ship.star"})
+	}
+
+	stdout, stderr, code := runInDir(e, e.repo, "status", "--repo", e.repo)
+	if code != 0 {
+		t.Fatalf("status --repo exit %d, stderr %q", code, stderr)
+	}
+	for _, id := range []string{"run-mine-1", "run-mine-2"} {
+		if !strings.Contains(stdout, id) {
+			t.Errorf("recent fallback missing %s:\n%s", id, stdout)
+		}
+	}
+	if strings.Contains(stdout, "run-other-") {
+		t.Errorf("recent fallback leaked the other repo's runs:\n%s", stdout)
+	}
+}
+
+// TestPlanCleanCouncilCheckSkipped: a completed clean council run (status
+// ok, latest phase "check", zero check calls) projects the optional check?
+// stage as skipped, never active (0/0): latestPhase only counts while the
+// run is running.
+func TestPlanCleanCouncilCheckSkipped(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	at := func(d time.Duration) time.Time { return now.Add(-d) }
+	calls := []*callView{
+		{Path: "main/c0", Key: "k1", Phase: "review", State: stOK, Attempt: 1, startedAt: at(10 * time.Minute), settled: at(9 * time.Minute), ElapsedS: 60},
+	}
+	// council.star declares plan(["review", "check?"]); the run finished ok
+	// after phase("check") with no check calls journaled.
+	s := planFixture(t,
+		[]engine.PlanStage{{Name: "review"}, {Name: "check", Optional: true}},
+		calls, "check", "ok")
+
+	if s.Plan[0].Status != planDone {
+		t.Errorf("review = %s, want done", s.Plan[0].Status)
+	}
+	if s.Plan[1].Status != planSkipped {
+		t.Errorf("check = %s, want skipped (zero-call optional stage on a finished ok run)", s.Plan[1].Status)
+	}
+	out := renderText(s, renderOpts{Compact: true}, now)
+	if !strings.Contains(out, "(skipped)") {
+		t.Errorf("plan tree missing the (skipped) hint:\n%s", out)
+	}
+	if strings.Contains(out, "0/0") {
+		t.Errorf("zero-call check stage rendered with an active 0/0 count:\n%s", out)
+	}
+}
+
+// TestCompactLongLabelTruncatesAligned: a label longer than the 32-cell
+// label column is ellipsized so the state and elapsed columns stay strictly
+// aligned with shorter rows.
+func TestCompactLongLabelTruncatesAligned(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	long := strings.Repeat("x", 40)
+	s := &snapshot{
+		RunID: "run0001", Script: "wave.star", Status: "running", Alive: true, hasMeta: true,
+		Calls: []*callView{
+			{Path: "main/a0", Key: "k1", Label: long, Phase: "Wave", State: stOK, Attempt: 1, ElapsedS: 5},
+			{Path: "main/a1", Key: "k2", Label: "short", Phase: "Wave", State: stRunning, Attempt: 1, ElapsedS: 120, noStream: true},
+		},
+		Phases: []*phaseView{{Name: "Wave", Done: 1, Seen: 2}},
+	}
+	out := renderText(s, renderOpts{Compact: true}, now)
+	if !strings.Contains(out, "…") {
+		t.Errorf("long label not ellipsized:\n%s", out)
+	}
+	if strings.Contains(out, long) {
+		t.Errorf("long label rendered in full:\n%s", out)
+	}
+	// The state column must start at the same cell offset on both rows.
+	var okRow, runRow string
+	for _, ln := range strings.Split(out, "\n") {
+		if strings.Contains(ln, "✓") {
+			okRow = ln
+		}
+		if strings.Contains(ln, "●") {
+			runRow = ln
+		}
+	}
+	if okRow == "" || runRow == "" {
+		t.Fatalf("missing call rows:\n%s", out)
+	}
+	stateOff := func(line, state string) int {
+		return cellWidth(line[:strings.Index(line, state)])
+	}
+	if stateOff(okRow, "ok") != stateOff(runRow, "running") {
+		t.Errorf("state column misaligned:\n%q\n%q", okRow, runRow)
+	}
+}

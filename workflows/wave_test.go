@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -649,5 +650,34 @@ func TestWaveResumeReviewStability(t *testing.T) {
 		if c.Path != wantPath[c.Options.Label] {
 			t.Errorf("resume call %s path %q, want its fixed slot %q", c.Options.Label, c.Path, wantPath[c.Options.Label])
 		}
+	}
+}
+
+// TestWaveCustomPhaseMatchesPlan: a custom phase arg renames the declared
+// plan's implement stage to match, keeping review? optional.
+func TestWaveCustomPhaseMatchesPlan(t *testing.T) {
+	argsJSON := `{
+		"phase": "build",
+		"default_model": "opus",
+		"default_effort": "high",
+		"packets": [
+			{"id": "p1", "prompt": "Implement A.", "paths": ["a"], "checks": ["make a"]}
+		]
+	}`
+	outcomes := map[string]engine.DirectOutcome{
+		"p1": engine.DirectOK("", "run-p1", "/wt/p1", engine.VerifyReceipt{
+			Verdict: "pass", ScopeOK: true,
+			Checks:       []engine.CheckResult{{Cmd: "make a", ExitCode: intp(0), Passed: true}},
+			ChangedFiles: []string{"a/x.go"},
+		}),
+	}
+	h := newWaveRun(t, argsJSON, outcomes, nil)
+	h.run()
+	want := []engine.PlanStage{{Name: "build"}, {Name: "review", Optional: true}}
+	if got := planStages(t, h.cfg.RunDir); !reflect.DeepEqual(got, want) {
+		t.Errorf("plan stages = %v, want %v", got, want)
+	}
+	if !strings.Contains(h.progress.String(), "phase: build\n") {
+		t.Errorf("progress %q misses the custom phase", h.progress.String())
 	}
 }

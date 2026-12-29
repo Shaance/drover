@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -340,4 +341,43 @@ func TestPanelDuplicateArtifact(t *testing.T) {
 // result bytes, and the resume makes zero executor calls.
 func TestPanelReplay(t *testing.T) {
 	checkReplay(t, "panel.star", panelArgs(), panelReports())
+}
+
+// planStages returns the stages of a run's declared plan([...]) read back
+// from its progress.jsonl telemetry, failing when no plan event was emitted.
+func planStages(t *testing.T, runDir string) []engine.PlanStage {
+	t.Helper()
+	events, err := engine.ReadProgress(runDir)
+	if err != nil {
+		t.Fatalf("reading progress.jsonl: %v", err)
+	}
+	for _, e := range events {
+		if e.Type == engine.ProgressPlan {
+			return e.Stages
+		}
+	}
+	t.Fatalf("no plan event in %s", runDir)
+	return nil
+}
+
+// TestPanelCustomPhaseMatchesPlan: a custom phase arg renames the declared
+// plan's only stage to match the phase the run actually enters.
+func TestPanelCustomPhaseMatchesPlan(t *testing.T) {
+	argsJSON := `{
+		"phase": "council",
+		"prompt": "Decide: do we ship the retry policy change?",
+		"members": [
+			{"model": "opus", "effort": "max", "role": "Decider"}
+		]
+	}`
+	reports := map[string]string{"opus": "Ship it.\n"}
+	h := newScriptRun(t, "panel.star", argsJSON, reports, nil, nil)
+	h.run()
+	want := []engine.PlanStage{{Name: "council"}}
+	if got := planStages(t, h.cfg.RunDir); !reflect.DeepEqual(got, want) {
+		t.Errorf("plan stages = %v, want %v", got, want)
+	}
+	if !strings.Contains(h.progress.String(), "phase: council\n") {
+		t.Errorf("progress %q misses the custom phase", h.progress.String())
+	}
 }

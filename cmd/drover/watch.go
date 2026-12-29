@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 )
@@ -122,7 +123,7 @@ func watchWaitForRun(stateDir, repoFilter string, interval time.Duration, all, v
 				return 2
 			}
 			if len(live) > 0 {
-				return watchMultiRun(stateDir, repoFilter, interval, all, verbose, stdout, stderr)
+				return watchMultiRun(stateDir, repoFilter, live, interval, all, verbose, stdout, stderr)
 			}
 		}
 	}
@@ -131,16 +132,31 @@ func watchWaitForRun(stateDir, repoFilter string, interval time.Duration, all, v
 // watchMultiRun live-watches every active run stacked together, repainting
 // every interval. New live runs are auto-added; runs that finish during the
 // watch stay visible with their final status until all settle or Ctrl-C.
-func watchMultiRun(stateDir, repoFilter string, interval time.Duration, all, verbose bool, stdout, stderr io.Writer) int {
+// initial seeds the tracked set with the caller's discovered live runs, so
+// a run finishing before the first tick still settles on terminal metadata.
+func watchMultiRun(stateDir, repoFilter string, initial []runRow, interval time.Duration, all, verbose bool, stdout, stderr io.Writer) int {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT)
 	defer signal.Stop(sig)
 	tty := isTTY(stdout)
 	var prevLines int
-	// tracked holds every run seen during the watch, including ones that
-	// have since finished, so a settled run stays visible until the end.
-	tracked := map[string]bool{}
+	// settled tracks every run seen during the watch, including finished
+	// ones, so they stay visible until the end. A run counts as settled
+	// ONLY on terminal metadata (meta.json present, status != "running"):
+	// a transient snapshot error or orphaned lock release never settles it.
+	settled := map[string]bool{}
+	repoOf := map[string]string{}
 	var order []string
+	seed := func(rows []runRow) {
+		for _, r := range rows {
+			if _, ok := settled[r.RunID]; !ok {
+				settled[r.RunID] = false
+				repoOf[r.RunID] = r.Repo
+				order = append(order, r.RunID)
+			}
+		}
+	}
+	seed(initial)
 
 	emit := func(now time.Time) int {
 		live, err := scanLiveRuns(stateDir, repoFilter)
@@ -148,44 +164,54 @@ func watchMultiRun(stateDir, repoFilter string, interval time.Duration, all, ver
 			fmt.Fprintf(stderr, "drover: %v\n", err)
 			return 2
 		}
-		for _, r := range live {
-			if !tracked[r.RunID] {
-				tracked[r.RunID] = true
-				order = append(order, r.RunID)
-			}
-		}
+		seed(live)
 		// Build snapshots for all tracked runs; finished ones keep their
 		// final frame visible.
 		var b []string
-		activeCount := 0
+		active := 0
 		for _, id := range order {
 			s, err := buildSnapshot(runDirPath(stateDir, id), id, now, false)
 			if err != nil {
+				if !settled[id] {
+					active++ // transient read error: still active, not settled
+				}
 				continue
 			}
-			if s.Status == "running" && s.Alive {
-				activeCount++
+			if s.hasMeta && s.Status != "running" {
+				settled[id] = true
+			}
+			if !settled[id] {
+				active++
 			}
 			block := renderText(s, renderOpts{All: all, Watch: true, Compact: tty && !verbose, Interval: interval}, now)
-			b = append(b, fmt.Sprintf("── %s ──\n%s", id, block))
+			b = append(b, fmt.Sprintf("── %s (%s) ──\n%s", id, filepath.Base(repoOf[id]), block))
 		}
-		if activeCount == 0 && len(order) > 0 {
+		var out string
+		code := -1
+		if active == 0 && len(order) > 0 {
 			// All tracked runs have settled: print the final frame once and exit.
-			out := fmt.Sprintf("all runs settled\n%s", joinBlocks(b))
-			if tty {
-				repaint(stdout, &prevLines, out)
-			} else {
-				fmt.Fprint(stdout, out)
+			out = "all runs settled\n" + joinBlocks(b)
+			code = 0
+		} else {
+			header := fmt.Sprintf("%d live runs", active)
+			if active == 1 {
+				header = "1 live run"
 			}
-			return 0
+			out = header + "\n" + joinBlocks(b)
 		}
-		out := fmt.Sprintf("%d live runs\n%s", activeCount, joinBlocks(b))
 		if tty {
+			// Truncate to the terminal width and clamp the frame height so
+			// the cursor-up repaint accounting never drifts on wrapped or
+			// tall frames, exactly like the single-run watch.
+			if f, ok := stdout.(*os.File); ok {
+				out = truncateLines(out, termWidth(f))
+				out = boundFrame(out, termHeight(f)-1)
+			}
 			repaint(stdout, &prevLines, out)
 		} else {
 			fmt.Fprint(stdout, out)
 		}
-		return -1
+		return code
 	}
 
 	if code := emit(time.Now()); code >= 0 {

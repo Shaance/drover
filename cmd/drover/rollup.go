@@ -115,7 +115,8 @@ func phaseComplete(calls []*callView) bool {
 //   - failed: any call in the stage settled failed, verify_failed or
 //     unresolved (never marked done, per the fail-closed rule);
 //   - done: at least one call and every call settled ok or schema_null;
-//   - active: the stage is the latest phase() title or has open/queued calls;
+//   - active: the stage is the latest phase() title while the run is still
+//     running, or has open/queued calls;
 //   - skipped: optional stages only, when a later planned stage has started
 //     or the run finished ok (never on interrupted/error);
 //   - pending: everything else.
@@ -141,10 +142,15 @@ func (s *snapshot) projectPlan() {
 	// phaseStarted reports whether any call has been seen in the named phase.
 	phaseStarted := func(name string) bool { return len(byPhase[name]) > 0 }
 	// laterStarted reports whether any planned stage after index i has
-	// started (has calls or is the current phase).
+	// started (has calls, or is the current phase while the run is live:
+	// latestPhase is only meaningful on a running run, never on a finished
+	// one whose last phase title must not resurrect a zero-call stage).
 	laterStarted := func(i int) bool {
 		for j := i + 1; j < len(s.rawPlan); j++ {
-			if phaseStarted(s.rawPlan[j].Name) || s.rawPlan[j].Name == s.latestPhase {
+			if phaseStarted(s.rawPlan[j].Name) {
+				return true
+			}
+			if s.Status == "running" && s.rawPlan[j].Name == s.latestPhase {
 				return true
 			}
 		}
@@ -186,7 +192,7 @@ func (s *snapshot) projectPlan() {
 			stage.Status = planFailed
 		case allSuccess:
 			stage.Status = planDone
-		case ps.Name == s.latestPhase || hasOpen:
+		case hasOpen || (s.Status == "running" && ps.Name == s.latestPhase):
 			stage.Status = planActive
 		case ps.Optional && (laterStarted(i) || runOK):
 			stage.Status = planSkipped

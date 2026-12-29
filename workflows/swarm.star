@@ -32,8 +32,9 @@ def task_thunk(prompt, model, effort, schema, label, artifact):
     return lambda: agent(prompt, model=model, effort=effort, schema=schema, label=label, artifact=artifact)
 
 def main():
-    plan(["swarm"])
-    phase(args.get("phase") or "swarm")
+    p = args.get("phase") or "swarm"
+    plan([p, "synthesize?"])
+    phase(p)
     tasks = args.get("tasks")
     if not tasks:
         fail("swarm: args needs a non-empty tasks list")

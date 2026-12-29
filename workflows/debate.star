@@ -59,7 +59,7 @@ def thunk(prompt, model, effort, schema, label, artifact):
     return lambda: agent(prompt, model=model, effort=effort, schema=schema, label=label, artifact=artifact)
 
 def main():
-    plan(["round-1", "round-2", "synthesis"])
+    plan(["round-1", "round-2", "synthesis?"])
     phase("round-1")
     brief = brief_section()
     members = args.get("members")

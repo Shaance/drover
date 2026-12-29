@@ -2,6 +2,7 @@ package workflows
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -285,4 +286,27 @@ func TestSwarmDuplicateArtifact(t *testing.T) {
 // result bytes, and the resume makes zero executor calls.
 func TestSwarmReplay(t *testing.T) {
 	checkReplay(t, "swarm.star", swarmSynArgs(), swarmSynReports())
+}
+
+// TestSwarmCustomPhaseMatchesPlan: a custom phase arg renames the declared
+// plan's first stage to match, keeping synthesize? optional.
+func TestSwarmCustomPhaseMatchesPlan(t *testing.T) {
+	argsJSON := `{
+		"phase": "audit",
+		"default_model": "opus",
+		"default_effort": "high",
+		"tasks": [
+			{"id": "t1", "prompt": "Audit the auth module."}
+		]
+	}`
+	reports := map[string]string{"t1": "Auth audit.\n"}
+	h := newScriptRun(t, "swarm.star", argsJSON, reports, nil, nil)
+	h.run()
+	want := []engine.PlanStage{{Name: "audit"}, {Name: "synthesize", Optional: true}}
+	if got := planStages(t, h.cfg.RunDir); !reflect.DeepEqual(got, want) {
+		t.Errorf("plan stages = %v, want %v", got, want)
+	}
+	if !strings.Contains(h.progress.String(), "phase: audit\n") {
+		t.Errorf("progress %q misses the custom phase", h.progress.String())
+	}
 }
