@@ -25,35 +25,44 @@ func TestBuiltinNames(t *testing.T) {
 	}
 }
 
-// TestModuleSource: @drover/lib serves the shared library, @drover/<builtin>
-// serves each built-in, and unknown names are not ok. Repo and user
-// overrides can never hijack a @drover/ specifier.
+// TestModuleSource: @drover/<name> serves ONLY the pure library modules from
+// Lib (lib/*.star). Runnable entrypoints (ab_eval, panel, ship, swarm)
+// reference args/plan and can never compile as modules, so they return
+// ok=false. Traversal names are rejected. Repo and user overrides can never
+// hijack a @drover/ specifier.
 func TestModuleSource(t *testing.T) {
-	src, id, ok := ModuleSource("lib")
-	if !ok {
-		t.Fatalf("ModuleSource(lib) not ok")
-	}
-	if id != "@drover/lib" {
-		t.Errorf("ModuleSource(lib) id = %q, want @drover/lib", id)
-	}
-	if !bytes.Contains(src, []byte("def check_path")) {
-		t.Errorf("ModuleSource(lib) source missing check_path")
-	}
-	for _, name := range BuiltinNames() {
+	for _, name := range []string{"lib", "council", "wave", "debate", "race"} {
 		src, id, ok := ModuleSource(name)
 		if !ok {
-			t.Errorf("ModuleSource(%q) not ok", name)
+			t.Errorf("ModuleSource(%q) not ok, want ok (pure lib module)", name)
 			continue
 		}
 		if id != "@drover/"+name {
-			t.Errorf("ModuleSource(%q) id = %q", name, id)
+			t.Errorf("ModuleSource(%q) id = %q, want @drover/%s", name, id, name)
 		}
 		if len(src) == 0 {
 			t.Errorf("ModuleSource(%q) empty source", name)
 		}
 	}
-	if _, _, ok := ModuleSource("nope"); ok {
-		t.Errorf("ModuleSource(nope) ok, want not ok")
+	// Runnable entrypoints are NOT loadable as modules.
+	for _, name := range []string{"ab_eval", "ship", "panel", "swarm"} {
+		if _, _, ok := ModuleSource(name); ok {
+			t.Errorf("ModuleSource(%q) ok, want not ok (runnable entrypoint, not a pure module)", name)
+		}
+	}
+	// Traversal and unknown names are rejected.
+	for _, name := range []string{"nope", "..", "../lib", "a/b", `a\b`, "", "."} {
+		if _, _, ok := ModuleSource(name); ok {
+			t.Errorf("ModuleSource(%q) ok, want not ok", name)
+		}
+	}
+	// The lib source is the shared library with check_path.
+	src, _, ok := ModuleSource("lib")
+	if !ok {
+		t.Fatalf("ModuleSource(lib) not ok")
+	}
+	if !bytes.Contains(src, []byte("def check_path")) {
+		t.Errorf("ModuleSource(lib) source missing check_path")
 	}
 }
 
@@ -115,8 +124,8 @@ func TestBuiltinLoadParse(t *testing.T) {
 // TestLibModulesCompileClean: every embedded library module is pure (no
 // args, no plan(), no main() — enforced by the engine's module predeclared
 // surface, which excludes args and plan) and compiles cleanly with its own
-// transitive load graph. A user script loading each module by name must get
-// past compile.
+// transitive load graph. ValidateScript compiles the root and every resolved
+// module and runs static checks, returning any error directly.
 func TestLibModulesCompileClean(t *testing.T) {
 	// Each module loads one of its real exported symbols.
 	exports := map[string]string{
@@ -128,28 +137,18 @@ func TestLibModulesCompileClean(t *testing.T) {
 	}
 	for _, name := range []string{"lib", "council", "wave", "debate", "race"} {
 		t.Run(name, func(t *testing.T) {
-			_, id, ok := ModuleSource(name)
+			_, _, ok := ModuleSource(name)
 			if !ok {
 				t.Fatalf("ModuleSource(%q) not ok", name)
 			}
-			// A root script loading this module must compile cleanly. The
-			// engine's module predeclared surface excludes args and plan,
-			// so a non-pure module fails at resolve time here.
 			script := []byte("load(\"@drover/" + name + "\", \"" + exports[name] + "\")\ndef main():\n    return 1\n")
-			dir := t.TempDir()
-			cfg := engine.Config{
-				RunDir:       filepath.Join(dir, "run"),
-				WorkDir:      filepath.Join(dir, "work"),
-				Exec:         &fakeExec{},
-				Routes:       fakeResolver{},
-				Progress:     &bytes.Buffer{},
-				ModuleLookup: ModuleSource,
+			modules, err := engine.ResolveModules(script, t.TempDir(), "", ModuleSource)
+			if err != nil {
+				t.Fatalf("ResolveModules for load(@drover/%s): %v", name, err)
 			}
-			_, err := engine.Run(context.Background(), cfg, script, "test.star", json.RawMessage("{}"))
-			if _, statErr := os.Stat(filepath.Join(cfg.RunDir, "reports")); statErr != nil {
-				t.Fatalf("engine did not get past compile for load(@drover/%s) (run err: %v): %v", name, err, statErr)
+			if _, err := engine.ValidateScript(engine.Config{Routes: fakeResolver{}}, "test.star", script, modules); err != nil {
+				t.Fatalf("ValidateScript for load(@drover/%s): %v", name, err)
 			}
-			_ = id
 		})
 	}
 }
@@ -202,10 +201,14 @@ def main():
 		t.Fatalf("run 1: %v", err)
 	}
 	// Resume: same RunDir, fresh executor. Zero new calls, identical result.
-	cfg.Exec = &fakeExec{reports: reports}
+	fake2 := &fakeExec{reports: reports}
+	cfg.Exec = fake2
 	result2, err := engine.Run(context.Background(), cfg, script, "test.star", json.RawMessage("{}"))
 	if err != nil {
 		t.Fatalf("run 2: %v", err)
+	}
+	if n := len(fake2.calls); n != 0 {
+		t.Errorf("resume: got %d executor calls, want 0 (full replay)", n)
 	}
 	if !bytes.Equal(result1, result2) {
 		t.Errorf("resume result differs:\n run1: %s\n resume: %s", result1, result2)

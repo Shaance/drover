@@ -364,9 +364,29 @@ func TestABEvalContradictoryJudgeFailClosed(t *testing.T) {
 				t.Errorf("scores = %v/%v, want nil/nil (contradictory judge fails closed)",
 					r.Control.Score, r.Treatment.Score)
 			}
+			if r.Winner != "tie" {
+				t.Errorf("winner = %q, want tie (fail closed)", r.Winner)
+			}
+			if !r.Regression {
+				t.Errorf("regression = false, want true (fail closed)")
+			}
 			if res.Summary.ControlTotal != 0 || res.Summary.TreatmentTotal != 0 {
 				t.Errorf("totals = %d/%d, want 0/0 (contradictory row contributes nothing)",
 					res.Summary.ControlTotal, res.Summary.TreatmentTotal)
+			}
+			// The summary counters must agree with the fail-closed row:
+			// exactly one tie and one regression, zero wins either way.
+			if res.Summary.Ties != 1 {
+				t.Errorf("summary ties = %d, want 1 (contradictory row counts as tie)", res.Summary.Ties)
+			}
+			if res.Summary.Regressions != 1 {
+				t.Errorf("summary regressions = %d, want 1 (contradictory row counts as regression)", res.Summary.Regressions)
+			}
+			if res.Summary.TreatmentWins != 0 {
+				t.Errorf("summary treatment_wins = %d, want 0", res.Summary.TreatmentWins)
+			}
+			if res.Summary.ControlWins != 0 {
+				t.Errorf("summary control_wins = %d, want 0", res.Summary.ControlWins)
 			}
 		})
 	}
@@ -411,6 +431,8 @@ func TestABEvalConsistentTies(t *testing.T) {
 
 // TestABEvalJudgePromptContract: the recorded judge prompts carry the
 // owner_rationale and place X/Y correctly under swap=false vs swap=true.
+// Both the X and Y solution blocks are checked against distinct rationale
+// markers, so duplicating X into Y (or vice versa) fails the test.
 func TestABEvalJudgePromptContract(t *testing.T) {
 	t.Parallel()
 	reports := abEvalReports(2,
@@ -424,6 +446,16 @@ func TestABEvalJudgePromptContract(t *testing.T) {
 	h.run()
 
 	byLabel := callByLabel(h.fake.calls)
+	// solutionBlocks extracts the text of the "Solution X:" and "Solution Y:"
+	// blocks from a judge prompt.
+	solutionBlocks := func(prompt string) (xBlock, yBlock string) {
+		xIdx := strings.Index(prompt, "Solution X:")
+		yIdx := strings.Index(prompt, "Solution Y:")
+		if xIdx < 0 || yIdx < 0 {
+			t.Fatalf("judge prompt missing Solution X/Y blocks:\n%s", prompt)
+		}
+		return prompt[xIdx:yIdx], prompt[yIdx:]
+	}
 	// c0: swap=false → X=control, Y=treatment.
 	j0, ok := byLabel["judge-c0"]
 	if !ok {
@@ -432,19 +464,20 @@ func TestABEvalJudgePromptContract(t *testing.T) {
 	if !strings.Contains(j0.Prompt, "Owner rationale:\nOwner reason 0.") {
 		t.Errorf("judge-c0 prompt missing owner_rationale:\n%s", j0.Prompt)
 	}
-	// X should be the control solution (decision "ship"), Y the treatment
-	// (decision "don't ship") for c0.
-	xIdx := strings.Index(j0.Prompt, "Solution X:")
-	yIdx := strings.Index(j0.Prompt, "Solution Y:")
-	if xIdx < 0 || yIdx < 0 {
-		t.Fatalf("judge-c0 prompt missing Solution X/Y blocks:\n%s", j0.Prompt)
+	xBlock0, yBlock0 := solutionBlocks(j0.Prompt)
+	if !strings.Contains(xBlock0, "control rationale c0") {
+		t.Errorf("c0 swap=false: X should be control, got:\n%s", xBlock0)
 	}
-	xBlock := j0.Prompt[xIdx:yIdx]
-	if !strings.Contains(xBlock, "Decision: ship") {
-		t.Errorf("c0 swap=false: X should be control (ship), got:\n%s", xBlock)
+	if strings.Contains(xBlock0, "treatment rationale c0") {
+		t.Errorf("c0 swap=false: X block leaks treatment rationale:\n%s", xBlock0)
 	}
-	// c1: swap=true → X=treatment, Y=control. Both decisions are "ship" here
-	// so we distinguish by rationale text.
+	if !strings.Contains(yBlock0, "treatment rationale c0") {
+		t.Errorf("c0 swap=false: Y should be treatment, got:\n%s", yBlock0)
+	}
+	if strings.Contains(yBlock0, "control rationale c0") {
+		t.Errorf("c0 swap=false: Y block leaks control rationale:\n%s", yBlock0)
+	}
+	// c1: swap=true → X=treatment, Y=control.
 	j1, ok := byLabel["judge-c1"]
 	if !ok {
 		t.Fatalf("no judge-c1 call recorded")
@@ -452,12 +485,18 @@ func TestABEvalJudgePromptContract(t *testing.T) {
 	if !strings.Contains(j1.Prompt, "Owner rationale:\nOwner reason 1.") {
 		t.Errorf("judge-c1 prompt missing owner_rationale:\n%s", j1.Prompt)
 	}
-	xIdx1 := strings.Index(j1.Prompt, "Solution X:")
-	yIdx1 := strings.Index(j1.Prompt, "Solution Y:")
-	xBlock1 := j1.Prompt[xIdx1:yIdx1]
-	// c1 swap=true: X is the treatment solution ("treatment rationale c1").
+	xBlock1, yBlock1 := solutionBlocks(j1.Prompt)
 	if !strings.Contains(xBlock1, "treatment rationale c1") {
 		t.Errorf("c1 swap=true: X should be treatment, got:\n%s", xBlock1)
+	}
+	if strings.Contains(xBlock1, "control rationale c1") {
+		t.Errorf("c1 swap=true: X block leaks control rationale:\n%s", xBlock1)
+	}
+	if !strings.Contains(yBlock1, "control rationale c1") {
+		t.Errorf("c1 swap=true: Y should be control, got:\n%s", yBlock1)
+	}
+	if strings.Contains(yBlock1, "treatment rationale c1") {
+		t.Errorf("c1 swap=true: Y block leaks treatment rationale:\n%s", yBlock1)
 	}
 }
 

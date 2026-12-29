@@ -34,6 +34,22 @@ func fail(stderr io.Writer, code int, format string, args ...any) int {
 	return code
 }
 
+// isLowerHex64 reports whether s is exactly 64 lowercase ASCII hex
+// characters, the shape of a SHA256 hex digest. Module snapshot filenames
+// derive from this hash, so anything else (traversal, uppercase, wrong
+// length) is refused before any filesystem read.
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // intFlag parses an optional non-negative integer flag value with a default.
 func intFlag(v string, name string, def int) (int, error) {
 	if v == "" {
@@ -202,13 +218,23 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if err != nil {
 			return fail(stderr, 2, "script path: %v", err)
 		}
+		// Resolve symlinks BEFORE Dir/Base so a symlink followed by ".."
+		// cannot select helpers outside the script's physical directory.
+		abs, err = filepath.EvalSymlinks(abs)
+		if err != nil {
+			return fail(stderr, 2, "script path: %v", err)
+		}
 		scriptRootDir = filepath.Dir(abs)
 		rootRelPath = filepath.Base(abs)
 	} else if i := strings.Index(sourceLabel, ":"); i >= 0 {
 		// Override: the label is "repo:<path>" or "user:<path>".
 		overridePath := sourceLabel[i+1:]
-		scriptRootDir = filepath.Dir(overridePath)
-		rootRelPath = filepath.Base(overridePath)
+		resolved, err := filepath.EvalSymlinks(overridePath)
+		if err != nil {
+			return fail(stderr, 2, "script path: %v", err)
+		}
+		scriptRootDir = filepath.Dir(resolved)
+		rootRelPath = filepath.Base(resolved)
 	}
 	// Resolve the full transitive module graph BEFORE creating the run
 	// directory: a resolution failure (syntax error, static error, cycle,
@@ -233,6 +259,13 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	table, err := routes.Load(src)
 	if err != nil {
 		return fail(stderr, exitCode(err), "%v", err)
+	}
+	// Validate the script and every resolved module BEFORE reserving the run
+	// directory: a parseable-but-invalid helper module (referencing args, an
+	// undefined symbol, or an unknown route) fails with exit 2 and leaves
+	// zero directories in runsDir.
+	if _, err := engine.ValidateScript(engine.Config{Routes: table}, scriptName, script, modules); err != nil {
+		return fail(stderr, 2, "%v", err)
 	}
 	bin, err := resolveHerder()
 	if err != nil {
@@ -371,14 +404,38 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	// Reload every snapshotted module and re-verify its SHA256 against
 	// meta.ModuleHashes: a missing or tampered snapshot fails closed rather
 	// than silently running different module code under the same replay keys.
+	// Every wantHash is validated as exactly 64 lowercase hex characters
+	// before any read, and all reads stay inside os.OpenRoot(modulesDir)
+	// with an Lstat regular-file check, so a traversal entry or a symlink
+	// snapshot can never escape the modules directory.
 	var modules map[string][]byte
 	if len(m.ModuleHashes) > 0 {
 		modules = make(map[string][]byte, len(m.ModuleHashes))
 		modulesDir := filepath.Join(runDir, "modules")
+		root, err := os.OpenRoot(modulesDir)
+		if err != nil {
+			return fail(stderr, 1, "resume refused: opening modules dir: %v", err)
+		}
+		defer root.Close()
 		for canonID, wantHash := range m.ModuleHashes {
-			data, err := os.ReadFile(filepath.Join(modulesDir, wantHash+".star"))
+			if !isLowerHex64(wantHash) {
+				return fail(stderr, 1, "resume refused: module %s has invalid hash %q", canonID, wantHash)
+			}
+			fi, err := root.Lstat(wantHash + ".star")
 			if err != nil {
 				return fail(stderr, 1, "resume refused: module %s snapshot missing: %v", canonID, err)
+			}
+			if !fi.Mode().IsRegular() {
+				return fail(stderr, 1, "resume refused: module %s snapshot is not a regular file", canonID)
+			}
+			f, err := root.Open(wantHash + ".star")
+			if err != nil {
+				return fail(stderr, 1, "resume refused: module %s snapshot missing: %v", canonID, err)
+			}
+			data, err := io.ReadAll(f)
+			f.Close()
+			if err != nil {
+				return fail(stderr, 1, "resume refused: module %s snapshot unreadable: %v", canonID, err)
 			}
 			msum := sha256.Sum256(data)
 			if hex.EncodeToString(msum[:]) != wantHash {

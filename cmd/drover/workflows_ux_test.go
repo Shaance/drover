@@ -551,3 +551,138 @@ def main():
 		t.Errorf("missing snapshot resume: exit %d stderr %q, want exit 1 naming snapshot missing", code, stderr)
 	}
 }
+
+// TestCLIInvalidModuleFailsBeforeRunDir: a parseable script loading a helper
+// module that references `args` (not in the module predeclared surface) fails
+// with exit 2 BEFORE reserveRunDir, leaving zero directories in runs/.
+func TestCLIInvalidModuleFailsBeforeRunDir(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	scriptDir := t.TempDir()
+	// The helper parses fine but references `args`, which modules cannot see.
+	mustWrite(t, filepath.Join(scriptDir, "helper.star"), []byte("value = args[\"key\"]\n"))
+	scriptPath := filepath.Join(scriptDir, "main.star")
+	mustWrite(t, scriptPath, []byte(`load("./helper.star", "value")
+def main():
+    return value
+`))
+	_, stderr, code := e.run("run", scriptPath, "--repo", e.repo)
+	if code != 2 {
+		t.Errorf("exit %d, want 2 (invalid module fails as usage error)\nstderr: %s", code, stderr)
+	}
+	if runs := e.runs(); len(runs) != 0 {
+		t.Errorf("runs %v created before the module validation error, want 0", runs)
+	}
+}
+
+// TestCLIResumeRejectsBadModuleHash: cmdResume refuses a module_hashes entry
+// that is not exactly 64 lowercase hex characters (e.g. a traversal string),
+// before any filesystem read.
+func TestCLIResumeRejectsBadModuleHash(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	scriptDir := t.TempDir()
+	mustWrite(t, filepath.Join(scriptDir, "helper.star"), []byte("def triple(x):\n    return x * 3\n"))
+	scriptPath := filepath.Join(scriptDir, "main.star")
+	mustWrite(t, scriptPath, []byte(`load("./helper.star", "triple")
+def main():
+    return triple(7)
+`))
+	if _, stderr, code := e.run("run", scriptPath, "--repo", e.repo); code != 0 {
+		t.Fatalf("setup run: exit %d\n%s", code, stderr)
+	}
+	runDir := e.runDir()
+	runID := e.runs()[0]
+
+	// Inject a traversal entry into module_hashes.
+	m := e.readMeta(t, runDir)
+	hashes, ok := m["module_hashes"].(map[string]any)
+	if !ok {
+		t.Fatalf("module_hashes missing: %v", m["module_hashes"])
+	}
+	hashes["./evil.star"] = "../../escape"
+	data, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(runDir, "meta.json"), data)
+
+	_, stderr, code := e.run("resume", runID)
+	if code != 1 || !strings.Contains(stderr, "invalid hash") {
+		t.Errorf("resume with traversal hash: exit %d stderr %q, want exit 1 naming invalid hash", code, stderr)
+	}
+}
+
+// TestCLIResumeRejectsSymlinkModuleSnapshot: cmdResume refuses a module
+// snapshot that is a symlink (not a regular file) inside <runDir>/modules/.
+func TestCLIResumeRejectsSymlinkModuleSnapshot(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	scriptDir := t.TempDir()
+	mustWrite(t, filepath.Join(scriptDir, "helper.star"), []byte("def triple(x):\n    return x * 3\n"))
+	scriptPath := filepath.Join(scriptDir, "main.star")
+	mustWrite(t, scriptPath, []byte(`load("./helper.star", "triple")
+def main():
+    return triple(7)
+`))
+	if _, stderr, code := e.run("run", scriptPath, "--repo", e.repo); code != 0 {
+		t.Fatalf("setup run: exit %d\n%s", code, stderr)
+	}
+	runDir := e.runDir()
+	runID := e.runs()[0]
+
+	m := e.readMeta(t, runDir)
+	hashes := m["module_hashes"].(map[string]any)
+	hash := hashes["./helper.star"].(string)
+	snapPath := filepath.Join(runDir, "modules", hash+".star")
+
+	// Replace the snapshot with a symlink pointing outside the modules dir.
+	outside := filepath.Join(t.TempDir(), "evil.star")
+	mustWrite(t, outside, []byte("def triple(x):\n    return x * 99\n"))
+	if err := os.Remove(snapPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, snapPath); err != nil {
+		t.Skipf("symlinks not available: %v", err)
+	}
+
+	_, stderr, code := e.run("resume", runID)
+	if code != 1 || !strings.Contains(stderr, "not a regular file") {
+		t.Errorf("resume with symlink snapshot: exit %d stderr %q, want exit 1 naming not a regular file", code, stderr)
+	}
+}
+
+// TestCLISymlinkedScriptResolvesRealDir: an explicit script path that is a
+// symlink resolves ./helper.star from the symlink target's physical directory,
+// not from the directory containing the symlink.
+func TestCLISymlinkedScriptResolvesRealDir(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	// Real directory with the script and its helper.
+	realDir := t.TempDir()
+	mustWrite(t, filepath.Join(realDir, "helper.star"), []byte("def triple(x):\n    return x * 3\n"))
+	realScript := filepath.Join(realDir, "main.star")
+	mustWrite(t, realScript, []byte(`load("./helper.star", "triple")
+def main():
+    return triple(7)
+`))
+	// A different directory containing ONLY a symlink to the real script.
+	// No helper.star here: if resolution used the symlink's dir, it would fail.
+	linkDir := t.TempDir()
+	linkPath := filepath.Join(linkDir, "main.star")
+	if err := os.Symlink(realScript, linkPath); err != nil {
+		t.Skipf("symlinks not available: %v", err)
+	}
+
+	stdout, stderr, code := e.run("run", linkPath, "--repo", e.repo)
+	if code != 0 {
+		t.Fatalf("exit %d, stderr:\n%s", code, stderr)
+	}
+	if strings.TrimSpace(stdout) != "21" {
+		t.Errorf("stdout %q, want 21 (helper resolved from the real target's directory)", stdout)
+	}
+}

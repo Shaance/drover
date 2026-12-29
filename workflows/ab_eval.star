@@ -260,8 +260,11 @@ def main():
                 regression = treatment_sol["decision"] != c["owner_decision"]
                 if regression:
                     regressions += 1
-            # Inconsistent judge: scores stay null, outcome stays
-            # "incomplete", consistent stays false (fail closed).
+            else:
+                # Inconsistent judge: fail closed as a tie + regression so
+                # summary never disagrees with rows.
+                ties += 1
+                regressions += 1
         else:
             ties += 1
             regressions += 1

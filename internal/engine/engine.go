@@ -294,15 +294,6 @@ func Run(ctx context.Context, cfg Config, script []byte, filename string, args j
 	if err != nil {
 		return nil, err
 	}
-	// Compile once, before anything is created in RunDir: parse and resolve
-	// errors (unknown names) and the static checks all fail here.
-	file, prog, err := starlark.SourceProgramOptions(&syntax.FileOptions{}, filename, script, isPredeclared)
-	if err != nil {
-		return nil, err
-	}
-	if err := staticChecks(cfg, file, true); err != nil {
-		return nil, err
-	}
 	// Resolve the module load graph before anything is created in RunDir.
 	// Resolution runs whenever ModuleLookup or ScriptRootDir is set (a
 	// ./relative.star-only script needs no ModuleLookup); a script with
@@ -325,20 +316,14 @@ func Run(ctx context.Context, cfg Config, script []byte, filename string, args j
 			return nil, err
 		}
 	}
+	// Compile the root and every resolved module, with static checks, all
+	// before anything is created in RunDir.
+	prog, err := ValidateScript(cfg, filename, script, modules)
+	if err != nil {
+		return nil, err
+	}
 	if prog.NumLoads() > 0 && modules == nil {
 		return nil, fmt.Errorf("script loads modules but Config.Modules, Config.ModuleLookup and Config.ScriptRootDir are all unset; resolve them with ResolveModules first")
-	}
-	// Pre-compile and static-check EVERY resolved module before creating
-	// RunDir/reports/ or opening journal.jsonl: a syntax error, static
-	// error, or cycle in any module fails here, leaving no run artifacts.
-	for canonID, src := range modules {
-		mfile, _, err := starlark.SourceProgramOptions(&syntax.FileOptions{}, canonID, src, isModulePredeclared)
-		if err != nil {
-			return nil, fmt.Errorf("module %s: %w", canonID, err)
-		}
-		if err := staticChecks(cfg, mfile, false); err != nil {
-			return nil, fmt.Errorf("module %s: %w", canonID, err)
-		}
 	}
 	if err := os.MkdirAll(filepath.Join(cfg.RunDir, "reports"), 0o755); err != nil {
 		return nil, fmt.Errorf("run dir: %w", err)
@@ -349,6 +334,33 @@ func Run(ctx context.Context, cfg Config, script []byte, filename string, args j
 	}
 	defer r.close()
 	return newHost(r, args).run(prog, modules)
+}
+
+// ValidateScript compiles the root script and every resolved module and runs
+// the static checks on each, all before any run directory is created. It
+// returns the compiled root program for Run to execute. The root compiles
+// with isPredeclared and requireMain=true; every module compiles with
+// isModulePredeclared and requireMain=false. A parse error, resolve error
+// (undefined name), static-check failure, or unresolvable literal model in
+// any file fails here, leaving no run artifacts behind.
+func ValidateScript(cfg Config, filename string, script []byte, modules map[string][]byte) (*starlark.Program, error) {
+	file, prog, err := starlark.SourceProgramOptions(&syntax.FileOptions{}, filename, script, isPredeclared)
+	if err != nil {
+		return nil, err
+	}
+	if err := staticChecks(cfg, file, true); err != nil {
+		return nil, err
+	}
+	for canonID, src := range modules {
+		mfile, _, err := starlark.SourceProgramOptions(&syntax.FileOptions{}, canonID, src, isModulePredeclared)
+		if err != nil {
+			return nil, fmt.Errorf("module %s: %w", canonID, err)
+		}
+		if err := staticChecks(cfg, mfile, false); err != nil {
+			return nil, fmt.Errorf("module %s: %w", canonID, err)
+		}
+	}
+	return prog, nil
 }
 
 // isPredeclared reports the script surface names to the resolver.

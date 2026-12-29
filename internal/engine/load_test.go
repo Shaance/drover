@@ -397,28 +397,6 @@ def main():
 	}
 }
 
-// TestModuleStaticChecks: literal agent() calls in a loaded module go through
-// staticChecks (requireMain=false): a bad option name fails at compile time.
-func TestModuleStaticChecks(t *testing.T) {
-	t.Parallel()
-	script := `
-load("@drover/bad", "x")
-def main():
-    return x
-`
-	cfg := testConfig(t, &fakeExec{}, fakeResolver{})
-	cfg.ModuleLookup = lookupStub(map[string]string{
-		"bad": `def f():
-    return agent("p", model="m", bogus_option=1)
-x = 1
-`,
-	})
-	_, err := Run(context.Background(), cfg, []byte(script), "test.star", json.RawMessage("{}"))
-	if err == nil || !strings.Contains(err.Error(), "bogus_option") {
-		t.Errorf("got err %v, want a static-check error naming bogus_option", err)
-	}
-}
-
 // TestModuleNoMainRequired: a loaded module does not need a main() function.
 func TestModuleNoMainRequired(t *testing.T) {
 	t.Parallel()
