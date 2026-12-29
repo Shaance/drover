@@ -853,7 +853,7 @@ func TestLandTOCTOUHeadAdvance(t *testing.T) {
 		{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
 			writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
 		}},
-		{id: "beta", checks: []string{"cd " + e.repo + " && git commit -q --allow-empty -m drift"}, setup: func(t *testing.T, wt string) {
+		{id: "beta", checks: []string{"cd " + e.repo + " && git -c user.name=test -c user.email=test@example.com commit -q --allow-empty -m drift"}, setup: func(t *testing.T, wt string) {
 			writeFile(t, filepath.Join(wt, "b.txt"), "B\n")
 		}},
 	}

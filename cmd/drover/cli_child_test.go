@@ -532,7 +532,12 @@ func TestWaitOrphansUnit(t *testing.T) {
 		cmd.Env = append(stripGit(filterEnv(os.Environ(), "HERDER_STATE_DIR", "DROVER_STUB_SCENARIO", "DROVER_STUB_FIFO_SELF_TIMEOUT")),
 			"HERDER_STATE_DIR="+stateDir, "DROVER_STUB_SCENARIO="+scPath)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		started := time.Now()
+		// Match production meta.go (proc.StartTime(os.Getpid())) so Started
+		// shares the exact /proc btime clock domain on Linux.
+		started, err := proc.StartTime(os.Getpid())
+		if err != nil {
+			t.Fatalf("proc.StartTime(self): %v", err)
+		}
 		return startChildCmd(t, cmd), started
 	}
 	// orphanMeta records a killed drover whose herder children are c's group;
@@ -587,7 +592,11 @@ func TestWaitOrphansUnit(t *testing.T) {
 		m := orphanMeta(t, c, started)
 		// A recorded start after the child's own start excludes it: the gate
 		// neither waits for it nor signals it.
-		m.Started = time.Now().Add(time.Second).UTC().Format(time.RFC3339Nano)
+		childStart, err := proc.StartTime(c.cmd.Process.Pid)
+		if err != nil {
+			t.Fatalf("proc.StartTime(child): %v", err)
+		}
+		m.Started = childStart.Add(time.Second).UTC().Format(time.RFC3339Nano)
 		var buf strings.Builder
 		if err := handleOrphans(m, 300*time.Millisecond, &buf); err != nil {
 			t.Fatalf("handleOrphans: %v", err)

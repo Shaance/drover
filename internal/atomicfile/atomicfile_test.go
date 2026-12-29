@@ -121,11 +121,11 @@ func TestWriteSymlinkParent(t *testing.T) {
 	assertOnly(t, root, "link", "phys")
 }
 
-// TestSyncWriteChmodBeforeSync: a pipe accepts writes but refuses both chmod
-// and sync. On macOS both fail with EINVAL, so only the PathError's Op names
-// the first failing step: with the mode set before the sync the chmod error
-// surfaces; with the order swapped the sync error would, and this test would
-// fail.
+// TestSyncWriteChmodBeforeSync verifies that syncWrite sets the mode before
+// syncing: on macOS fchmod on a pipe fails with EINVAL before sync runs; on
+// Linux fchmod on a pipe succeeds (changing the pipe's default 0600 mode to
+// 0644) and then sync fails with EINVAL, so checking the updated mode proves
+// chmod ran before sync on both OSes.
 func TestSyncWriteChmodBeforeSync(t *testing.T) {
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -135,8 +135,22 @@ func TestSyncWriteChmodBeforeSync(t *testing.T) {
 	defer w.Close()
 	err = syncWrite(w, []byte("x"), 0o644)
 	var pe *os.PathError
-	if !errors.As(err, &pe) || pe.Op != "chmod" {
-		t.Errorf("syncWrite on a pipe: err = %v, want the chmod PathError (mode set before the sync)", err)
+	if !errors.As(err, &pe) {
+		t.Fatalf("syncWrite on a pipe: err = %v, want *os.PathError", err)
+	}
+	switch pe.Op {
+	case "chmod":
+		// macOS: chmod failed before sync was reached.
+	case "sync":
+		st, serr := w.Stat()
+		if serr != nil {
+			t.Fatalf("stat pipe: %v", serr)
+		}
+		if got := st.Mode().Perm(); got != 0o644 {
+			t.Errorf("pipe mode after sync error = %o, want 0644 (mode set before sync)", got)
+		}
+	default:
+		t.Errorf("syncWrite on a pipe: op = %q (%v), want chmod or sync", pe.Op, err)
 	}
 }
 
