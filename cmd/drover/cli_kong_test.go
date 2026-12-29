@@ -479,3 +479,40 @@ func TestKongNewErgonomicFlags(t *testing.T) {
 		t.Errorf("workflows nope: exit %d, want 2", code)
 	}
 }
+
+// TestKongLimitsCommandAndSchedulingFlags: root help lists the limits
+// command, run and resume help carry --no-global-cap, resume help carries
+// --deadline, and the new flags parse without touching any other command.
+func TestKongLimitsCommandAndSchedulingFlags(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	stdout, stderr, code := e.run("--help")
+	if code != 0 {
+		t.Fatalf("--help exit %d, stderr %q", code, stderr)
+	}
+	if !strings.Contains(stdout, "limits") {
+		t.Errorf("root help missing the limits command\n%s", stdout)
+	}
+	if strings.Contains(stdout, "--no-global-cap") || strings.Contains(stdout, "--refresh") {
+		t.Errorf("root help dumps subcommand flags\n%s", stdout)
+	}
+	limitsHelp, stderr, code := e.run("limits", "--help")
+	if code != 0 {
+		t.Fatalf("limits --help exit %d, stderr %q", code, stderr)
+	}
+	for _, want := range []string{"--refresh", "--json"} {
+		if !strings.Contains(limitsHelp, want) {
+			t.Errorf("limits --help missing %q\n%s", want, limitsHelp)
+		}
+	}
+	resumeHelp, _, code := e.run("resume", "--help")
+	if code != 0 {
+		t.Fatalf("resume --help exit %d", code)
+	}
+	for _, want := range []string{"--deadline", "--no-global-cap"} {
+		if !strings.Contains(resumeHelp, want) {
+			t.Errorf("resume --help missing %q\n%s", want, resumeHelp)
+		}
+	}
+}

@@ -45,6 +45,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdLogs(args[1:], stdout, stderr)
 	case "land":
 		return cmdLand(args[1:], stdout, stderr)
+	case "limits":
+		return cmdLimits(args[1:], stdout, stderr)
+	case "rm":
+		return cmdRm(args[1:], stdout, stderr)
+	case "gc":
+		return cmdGC(args[1:], stdout, stderr)
 	case "web":
 		return cmdWeb(args[1:], stdout, stderr)
 	default:

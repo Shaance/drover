@@ -3,6 +3,7 @@ package engine
 import (
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"time"
 
@@ -140,20 +141,38 @@ func (r *runner) dispatchReview(h *attemptHeader, prompt string, opts Options) (
 }
 
 // startAttempt is the dispatch prologue shared by review and direct calls:
-// the queued telemetry, the cap slot, the journaled dispatch line through
-// the gate, and the launched hook. It updates the header's DispatchedAt and
-// OnLaunched in place; the caller must invoke the returned release when the
-// attempt ends. The release frees the cap slot and the in-flight reservation
-// when the attempt returns without settling (appendSettle already released it
-// on a successful settle; the header flag makes the release exactly once).
+// the queued telemetry, the cap slot and the optional per-model slot, the
+// journaled dispatch line through the gate, and the launched hook. It updates
+// the header's DispatchedAt and OnLaunched in place; the caller must invoke
+// the returned release when the attempt ends. The release frees the cap slot,
+// the model slot and the in-flight reservation when the attempt returns
+// without settling (appendSettle already released the reservation on a
+// successful settle; the header flag makes the release exactly once).
+//
+// With Config.Limiter set and a fresh attempt, admission is try-both-or-yield:
+// the run-level semaphore is tried non-blockingly, then the model flock is
+// tried non-blockingly while holding it. When the model pool refuses, the
+// semaphore is dropped BEFORE sleeping, so neither lock is ever held across a
+// sleep and a saturated model cannot starve a healthy one. Re-attached
+// attempts skip the model wait entirely: their workers are already running
+// and must be harvested promptly.
 func (r *runner) startAttempt(h *attemptHeader) (func(), error) {
 	// Telemetry: the call is queued until it holds a cap slot, so a viewer
 	// sees it now, before any journal line exists. Best-effort only.
-	r.telemetry.emitQueued(h.Key, h.Path, h.Label, h.Phase, h.Route)
-	select {
-	case r.sem <- struct{}{}:
-	case <-r.ctx.Done():
-		return nil, r.fail(r.ctx.Err())
+	r.telemetry.emitQueued(h.Key, h.Path, h.Label, h.Phase, "", h.Route)
+	var modelRelease func()
+	if r.cfg.Limiter != nil && !h.Reattached {
+		var err error
+		modelRelease, err = r.acquireSlots(h)
+		if err != nil {
+			return nil, r.fail(err)
+		}
+	} else {
+		select {
+		case r.sem <- struct{}{}:
+		case <-r.ctx.Done():
+			return nil, r.fail(r.ctx.Err())
+		}
 	}
 	t := time.Now().UTC().Round(0)
 	d := &dispatchLine{
@@ -163,12 +182,14 @@ func (r *runner) startAttempt(h *attemptHeader) (func(), error) {
 	}
 	dispatchedAt, fresh, err := r.gate(d, t)
 	if err != nil {
+		releaseModel(modelRelease)
 		<-r.sem
 		return nil, r.fail(err)
 	}
 	h.DispatchedAt = dispatchedAt
 	h.reserved = fresh
 	release := func() {
+		releaseModel(modelRelease)
 		<-r.sem
 		r.mu.Lock()
 		if h.reserved {
@@ -183,6 +204,109 @@ func (r *runner) startAttempt(h *attemptHeader) (func(), error) {
 		r.telemetry.emitLaunched(h.Key, h.Attempt, runRef)
 	}
 	return release, nil
+}
+
+// releaseModel frees the per-model flock when one was acquired.
+func releaseModel(release func()) {
+	if release != nil {
+		release()
+	}
+}
+
+// acquireSlots takes the run-level cap slot and the per-model slot together
+// or holds neither: a non-blocking semaphore try, then a non-blocking model
+// try while holding it; a refusal drops the semaphore before sleeping. Both
+// r.ctx.Done() and r.isStopped() are checked on every iteration so a stopped
+// workflow wakes queued waiters promptly instead of parking until launch.
+func (r *runner) acquireSlots(h *attemptHeader) (func(), error) {
+	lastReason := ""
+	for {
+		if err := r.ctx.Err(); err != nil {
+			return nil, err
+		}
+		if r.isStopped() {
+			return nil, stoppedError{"workflow already stopping"}
+		}
+		select {
+		case r.sem <- struct{}{}:
+		default:
+			// Cap slot busy: hold nothing and wait a short jittered beat.
+			if err := r.sleepSlotWait(slotPollMin + jitterDuration(slotPollJitterRange)); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		release, wait, reason, ok, err := r.cfg.Limiter.TryAcquire(h.Route)
+		if err != nil {
+			<-r.sem
+			return nil, err
+		}
+		if ok {
+			return release, nil
+		}
+		// Model slot refused: release the cap slot IMMEDIATELY so a healthy
+		// model's sibling can use it, emit a reason change, then sleep.
+		<-r.sem
+		if reason != "" && reason != lastReason {
+			lastReason = reason
+			r.telemetry.emitQueued(h.Key, h.Path, h.Label, h.Phase, reason, h.Route)
+		}
+		d := wait
+		if d <= 0 || d > slotPollMax {
+			d = slotPollMax
+		}
+		if err := r.sleepSlotWait(d + jitterDuration(slotPollJitterRange)); err != nil {
+			return nil, err
+		}
+	}
+}
+
+// sleepSlotWait waits d while watching r.ctx and r.isStopped, so a cancelled
+// context or a latched stop ends the wait at once with that error. Stop is
+// polled at slotStopPoll granularity: the latch is not a channel, and a
+// stopped workflow must not park a queued waiter until its slot frees.
+func (r *runner) sleepSlotWait(d time.Duration) error {
+	deadline := time.Now().Add(d)
+	for {
+		if err := r.ctx.Err(); err != nil {
+			return err
+		}
+		if r.isStopped() {
+			return stoppedError{"workflow already stopping"}
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return nil
+		}
+		if rem > slotStopPoll {
+			rem = slotStopPoll
+		}
+		timer := time.NewTimer(rem)
+		select {
+		case <-timer.C:
+		case <-r.ctx.Done():
+			timer.Stop()
+			return r.ctx.Err()
+		}
+	}
+}
+
+// Slot admission polling bounds: a queued attempt sleeps 150–250ms between
+// tries, caps any limiter-supplied wait hint at 250ms, and re-checks the stop
+// latch every 25ms.
+const (
+	slotPollMin         = 150 * time.Millisecond
+	slotPollJitterRange = 100 * time.Millisecond
+	slotPollMax         = 250 * time.Millisecond
+	slotStopPoll        = 25 * time.Millisecond
+)
+
+// jitterDuration returns a uniform random duration in [0, n).
+func jitterDuration(n time.Duration) time.Duration {
+	if n <= 0 {
+		return 0
+	}
+	return time.Duration(rand.Int64N(int64(n)))
 }
 
 // validated runs the schema check and the one correction. It returns the

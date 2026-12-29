@@ -124,6 +124,7 @@ func (s *snapshot) projectQueued(e engine.ProgressEvent, now time.Time) *callVie
 		Attempt:    e.Attempt,
 		State:      stQueued,
 		StateLabel: stQueued.label(),
+		WaitReason: e.Reason,
 		startedAt:  e.Time,
 	}
 	c.ElapsedS = callElapsed(c, now)

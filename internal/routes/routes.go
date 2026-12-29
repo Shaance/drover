@@ -73,17 +73,24 @@ func (e *entry) validate() error {
 }
 
 // Table is the effective routing table once all layers are applied; Resolve
-// only reads it, so it is safe for concurrent use.
+// only reads it, so it is safe for concurrent use. The gateway settings and
+// the [limits.<model>] scheduling table ride alongside byModel and never reach
+// engine.Route, Snapshot, call keys or metaVersion: limits are scheduling
+// policy, not routing.
 type Table struct {
-	byModel map[string]entry
+	byModel    map[string]entry
+	gateway    GatewayConfig
+	gatewaySet bool // routes.toml carries a [gateway] table
+	limits     map[string]ModelLimit
 }
 
 var _ engine.Resolver = (*Table)(nil)
 
 // Load merges the layers: presets.json, then routes.toml, then the --route
-// flags; a later layer replaces an earlier one for the same model.
+// flags; a later layer replaces an earlier one for the same model. Load stays
+// offline: gateway limits are discovered separately by DiscoverGatewayLimits.
 func Load(src Sources) (*Table, error) {
-	t := &Table{byModel: map[string]entry{}}
+	t := &Table{byModel: map[string]entry{}, limits: map[string]ModelLimit{}}
 	if err := t.loadPresets(src.PresetsPath); err != nil {
 		return nil, err
 	}
@@ -122,9 +129,13 @@ func (t *Table) loadPresets(path string) error {
 }
 
 // tomlDoc is the routes.toml shape; keys outside it are rejected through
-// MetaData.Undecoded.
+// MetaData.Undecoded. [gateway] and [limits.<model>] are separate top-level
+// tables: scheduling limits never live on [models.<name>], so a user tunes
+// concurrency for a presets.json model without duplicating its route.
 type tomlDoc struct {
-	Models map[string]tomlModel `toml:"models"`
+	Models  map[string]tomlModel `toml:"models"`
+	Gateway tomlGateway          `toml:"gateway"`
+	Limits  map[string]tomlLimit `toml:"limits"`
 }
 
 type tomlModel struct {
@@ -132,6 +143,20 @@ type tomlModel struct {
 	Model    string            `toml:"model"`
 	Profile  string            `toml:"profile"`
 	Efforts  map[string]string `toml:"efforts"`
+}
+
+type tomlGateway struct {
+	BaseURL   string   `toml:"base_url"`
+	APIKeyEnv string   `toml:"api_key_env"`
+	CacheTTL  string   `toml:"cache_ttl"`
+	Executors []string `toml:"executors"`
+}
+
+type tomlLimit struct {
+	MaxConcurrent    int    `toml:"max_concurrent"`
+	RPMLimit         int    `toml:"rpm_limit"`
+	LaunchIntervalMs int    `toml:"launch_interval_ms"`
+	GatewayModel     string `toml:"gateway_model"`
 }
 
 // loadRoutes applies layer 2: a routes.toml entry replaces the layer-1 route
@@ -172,6 +197,41 @@ func (t *Table) loadRoutes(path string) error {
 			return &FileError{Path: path, Err: fmt.Errorf("models.%s: %w", name, err)}
 		}
 		t.byModel[name] = e
+	}
+	if err := t.loadGatewayAndLimits(path, doc, md.IsDefined("gateway")); err != nil {
+		return err
+	}
+	return nil
+}
+
+// loadGatewayAndLimits decodes the two scheduling tables: [gateway] with its
+// defaults, and [limits.<model>] validated non-negative. Neither table ever
+// touches t.byModel. The [gateway] table is the opt-in switch: base_url may
+// be omitted (falling back to $LITELLM_BASE_URL at use time), but an absent
+// table means gateway discovery stays off whatever the ambient environment
+// says.
+func (t *Table) loadGatewayAndLimits(routesPath string, doc tomlDoc, gatewaySet bool) error {
+	gw, err := gatewayFromTOML(routesPath, doc.Gateway)
+	if err != nil {
+		return err
+	}
+	t.gateway, t.gatewaySet = gw, gatewaySet
+	// Sorted names keep the reported error deterministic.
+	for _, name := range slices.Sorted(maps.Keys(doc.Limits)) {
+		l := doc.Limits[name]
+		if l.MaxConcurrent < 0 {
+			return &FileError{Path: routesPath, Err: fmt.Errorf("limits.%s: max_concurrent %d must be non-negative", name, l.MaxConcurrent)}
+		}
+		if l.RPMLimit < 0 {
+			return &FileError{Path: routesPath, Err: fmt.Errorf("limits.%s: rpm_limit %d must be non-negative", name, l.RPMLimit)}
+		}
+		if l.LaunchIntervalMs < 0 {
+			return &FileError{Path: routesPath, Err: fmt.Errorf("limits.%s: launch_interval_ms %d must be non-negative", name, l.LaunchIntervalMs)}
+		}
+		t.limits[name] = ModelLimit{
+			MaxConcurrent: l.MaxConcurrent, RPMLimit: l.RPMLimit,
+			LaunchIntervalMs: l.LaunchIntervalMs, GatewayModel: l.GatewayModel,
+		}
 	}
 	return nil
 }

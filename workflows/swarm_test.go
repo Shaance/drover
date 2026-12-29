@@ -3,6 +3,7 @@ package workflows
 import (
 	"encoding/json"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -286,6 +287,202 @@ func TestSwarmDuplicateArtifact(t *testing.T) {
 // result bytes, and the resume makes zero executor calls.
 func TestSwarmReplay(t *testing.T) {
 	checkReplay(t, "swarm.star", swarmSynArgs(), swarmSynReports())
+}
+
+// swarmStripedArgs builds a tasks list of n unpinned tasks under default_models.
+func swarmStripedArgs(defaultModels string, n int) string {
+	var tasks []string
+	for i := 0; i < n; i++ {
+		tasks = append(tasks, `{"id": "t`+strconv.Itoa(i)+`", "prompt": "Audit module `+strconv.Itoa(i)+`."}`)
+	}
+	return `{"default_models": ` + defaultModels + `, "default_effort": "high", "tasks": [` +
+		strings.Join(tasks, ",") + `]}`
+}
+
+// swarmReportsFor returns one canned report per task label t0..t<n-1.
+func swarmReportsFor(n int) map[string]string {
+	reports := map[string]string{}
+	for i := 0; i < n; i++ {
+		reports["t"+strconv.Itoa(i)] = "Audit " + strconv.Itoa(i) + "."
+	}
+	return reports
+}
+
+// swarmModelSeq returns the model chosen for each task t0..t<n-1 in task order.
+func swarmModelSeq(t *testing.T, h *scriptRun, n int) (models, efforts []string) {
+	t.Helper()
+	byLabel := callByLabel(h.fake.calls)
+	for i := 0; i < n; i++ {
+		label := "t" + strconv.Itoa(i)
+		c, ok := byLabel[label]
+		if !ok {
+			t.Fatalf("no executor call with label %q", label)
+		}
+		models = append(models, c.Options.Model)
+		efforts = append(efforts, c.Options.Effort)
+	}
+	return models, efforts
+}
+
+// TestSwarmDefaultModelsStriping: weights 1 vs 4 across 10 tasks stripe into
+// exact counts 2 and 8, smooth enough that neither model runs 5 in a row.
+func TestSwarmDefaultModelsStriping(t *testing.T) {
+	const n = 10
+	argsJSON := swarmStripedArgs(`["alpha-model", {"model": "beta-model", "weight": 4}]`, n)
+	h := newScriptRun(t, "swarm.star", argsJSON, swarmReportsFor(n), nil, nil)
+	h.run()
+	models, efforts := swarmModelSeq(t, h, n)
+	counts := map[string]int{}
+	run, longest := 0, 0
+	for i, m := range models {
+		counts[m]++
+		if i > 0 && m == models[i-1] {
+			run++
+		} else {
+			run = 1
+		}
+		if run > longest {
+			longest = run
+		}
+	}
+	if counts["alpha-model"] != 2 || counts["beta-model"] != 8 {
+		t.Errorf("counts %v, want 2 alpha-model and 8 beta-model (got sequence %v)", counts, models)
+	}
+	if longest > 4 {
+		t.Errorf("longest same-model run %d over %v, want at most 4 (smooth striping)", longest, models)
+	}
+	for i, e := range efforts {
+		if e != "high" {
+			t.Errorf("task %d effort %q, want the inherited default_effort high", i, e)
+		}
+	}
+}
+
+// TestSwarmStripingExplicitModelDoesNotAdvance: an explicit task model leaves
+// the SWRR counter untouched and never inherits a striped slot's effort, so the
+// unpinned tasks' ratio is exactly the same as if the pinned task were absent.
+func TestSwarmStripingExplicitModelDoesNotAdvance(t *testing.T) {
+	pool := `["alpha-model", {"model": "beta-model", "effort": "max", "weight": 4}]`
+	baseline := newScriptRun(t, "swarm.star", swarmStripedArgs(pool, 4), swarmReportsFor(4), nil, nil)
+	baseline.run()
+	wantModels, wantEfforts := swarmModelSeq(t, baseline, 4)
+	// The beta slot carries effort max; the bare alpha entry carries none, so
+	// its tasks fall back to default_effort high.
+	seenMax, seenHigh := false, false
+	for i, e := range wantEfforts {
+		slot := map[string]string{"alpha-model": "high", "beta-model": "max"}[wantModels[i]]
+		if e != slot {
+			t.Fatalf("baseline task %d effort %q, want %q for model %q", i, e, slot, wantModels[i])
+		}
+		seenMax = seenMax || e == "max"
+		seenHigh = seenHigh || e == "high"
+	}
+	if !seenMax || !seenHigh {
+		t.Fatalf("baseline efforts %v did not exercise both slot and default effort", wantEfforts)
+	}
+	// Same 4 unpinned tasks with a pinned task spliced in after the first.
+	pinned := `{"default_models": ` + pool + `, "default_effort": "high", "tasks": [` +
+		`{"id": "t0", "prompt": "Audit module 0."},` +
+		`{"id": "pinned", "prompt": "Audit X.", "model": "gamma-model"},` +
+		`{"id": "t1", "prompt": "Audit module 1."},` +
+		`{"id": "t2", "prompt": "Audit module 2."},` +
+		`{"id": "t3", "prompt": "Audit module 3."}]}`
+	reports := swarmReportsFor(4)
+	reports["pinned"] = "Pinned."
+	h := newScriptRun(t, "swarm.star", pinned, reports, nil, nil)
+	h.run()
+	byLabel := callByLabel(h.fake.calls)
+	for i := 0; i < 4; i++ {
+		c := byLabel["t"+strconv.Itoa(i)]
+		if c.Options.Model != wantModels[i] || c.Options.Effort != wantEfforts[i] {
+			t.Errorf("unpinned task t%d: got model %q effort %q, want %q %q (pinned task must not skew the stripe)",
+				i, c.Options.Model, c.Options.Effort, wantModels[i], wantEfforts[i])
+		}
+	}
+	p := byLabel["pinned"]
+	if p.Options.Model != "gamma-model" || p.Options.Effort != "high" {
+		t.Errorf("pinned task: model %q effort %q, want gamma-model high (never the slot effort max)",
+			p.Options.Model, p.Options.Effort)
+	}
+}
+
+// TestSwarmSlotEffortInheritance: a task-level effort wins over the slot
+// effort, which wins over default_effort.
+func TestSwarmSlotEffortInheritance(t *testing.T) {
+	argsJSON := `{
+		"default_models": [{"model": "alpha-model", "effort": "max"}],
+		"default_effort": "low",
+		"tasks": [
+			{"id": "t1", "prompt": "Audit A."},
+			{"id": "t2", "prompt": "Audit B.", "effort": "medium"}
+		]
+	}`
+	h := newScriptRun(t, "swarm.star", argsJSON, map[string]string{"t1": "A.", "t2": "B."}, nil, nil)
+	h.run()
+	byLabel := callByLabel(h.fake.calls)
+	if got := byLabel["t1"].Options.Effort; got != "max" {
+		t.Errorf("t1 effort %q, want the slot effort max over default_effort low", got)
+	}
+	if got := byLabel["t2"].Options.Effort; got != "medium" {
+		t.Errorf("t2 effort %q, want its own effort medium", got)
+	}
+}
+
+// TestSwarmStripingReplay: a striped run resumes with identical result bytes
+// and zero executor calls, so the stripe allocation is deterministic.
+func TestSwarmStripingReplay(t *testing.T) {
+	checkReplay(t, "swarm.star",
+		swarmStripedArgs(`[{"model": "alpha-model", "weight": 2}, {"model": "beta-model", "weight": 3}]`, 6),
+		swarmReportsFor(6))
+}
+
+// TestSwarmDefaultModelsValidation: every malformed default_models shape is
+// rejected upfront, before any dispatch.
+func TestSwarmDefaultModelsValidation(t *testing.T) {
+	for _, tc := range []struct{ name, defaultModels, want string }{
+		{"empty list", `[]`, "default_models must be a non-empty list"},
+		{"not a list", `"alpha-model"`, "default_models must be a non-empty list"},
+		{"null entry", `[null]`, "must be a model name string or a {model, effort?, weight?} dict"},
+		{"empty model name", `[""]`, "is an empty model name"},
+		{"missing dict model", `[{"effort": "high"}]`, "needs a non-empty model string"},
+		{"empty dict model", `[{"model": ""}]`, "needs a non-empty model string"},
+		{"non-string effort", `[{"model": "alpha-model", "effort": 3}]`, "effort must be a string"},
+		{"unknown key", `[{"model": "alpha-model", "wieght": 2}]`, "has unknown key wieght"},
+		{"zero weight", `[{"model": "alpha-model", "weight": 0}]`, "weight must be an integer 1..100"},
+		{"negative weight", `[{"model": "alpha-model", "weight": -1}]`, "weight must be an integer 1..100"},
+		{"heavy weight", `[{"model": "alpha-model", "weight": 101}]`, "weight must be an integer 1..100"},
+		{"float weight", `[{"model": "alpha-model", "weight": 1.5}]`, "weight must be an integer 1..100"},
+		{"bool weight", `[{"model": "alpha-model", "weight": true}]`, "weight must be an integer 1..100"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newScriptRun(t, "swarm.star", swarmStripedArgs(tc.defaultModels, 1), nil, nil, nil)
+			err := h.runErr()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err = %v, want it to contain %q", err, tc.want)
+			}
+			if n := len(h.fake.calls); n != 0 {
+				t.Errorf("invalid default_models dispatched %d calls, want 0", n)
+			}
+		})
+	}
+}
+
+// TestSwarmDefaultModelAndModelsConflict: supplying both default_model and
+// default_models is rejected before any dispatch.
+func TestSwarmDefaultModelAndModelsConflict(t *testing.T) {
+	argsJSON := `{
+		"default_model": "alpha-model",
+		"default_models": ["beta-model"],
+		"tasks": [{"id": "t1", "prompt": "Audit A."}]
+	}`
+	h := newScriptRun(t, "swarm.star", argsJSON, nil, nil, nil)
+	err := h.runErr()
+	if err == nil || !strings.Contains(err.Error(), "swarm: specify either default_model or default_models, not both") {
+		t.Errorf("err = %v, want the mutual-exclusion failure", err)
+	}
+	if n := len(h.fake.calls); n != 0 {
+		t.Errorf("conflicting defaults dispatched %d calls, want 0", n)
+	}
 }
 
 // TestSwarmCustomPhaseMatchesPlan: a custom phase arg renames the declared

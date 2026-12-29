@@ -19,6 +19,7 @@ import (
 	"github.com/Shaance/drover/internal/checkout"
 	"github.com/Shaance/drover/internal/herdertest"
 	"github.com/Shaance/drover/internal/proc"
+	"github.com/Shaance/drover/internal/routes"
 )
 
 // webTestServer starts the dashboard handler on a loopback httptest server.
@@ -1273,4 +1274,141 @@ func TestWebConcurrentRunsAndEvents(t *testing.T) {
 		<-done
 	}
 	cancel()
+}
+
+// TestWebAPILimitsReadOnly: GET /api/limits answers the read-only local
+// projection of cached gateway limits and the live slot pool. It creates no
+// lock files, never touches the network, and reflects a slot pool that a live
+// drover run filled.
+func TestWebAPILimitsReadOnly(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	t.Setenv("HOME", e.home)
+	// A routes.toml with one [limits] entry gives the store something to show.
+	dir := filepath.Join(e.home, ".config", "drover")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "routes.toml"), []byte(`
+[models."alpha-model"]
+executor = "vibe"
+model = "alpha-model"
+
+[limits."alpha-model"]
+max_concurrent = 2
+rpm_limit = 60
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Hold one per-model slot from a separate slot pool, so the API reports
+	// active_slots > 0.
+	pool := proc.NewSlotPool(e.stateDir)
+	rel, _, _, ok, err := pool.TryAcquire(routes.SlotKey("vibe:alpha-model"), 2, 0)
+	if err != nil || !ok {
+		t.Fatalf("seeding a slot: ok=%v err=%v", ok, err)
+	}
+	defer rel()
+
+	srv := webTestServer(t, e)
+	code, hdr, body := webGet(t, srv, "/api/limits")
+	if code != 200 {
+		t.Fatalf("GET /api/limits: status %d, body %s", code, body)
+	}
+	if hdr.Get("Content-Security-Policy") == "" {
+		t.Error("GET /api/limits: missing CSP header")
+	}
+	if hdr.Get("X-Content-Type-Options") != "nosniff" {
+		t.Errorf("GET /api/limits: X-Content-Type-Options = %q, want nosniff", hdr.Get("X-Content-Type-Options"))
+	}
+	var env limitsEnvelope
+	if err := json.Unmarshal(body, &env); err != nil {
+		t.Fatalf("unmarshal /api/limits: %v\n%s", err, body)
+	}
+	var alpha *limitsRow
+	for i := range env.Models {
+		if env.Models[i].Model == "alpha-model" {
+			alpha = &env.Models[i]
+		}
+	}
+	if alpha == nil {
+		t.Fatalf("alpha-model missing from /api/limits: %s", body)
+	}
+	if alpha.ActiveSlots != 1 || alpha.MaxConcurrent != 2 || alpha.RPM != 60 || alpha.Source != "routes" {
+		t.Errorf("alpha-model row = %+v, want active=1 max=2 rpm=60 source=routes", *alpha)
+	}
+	if alpha.CooldownS != 0 || alpha.Recent429s != 0 {
+		t.Errorf("idle cooldown fields = %+v, want zero", *alpha)
+	}
+	// The endpoint created no new slot files: still exactly the one we seeded.
+	entries, err := os.ReadDir(filepath.Join(e.stateDir, "slots", routes.SlotKey("vibe:alpha-model")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range entries {
+		if strings.HasPrefix(ent.Name(), "slot-") && ent.Name() != "slot-0.lock" {
+			t.Errorf("GET /api/limits created slot file %q", ent.Name())
+		}
+	}
+}
+
+// TestWebAPILimitsCooldown: a recorded 429 shows up as cooldown_s and
+// recent_429s on /api/limits without the endpoint mutating any state.
+func TestWebAPILimitsCooldown(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	t.Setenv("HOME", e.home)
+	dir := filepath.Join(e.home, ".config", "drover")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "routes.toml"), []byte(`
+[models."beta-model"]
+executor = "claude"
+model = "beta-model"
+
+[limits."beta-model"]
+max_concurrent = 1
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pool := proc.NewSlotPool(e.stateDir)
+	pool.RecordRateLimit(routes.SlotKey("claude:beta-model"), 0)
+	srv := webTestServer(t, e)
+	_, _, body := webGet(t, srv, "/api/limits")
+	var env limitsEnvelope
+	if err := json.Unmarshal(body, &env); err != nil {
+		t.Fatalf("unmarshal /api/limits: %v\n%s", err, body)
+	}
+	var beta *limitsRow
+	for i := range env.Models {
+		if env.Models[i].Model == "beta-model" {
+			beta = &env.Models[i]
+		}
+	}
+	if beta == nil {
+		t.Fatalf("beta-model missing: %s", body)
+	}
+	if beta.CooldownS <= 0 || beta.Recent429s != 1 {
+		t.Errorf("beta-model cooldown fields = %+v, want cooldown_s > 0 and recent_429s 1", *beta)
+	}
+}
+
+// TestWebLimitsEndpointNoRoutesFile: a store with no routes.toml still
+// answers 200 with an empty models list so the dashboard stays quiet.
+func TestWebLimitsEndpointNoRoutesFile(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	t.Setenv("HOME", e.home)
+	srv := webTestServer(t, e)
+	code, hdr, body := webGet(t, srv, "/api/limits")
+	if code != 200 {
+		t.Fatalf("GET /api/limits with no routes.toml: status %d, body %s", code, body)
+	}
+	if hdr.Get("Content-Type") != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", hdr.Get("Content-Type"))
+	}
+	var env limitsEnvelope
+	if err := json.Unmarshal(body, &env); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, body)
+	}
+	if env.Models == nil {
+		t.Error("models is null; want an empty array")
+	}
 }
