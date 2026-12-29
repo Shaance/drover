@@ -268,7 +268,9 @@ func (b *Backend) verifyDirect(ctx context.Context, call engine.DirectCall, laun
 			if usage == nil {
 				usage = writerUsage
 			}
-			return b.settleVerified(ctx, call, runID, worktree, text, v, usage, nil)
+			out, err := b.settleVerified(ctx, call, runID, worktree, text, v, usage, nil)
+			out.Turn = turn
+			return out, err
 		}
 	}
 	verifyArgs := []string{runID}
@@ -295,8 +297,10 @@ func (b *Backend) verifyDirect(ctx context.Context, call engine.DirectCall, laun
 		if err := b.checkPin(ctx); err != nil {
 			return engine.DirectOutcome{}, fmt.Errorf("checkout pin: %w", err)
 		}
-		return engine.DirectVerifyFailed(text, runID, worktree, engine.VerifyReceipt{Verdict: "timeout"},
-			fmt.Sprintf("herder verify %s exceeded the %s verify deadline", runID, b.verifyDeadline())).WithUsage(writerUsage), nil
+		out := engine.DirectVerifyFailed(text, runID, worktree, engine.VerifyReceipt{Verdict: "timeout"},
+			fmt.Sprintf("herder verify %s exceeded the %s verify deadline", runID, b.verifyDeadline())).WithUsage(writerUsage)
+		out.Turn = turn
+		return out, nil
 	}
 	if verr != nil && !errors.Is(verr, errVerifyExit) {
 		// Cancelled context or a start failure: the attempt stays open.
@@ -348,7 +352,9 @@ func (b *Backend) verifyDirect(ctx context.Context, call engine.DirectCall, laun
 	if usage == nil {
 		usage = writerUsage
 	}
-	return b.settleVerified(ctx, call, runID, worktree, text, v, usage, reply.ChangedFiles)
+	settled, err := b.settleVerified(ctx, call, runID, worktree, text, v, usage, reply.ChangedFiles)
+	settled.Turn = turn
+	return settled, err
 }
 
 // settleVerified computes changed_files — preferring the verify reply's

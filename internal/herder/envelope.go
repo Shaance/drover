@@ -76,25 +76,42 @@ type waitData struct {
 	RateLimited    bool   `json:"rate_limited,omitempty"`
 	RetryAfterSecs int    `json:"retry_after_seconds,omitempty"`
 	Runs           []struct {
-		State          string `json:"state"`
-		Attempt        int    `json:"attempt"`
-		RateLimited    bool   `json:"rate_limited,omitempty"`
-		RetryAfterSecs int    `json:"retry_after_seconds,omitempty"`
+		State          string         `json:"state"`
+		Attempt        int            `json:"attempt"`
+		RateLimited    bool           `json:"rate_limited,omitempty"`
+		RetryAfterSecs int            `json:"retry_after_seconds,omitempty"`
+		Failure        *FailureDetail `json:"failure,omitempty"`
 	} `json:"runs"`
+}
+
+// FailureDetail is Herder's additive structured failure object on an
+// observation or wait entry: the failure's class, whether it is retryable
+// infrastructure, the HTTP status and retry-after when the class came from
+// one, and a human summary. Absent on older Herder versions, which emit only
+// the rate_limited / retry_after_seconds fields; the readers then synthesize
+// a retryable rate_limited detail from those legacy flags.
+type FailureDetail struct {
+	Class             string `json:"class"`
+	Retryable         bool   `json:"retryable"`
+	HTTPStatus        int    `json:"http_status,omitempty"`
+	RetryAfterSeconds int    `json:"retry_after_seconds,omitempty"`
+	Summary           string `json:"summary,omitempty"`
 }
 
 // statusData carries the run's state; the turn names are checked at the
 // report, which every settling path reads. RateLimited and
 // RetryAfterSeconds are Herder's structured 429 fields (absent on herder
-// <=0.15.0, where observation.evidence is the fallback).
+// <=0.15.0, where observation.evidence is the fallback). Observation.Failure
+// is the additive structured failure object (absent on older Herder).
 type statusData struct {
 	Outcome        string `json:"outcome"`
 	RateLimited    bool   `json:"rate_limited,omitempty"`
 	RetryAfterSecs int    `json:"retry_after_seconds,omitempty"`
 	Observation    struct {
-		State       string `json:"state"`
-		Evidence    string `json:"evidence,omitempty"`
-		RateLimited bool   `json:"rate_limited,omitempty"`
+		State       string         `json:"state"`
+		Evidence    string         `json:"evidence,omitempty"`
+		RateLimited bool           `json:"rate_limited,omitempty"`
+		Failure     *FailureDetail `json:"failure,omitempty"`
 	} `json:"observation"`
 }
 
@@ -235,4 +252,28 @@ func (d waitData) rateLimited() (bool, int) {
 		return true, d.Runs[0].RetryAfterSecs
 	}
 	return false, 0
+}
+
+// synthesizedRateLimit builds the retryable rate_limited detail an older
+// Herder's legacy 429 flags imply.
+func synthesizedRateLimit(retryAfterSecs int) *FailureDetail {
+	return &FailureDetail{Class: "rate_limited", Retryable: true, HTTPStatus: 429, RetryAfterSeconds: retryAfterSecs}
+}
+
+// sumAttemptUsage sums the authoritative per-turn spend of turns 1..=lastTurn
+// into one usage, for a re-attached attempt whose earlier turns this
+// invocation did not witness. A turn with no reported entry makes the total
+// unknown (fail closed) through MergeUsage; no entries at all (Herder
+// 0.14.0) reads as no reported usage.
+func sumAttemptUsage(entries []attemptUsage, lastTurn int) *engine.Usage {
+	var sum *engine.Usage
+	for turn := 1; turn <= lastTurn; turn++ {
+		u := usageForTurn(entries, turn)
+		if turn == 1 {
+			sum = u
+			continue
+		}
+		sum = engine.MergeUsage(sum, u)
+	}
+	return sum
 }

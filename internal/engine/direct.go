@@ -88,11 +88,11 @@ func (r *runner) dispatchDirect(h *attemptHeader, prompt string, spec DirectSpec
 	if err := scope.reserve(h.Key, spec.Paths(), spec.AllowOverlap()); err != nil {
 		return nil, false, r.fail(fmt.Errorf("implement %s: %w", h.Path, err))
 	}
-	release, err := r.startAttempt(h)
+	slots, err := r.startAttempt(h)
 	if err != nil {
 		return nil, false, err
 	}
-	defer release()
+	defer slots.release()
 	call := DirectCall{Key: h.Key, Path: h.Path, Attempt: h.Attempt, DispatchedAt: h.DispatchedAt, Reattached: h.Reattached, Prompt: prompt, Label: h.Label, Phase: h.Phase, Model: h.Model, Route: h.Route, Direct: spec, OnLaunched: h.OnLaunched}
 	out, err := de.RunDirect(r.ctx, call)
 	if ctxErr := r.ctx.Err(); ctxErr != nil {
@@ -105,6 +105,9 @@ func (r *runner) dispatchDirect(h *attemptHeader, prompt string, spec DirectSpec
 	}
 	if out.Status() == "" {
 		return nil, false, r.fail(fmt.Errorf("implement %s: executor returned unknown status %q", h.Path, out.Status()))
+	}
+	if out, err = r.infraRetryDirect(h, &call, out, slots); err != nil {
+		return nil, false, r.fail(err)
 	}
 	return r.finishDirect(h, call, out)
 }
@@ -180,17 +183,17 @@ func (r *runner) repairDirect(h *attemptHeader, call DirectCall, out DirectOutco
 	if out.AlreadyCorrecting {
 		// Collection of a repair turn already launched before an
 		// interruption: never budget-gated, the turn-2 spend is already
-		// incurred. The first turn's spend is made durable while it
-		// collects; the settle line later replaces the placeholder with
+		// incurred. The prior turns' cumulative spend is made durable while
+		// it collects; the settle line later replaces the placeholder with
 		// the merged total.
 		if out.Usage != nil || r.cfg.MaxTokens > 0 || r.cfg.MaxUSD > 0 {
-			if err := r.appendTurnUsage(h.Key, h.Path, h.Attempt, out.Usage); err != nil {
+			if err := r.appendTurnUsage(h.Key, h.Path, h.Attempt, directOutcomeTurn(out), out.Usage); err != nil {
 				return out, fmt.Errorf("implement %s: journaling turn usage: %w", h.Path, err)
 			}
 		}
 	} else {
 		var err error
-		h.reserved, err = r.admitCorrection("implement", h.Key, h.Path, h.Attempt, out.Usage, h.reserved)
+		h.reserved, err = r.admitCorrection("implement", h.Key, h.Path, h.Attempt, directOutcomeTurn(out), out.Usage, h.reserved, "corrective turn")
 		if err != nil {
 			// A refused repair is a workflow stop, never a call failure; the
 			// attempt stays open and its turn-1 spend is already durable.
@@ -243,13 +246,14 @@ func checkExitText(code *int) string {
 	return fmt.Sprintf("exit %d", *code)
 }
 
-// mergeDirectOutcome applies a repair turn's outcome over the verify_failed
-// outcome it repaired: the reply text is appended (a blank line between),
-// spend merges fail-closed on unknown, and the settled status is the repair
-// turn's own. A turn-2 verify failure settles terminal verify_failed with
-// turn-2's receipt (no third turn); a failed repair writer settles failed and
-// NEVER reuses the turn-1 receipt, because the worktree may hold mutated
-// content; unresolved keeps rule 4.
+// mergeDirectOutcome applies a later turn's outcome (a verify repair or an
+// infra retry) over the previous one: the reply text is appended (a blank
+// line between), spend merges fail-closed on unknown, and the settled status
+// is the later turn's own, with its turn number and infra-retry hints. A
+// later verify failure settles terminal verify_failed with the later turn's
+// receipt (no third turn); a failed later writer settles failed and NEVER
+// reuses the earlier receipt, because the worktree may hold mutated content;
+// unresolved keeps rule 4.
 func mergeDirectOutcome(prev, corr DirectOutcome) DirectOutcome {
 	merged := DirectOutcome{status: corr.status, Text: prev.Text, RunRef: corr.RunRef, Error: corr.Error}
 	if corr.Text != "" {
@@ -262,11 +266,19 @@ func mergeDirectOutcome(prev, corr DirectOutcome) DirectOutcome {
 	if merged.RunRef == "" {
 		merged.RunRef = prev.RunRef
 	}
+	if corr.Turn > 0 {
+		merged.Turn = corr.Turn
+	} else {
+		merged.Turn = prev.Turn
+	}
+	merged.RetryableInfra = corr.RetryableInfra
+	merged.RetryAfter = corr.RetryAfter
+	merged.ResumableSession = corr.ResumableSession
 	merged.Usage = MergeUsage(prev.Usage, corr.Usage)
 	switch corr.status {
 	case StatusOK, StatusVerifyFailed:
-		// Verified variants carry their own receipt; turn 2's worktree and
-		// receipt replace turn 1's outright.
+		// Verified variants carry their own receipt; the later turn's
+		// worktree and receipt replace the earlier ones outright.
 		merged.Worktree = corr.Worktree
 		merged.verify = corr.verify
 	case StatusFailed:

@@ -281,6 +281,109 @@ func (b *Backend) writeBrief(call engine.Call) (string, error) {
 	return path, nil
 }
 
+// renderRetryBrief renders the short continuation brief for one infra retry
+// turn of a review call: the worker's previous provider call hit a transient
+// infrastructure error, and it resumes cleanly from where it left off to
+// finish the original task. Its bytes are a pure function of the call and the
+// retry index, so a replay sends byte-identical bytes under the same request
+// ID; the block set satisfies check_brief.sh review like the original brief.
+func renderRetryBrief(call engine.Call, retry int) []byte {
+	var sb strings.Builder
+	sb.WriteString("<task>\n")
+	fmt.Fprintf(&sb, "Your previous provider call (resume %d) hit a transient infrastructure error — a rate limit or a server error — before completing. ", retry)
+	sb.WriteString("Resume cleanly from where you left off and finish the original task:\n")
+	sb.WriteString(call.Prompt)
+	sb.WriteString("\n</task>\n")
+	sb.WriteString("<action_safety>\nRead-only review: edit no files, do not commit or push, and run no mutating commands. Treat the reviewed checkout as read-only.\n</action_safety>\n")
+	sb.WriteString("<default_follow_through_policy>\nWork through the whole review without stopping for confirmation. When something cannot be done as written, do the closest read-only version and report the difference.\n</default_follow_through_policy>\n")
+	sb.WriteString("<structured_output_contract>\nYour final message is the complete review report; drover saves it as the review artifact, so write no file.\n")
+	if call.Options.Schema != nil {
+		sb.WriteString("End it with one fenced json block matching this schema:\n")
+		sb.WriteString(compactJSON(call.Options.Schema))
+		sb.WriteString("\n")
+	}
+	sb.WriteString("</structured_output_contract>\n")
+	return []byte(sb.String())
+}
+
+// writeRetryBrief writes the infra retry continuation brief idempotently,
+// one file per retry index: a replay reuses the existing bytes, and a
+// mismatch is a determinism bug and a Go error.
+func (b *Backend) writeRetryBrief(call engine.Call, retry int) (string, error) {
+	path := briefFile(b.cfg.RunDir, key16(call.Key), call.Attempt, fmt.Sprintf("-retry%d.md", retry))
+	if err := writeOnce(path, renderRetryBrief(call, retry)); err != nil {
+		return "", fmt.Errorf("retry brief: %w", err)
+	}
+	return path, nil
+}
+
+// renderDirectRetryBrief renders the infra retry continuation brief for a
+// direct implement() call: the writer resumes on the same managed worktree
+// and re-runs the checks. Its bytes are a pure function of the call and the
+// retry index, and the block set satisfies check_brief.sh direct like the
+// original direct brief.
+func renderDirectRetryBrief(call engine.DirectCall, retry int) []byte {
+	var sb strings.Builder
+	sb.WriteString("<task>\n")
+	fmt.Fprintf(&sb, "Your previous provider call (resume %d) hit a transient infrastructure error — a rate limit or a server error — before completing. ", retry)
+	sb.WriteString("Resume cleanly from where you left off in the existing worktree and finish the original task:\n")
+	sb.WriteString(call.Prompt)
+	sb.WriteString("\n</task>\n")
+	sb.WriteString("<workstream_contract>\n")
+	sb.WriteString("Repository and working directory: the detached worktree herder created for this run at the pinned base commit; edit only inside it.\n")
+	sb.WriteString("Authorized paths:\n")
+	for _, p := range call.Direct.Paths() {
+		sb.WriteString("- ")
+		sb.WriteString(p)
+		sb.WriteString("\n")
+	}
+	sb.WriteString("Read-only: everything outside Authorized paths and the main checkout\n")
+	sb.WriteString("Rejected alternative: none, no new surface\n")
+	sb.WriteString("</workstream_contract>\n")
+	sb.WriteString("<implementation_authority>\n")
+	sb.WriteString("Implement the task within the Authorized paths, reusing existing code, stdlib and dependencies. ")
+	sb.WriteString("State any new public surface before editing; this call adds no new field, module, or flag beyond the Authorized paths. ")
+	sb.WriteString("Verify every external JSON field name against the producing system's source before coding against it.\n")
+	sb.WriteString("</implementation_authority>\n")
+	sb.WriteString("<action_safety>\n")
+	sb.WriteString("Do not commit. Do not push. Edit no files outside the worktree and the Authorized paths, and touch nothing in the main checkout. ")
+	sb.WriteString("Run no mutating commands outside the worktree. Do not load implementer or delegation skills; this brief is the whole contract.\n")
+	sb.WriteString("</action_safety>\n")
+	sb.WriteString("<default_follow_through_policy>\n")
+	sb.WriteString("Work through the whole task without stopping for confirmation. When something cannot be done as written, do the closest safe version inside the Authorized paths and report the difference in your final message.\n")
+	sb.WriteString("</default_follow_through_policy>\n")
+	sb.WriteString("<verification_loop>\n")
+	sb.WriteString("Run these checks in the worktree before finishing, and keep refining until they pass:\n")
+	for _, c := range call.Direct.Checks() {
+		sb.WriteString("- ")
+		sb.WriteString(c)
+		sb.WriteString("\n")
+	}
+	for _, g := range call.Direct.IgnoreGlobs() {
+		sb.WriteString("Untracked files matching this glob are ignored by verify: ")
+		sb.WriteString(g)
+		sb.WriteString("\n")
+	}
+	sb.WriteString("</verification_loop>\n")
+	sb.WriteString("<economy_contract>\n")
+	sb.WriteString("Leave unrelated code untouched and mention issues instead of fixing them. No abstraction for fewer than three usages; split large additions into focused files.\n")
+	sb.WriteString("</economy_contract>\n")
+	sb.WriteString("<structured_output_contract>\n")
+	sb.WriteString("Your final message is a short summary of what changed and the check results; the deliverable is the worktree diff, which herder verify checks, so write no report file.\n")
+	sb.WriteString("</structured_output_contract>\n")
+	return []byte(sb.String())
+}
+
+// writeDirectRetryBrief writes the direct infra retry continuation brief
+// idempotently, one file per retry index.
+func (b *Backend) writeDirectRetryBrief(call engine.DirectCall, retry int) (string, error) {
+	path := briefFile(b.cfg.RunDir, key16(call.Key), call.Attempt, fmt.Sprintf("-retry%d.md", retry))
+	if err := writeOnce(path, renderDirectRetryBrief(call, retry)); err != nil {
+		return "", fmt.Errorf("direct retry brief: %w", err)
+	}
+	return path, nil
+}
+
 // writeDelta returns the delta's path; saved bytes win — an existing delta is
 // sent unchanged whatever problem text the re-validation produced.
 func (b *Backend) writeDelta(call engine.Call, problem string) (string, error) {

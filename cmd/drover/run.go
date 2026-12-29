@@ -302,7 +302,7 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	defer lock.Close()
 	sum := sha256.Sum256(script)
 	m := &meta{
-		Version: metaVersionFor(maxTokens, maxUSD, len(modules) > 0, hasDirectRepair),
+		Version: metaVersionFor(maxTokens, maxUSD, len(modules) > 0, hasDirectRepair, !cli.NoRetry),
 		RunID:   runID, Repo: repo, Pin: pin,
 		ScriptName: scriptName, ScriptSHA256: hex.EncodeToString(sum[:]),
 		Title:     deriveRunTitle(cli.Title, scriptName, argsJSON),
@@ -356,7 +356,7 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if lim != nil && lim.Warning() != "" && !cli.Quiet {
 		fmt.Fprintf(stderr, "drover: warning: gateway limits unavailable: %s\n", lim.Warning())
 	}
-	return startAndExecute(m, runDir, table, deadline, verifyDeadline, script, argsJSON, modules, scriptRootDir, lim, stdout, stderr, liveOpts{Plain: cli.Plain, Quiet: cli.Quiet})
+	return startAndExecute(m, runDir, table, deadline, verifyDeadline, script, argsJSON, modules, scriptRootDir, lim, stdout, stderr, liveOpts{Plain: cli.Plain, Quiet: cli.Quiet}, cli.NoRetry)
 }
 
 func cmdResume(args []string, stdout, stderr io.Writer) int {
@@ -537,6 +537,14 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if err := reapOrphanVerifies(runDir, stderr); err != nil {
 		return fail(stderr, 1, "resume refused: %v", err)
 	}
+	// A new --route flag re-keys every call of a model alias whose resolved
+	// route changed: the call key hashes the route, so already-settled ok
+	// calls re-run under a new key instead of replaying. Warn once the orphans
+	// are reaped (the journal is quiescent) and while m still carries the
+	// pre-override routes snapshot.
+	if len(cli.Route) > 0 {
+		routeRekeyNotice(stderr, m, table, runDir)
+	}
 	// The resume leads its own group and records it before the first dispatch.
 	if err := recordProcess(m); err != nil {
 		return fail(stderr, 1, "%v", err)
@@ -548,12 +556,12 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if cli.Deadline != "" {
 		m.Deadline = deadline.String()
 	}
-	// The version reflects the run's current semantics: 4 when the run is
-	// repair-capable (written by a v4 drover for an implement() script), 3
-	// when modules are pinned, 2 when budgets are set, 1 otherwise. It never
-	// decreases, so a legacy v1/v2/v3 resume never upgrades into the repair
-	// lifecycle.
-	if v := metaVersionFor(maxTokens, maxUSD, len(m.ModuleHashes) > 0, m.Version >= metaVersion); v > m.Version {
+	// The version reflects the run's current semantics without the retry
+	// lifecycle: 4 when the run is repair-capable, 3 when modules are pinned,
+	// 2 when budgets are set, 1 otherwise. It never decreases, so a legacy
+	// v1/v2/v3 resume never upgrades into the repair lifecycle, and no resume
+	// ever upgrades into the v5 infra-retry lifecycle mid-run.
+	if v := metaVersionFor(maxTokens, maxUSD, len(m.ModuleHashes) > 0, m.Version >= metaVersionDirectRepair, false); v > m.Version {
 		m.Version = v
 	}
 	m.RouteFlags = flags
@@ -578,15 +586,74 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if lim != nil && lim.Warning() != "" {
 		fmt.Fprintf(stderr, "drover: warning: gateway limits unavailable: %s\n", lim.Warning())
 	}
-	return startAndExecute(m, runDir, table, deadline, verifyDeadline, script, argsJSON, modules, "", lim, stdout, stderr, liveOpts{})
+	return startAndExecute(m, runDir, table, deadline, verifyDeadline, script, argsJSON, modules, "", lim, stdout, stderr, liveOpts{}, cli.NoRetry)
+}
+
+// routeRekeyNotice warns on stderr when new --route flags changed the
+// resolved route of a model alias that already has settled ok calls: the call
+// key hashes the route (executor, model, profile, effort), so those calls
+// re-run under a new key instead of replaying. Best-effort only: an
+// unreadable snapshot or journal stays silent, and aliases are visited in
+// sorted order so the output is deterministic. The caller holds the run lock
+// and m still carries the pre-override snapshot.
+func routeRekeyNotice(stderr io.Writer, m *meta, table *routes.Table, runDir string) {
+	oldSnap, err := routes.ReadSnapshot(m.Routes)
+	if err != nil || len(oldSnap) == 0 {
+		return
+	}
+	newSnap, err := routes.ReadSnapshot(table.Snapshot())
+	if err != nil {
+		return
+	}
+	states, err := engine.ReadState(runDir)
+	if err != nil {
+		return
+	}
+	aliases := make([]string, 0, len(oldSnap))
+	for alias := range oldSnap {
+		aliases = append(aliases, alias)
+	}
+	slices.Sort(aliases)
+	for _, alias := range aliases {
+		o := oldSnap[alias]
+		n, ok := newSnap[alias]
+		if !ok {
+			continue
+		}
+		if o.Executor == n.Executor && o.Model == n.Model && o.Profile == n.Profile &&
+			o.Effort == n.Effort && string(o.Efforts) == string(n.Efforts) {
+			continue
+		}
+		// Count the settled ok calls that resolved through the old route;
+		// an effort-pinned entry matches only calls at that effort.
+		count := 0
+		for _, cs := range states {
+			if cs.Status != engine.StatusOK {
+				continue
+			}
+			if cs.Route.Executor != o.Executor || cs.Route.Model != o.Model || cs.Route.Profile != o.Profile {
+				continue
+			}
+			if o.Effort != "" && cs.Route.Effort != o.Effort {
+				continue
+			}
+			count++
+		}
+		if count > 0 {
+			fmt.Fprintf(stderr, "drover: --route override changes key for %d settled call(s) on %s; they will re-run\n", count, alias)
+		}
+	}
 }
 
 // engineFor builds the herder backend and the engine config. startAndExecute
 // installs the live view into engCfg.Progress once the view exists. lim is the
 // optional per-model slot pool (nil when scheduling is unconfigured or
 // --no-global-cap disabled it): it feeds engine.Config.Limiter and herder's
-// OnRateLimit cooldown callback.
-func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDeadline time.Duration, modules map[string][]byte, scriptRootDir string, lim *limitsContext) (*herder.Backend, engine.Config) {
+// OnRateLimit cooldown callback. noRetry disables the bounded in-session
+// infra retry for this invocation (--no-retry); the retry is otherwise
+// enabled only for runs whose version carries it (v5+), so a legacy v1-v4
+// resume keeps its exact semantics.
+func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDeadline time.Duration, modules map[string][]byte, scriptRootDir string, lim *limitsContext, noRetry bool) (*herder.Backend, engine.Config) {
 	verifyCap := m.VerifyCap
 	if verifyCap <= 0 {
 		verifyCap = 1
@@ -610,10 +677,17 @@ func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDead
 		CleanTracks: func(ctx context.Context) error { return checkout.RequireCleanTracked(ctx, m.Repo) },
 		Exec:        backend, Routes: table,
 		Modules: modules,
-		// DirectRepair is the v4 lifecycle: only a v4 run (one whose script
+		// DirectRepair is the v4 lifecycle: only a v4+ run (one whose script
 		// calls implement()) may repair a failed verification, so a legacy
 		// v1/v2/v3 resume keeps settling verify_failed the way it always did.
-		DirectRepair: m.Version >= metaVersion,
+		DirectRepair: m.Version >= metaVersionDirectRepair,
+		// CallDeadline lets the engine check the remaining-deadline floor
+		// before launching an infra retry; it is the same value the backend
+		// counts its waits from.
+		CallDeadline: deadline,
+	}
+	if m.Version >= metaVersionInfraRetry && !noRetry {
+		cfg.MaxInfraRetries = 2
 	}
 	if lim != nil {
 		cfg.Limiter = lim
@@ -633,8 +707,8 @@ func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDead
 // The backend comes first so its InFlight callback is installed before the
 // view's goroutine starts; the deferred Close is a no-op safety net because
 // execute closes the view itself before any final output.
-func startAndExecute(m *meta, runDir string, table *routes.Table, deadline, verifyDeadline time.Duration, script, argsJSON []byte, modules map[string][]byte, scriptRootDir string, lim *limitsContext, stdout, stderr io.Writer, lv liveOpts) int {
-	backend, engCfg := engineFor(m, runDir, table, deadline, verifyDeadline, modules, scriptRootDir, lim)
+func startAndExecute(m *meta, runDir string, table *routes.Table, deadline, verifyDeadline time.Duration, script, argsJSON []byte, modules map[string][]byte, scriptRootDir string, lim *limitsContext, stdout, stderr io.Writer, lv liveOpts, noRetry bool) int {
+	backend, engCfg := engineFor(m, runDir, table, deadline, verifyDeadline, modules, scriptRootDir, lim, noRetry)
 	view := newLiveView(stderr, runDir, m.RunID, backend.InFlight, lv)
 	defer view.Close()
 	engCfg.Progress = view
@@ -923,7 +997,9 @@ func titleLine(s string, max int) string {
 //     capped at 72 runes
 //  4. args["packets"]: the workflow display name plus the comma-joined packet
 //     ids, capped at 72 runes
-//  5. "" — the UI then shows the bare workflow name
+//  5. args["id"], a flat non-empty string (capped at 72 runes)
+//  6. args["prompt"]: its sanitized first line (capped at 72 runes)
+//  7. "" — the UI then shows the bare workflow name
 //
 // The title is additive display metadata: it never gates execution, so a
 // malformed args document simply yields no derived title.
@@ -969,6 +1045,20 @@ func deriveRunTitle(flag, scriptName string, argsJSON []byte) string {
 		}
 		if len(ids) > 0 {
 			return titleLine(workflowDisplayName(scriptName)+": "+strings.Join(ids, ", "), 72)
+		}
+	}
+	if s, ok := args["id"].(string); ok && s != "" {
+		if t := titleLine(s, 72); t != "" {
+			return t
+		}
+	}
+	if s, ok := args["prompt"].(string); ok && s != "" {
+		line := s
+		if i := strings.IndexByte(line, '\n'); i >= 0 {
+			line = line[:i]
+		}
+		if t := titleLine(line, 72); t != "" {
+			return t
 		}
 	}
 	return ""

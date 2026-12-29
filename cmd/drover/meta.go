@@ -24,17 +24,39 @@ import (
 // script calls implement(), carrying the one-turn verify-repair lifecycle: a
 // v3 drover resuming one would settle the repaired attempt on its stale
 // turn-1 verification and skip the repair, so it refuses them instead.
-const metaVersion = 4
+// Version 5 marks runs carrying the engine-layer bounded infra retry: their
+// attempts can span several herder turns (/retry<k> resumes) with turn-keyed
+// cumulative turn_usage lines, replay and budget semantics a pre-v5 drover
+// would mis-execute, so it refuses them instead.
+const metaVersion = 5
 
-// metaVersionFor returns the version a run writes: 4 when the script calls
-// implement() (one-turn verify repair), 3 when it loads modules (snapshotted
-// under <runDir>/modules/ with ModuleHashes pinning them), 2 when F1 budgets
-// are set, 1 — byte-identical to pre-F1 — when none applies. Non-implement()
-// runs keep their exact pre-v4 versions.
-func metaVersionFor(maxTokens int64, maxUSD float64, hasModules, hasDirectRepair bool) int {
+// metaVersionDirectRepair is the version that introduced the one-turn
+// verify-repair lifecycle. Kept independent of metaVersion so a later bump
+// never changes which resumed runs may repair.
+const metaVersionDirectRepair = 4
+
+// metaVersionInfraRetry is the version that introduced the engine-layer
+// bounded infra retry and turn-keyed turn_usage. Kept independent of
+// metaVersion so a later bump never changes which resumed runs may retry.
+const metaVersionInfraRetry = 5
+
+// metaVersionFor returns the version a run writes: metaVersion when the
+// engine-layer infra retry is enabled for the run (multi-turn attempts with
+// /retry<k> resumes and turn-keyed cumulative turn_usage lines are replay
+// and budget semantics an older binary would mis-execute, so a pre-v5 drover
+// refuses them instead), 4 when the script calls implement() (one-turn
+// verify repair), 3 when it loads modules (snapshotted under
+// <runDir>/modules/ with ModuleHashes pinning them), 2 when F1 budgets are
+// set, 1 — byte-identical to pre-F1 — when none applies. --no-retry passes
+// infraRetry=false and preserves the lower tiers. Resume never passes
+// infraRetry=true: a legacy run never upgrades into the retry lifecycle
+// mid-run.
+func metaVersionFor(maxTokens int64, maxUSD float64, hasModules, hasDirectRepair, infraRetry bool) int {
 	switch {
-	case hasDirectRepair:
+	case infraRetry:
 		return metaVersion
+	case hasDirectRepair:
+		return metaVersionDirectRepair
 	case hasModules:
 		return 3
 	case maxTokens > 0 || maxUSD > 0:

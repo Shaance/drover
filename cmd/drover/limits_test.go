@@ -273,13 +273,14 @@ func TestAPIAndLimitsTableAgree(t *testing.T) {
 
 // TestResumeDeadlineOverride: `drover resume --deadline` validates upfront
 // (exit 2 on an invalid value before the run is touched), overrides the
-// per-call deadline, persists it in meta.json and never bumps metaVersion.
+// per-call deadline, persists it in meta.json and never bumps metaVersion
+// (the run is --no-retry, keeping the legacy version-1 tier).
 func TestResumeDeadlineOverride(t *testing.T) {
 	t.Parallel()
 
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	script := e.writeScript("one.star", oneAgentScript)
-	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1"); code != 0 {
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--no-retry"); code != 0 {
 		t.Fatalf("run exit %d\n%s", code, stderr)
 	}
 	runID := e.runs()[0]

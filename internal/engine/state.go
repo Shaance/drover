@@ -195,27 +195,31 @@ func (r *runner) reserveCheck(t usageTally, inFlight int) error {
 	return nil
 }
 
-// admitCorrection runs the shared stop and budget decision for a corrective
-// turn, entirely under r.mu. The completed first turn's spend is made durable
-// first — a sibling stop, a refusal, an admission or an interruption never
-// loses it; the journal no-ops when the (key, attempt) spend is already
-// durable or settled, and the settle line later replaces the placeholder, so
-// the spend is charged exactly once. A persistence failure latches the stop
-// under the same lock hold. Then r.stopped, then the budgets with the
-// in-flight reservation: a slotted attempt (alreadyReserved) reuses its slot
-// instead of double-counting it; an unslotted attempt acquires its slot
-// atomically here when admitted. It returns whether the attempt holds a slot
-// after the call. A run without budgets and without reported usage writes
-// nothing, keeping its journal byte-identical. kind names the call surface
-// ("agent" for a review schema correction, "implement" for a direct
-// verify repair) so error text names the right call.
-func (r *runner) admitCorrection(kind, key, path string, attempt int, u *Usage, alreadyReserved bool) (bool, error) {
+// admitCorrection runs the shared stop and budget decision for one further
+// turn of an attempt — a corrective turn (/fix) or an infra retry
+// (/retry<k>) — entirely under r.mu. The completed turns' cumulative spend is
+// made durable first as a turn_usage line keyed by (key, attempt, turn) — a
+// sibling stop, a refusal, an admission or an interruption never loses it;
+// the journal no-ops when that turn's spend is already durable or settled,
+// and the settle line later replaces every turn's placeholder, so the spend
+// is charged exactly once. A persistence failure latches the stop under the
+// same lock hold. Then r.stopped, then the budgets with the in-flight
+// reservation: a slotted attempt (alreadyReserved) reuses its slot instead of
+// double-counting it; an unslotted attempt acquires its slot atomically here
+// when admitted. It returns whether the attempt holds a slot after the call.
+// A run without budgets and without reported usage writes nothing, keeping
+// its journal byte-identical. kind names the call surface ("agent" for a
+// review call, "implement" for a direct one) and phase the turn being
+// admitted ("corrective turn" or "infra retry"), so error text names the
+// right call and turn. turn is the backend turn whose cumulative spend is
+// journaled (1-based; 1 omits the journal field).
+func (r *runner) admitCorrection(kind, key, path string, attempt, turn int, u *Usage, alreadyReserved bool, phase string) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	nowReserved := alreadyReserved
 	budgeted := r.cfg.MaxTokens > 0 || r.cfg.MaxUSD > 0
 	if u != nil || budgeted {
-		if err := r.j.appendTurnUsage(&turnUsageLine{Type: "turn_usage", Time: now(), Key: key, Path: path, Attempt: attempt, Usage: u}); err != nil {
+		if err := r.j.appendTurnUsage(&turnUsageLine{Type: "turn_usage", Time: now(), Key: key, Path: path, Attempt: attempt, Turn: turn, Usage: u}); err != nil {
 			r.stopped = true
 			return nowReserved, fmt.Errorf("%s %s: journaling turn usage: %w", kind, path, err)
 		}
@@ -229,16 +233,16 @@ func (r *runner) admitCorrection(kind, key, path string, attempt int, u *Usage, 
 	if !budgeted {
 		return nowReserved, nil
 	}
-	t, _ := r.j.admissionTally(attemptID{key, attempt})
+	t, _ := r.j.admissionTally(attemptID{key, attempt, normTurn(turn)})
 	if err := t.check(r.cfg.MaxTokens, r.cfg.MaxUSD); err != nil {
-		return nowReserved, fmt.Errorf("%s %s: %s: refusing the corrective turn", kind, path, err)
+		return nowReserved, fmt.Errorf("%s %s: %s: refusing the %s", kind, path, err, phase)
 	}
 	otherInFlight := r.inFlight
 	if alreadyReserved {
 		otherInFlight--
 	}
 	if err := r.reserveCheck(t, otherInFlight); err != nil {
-		return nowReserved, fmt.Errorf("%s %s: %s: refusing the corrective turn", kind, path, err)
+		return nowReserved, fmt.Errorf("%s %s: %s: refusing the %s", kind, path, err, phase)
 	}
 	if !alreadyReserved {
 		r.inFlight++
@@ -247,14 +251,15 @@ func (r *runner) admitCorrection(kind, key, path string, attempt int, u *Usage, 
 	return nowReserved, nil
 }
 
-// appendTurnUsage durably journals one attempt's first-turn spend under
-// r.mu, for collecting a corrective turn already launched before an
-// interruption; the journal no-ops when the spend is already durable. A
-// persistence failure latches the stop under the same lock hold.
-func (r *runner) appendTurnUsage(key, path string, attempt int, u *Usage) error {
+// appendTurnUsage durably journals one attempt's cumulative spend through
+// one finished backend turn under r.mu, for collecting a turn already
+// launched before an interruption; the journal no-ops when that turn's spend
+// is already durable. A persistence failure latches the stop under the same
+// lock hold.
+func (r *runner) appendTurnUsage(key, path string, attempt, turn int, u *Usage) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if err := r.j.appendTurnUsage(&turnUsageLine{Type: "turn_usage", Time: now(), Key: key, Path: path, Attempt: attempt, Usage: u}); err != nil {
+	if err := r.j.appendTurnUsage(&turnUsageLine{Type: "turn_usage", Time: now(), Key: key, Path: path, Attempt: attempt, Turn: turn, Usage: u}); err != nil {
 		r.stopped = true
 		return err
 	}

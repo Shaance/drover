@@ -51,24 +51,43 @@ type settleLine struct {
 	Usage *Usage `json:"usage,omitempty"`
 }
 
-// turnUsageLine durably records one attempt's first-turn spend when its
-// corrective turn was refused or is being collected after an interruption.
-// Replay ignores it for per-key state; only the usage tally sums it, and a
-// settle line for the same (key, attempt) replaces it, so the spend is never
-// double-counted. Additive: journals without one keep their exact bytes.
+// turnUsageLine durably records one attempt's spend through a finished
+// backend turn when the next turn was refused or is being collected after an
+// interruption. Replay ignores it for per-key state; only the usage tally
+// sums it, and a settle line for the same (key, attempt) replaces every turn
+// of it, so the spend is never double-counted. Additive: journals without
+// one keep their exact bytes.
+//
+// The line carries the CUMULATIVE spend through Turn (every backend turn of
+// the attempt so far, merged), keyed by (key, attempt, turn); the tally
+// counts, per (key, attempt), only the highest-turn line, so a later
+// cumulative line supersedes the earlier ones exactly. Turn is omitempty and
+// omitted for turn 1, so single-turn journals keep their v1-v4 bytes and an
+// absent or 0 turn decodes as turn 1.
 type turnUsageLine struct {
 	Type    string `json:"type"`
 	Time    string `json:"time"`
 	Key     string `json:"key"`
 	Path    string `json:"path"`
 	Attempt int    `json:"attempt"`
+	Turn    int    `json:"turn,omitempty"`
 	Usage   *Usage `json:"usage,omitempty"`
 }
 
-// attemptID identifies one call attempt for the usage ledgers.
+// normTurn maps a decoded or to-be-written turn to its ledger key: absent,
+// zero or negative reads as turn 1 (full v1-v4 compatibility).
+func normTurn(turn int) int {
+	if turn <= 0 {
+		return 1
+	}
+	return turn
+}
+
+// attemptID identifies one call attempt's turn for the usage ledgers.
 type attemptID struct {
 	key     string
 	attempt int
+	turn    int
 }
 
 type routeJSON struct {
@@ -143,17 +162,30 @@ type index struct {
 	// earlier attempts of a retried key: a failed attempt's tokens were spent
 	// all the same, and the budgets and the status totals count them.
 	usage usageTally
-	// turnUsage holds the durable first-turn spend of open attempts (one
-	// entry per key+attempt); a settle for the same attempt deletes its entry.
+	// turnUsage holds the durable spend of open attempts, one entry per
+	// (key, attempt, turn); each line carries the cumulative spend through
+	// its turn, and a settle for the same attempt deletes every turn's entry.
 	turnUsage map[attemptID]turnUsageLine
 }
 
 // effectiveUsage returns the tally over all settle lines plus the open
-// attempts' durable turn_usage lines.
+// attempts' durable turn_usage lines. Per (key, attempt) only the highest-turn
+// turn_usage line counts: lines carry cumulative spend, so the highest turn is
+// the fullest total and earlier turns are never double-counted.
 func (idx *index) effectiveUsage() usageTally {
 	t := idx.usage
-	for _, l := range idx.turnUsage {
-		t.add(l.Usage)
+	// latestTurn tracks the highest turn seen per (key, attempt).
+	latestTurn := map[attemptID]int{}
+	for id := range idx.turnUsage {
+		base := attemptID{key: id.key, attempt: id.attempt}
+		if id.turn > latestTurn[base] {
+			latestTurn[base] = id.turn
+		}
+	}
+	for id, l := range idx.turnUsage {
+		if id.turn == latestTurn[attemptID{key: id.key, attempt: id.attempt}] {
+			t.add(l.Usage)
+		}
 	}
 	return t
 }
@@ -292,7 +324,7 @@ func (idx *index) loadLine(ln []byte) error {
 		}
 		ks.sett = &s
 		idx.latest[s.Path] = s.Status
-		delete(idx.turnUsage, attemptID{s.Key, s.Attempt}) // the settle replaces its turn_usage
+		idx.deleteTurnUsage(s.Key, s.Attempt) // the settle replaces every turn's turn_usage
 		idx.usage.add(s.Usage)
 	case "turn_usage":
 		var t turnUsageLine
@@ -309,12 +341,23 @@ func (idx *index) loadLine(ln []byte) error {
 		if ks.settled() && ks.sett.Attempt == t.Attempt {
 			break
 		}
-		idx.turnUsage[attemptID{t.Key, t.Attempt}] = t
+		idx.turnUsage[attemptID{t.Key, t.Attempt, normTurn(t.Turn)}] = t
 	default:
 		return fmt.Errorf("unknown line type %q", head.Type)
 	}
 	idx.keys[head.Key] = ks
 	return nil
+}
+
+// deleteTurnUsage removes every durable turn_usage entry of one (key,
+// attempt): a settle line replaces all of the attempt's turns with its own
+// merged total. Caller holds j.mu when called on a live journal.
+func (idx *index) deleteTurnUsage(key string, attempt int) {
+	for id := range idx.turnUsage {
+		if id.key == key && id.attempt == attempt {
+			delete(idx.turnUsage, id)
+		}
+	}
 }
 
 // lookup returns the loaded state for key. The index is read-only during a
@@ -350,20 +393,25 @@ func (j *journal) appendSettle(s *settleLine) error {
 		return err
 	}
 	j.idx.latest[s.Path] = s.Status
-	delete(j.idx.turnUsage, attemptID{s.Key, s.Attempt}) // the settle replaces its turn_usage
+	j.idx.deleteTurnUsage(s.Key, s.Attempt) // the settle replaces every turn's turn_usage
 	j.idx.usage.add(s.Usage)
 	return nil
 }
 
-// appendTurnUsage durably records one attempt's first-turn spend; a line
-// already present for the same (key, attempt), or a settle that already
-// accounts the attempt, makes it a no-op, so the spend is never
-// double-counted or duplicated across resumes.
+// appendTurnUsage durably records one attempt's cumulative spend through one
+// finished turn; a line already present for the same (key, attempt, turn), or
+// a settle that already accounts the attempt, makes it a no-op, so the spend
+// is never double-counted or duplicated across resumes. Turn 1 is written
+// with the field omitted, keeping single-turn journals byte-identical to v4.
 func (j *journal) appendTurnUsage(l *turnUsageLine) error {
 	l.Usage = sanitizeUsage(l.Usage)
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	id := attemptID{l.Key, l.Attempt}
+	turn := normTurn(l.Turn)
+	if turn == 1 {
+		l.Turn = 0 // omit the field for turn 1 (v1-v4 byte compatibility)
+	}
+	id := attemptID{l.Key, l.Attempt, turn}
 	if _, ok := j.idx.turnUsage[id]; ok {
 		return nil
 	}

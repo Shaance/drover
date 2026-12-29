@@ -20,6 +20,7 @@ import (
 
 	"github.com/Shaance/drover/internal/herdertest"
 	"github.com/Shaance/drover/internal/proc"
+	"github.com/Shaance/drover/internal/routes"
 )
 
 // ---- test infrastructure ----
@@ -1694,5 +1695,233 @@ func TestResolveHerderErrDot(t *testing.T) {
 	t.Setenv("PATH", ".")
 	if _, err := resolveHerder(); !errors.Is(err, exec.ErrDot) {
 		t.Fatalf("error %v, want exec.ErrDot", err)
+	}
+}
+
+// TestDeriveRunTitleFlatFallback: when --title, args.title, args.target and
+// args.packets are all absent, the title falls back to the flat args.id and
+// then to the sanitized first line of args.prompt.
+func TestDeriveRunTitleFlatFallback(t *testing.T) {
+	t.Parallel()
+	long := strings.Repeat("x", 100)
+	capped := func(s string, n int) string { r := []rune(s); return string(r[:n-1]) + "…" }
+	for _, tc := range []struct {
+		name, flag, script, args, want string
+	}{
+		{"flat id", "", "ship.star", `{"id":"packet-42"}`, "packet-42"},
+		{"flat id capped at 72 runes", "", "ship.star", `{"id":"` + long + `"}`, capped(long, 72)},
+		{"flat id stripped of controls", "", "ship.star", "{\"id\":\"a\\tb\\u0007c\"}", "a bc"},
+		{"prompt first line", "", "ship.star", "{\"prompt\":\"Fix the auth bug\\nwith details\"}", "Fix the auth bug"},
+		{"prompt single line", "", "ship.star", `{"prompt":"Add the feature"}`, "Add the feature"},
+		{"prompt capped at 72 runes", "", "ship.star", `{"prompt":"` + long + `"}`, capped(long, 72)},
+		{"prompt strips controls", "", "ship.star", "{\"prompt\":\"x\\u001b[2Jy\"}", "x[2Jy"},
+		{"id beats prompt", "", "ship.star", `{"id":"the-id","prompt":"the prompt"}`, "the-id"},
+		{"empty id falls to prompt", "", "ship.star", `{"id":"","prompt":"the prompt"}`, "the prompt"},
+		{"target beats id", "", "ship.star", `{"target":"Fix the auth bug (P1)","id":"the-id"}`, "Fix the auth bug"},
+		{"packets beat id", "", "ship.star", `{"packets":[{"id":"p1"}],"id":"the-id"}`, "ship: p1"},
+		{"args title beats id", "", "ship.star", `{"title":"T","id":"the-id"}`, "T"},
+		{"flag beats id", "Flag", "ship.star", `{"id":"the-id"}`, "Flag"},
+		{"no flat keys yields empty", "", "ship.star", `{"other":1}`, ""},
+		{"non-string id falls to prompt", "", "ship.star", `{"id":42,"prompt":"the prompt"}`, "the prompt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := deriveRunTitle(tc.flag, tc.script, []byte(tc.args))
+			if got != tc.want {
+				t.Errorf("deriveRunTitle(%q, %q, %s) = %q, want %q", tc.flag, tc.script, tc.args, got, tc.want)
+			}
+			if strings.IndexFunc(got, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+				t.Errorf("deriveRunTitle(%q, %q, %s) = %q carries control characters", tc.flag, tc.script, tc.args, got)
+			}
+		})
+	}
+}
+
+// TestResumeRouteRekeyNotice: resuming with a new --route flag that changes a
+// model alias's resolved route warns on stderr when that alias already has
+// settled ok calls, because the call key hashes the route and those calls
+// re-run under a new key instead of replaying.
+func TestResumeRouteRekeyNotice(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	script := e.writeScript("two.star", `def main():
+    a = agent("one", model="m")
+    b = agent("two", model="m")
+    return [a, b]
+`)
+	_, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1")
+	if code != 0 {
+		t.Fatalf("run exit %d\n%s", code, stderr)
+	}
+	runID := e.runs()[0]
+	if strings.Contains(stderr, "changes key") {
+		t.Fatalf("run stderr %q carries the re-key notice before any resume", stderr)
+	}
+	// A resume with no new route flags replays and prints no notice.
+	_, stderr, code = e.run("resume", runID)
+	if code != 0 {
+		t.Fatalf("plain resume exit %d\n%s", code, stderr)
+	}
+	if strings.Contains(stderr, "changes key") {
+		t.Errorf("plain resume stderr %q carries the re-key notice", stderr)
+	}
+	// A new --route flag re-keys both settled calls of model m: the notice
+	// names the alias and the settled ok count, and the calls re-dispatch.
+	before := e.logCount("dispatch")
+	_, stderr, code = e.run("resume", runID, "--route", "m=codex:c1")
+	if code != 0 {
+		t.Fatalf("re-keyed resume exit %d\n%s", code, stderr)
+	}
+	want := "drover: --route override changes key for 2 settled call(s) on m; they will re-run"
+	if !strings.Contains(stderr, want) {
+		t.Errorf("resume stderr %q, want it to contain %q", stderr, want)
+	}
+	if n := e.logCount("dispatch") - before; n != 2 {
+		t.Errorf("re-keyed resume dispatched %d calls, want 2 (both re-run under the new key)", n)
+	}
+	// A route override for an alias with no settled ok calls prints nothing.
+	e2 := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	script2 := e2.writeScript("one.star", oneAgentScript)
+	if _, stderr, code := e2.run("run", script2, "--repo", e2.repo, "--route", "m=vibe:m1"); code != 0 {
+		t.Fatalf("run exit %d\n%s", code, stderr)
+	}
+	_, stderr, code = e2.run("resume", e2.runs()[0], "--route", "other=codex:c9")
+	if code != 0 {
+		t.Fatalf("resume exit %d\n%s", code, stderr)
+	}
+	if strings.Contains(stderr, "changes key") {
+		t.Errorf("resume stderr %q carries a notice for an untouched alias", stderr)
+	}
+}
+
+// TestEngineForInfraRetryGate: the engine config gates the bounded infra
+// retry on the run's metaVersion (v5+ only) and the per-invocation --no-retry
+// flag, keeps the v4 repair threshold independent, and passes the call
+// deadline through for the retry floor check.
+func TestEngineForInfraRetryGate(t *testing.T) {
+	t.Parallel()
+
+	table, err := routes.Load(routes.Sources{})
+	if err != nil {
+		t.Fatalf("routes.Load: %v", err)
+	}
+	for _, tc := range []struct {
+		name        string
+		version     int
+		noRetry     bool
+		wantRetries int
+		wantRepair  bool
+	}{
+		{"v1 legacy review run", 1, false, 0, false},
+		{"v3 legacy module run", 3, false, 0, false},
+		{"v4 legacy implement run keeps repair, no retry", 4, false, 0, true},
+		{"v5 run retries", 5, false, 2, true},
+		{"v5 run with --no-retry", 5, true, 0, true},
+		{"v4 run with --no-retry", 4, true, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &meta{
+				Version: tc.version, RunID: "r1", Repo: "/repo", HerderBin: "/bin/true",
+				HerderStateDir: t.TempDir(), MaxCalls: 200, Cap: 8, Deadline: "30m0s",
+			}
+			_, cfg := engineFor(m, t.TempDir(), table, 30*time.Minute, 10*time.Minute, nil, "", nil, tc.noRetry)
+			if cfg.MaxInfraRetries != tc.wantRetries {
+				t.Errorf("MaxInfraRetries = %d, want %d", cfg.MaxInfraRetries, tc.wantRetries)
+			}
+			if cfg.DirectRepair != tc.wantRepair {
+				t.Errorf("DirectRepair = %v, want %v", cfg.DirectRepair, tc.wantRepair)
+			}
+			if cfg.CallDeadline != 30*time.Minute {
+				t.Errorf("CallDeadline = %v, want 30m", cfg.CallDeadline)
+			}
+		})
+	}
+}
+
+// TestRunMetaVersion5Default: a new run writes metaVersion 5 while the infra
+// retry is enabled (the default), and --no-retry preserves the legacy tier.
+func TestRunMetaVersion5Default(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	script := e.writeScript("one.star", oneAgentScript)
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1"); code != 0 {
+		t.Fatalf("run exit %d\n%s", code, stderr)
+	}
+	if got := e.readMeta(t, e.runDir())["version"]; got != float64(5) {
+		t.Errorf("default run meta.json version = %v, want 5 (infra retry enabled)", got)
+	}
+
+	e2 := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	script2 := e2.writeScript("one.star", oneAgentScript)
+	if _, stderr, code := e2.run("run", script2, "--repo", e2.repo, "--route", "m=vibe:m1", "--no-retry"); code != 0 {
+		t.Fatalf("--no-retry run exit %d\n%s", code, stderr)
+	}
+	if got := e2.readMeta(t, e2.runDir())["version"]; got != float64(1) {
+		t.Errorf("--no-retry run meta.json version = %v, want the legacy tier 1", got)
+	}
+}
+
+// TestCLIInfraRetryEndToEnd: a review turn that fails with a scripted
+// retryable 429 resumes in-session under /retry1 through the real engine and
+// herder backend, and the run settles ok with the failed turn's spend
+// journaled durably.
+func TestCLIInfraRetryEndToEnd(t *testing.T) {
+	t.Parallel()
+
+	failOnce := json.RawMessage(`{"ok":false,"data":{"runs":[{"id":"{{run_id}}","state":"failed","attempt":1,"failure":{"class":"rate_limited","retryable":true,"http_status":429,"retry_after_seconds":1,"summary":"rate limit exceeded"}}],"timed_out":false},"error":null}`)
+	inTok, outTok := int64(10), int64(5)
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "wait", Limit: 1, Envelope: failOnce,
+			AttemptUsage: []herdertest.AttemptUsage{{Attempt: 1, InputTokens: &inTok, OutputTokens: &outTok}}},
+		{Cmd: "resume", SetReport: "Recovered report.\n\n```json\n{\"verdict\":\"approve\"}\n```\n"},
+	}})
+	script := e.writeScript("one.star", oneAgentScript)
+	stdout, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1")
+	if code != 0 {
+		t.Fatalf("run exit %d, want 0 (the in-session retry recovered the call)\nstderr:\n%s", code, stderr)
+	}
+	if !strings.Contains(stdout, `"approve"`) {
+		t.Errorf("stdout %q, want the approved verdict from the retry turn", stdout)
+	}
+	runID := runIDFrom(t, stderr)
+	// The retry resumed the same herder run under the keyed /retry1 request ID.
+	var sawRetryResume bool
+	for _, entry := range herdertest.ReadLog(t, e.herderDir) {
+		if entry.Command() != "resume" {
+			continue
+		}
+		id := entry.Flag("request-id")
+		if strings.HasPrefix(id, "drover:"+runID+":") && strings.HasSuffix(id, "/retry1") {
+			sawRetryResume = true
+		}
+	}
+	if !sawRetryResume {
+		t.Errorf("no /retry1 resume in the herder log for run %s", runID)
+	}
+	// The journal carries one dispatch, the failed turn's durable turn_usage,
+	// and one ok settle with the merged spend.
+	runDir := e.runDir()
+	if d, s := journalCounts(t, runDir); d != 1 || s != 1 {
+		t.Errorf("journal %d dispatches %d settles, want 1/1", d, s)
+	}
+	data, err := os.ReadFile(filepath.Join(runDir, "journal.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"type":"turn_usage"`) {
+		t.Errorf("journal missing the failed turn's durable turn_usage line:\n%s", data)
+	}
+	if !strings.Contains(string(data), `"status":"ok"`) {
+		t.Errorf("journal missing the ok settle:\n%s", data)
+	}
+	// The recovered turn clears the failed turn's error text on the settle.
+	for _, ln := range strings.Split(string(data), "\n") {
+		if strings.Contains(ln, `"status":"ok"`) && strings.Contains(ln, `"error":"rate_limited`) {
+			t.Errorf("ok settle carries the failed turn's stale error text: %s", ln)
+		}
+	}
+	if got := e.readMeta(t, runDir)["version"]; got != float64(5) {
+		t.Errorf("meta version = %v, want 5", got)
 	}
 }
