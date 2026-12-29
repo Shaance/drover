@@ -172,13 +172,26 @@ func (s *webServer) handleResult(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusConflict, fmt.Sprintf("run %s is %s; result.json is served for finished ok runs only", m.RunID, m.Status))
 		return
 	}
-	f, err := os.OpenInRoot(dir, "result.json")
+	root, err := os.OpenRoot(dir)
 	if err != nil {
+		respondErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer root.Close()
+	if li, err := root.Lstat("result.json"); err != nil {
 		code := http.StatusInternalServerError
 		if os.IsNotExist(err) {
 			code = http.StatusNotFound
 		}
 		respondErr(w, code, err.Error())
+		return
+	} else if !li.Mode().IsRegular() {
+		respondErr(w, http.StatusNotFound, "result.json is not a regular file")
+		return
+	}
+	f, err := root.Open("result.json")
+	if err != nil {
+		respondErr(w, http.StatusNotFound, err.Error())
 		return
 	}
 	defer f.Close()
@@ -196,33 +209,15 @@ func (s *webServer) handleResult(w http.ResponseWriter, r *http.Request) {
 }
 
 // webRunTitle derives the human run title: meta.json's "title" when stamped,
-// else args.json's title/target/packet ids, else "<workflow> on <repo>".
+// else deriveTitle from args.json (truncating long target paragraphs cleanly
+// at the first clause / 72 runes), else "<workflow> on <repo>".
 func webRunTitle(m *meta, runDir string) string {
 	if m.Title != "" {
 		return m.Title
 	}
-	var args struct {
-		Title   string `json:"title"`
-		Target  string `json:"target"`
-		Packets []struct {
-			ID string `json:"id"`
-		} `json:"packets"`
-	}
-	if data, err := os.ReadFile(filepath.Join(runDir, "args.json")); err == nil && json.Unmarshal(data, &args) == nil {
-		if args.Title != "" {
-			return args.Title
-		}
-		if args.Target != "" {
-			return args.Target
-		}
-		var ids []string
-		for _, p := range args.Packets {
-			if p.ID != "" {
-				ids = append(ids, p.ID)
-			}
-		}
-		if len(ids) > 0 {
-			return strings.Join(ids, ", ")
+	if data, err := os.ReadFile(filepath.Join(runDir, "args.json")); err == nil {
+		if t := deriveRunTitle("", m.ScriptName, data); t != "" {
+			return t
 		}
 	}
 	wf := workflowDisplayName(m.ScriptName)
@@ -249,13 +244,13 @@ func (s *webServer) runsPayload(now time.Time) runsPayload {
 }
 
 func hasResultFile(dir string) bool {
-	f, err := os.OpenInRoot(dir, "result.json")
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return false
 	}
-	defer f.Close()
-	fi, err := f.Stat()
-	return err == nil && fi.Mode().IsRegular()
+	defer root.Close()
+	li, err := root.Lstat("result.json")
+	return err == nil && li.Mode().IsRegular()
 }
 
 func respondJSON(w http.ResponseWriter, v any) {

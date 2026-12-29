@@ -621,11 +621,8 @@
       status: row.status, live: !!row.live, started: row.started, finished: row.finished,
       pin: prev?.meta?.pin || { Head: '' }
     };
-    // A finished run's row carries only tier-1 meta fields (no phases, counts,
-    // slots from a journal read). Build its snapshot cleanly from the row
-    // alone; never spread a stale live snapshot's counts/slots/activity.
-    // A live run's row carries the full tier-2 projection; merge it over any
-    // previously loaded detail snapshot's calls.
+    const keepDetail = !row.live && prev?.snapshot?.calls?.length > 0 && prev?.meta?.started === row.started;
+    const sameFinish = !row.live && row.status === 'ok' && prev?.meta?.started === row.started && prev?.meta?.finished === row.finished && prev?.result_loaded;
     const snapshot = row.live
       ? {
           ...(prev?.snapshot || {}),
@@ -636,19 +633,21 @@
           calls: prev?.snapshot?.calls || [],
           total_tokens: row.total_tokens ?? null, total_cost_usd: row.total_cost_usd ?? null
         }
-      : {
-          run_id: row.run_id, script: row.script, status: row.status, alive: false,
-          elapsed_s: row.elapsed_s ?? 0, slots_used: 0, slots_cap: 0,
-          counts: { queued: 0, running: 0, correcting: 0, ok: row.done ?? 0, failed: row.failed ?? 0, verify_failed: 0, unresolved: 0, schema_null: 0 },
-          stalled: false, phases: [], calls: [],
-          total_tokens: null, total_cost_usd: null
-        };
+      : keepDetail
+        ? { ...prev.snapshot, status: row.status, alive: false }
+        : {
+            run_id: row.run_id, script: row.script, status: row.status, alive: false,
+            elapsed_s: row.elapsed_s ?? 0, slots_used: 0, slots_cap: 0,
+            counts: { queued: 0, running: 0, correcting: 0, ok: row.done ?? 0, failed: row.failed ?? 0, verify_failed: 0, unresolved: 0, schema_null: 0 },
+            stalled: false, phases: [], calls: [],
+            total_tokens: null, total_cost_usd: null
+          };
     return {
       meta, plan: row.plan || prev?.plan || [], snapshot,
       landed: row.landed || prev?.landed || [],
       has_result: row.has_result ?? prev?.has_result ?? (row.status === 'ok' && !row.live),
-      result_json: prev?.result_json ?? null,
-      result_loaded: prev?.result_loaded ?? false,
+      result_json: sameFinish ? prev.result_json : null,
+      result_loaded: sameFinish,
       summary: row
     };
   }
@@ -672,6 +671,11 @@
   async function loadRunDetailFromAPI(id) {
     const payload = await apiGet(`/api/runs/${encodeURIComponent(id)}`);
     if (!payload.meta.repo_name && payload.meta.repo) payload.meta.repo_name = payload.meta.repo.split('/').pop();
+    const prev = state.runs[id];
+    if (prev && prev.result_loaded && !payload.meta.live && payload.meta.status === 'ok' && prev.meta?.started === payload.meta.started && prev.meta?.finished === payload.meta.finished) {
+      payload.result_json = prev.result_json;
+      payload.result_loaded = true;
+    }
     state.runs[id] = payload;
     detectMotionTransitions();
     renderTopbar();
@@ -731,7 +735,7 @@
         const p = JSON.parse(e.data), id = p?.meta?.run_id || state.runId;
         if (!id) return;
         const prev = state.runs[id];
-        if (prev && prev.result_loaded) {
+        if (prev && prev.result_loaded && !p.meta?.live && p.meta?.status === 'ok' && prev.meta?.started === p.meta?.started && prev.meta?.finished === p.meta?.finished) {
           p.result_json = prev.result_json;
           p.result_loaded = true;
         }
@@ -740,7 +744,15 @@
         renderTopbar();
         if (state.view === 'run' && state.runId === id) {
           renderRunDetail();
-          if (state.drawer.open && state.drawer.mode === 'call') renderDrawer();
+          if (state.drawer.open && state.drawer.mode === 'call') {
+            const c = p?.snapshot?.calls?.find((x) => x.key === state.drawer.callKey);
+            if (c && state.drawer.tab !== 'tail' && !state.liveCache.has(tabCacheKey(id, c, state.drawer.tab))) {
+              loadCallTabFromAPI(p, c, state.drawer.tab).then(() => {
+                if (state.drawer.open && state.drawer.callKey === c.key) renderDrawer();
+              });
+            }
+            renderDrawer();
+          }
         }
       } catch {}
     });
@@ -843,17 +855,21 @@
 
   function renderOutcome(run) {
     const s = run.snapshot;
-    const done = (s.phases || []).reduce((a, p) => a + p.done, 0);
-    const seen = (s.phases || []).reduce((a, p) => a + p.seen, 0);
+    const phaseDone = (s.phases || []).reduce((a, p) => a + p.done, 0);
+    const phaseSeen = (s.phases || []).reduce((a, p) => a + p.seen, 0);
+    const done = phaseSeen > 0 ? phaseDone : (run.summary?.done ?? s.counts?.ok ?? 0);
+    const seen = phaseSeen > 0 ? phaseSeen : (run.summary?.seen ?? done);
     const failed = (s.counts?.failed || 0) + (s.counts?.verify_failed || 0) + (s.counts?.unresolved || 0);
     if (run.landed?.length) return '<span class="outcome-cell outcome-ok">landed</span>';
     if (run.meta.status === 'interrupted' || run.meta.status === 'orphaned') {
-      return `<span class="outcome-cell outcome-warn">!${Math.max(1, failed)} interrupted</span>`;
+      const label = run.meta.status === 'orphaned' ? 'orphaned' : 'interrupted';
+      return `<span class="outcome-cell outcome-warn">${failed > 0 ? `!${failed} ` : ''}${label}</span>`;
     }
     if (failed > 0 || run.meta.status === 'error') {
       const label = run.meta.status === 'ok' ? 'partial / failed' : 'failed';
       return `<span class="outcome-cell outcome-fail">!${Math.max(1, failed)} ${label}</span>`;
     }
+    if (seen === 0 && done === 0) return '<span class="outcome-cell outcome-ok">ok</span>';
     return `<span class="outcome-cell outcome-ok num">${done}/${seen || done}</span>`;
   }
 
@@ -1043,7 +1059,7 @@
           ${s.total_tokens != null ? `<div class="dh-stat"><span class="dh-stat-label">Tokens</span><span class="dh-stat-val">${fmtTok(s.total_tokens, s.tokens_partial)}</span></div>` : ''}
           ${s.total_cost_usd > 0 ? `<div class="dh-stat"><span class="dh-stat-label">Spend</span><span class="dh-stat-val">${fmtUSD(s.total_cost_usd, s.cost_partial)}</span></div>` : ''}
         </div>
-        ${r.landed?.length ? `<div class="callout ok"><span><strong>Landed</strong> on <code class="mono">${esc(r.landed[0].target_ref)}</code> at <code class="mono">${esc(r.landed[0].commit ? r.landed[0].commit.slice(0, 7) : 'staged')}</code></span><button class="btn" id="copyCommit" type="button">Copy SHA</button></div>` : ''}
+        ${r.landed?.length ? `<div class="callout ok"><span><strong>Landed</strong> on <code class="mono">${esc(r.landed[0].target_ref)}</code> at <code class="mono">${esc(r.landed[0].commit ? r.landed[0].commit.slice(0, 7) : 'staged')}</code></span>${r.landed[0].commit ? '<button class="btn" id="copyCommit" type="button">Copy SHA</button>' : ''}</div>` : ''}
         ${showAction ? `<div class="callout warn"><span class="mono" style="font-size:12px">${esc(s.recommended_action)}</span><button class="btn" id="copyRec" type="button">Copy command</button></div>` : ''}
       </section>
       <div class="detail-grid">
@@ -1177,12 +1193,16 @@
   }
 
   async function openRunResultDrawer(run) {
+    const id = run.meta.run_id;
     state.drawer = { ...state.drawer, open: true, mode: 'run-result', callKey: null, tab: 'json' };
     renderDrawer({ instantTab: true });
-    if (!DEMO_MODE && !run.result_loaded) {
+    if (!DEMO_MODE && !state.runs[id]?.result_loaded) {
       try {
-        run.result_json = await apiGet(`/api/runs/${encodeURIComponent(run.meta.run_id)}/result`);
-        run.result_loaded = true;
+        const res = await apiGet(`/api/runs/${encodeURIComponent(id)}/result`);
+        const cur = state.runs[id] || run;
+        cur.result_json = res;
+        cur.result_loaded = true;
+        state.runs[id] = cur;
         renderDrawer();
       } catch (err) {
         document.getElementById('drawerBody').innerHTML = `<div class="phase-empty">Could not load result.json (${esc(err.message)}).</div>`;
@@ -1450,8 +1470,8 @@
         herder_run_id: c.herder_run_id || null, route: c.route, elapsed_s: c.elapsed_s,
         tokens: c.tokens ?? null, cost_usd: c.cost_usd ?? null
       },
-      verify: verify || null,
-      value: value || null
+      verify: verify !== undefined ? verify : null,
+      value: value !== undefined ? value : null
     };
     const vBox = verify ? `
       <div class="verify-box ${verify.verdict === 'fail' ? 'fail' : ''}">

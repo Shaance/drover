@@ -32,6 +32,7 @@ type runSummary struct {
 	Running    int            `json:"running"`
 	Correcting int            `json:"correcting"`
 	Done       int            `json:"done"`
+	Seen       int            `json:"seen"`
 	Failed     int            `json:"failed"`
 	Stalled    bool           `json:"stalled"`
 	Phases     []*phaseView   `json:"phases,omitempty"`
@@ -164,9 +165,12 @@ func (s *webServer) summarize(row runRow, now time.Time) runSummary {
 		}
 		sum.Title = webRunTitle(m, dir)
 		sum.Finished = m.Finished
-		sum.Status = m.Status
+		// Preserve row.Status (which classifies released-lock "running" as "orphaned").
 		if row.Done != nil {
 			sum.Done = *row.Done
+		}
+		if row.Seen != nil {
+			sum.Seen = *row.Seen
 		}
 		if row.Failed != nil {
 			sum.Failed = *row.Failed
@@ -174,7 +178,7 @@ func (s *webServer) summarize(row runRow, now time.Time) runSummary {
 		if row.ElapsedS != nil {
 			sum.ElapsedS = *row.ElapsedS
 		}
-		sum.HasResult = m.Status == "ok" && hasResultFile(dir)
+		sum.HasResult = row.Status == "ok" && hasResultFile(dir)
 		sum.Landed, _ = readLandedForWeb(dir)
 		return sum
 	}
@@ -197,6 +201,7 @@ func (s *webServer) summarize(row runRow, now time.Time) runSummary {
 	sum.Landed, _ = readLandedForWeb(wr.dir)
 	for _, p := range snap.Phases {
 		sum.Done += p.Done
+		sum.Seen += p.Seen
 	}
 	return sum
 }
@@ -219,7 +224,7 @@ func readLandedForWeb(runDir string) ([]landedRecord, error) {
 	}
 	out := recs[:0]
 	for _, r := range recs {
-		if r.Status == "landed" {
+		if r.Status != "pending" {
 			out = append(out, r)
 		}
 	}
