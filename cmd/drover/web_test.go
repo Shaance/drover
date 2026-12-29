@@ -986,3 +986,221 @@ func TestWebCLIArgs(t *testing.T) {
 		t.Errorf("cmdWeb --help: exit %d stdout %q", code, stdout.String())
 	}
 }
+
+// ---- Slice 2: historical phases, active_call, vendor assets ----
+
+// webRunsByID fetches /api/runs and returns the rows keyed by run_id.
+func webRunsByID(t *testing.T, srv *httptest.Server) map[string]map[string]any {
+	t.Helper()
+	code, _, body := webGet(t, srv, "/api/runs")
+	if code != 200 {
+		t.Fatalf("GET /api/runs: status %d", code)
+	}
+	var payload struct {
+		Runs []map[string]any `json:"runs"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("decode /api/runs: %v\n%s", err, body)
+	}
+	out := map[string]map[string]any{}
+	for _, r := range payload.Runs {
+		out[r["run_id"].(string)] = r
+	}
+	return out
+}
+
+// TestWebRunsPhasesFromMetaNoJournalRead: a finished run that stamped
+// meta.Phases projects those phases with zero journal reads, so a run whose
+// journal.jsonl is corrupt/unreadable still shows its phases.
+func TestWebRunsPhasesFromMetaNoJournalRead(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	dir := webCraftRun(t, e, "run-meta-phases", &meta{
+		Status: "ok", ScriptName: "ship.star", Repo: e.repo, Cap: 4,
+		Finished: time.Now().UTC().Format(time.RFC3339Nano),
+		Phases: []metaPhase{
+			{Name: "implement", Done: 1, Seen: 1, Complete: true},
+			{Name: "review", Done: 1, Seen: 2, Failed: 1},
+		},
+	})
+	// A malformed complete journal line makes engine.ReadState fail: proving
+	// the meta.Phases path never reads journal.jsonl at all.
+	mustWrite(t, filepath.Join(dir, "journal.jsonl"), []byte("{\"type\":\"dispatch\",\"broken\"\nnot json\n"))
+	srv := webTestServer(t, e)
+	row := webRunsByID(t, srv)["run-meta-phases"]
+	phases, ok := row["phases"].([]any)
+	if !ok || len(phases) != 2 {
+		t.Fatalf("phases=%v, want 2 entries from meta.Phases", row["phases"])
+	}
+	p1 := phases[1].(map[string]any)
+	if p1["name"] != "review" || p1["failed"] != float64(1) || p1["seen"] != float64(2) {
+		t.Errorf("phase[1]=%v, want review failed=1 seen=2", p1)
+	}
+	if _, present := row["active_call"]; present {
+		t.Errorf("finished run must not carry active_call: %v", row["active_call"])
+	}
+}
+
+// TestWebRunsPhasesLegacyCacheAndInvalidation: a legacy finished run lacking
+// meta.Phases rolls phases up from engine.ReadState once behind the bounded
+// cache, and any journal rewrite invalidates the entry.
+func TestWebRunsPhasesLegacyCacheAndInvalidation(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	dir := webCraftRun(t, e, "run-legacy", &meta{
+		Status: "ok", ScriptName: "ship.star", Repo: e.repo, Cap: 4,
+		Finished: time.Now().UTC().Format(time.RFC3339Nano),
+	},
+		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k1","path":"main/implement0","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"impl","phase":"implement"}`,
+		obsSettle("k1", "main/implement0", "2026-01-01T00:01:00Z", 1, "ok", "h1", ""),
+	)
+	srv := webTestServer(t, e)
+	phasesOf := func() []any {
+		row := webRunsByID(t, srv)["run-legacy"]
+		ps, _ := row["phases"].([]any)
+		return ps
+	}
+	first := phasesOf()
+	if len(first) != 1 || first[0].(map[string]any)["name"] != "implement" {
+		t.Fatalf("legacy phases=%v, want one implement phase", first)
+	}
+	// Cache warm: rewriting equal-size bytes back to the same mtime leaves the
+	// key unchanged, so the corrupt journal is never parsed and the cached
+	// rollup still answers.
+	jpath := filepath.Join(dir, "journal.jsonl")
+	before, err := os.Stat(jpath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupt := []byte(strings.Repeat("!", int(before.Size())))
+	mustWrite(t, jpath, corrupt)
+	if err := os.Chtimes(jpath, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if cached := phasesOf(); len(cached) != 1 || cached[0].(map[string]any)["name"] != "implement" {
+		t.Errorf("cached phases=%v, want the cached implement phase", cached)
+	}
+	// Rewrite the journal with a second phase: the mtime/size key changes, so
+	// the entry recomputes instead of serving the stale rollup.
+	mustWrite(t, filepath.Join(dir, "journal.jsonl"), []byte(strings.Join([]string{
+		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k1","path":"main/implement0","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"impl","phase":"implement"}`,
+		obsSettle("k1", "main/implement0", "2026-01-01T00:01:00Z", 1, "ok", "h1", ""),
+		`{"type":"dispatch","time":"2026-01-01T00:02:00Z","key":"k2","path":"main/review0","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"rev","phase":"review"}`,
+		obsSettle("k2", "main/review0", "2026-01-01T00:03:00Z", 1, "ok", "h2", ""),
+	}, "\n")+"\n"))
+	if second := phasesOf(); len(second) != 2 {
+		t.Errorf("after journal rewrite phases=%v, want 2 (cache invalidated)", second)
+	}
+}
+
+// TestWebRunsActiveCallPreference: a live run's summary carries active_call
+// with correcting preferred over running, the oldest running call otherwise,
+// and no invented activity_target field.
+func TestWebRunsActiveCallPreference(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	now := time.Now().UTC()
+	at := func(d time.Duration) string { return now.Add(-d).UTC().Format(time.RFC3339Nano) }
+	dir := webCraftRun(t, e, "run-active", &meta{
+		Status: "running", ScriptName: "ship.star", Repo: e.repo, Cap: 8,
+		Pin:     checkout.Pin{Head: "0123456789abcdef0123456789abcdef01234567"},
+		Started: at(10 * time.Minute),
+	},
+		`{"type":"dispatch","time":`+fmt.Sprintf("%q", at(9*time.Minute))+`,"key":"k1","path":"main/a0","attempt":1,"route":{"executor":"vibe","model":"m-old","effort":"","profile":""},"label":"old","phase":"p"}`,
+		`{"type":"dispatch","time":`+fmt.Sprintf("%q", at(2*time.Minute))+`,"key":"k2","path":"main/a1","attempt":1,"route":{"executor":"vibe","model":"m-new","effort":"","profile":""},"label":"new","phase":"p"}`,
+	)
+	// progress.jsonl marks k2 as correcting: correcting must win over running.
+	mustWrite(t, filepath.Join(dir, "progress.jsonl"), []byte(
+		fmt.Sprintf(`{"type":"correcting","time":%q,"key":"k2","attempt":1,"run_ref":"h2"}`+"\n", at(time.Minute))))
+	lock, err := proc.TryLock(lockPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { lock.Close() })
+	srv := webTestServer(t, e)
+	row := webRunsByID(t, srv)["run-active"]
+	ac, ok := row["active_call"].(map[string]any)
+	if !ok {
+		t.Fatalf("active_call missing: %v", row)
+	}
+	if ac["state"] != "correcting" || ac["label"] != "new" || ac["route"] != "m-new" {
+		t.Errorf("active_call=%v, want correcting/new/m-new", ac)
+	}
+	if _, present := ac["activity_target"]; present {
+		t.Errorf("active_call must not invent activity_target: %v", ac)
+	}
+	// With no correcting call left, the oldest running call leads.
+	mustWrite(t, filepath.Join(dir, "progress.jsonl"), []byte(""))
+	row = webRunsByID(t, srv)["run-active"]
+	if ac2 := row["active_call"].(map[string]any); ac2["label"] != "old" {
+		t.Errorf("active_call=%v, want the oldest running call (old)", ac2)
+	}
+}
+
+// TestWebVendorAssets: the vendored highlight.js and jsdiff bundle serve 200
+// with a JS content type under the same security boundaries as every asset.
+func TestWebVendorAssets(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	srv := webTestServer(t, e)
+	for _, tc := range []struct{ path, wantBody string }{
+		{"/vendor/highlight.min.js", "hljs"},
+		{"/vendor/diff.min.js", "diffWordsWithSpace"},
+	} {
+		code, hdr, body := webGet(t, srv, tc.path)
+		if code != 200 {
+			t.Fatalf("GET %s: status %d", tc.path, code)
+		}
+		if ct := hdr.Get("Content-Type"); !strings.HasPrefix(ct, "text/javascript") {
+			t.Errorf("GET %s: Content-Type %q, want text/javascript", tc.path, ct)
+		}
+		if hdr.Get("Content-Security-Policy") != "default-src 'self'; style-src 'self' 'unsafe-inline'" {
+			t.Errorf("GET %s: CSP %q", tc.path, hdr.Get("Content-Security-Policy"))
+		}
+		if hdr.Get("X-Content-Type-Options") != "nosniff" {
+			t.Errorf("GET %s: nosniff %q", tc.path, hdr.Get("X-Content-Type-Options"))
+		}
+		if !strings.Contains(string(body), tc.wantBody) {
+			t.Errorf("GET %s: body missing %q", tc.path, tc.wantBody)
+		}
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+tc.path, nil)
+		req.Host = "evil.example.com"
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("Host evil GET %s: status %d, want 403", tc.path, resp.StatusCode)
+		}
+	}
+}
+
+// TestWebConcurrentRunsAndEvents: concurrent /api/runs and /api/events hits
+// exercise the phase cache under -race with no data race.
+func TestWebConcurrentRunsAndEvents(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	webLiveRun(t, e, "run-race")
+	webCraftRun(t, e, "run-race-finished", &meta{Status: "ok", ScriptName: "ship.star", Repo: e.repo},
+		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k1","path":"main/a0","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"a","phase":"p"}`,
+		obsSettle("k1", "main/a0", "2026-01-01T00:01:00Z", 1, "ok", "h1", ""),
+	)
+	srv := webTestServer(t, e)
+	done := make(chan struct{})
+	for i := 0; i < 6; i++ {
+		go func() {
+			defer func() { done <- struct{}{} }()
+			for j := 0; j < 15; j++ {
+				webGet(t, srv, "/api/runs")
+			}
+		}()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/events", nil)
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { io.Copy(io.Discard, resp.Body); resp.Body.Close() }()
+	for i := 0; i < 6; i++ {
+		<-done
+	}
+	cancel()
+}

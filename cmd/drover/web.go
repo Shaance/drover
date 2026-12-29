@@ -14,8 +14,10 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -31,8 +33,56 @@ var (
 	errNoSuchRun = errors.New("no such run")
 )
 
+// phaseCacheCap bounds the finished-run phase cache. Overflow clears the whole
+// map: the cache is a warm-up optimisation over legacy runs, never a
+// correctness store, so evicting everything costs one extra journal read per
+// entry and never grows without bound.
+const phaseCacheCap = 512
+
+// phaseCacheKey fingerprints one legacy finished run's phase projection by the
+// stat identity of the two files it derives from, so any rewrite of meta.json
+// or journal.jsonl invalidates the entry.
+type phaseCacheKey struct {
+	runID       string
+	metaMod     int64
+	metaSize    int64
+	journalMod  int64
+	journalSize int64
+}
+
 // webServer is the read-only localhost dashboard over the run store.
-type webServer struct{ stateDir string }
+type webServer struct {
+	stateDir string
+
+	phaseMu    sync.RWMutex
+	phaseCache map[phaseCacheKey][]metaPhase
+}
+
+// cachedPhases returns the cached phase projection for key; the copy keeps the
+// caller's pointers off the shared slice.
+func (s *webServer) cachedPhases(key phaseCacheKey) ([]metaPhase, bool) {
+	s.phaseMu.RLock()
+	defer s.phaseMu.RUnlock()
+	phases, ok := s.phaseCache[key]
+	if !ok {
+		return nil, false
+	}
+	return slices.Clone(phases), true
+}
+
+// storePhases records one run's phase projection, clearing the map when it is
+// full.
+func (s *webServer) storePhases(key phaseCacheKey, phases []metaPhase) {
+	s.phaseMu.Lock()
+	defer s.phaseMu.Unlock()
+	if s.phaseCache == nil {
+		s.phaseCache = map[phaseCacheKey][]metaPhase{}
+	}
+	if len(s.phaseCache) >= phaseCacheCap {
+		clear(s.phaseCache)
+	}
+	s.phaseCache[key] = slices.Clone(phases)
+}
 
 func newWebHandler(stateDir string) http.Handler {
 	s := &webServer{stateDir: stateDir}
@@ -40,6 +90,8 @@ func newWebHandler(stateDir string) http.Handler {
 	mux.HandleFunc("/{$}", s.handleAsset("web/index.html", "text/html; charset=utf-8"))
 	mux.HandleFunc("/style.css", s.handleAsset("web/style.css", "text/css; charset=utf-8"))
 	mux.HandleFunc("/app.js", s.handleAsset("web/app.js", "text/javascript; charset=utf-8"))
+	mux.HandleFunc("/vendor/highlight.min.js", s.handleAsset("web/vendor/highlight.min.js", "text/javascript; charset=utf-8"))
+	mux.HandleFunc("/vendor/diff.min.js", s.handleAsset("web/vendor/diff.min.js", "text/javascript; charset=utf-8"))
 	mux.HandleFunc("/runs/{id}", s.handleAsset("web/index.html", "text/html; charset=utf-8"))
 	mux.HandleFunc("/api/runs", s.handleRuns)
 	mux.HandleFunc("/api/runs/{id}", s.handleRunDetail)

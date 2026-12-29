@@ -3,11 +3,14 @@ package main
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/Shaance/drover/internal/checkout"
+	"github.com/Shaance/drover/internal/engine"
 	"github.com/Shaance/drover/internal/proc"
 )
 
@@ -15,30 +18,43 @@ import (
 // reads. Failed sums every bad call state; the client's summary path counts
 // only this one field.
 type runSummary struct {
-	RunID      string         `json:"run_id"`
-	Title      string         `json:"title,omitempty"`
-	Repo       string         `json:"repo"`
-	RepoName   string         `json:"repo_name"`
-	Script     string         `json:"script"`
-	Workflow   string         `json:"workflow"`
-	Status     string         `json:"status"`
-	Live       bool           `json:"live"`
-	Started    string         `json:"started"`
-	Finished   string         `json:"finished,omitempty"`
-	ElapsedS   float64        `json:"elapsed_s"`
-	SlotsUsed  int            `json:"slots_used"`
-	SlotsCap   int            `json:"slots_cap"`
-	Queued     int            `json:"queued"`
-	Running    int            `json:"running"`
-	Correcting int            `json:"correcting"`
-	Done       int            `json:"done"`
-	Seen       int            `json:"seen"`
-	Failed     int            `json:"failed"`
-	Stalled    bool           `json:"stalled"`
-	Phases     []*phaseView   `json:"phases,omitempty"`
-	Plan       []planStage    `json:"plan,omitempty"`
-	Landed     []landedRecord `json:"landed,omitempty"`
-	HasResult  bool           `json:"has_result"`
+	RunID      string             `json:"run_id"`
+	Title      string             `json:"title,omitempty"`
+	Repo       string             `json:"repo"`
+	RepoName   string             `json:"repo_name"`
+	Script     string             `json:"script"`
+	Workflow   string             `json:"workflow"`
+	Status     string             `json:"status"`
+	Live       bool               `json:"live"`
+	Started    string             `json:"started"`
+	Finished   string             `json:"finished,omitempty"`
+	ElapsedS   float64            `json:"elapsed_s"`
+	SlotsUsed  int                `json:"slots_used"`
+	SlotsCap   int                `json:"slots_cap"`
+	Queued     int                `json:"queued"`
+	Running    int                `json:"running"`
+	Correcting int                `json:"correcting"`
+	Done       int                `json:"done"`
+	Seen       int                `json:"seen"`
+	Failed     int                `json:"failed"`
+	Stalled    bool               `json:"stalled"`
+	Phases     []*phaseView       `json:"phases,omitempty"`
+	Plan       []planStage        `json:"plan,omitempty"`
+	Landed     []landedRecord     `json:"landed,omitempty"`
+	HasResult  bool               `json:"has_result"`
+	ActiveCall *activeCallSummary `json:"active_call,omitempty"`
+}
+
+// activeCallSummary is the live overview's heartbeat source: the lead in-flight
+// call's own projected fields, so the card renders a real heartbeat before the
+// client has ever loaded the run's snapshot.
+type activeCallSummary struct {
+	Label        string          `json:"label"`
+	Route        string          `json:"route"`
+	State        string          `json:"state"`
+	Kind         engine.CallKind `json:"kind,omitempty"`
+	LastActivity string          `json:"last_activity,omitempty"`
+	QuietS       *int            `json:"quiet_s,omitempty"`
 }
 
 // runsPayload is the /api/runs body and the SSE "runs" event payload.
@@ -166,20 +182,11 @@ func (s *webServer) summarize(row runRow, now time.Time) runSummary {
 		sum.Title = webRunTitle(m, dir)
 		sum.Finished = m.Finished
 		// Preserve row.Status (which classifies released-lock "running" as "orphaned").
-		if row.Done != nil {
-			sum.Done = *row.Done
-		}
-		if row.Seen != nil {
-			sum.Seen = *row.Seen
-		}
-		if row.Failed != nil {
-			sum.Failed = *row.Failed
-		}
-		if row.ElapsedS != nil {
-			sum.ElapsedS = *row.ElapsedS
-		}
+		sum.Done, sum.Seen, sum.Failed = deref(row.Done), deref(row.Seen), deref(row.Failed)
+		sum.ElapsedS = deref(row.ElapsedS)
 		sum.HasResult = row.Status == "ok" && hasResultFile(dir)
 		sum.Landed, _ = readLandedForWeb(dir)
+		sum.Phases = s.finishedPhases(dir, m, row)
 		return sum
 	}
 	wr, err := s.loadWebRun(row.RunID, now)
@@ -199,11 +206,92 @@ func (s *webServer) summarize(row runRow, now time.Time) runSummary {
 	sum.Phases = snap.Phases
 	sum.Plan = snap.Plan
 	sum.Landed, _ = readLandedForWeb(wr.dir)
+	sum.ActiveCall = leadActiveCall(snap.Calls)
 	for _, p := range snap.Phases {
 		sum.Done += p.Done
 		sum.Seen += p.Seen
 	}
 	return sum
+}
+
+// deref reads an optional scan-row field, zero when the pointer is nil.
+func deref[T any](p *T) T {
+	var zero T
+	if p != nil {
+		return *p
+	}
+	return zero
+}
+
+// finishedPhases projects a finished run's phase rollup for the overview's
+// STAGES dots. A run that stamped meta.Phases answers with zero journal reads;
+// a legacy run lacking them falls back to one engine.ReadState behind the
+// (mtime, size) cache, so repeat 1s ticks stay O(1) per run.
+func (s *webServer) finishedPhases(dir string, m *meta, row runRow) []*phaseView {
+	rollup := m.Phases
+	if len(rollup) == 0 && row.Status != "running" { // orphaned rows have no terminal rollup
+		rollup = s.cachedLegacyPhases(dir, row.RunID)
+	}
+	return phasePointers(rollup)
+}
+
+// cachedLegacyPhases answers a legacy finished run's phase rollup from the
+// bounded cache, computing it from one engine.ReadState on a miss. Any rewrite
+// of meta.json or journal.jsonl changes the key, so stale entries never serve.
+func (s *webServer) cachedLegacyPhases(dir, runID string) []metaPhase {
+	ms, err := os.Stat(metaPath(dir))
+	if err != nil {
+		return nil
+	}
+	key := phaseCacheKey{runID: runID, metaMod: ms.ModTime().UnixNano(), metaSize: ms.Size()}
+	if js, jerr := os.Stat(filepath.Join(dir, "journal.jsonl")); jerr == nil {
+		key.journalMod, key.journalSize = js.ModTime().UnixNano(), js.Size()
+	}
+	rollup, hit := s.cachedPhases(key)
+	if !hit {
+		states, rerr := engine.ReadState(dir)
+		if rerr != nil {
+			return nil
+		}
+		rollup = rollupPhases(states)
+		s.storePhases(key, rollup)
+	}
+	return rollup
+}
+
+// phasePointers lifts a phase rollup into runSummary's pointer slice.
+func phasePointers(rollup []metaPhase) []*phaseView {
+	out := make([]*phaseView, 0, len(rollup))
+	for _, p := range rollup {
+		out = append(out, &phaseView{Name: p.Name, Done: p.Done, Seen: p.Seen, Failed: p.Failed, Complete: p.Complete})
+	}
+	return out
+}
+
+// leadActiveCall picks the live overview's heartbeat call from the snapshot's
+// calls: non-superseded in-flight only, correcting preferred over running, and
+// the oldest running call when nothing is correcting.
+func leadActiveCall(calls []*callView) *activeCallSummary {
+	var lead *callView
+	for _, c := range calls {
+		if c.Superseded || !c.State.isInFlight() {
+			continue
+		}
+		if lead == nil || (c.State == stCorrecting && lead.State != stCorrecting) ||
+			(c.State == lead.State && c.startedAt.Before(lead.startedAt)) {
+			lead = c
+		}
+	}
+	if lead == nil {
+		return nil
+	}
+	ac := &activeCallSummary{Label: lead.Label, Route: lead.Route.Model,
+		State: string(lead.State), Kind: lead.Kind, LastActivity: lead.LastActivity}
+	if lead.QuietS != nil {
+		q := int(math.Round(*lead.QuietS))
+		ac.QuietS = &q
+	}
+	return ac
 }
 
 func (s *webServer) handleRunDetail(w http.ResponseWriter, r *http.Request) {

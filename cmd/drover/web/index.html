@@ -47,16 +47,18 @@
 
     <nav class="drawer-tabs" id="drawerTabs" role="tablist" aria-label="Worker details">
       <span class="tab-indicator" id="drawerTabIndicator" aria-hidden="true"></span>
-      <button class="tab-btn" type="button" role="tab" data-tab="tail">Live Tail <kbd>1</kbd></button>
-      <button class="tab-btn" type="button" role="tab" data-tab="report">Report <kbd>2</kbd></button>
-      <button class="tab-btn" type="button" role="tab" data-tab="diff">Diff <kbd>3</kbd></button>
-      <button class="tab-btn" type="button" role="tab" data-tab="json">Result <kbd>4</kbd></button>
+      <button class="tab-btn" type="button" role="tab" data-tab="tail" title="Live Tail (1)">Live Tail</button>
+      <button class="tab-btn" type="button" role="tab" data-tab="report" title="Report (2)">Report</button>
+      <button class="tab-btn" type="button" role="tab" data-tab="diff" title="Diff (3)">Diff<span class="tab-count" id="diffCountChip" hidden></span></button>
+      <button class="tab-btn" type="button" role="tab" data-tab="json" title="Result (4)">Result</button>
     </nav>
 
     <div class="drawer-body" id="drawerBody"></div>
   </aside>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="/vendor/highlight.min.js" defer></script>
+  <script src="/vendor/diff.min.js" defer></script>
   <script src="/app.js" defer></script>
 </body>
 </html>
