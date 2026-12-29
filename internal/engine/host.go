@@ -19,6 +19,9 @@ type host struct {
 	r       *runner
 	loading bool // true while the module body executes; no fanout exists yet
 	args    json.RawMessage
+	// planDeclared latches the first plan() call: a resume replays the script
+	// and would call plan() again, but the first declaration wins.
+	planDeclared bool
 }
 
 // threadState is a thread's position in the call tree, its per-builtin call
@@ -35,6 +38,10 @@ type threadState struct {
 	// nil outside one; child threads inherit it, and each parallel() call
 	// gives its own children a fresh scope (see flow.go).
 	scope *pathScope
+	// inFanout marks a thread created by parallel()/pipeline() fanout;
+	// plan() refuses to run on one (it declares the tree upfront, from
+	// main() only).
+	inFanout bool
 }
 
 func newHost(r *runner, args json.RawMessage) *host {
@@ -49,11 +56,13 @@ func (h *host) newThread(parent *starlark.Thread, path string) *starlark.Thread 
 	ancestors := map[string]string{}
 	var phase string
 	var scope *pathScope
+	var inFanout bool
 	if parent != nil {
 		t.Print = parent.Print
 		ps := ts(parent)
 		phase = ps.phase
 		scope = ps.scope
+		inFanout = ps.inFanout
 		for k, v := range ps.ancestors {
 			ancestors[k] = v
 		}
@@ -61,7 +70,7 @@ func (h *host) newThread(parent *starlark.Thread, path string) *starlark.Thread 
 			ancestors[k] = v
 		}
 	}
-	t.SetLocal("state", &threadState{path: path, phase: phase, counts: map[string]int{}, ancestors: ancestors, scope: scope})
+	t.SetLocal("state", &threadState{path: path, phase: phase, counts: map[string]int{}, ancestors: ancestors, scope: scope, inFanout: inFanout})
 	t.SetMaxExecutionSteps(maxSteps)
 	t.OnMaxSteps = func(th *starlark.Thread) {
 		th.Cancel(fmt.Sprintf("step limit of %d exceeded", maxSteps))
@@ -115,6 +124,7 @@ func (h *host) predeclared() (starlark.StringDict, error) {
 		"pipeline":  starlark.NewBuiltin("pipeline", h.pipeline),
 		"phase":     starlark.NewBuiltin("phase", h.phase),
 		"log":       starlark.NewBuiltin("log", h.log),
+		"plan":      starlark.NewBuiltin("plan", h.plan),
 		"args":      argsVal,
 	}, nil
 }

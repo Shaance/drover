@@ -18,22 +18,31 @@ const (
 	ProgressQueued     ProgressEventType = "queued"
 	ProgressLaunched   ProgressEventType = "launched"
 	ProgressCorrecting ProgressEventType = "correcting"
+	ProgressPlan       ProgressEventType = "plan"
 )
+
+// PlanStage is one stage of a plan([...]) declaration: its display name and
+// whether the stage is optional (declared with a trailing "?").
+type PlanStage struct {
+	Name     string `json:"name"`
+	Optional bool   `json:"optional,omitempty"`
+}
 
 // progressLine is the JSON wire format of one progress.jsonl line. Field
 // names, order and omitempty tags are the persisted contract: progress.jsonl
 // bytes must not change by a single byte.
 type progressLine struct {
-	Type    string     `json:"type"`
-	Time    string     `json:"time"`
-	Title   string     `json:"title,omitempty"`   // phase
-	Key     string     `json:"key,omitempty"`     // queued, launched, correcting
-	Path    string     `json:"path,omitempty"`    // queued
-	Label   string     `json:"label,omitempty"`   // queued
-	Phase   string     `json:"phase,omitempty"`   // queued
-	Route   *routeJSON `json:"route,omitempty"`   // queued
-	Attempt int        `json:"attempt,omitempty"` // launched, correcting
-	RunRef  string     `json:"run_ref,omitempty"` // launched, correcting
+	Type    string      `json:"type"`
+	Time    string      `json:"time"`
+	Title   string      `json:"title,omitempty"`   // phase
+	Key     string      `json:"key,omitempty"`     // queued, launched, correcting
+	Path    string      `json:"path,omitempty"`    // queued
+	Label   string      `json:"label,omitempty"`   // queued
+	Phase   string      `json:"phase,omitempty"`   // queued
+	Route   *routeJSON  `json:"route,omitempty"`   // queued
+	Attempt int         `json:"attempt,omitempty"` // launched, correcting
+	RunRef  string      `json:"run_ref,omitempty"` // launched, correcting
+	Stages  []PlanStage `json:"stages,omitempty"`  // plan
 }
 
 // ProgressEvent is one line of <RunDir>/progress.jsonl: non-authoritative UI
@@ -45,14 +54,15 @@ type progressLine struct {
 type ProgressEvent struct {
 	Type    ProgressEventType
 	Time    time.Time
-	Title   string // phase
-	Key     string // queued, launched, correcting
-	Path    string // queued
-	Label   string // queued
-	Phase   string // queued
-	Route   Route  // queued
-	Attempt int    // launched, correcting
-	RunRef  string // launched, correcting
+	Title   string      // phase
+	Key     string      // queued, launched, correcting
+	Path    string      // queued
+	Label   string      // queued
+	Phase   string      // queued
+	Route   Route       // queued
+	Attempt int         // launched, correcting
+	RunRef  string      // launched, correcting
+	Stages  []PlanStage // plan
 }
 
 func progressPath(runDir string) string { return filepath.Join(runDir, "progress.jsonl") }
@@ -125,6 +135,13 @@ func (p *progressLog) emitCorrecting(key string, attempt int, runRef string) {
 	p.emitLine(progressLine{Type: string(ProgressCorrecting), Time: now(), Key: key, Attempt: attempt, RunRef: runRef})
 }
 
+// emitPlan records the upfront pipeline tree declared by plan([...]). It goes
+// to progress.jsonl only, never journal.jsonl: the journal fails closed on
+// unknown line types, and the plan is UI telemetry, not replay authority.
+func (p *progressLog) emitPlan(stages []PlanStage) {
+	p.emitLine(progressLine{Type: string(ProgressPlan), Time: now(), Stages: stages})
+}
+
 func (p *progressLog) close() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -164,9 +181,10 @@ func ReadProgress(runDir string) ([]ProgressEvent, error) {
 			Phase:   pl.Phase,
 			Attempt: pl.Attempt,
 			RunRef:  pl.RunRef,
+			Stages:  pl.Stages,
 		}
 		switch e.Type {
-		case ProgressStart, ProgressPhase, ProgressQueued, ProgressLaunched, ProgressCorrecting:
+		case ProgressStart, ProgressPhase, ProgressQueued, ProgressLaunched, ProgressCorrecting, ProgressPlan:
 		default:
 			continue // unknown event type
 		}

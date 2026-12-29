@@ -142,6 +142,7 @@ def main():
     artifact_dir = review.get("artifact_dir") or ""
     fix_model, fix_effort = args.get("fix_model") or "", args.get("fix_effort") or ""
     n = len(packets)
+    plan(["implement", "review", "fix?", "recheck?"])
     phase("implement")
     receipts = parallel([_impl_slot([p["prompt"], p["model"], p["effort"], p["paths"], p["checks"], p["ignore_globs"], p["id"]]) for p in packets])
     # Review stage: one fixed slot per packet, all packets reviewed concurrently.

@@ -280,3 +280,138 @@ func TestReadProgressTolerance(t *testing.T) {
 		t.Errorf("events %v, want the two well-formed lines", events)
 	}
 }
+
+// TestPlanEventEmittedToProgressNotJournal: plan([...]) emits a single "plan"
+// event to progress.jsonl and writes nothing to journal.jsonl (which fails
+// closed on unknown line types). Optional stages strip the trailing "?".
+func TestPlanEventEmittedToProgressNotJournal(t *testing.T) {
+	t.Parallel()
+
+	fake := &fakeExec{}
+	cfg := testConfig(t, fake, fakeResolver{})
+	script := `def main():
+    plan(["implement", "review", "fix?", "recheck?"])
+    phase("implement")
+    return agent("p", model="m", label="one")
+`
+	if _, err := runScript(t, cfg, script, ""); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	// progress.jsonl carries exactly one plan event with the parsed stages.
+	events, err := ReadProgress(cfg.RunDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plans []ProgressEvent
+	for _, e := range events {
+		if e.Type == ProgressPlan {
+			plans = append(plans, e)
+		}
+	}
+	if len(plans) != 1 {
+		t.Fatalf("plan events %d, want exactly 1", len(plans))
+	}
+	stages := plans[0].Stages
+	if len(stages) != 4 {
+		t.Fatalf("stages %v, want 4", stages)
+	}
+	want := []PlanStage{
+		{Name: "implement"}, {Name: "review"},
+		{Name: "fix", Optional: true}, {Name: "recheck", Optional: true},
+	}
+	for i, w := range want {
+		if stages[i].Name != w.Name || stages[i].Optional != w.Optional {
+			t.Errorf("stage %d = %+v, want %+v", i, stages[i], w)
+		}
+	}
+	// journal.jsonl has no plan line: only dispatch and settle lines exist.
+	data, err := os.ReadFile(filepath.Join(cfg.RunDir, "journal.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), `"plan"`) {
+		t.Errorf("journal.jsonl carries a plan line: %s", data)
+	}
+}
+
+// TestPlanValidation: empty lists, duplicate names, non-string entries and
+// calls during module load or inside parallel() all fail the workflow.
+func TestPlanValidation(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		script string
+		want   string
+	}{
+		{"empty list", `def main():
+    plan([])
+    return 1
+`, "non-empty"},
+		{"duplicate", `def main():
+    plan(["a", "b", "a"])
+    return 1
+`, "duplicate"},
+		{"non-string", `def main():
+    plan(["a", 42])
+    return 1
+`, "not a string"},
+		{"empty name", `def main():
+    plan([""])
+    return 1
+`, "empty name"},
+		{"during load", `plan(["a"])
+def main():
+    return 1
+`, "module is loading"},
+		{"inside parallel", `def main():
+    def branch():
+        plan(["a"])
+        return 1
+    return parallel([branch])
+`, "inside a parallel"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fake := &fakeExec{}
+			cfg := testConfig(t, fake, fakeResolver{})
+			_, err := runScript(t, cfg, tc.script, "")
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err %v, want it to name %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// TestPlanFirstCallWins: a second plan() call in the same run is a no-op;
+// only the first declaration is emitted.
+func TestPlanFirstCallWins(t *testing.T) {
+	t.Parallel()
+
+	fake := &fakeExec{}
+	cfg := testConfig(t, fake, fakeResolver{})
+	script := `def main():
+    plan(["a", "b"])
+    plan(["x", "y", "z"])
+    return 1
+`
+	if _, err := runScript(t, cfg, script, ""); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	events, err := ReadProgress(cfg.RunDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plans []ProgressEvent
+	for _, e := range events {
+		if e.Type == ProgressPlan {
+			plans = append(plans, e)
+		}
+	}
+	if len(plans) != 1 {
+		t.Fatalf("plan events %d, want exactly 1 (first call wins)", len(plans))
+	}
+	if len(plans[0].Stages) != 2 || plans[0].Stages[0].Name != "a" {
+		t.Errorf("stages %v, want the first declaration [a b]", plans[0].Stages)
+	}
+}

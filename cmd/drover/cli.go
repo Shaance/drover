@@ -36,7 +36,7 @@ type runCLI struct {
 	MaxCalls       string   `name:"max-calls" help:"Maximum dispatches across resumes (default 200; 0 means unlimited)."`
 	MaxTokens      string   `name:"max-tokens" help:"Maximum tokens across resumes (0: unlimited)."`
 	MaxUSD         string   `name:"max-usd" help:"Maximum USD spend across resumes (0: unlimited)."`
-	Cap            string   `name:"cap" help:"Concurrent call cap (1..16, default 4)."`
+	Cap            string   `name:"cap" help:"Concurrent call cap (1..32, default 8)."`
 	Deadline       string   `name:"deadline" help:"Bounds each call (default 30m)."`
 	VerifyCap      string   `name:"verify-cap" help:"Concurrent verify cap (default 1)."`
 	VerifyDeadline string   `name:"verify-deadline" help:"Bounds each herder verify (default 10m)."`
@@ -64,12 +64,13 @@ type resumeCLI struct {
 }
 
 type statusCLI struct {
-	Run      *string `arg:"" optional:"" help:"Run ID (omit when exactly one run is live)."`
+	Run      *string `arg:"" optional:"" help:"Run ID (omit for the multi-run live view)."`
 	Watch    bool    `name:"watch" short:"w" help:"Follow the run live."`
 	All      bool    `name:"all" help:"Expand completed phases in watch mode."`
 	JSON     bool    `name:"json" help:"Machine-readable snapshot."`
 	Interval string  `name:"interval" help:"Watch repaint interval (default 2s)."`
 	Verbose  bool    `name:"verbose" short:"v" help:"Full legacy output (routes, paths, request IDs)."`
+	Repo     string  `name:"repo" help:"Filter the multi-run view to one repository directory."`
 }
 
 type resultCLI struct {

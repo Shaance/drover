@@ -159,6 +159,7 @@ def main():
         roster.append(with_family(m))
     artifact_dir = args.get("artifact_dir") or ""
     check_all_p1 = args.get("check_all_p1") == True
+    plan(["review", "check?"])
     phase("review")
     thunks = []
     artifacts = []

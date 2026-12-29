@@ -147,6 +147,29 @@ type phaseView struct {
 	WallS    float64 `json:"wall_s"`
 }
 
+// planStageStatus is the closed set of statuses a planned stage can show.
+type planStageStatus string
+
+const (
+	planDone    planStageStatus = "done"
+	planActive  planStageStatus = "active"
+	planFailed  planStageStatus = "failed"
+	planSkipped planStageStatus = "skipped"
+	planPending planStageStatus = "pending"
+)
+
+// planStage is one stage of the upfront plan([...]) tree, projected from the
+// progress.jsonl "plan" event and the run's calls. Status is computed by
+// projectPlan in rollup.go.
+type planStage struct {
+	Name     string          `json:"name"`
+	Optional bool            `json:"optional,omitempty"`
+	Status   planStageStatus `json:"status"`
+	Done     int             `json:"done,omitempty"`
+	Seen     int             `json:"seen,omitempty"`
+	WallS    float64         `json:"wall_s,omitempty"`
+}
+
 type countsView struct {
 	Queued       int `json:"queued"`
 	Running      int `json:"running"`
@@ -174,6 +197,7 @@ type snapshot struct {
 	Routes            []string     `json:"routes"`
 	Phases            []*phaseView `json:"phases"`
 	Calls             []*callView  `json:"calls"`
+	Plan              []planStage  `json:"plan,omitempty"`
 	// TotalTokens, TotalCostUSD, TokensPartial and CostPartial aggregate the
 	// spend of ALL journaled settles plus open attempts' durable turn_usage
 	// lines, superseded attempts included; all omitempty, so runs without
@@ -189,6 +213,11 @@ type snapshot struct {
 	stallFrom  time.Time
 	herderDir  string
 	lastSettle time.Time
+	// rawPlan holds the first plan() declaration from progress.jsonl and
+	// latestPhase the most recent phase() title; projectPlan computes the
+	// displayed Plan from them after countAndGroup.
+	rawPlan     []engine.PlanStage
+	latestPhase string
 }
 
 // isOrphaned reports whether the run's drover process exited while the run
@@ -240,6 +269,17 @@ func buildSnapshot(runDir, runID string, now time.Time, inProcess bool) (*snapsh
 	events, err := engine.ReadProgress(runDir)
 	if err != nil {
 		events = nil
+	}
+	// The plan declaration and the latest phase title ride the same
+	// telemetry: the first "plan" event wins (a resume re-emits nothing),
+	// and the latest "phase" event marks the currently active stage.
+	for _, e := range events {
+		if e.Type == engine.ProgressPlan && s.rawPlan == nil {
+			s.rawPlan = e.Stages
+		}
+		if e.Type == engine.ProgressPhase {
+			s.latestPhase = e.Title
+		}
 	}
 	held, pid := false, 0
 	if inProcess {
@@ -326,6 +366,7 @@ func buildSnapshot(runDir, runID string, now time.Time, inProcess bool) (*snapsh
 		}
 	}
 	s.countAndGroup()
+	s.projectPlan()
 	for _, c := range s.Calls {
 		c.RequestID = c.reqID // additive --json identity for open/unresolved rows
 	}

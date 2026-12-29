@@ -36,7 +36,7 @@ func renderText(s *snapshot, o renderOpts, now time.Time) string {
 	if !o.Compact && len(s.Routes) > 0 {
 		b.WriteString("routes: " + strings.Join(s.Routes, " ") + "\n")
 	}
-	if len(s.Calls) == 0 {
+	if len(s.Calls) == 0 && len(s.Plan) == 0 {
 		b.WriteString(s.RunID + ": no calls journaled\n")
 	} else {
 		renderPhases(&b, s, o, now)
@@ -70,8 +70,8 @@ func headerLine(s *snapshot, compact bool) string {
 	var parts []string
 	if compact {
 		parts = []string{workflowDisplayName(s.Script), s.RunID, s.Status, ageString(secs(s.ElapsedS))}
-		if s.Status == "running" && s.SlotsCap > 0 {
-			parts = append(parts, fmt.Sprintf("%d/%d slots", s.SlotsUsed, s.SlotsCap))
+		if s.Status == "running" && s.Counts.Queued > 0 {
+			parts = append(parts, fmt.Sprintf("%d running (%d queued)", s.Counts.Running+s.Counts.Correcting, s.Counts.Queued))
 		}
 	} else {
 		parts = []string{"drover " + s.RunID, s.Script, s.Status, ageString(secs(s.ElapsedS))}
@@ -165,6 +165,10 @@ func renderPhases(b *strings.Builder, s *snapshot, o renderOpts, now time.Time) 
 		}
 		byPhase[name] = append(byPhase[name], c)
 	}
+	if len(s.Plan) > 0 {
+		renderPlanTree(b, s, byPhase, diags, o, now)
+		return
+	}
 	for _, p := range s.Phases {
 		if p.Complete {
 			fmt.Fprintf(b, "✓ %s  %d/%d · %s\n", p.Name, p.Done, p.Seen, ageString(secs(p.WallS)))
@@ -185,9 +189,154 @@ func renderPhases(b *strings.Builder, s *snapshot, o renderOpts, now time.Time) 
 	}
 }
 
+// planGlyphs maps each plan stage status to its width-1 status glyph.
+var planGlyphs = map[planStageStatus]string{
+	planDone:    "✓",
+	planFailed:  "✗",
+	planActive:  "●",
+	planSkipped: "–",
+	planPending: "○",
+}
+
+// renderPlanTree renders the upfront plan([...]) tree: each planned stage in
+// declaration order with its status glyph, padded name, right-aligned counts
+// or hint, and elapsed; call rows nest under their stage. Runtime phases not
+// named in the plan append after the planned stages in their existing order,
+// so scripts that mix planned and unplanned phases stay readable.
+func renderPlanTree(b *strings.Builder, s *snapshot, byPhase map[string][]*callView, diags map[string][]*callView, o renderOpts, now time.Time) {
+	planned := map[string]bool{}
+	for _, ps := range s.Plan {
+		planned[ps.Name] = true
+	}
+	// Stage name column width: the widest planned stage name, so headers
+	// align. Unplanned phase headers keep their legacy format.
+	nameWidth := 0
+	for _, ps := range s.Plan {
+		if w := cellWidth(ps.Name); w > nameWidth {
+			nameWidth = w
+		}
+	}
+	for _, ps := range s.Plan {
+		glyph := planGlyphs[ps.Status]
+		var hint string
+		switch ps.Status {
+		case planDone, planActive, planFailed:
+			hint = fmt.Sprintf("%d/%d", ps.Done, ps.Seen)
+		case planPending:
+			if ps.Optional {
+				hint = "(if needed)"
+			} else {
+				hint = "(pending)"
+			}
+		}
+		elapsed := ""
+		if ps.WallS > 0 {
+			elapsed = ageString(secs(ps.WallS))
+		}
+		if o.Compact {
+			line := fmt.Sprintf("%s %s", glyph, padRight(ps.Name, nameWidth))
+			if hint != "" {
+				line += "  " + hint
+			}
+			if elapsed != "" {
+				line += "  " + elapsed
+			}
+			b.WriteString(line + "\n")
+		} else {
+			line := fmt.Sprintf("%s %s", glyph, ps.Name)
+			if hint != "" {
+				line += "  " + hint
+			}
+			if elapsed != "" {
+				line += " · " + elapsed
+			}
+			b.WriteString(line + "\n")
+		}
+		if o.Watch && !o.All && ps.Status == planDone {
+			continue // folded to its summary line in the live repaint
+		}
+		renderRows(b, s, byPhase[ps.Name], diags, o, now)
+	}
+	// Unplanned phases (runtime phase() names not in the plan) append in
+	// their existing order, keeping the legacy header format.
+	for _, p := range s.Phases {
+		if planned[p.Name] {
+			continue
+		}
+		if p.Complete {
+			fmt.Fprintf(b, "✓ %s  %d/%d · %s\n", p.Name, p.Done, p.Seen, ageString(secs(p.WallS)))
+		} else {
+			line := fmt.Sprintf("▸ %s  %d/%d", p.Name, p.Done, p.Seen)
+			if p.Failed > 0 {
+				line += fmt.Sprintf(" · %d failed", p.Failed)
+			}
+			if p.Queued > 0 {
+				line += fmt.Sprintf(" · %d queued", p.Queued)
+			}
+			b.WriteString(line + "\n")
+		}
+		if o.Watch && !o.All && p.Complete {
+			continue
+		}
+		renderRows(b, s, byPhase[p.Name], diags, o, now)
+	}
+}
+
+// cellWidth returns the number of terminal cells a string occupies. ASCII
+// and the status glyphs are width 1; East Asian wide characters are width 2.
+func cellWidth(s string) int {
+	w := 0
+	for _, r := range s {
+		switch {
+		case r < 0x80:
+			w++
+		case r >= 0x1100 && (r <= 0x115F || r == 0x2329 || r == 0x232A ||
+			(r >= 0x2E80 && r <= 0xA4CF && r != 0x303F) ||
+			(r >= 0xAC00 && r <= 0xD7A3) ||
+			(r >= 0xF900 && r <= 0xFAFF) ||
+			(r >= 0xFE30 && r <= 0xFE6F) ||
+			(r >= 0xFF00 && r <= 0xFF60) ||
+			(r >= 0xFFE0 && r <= 0xFFE6) ||
+			(r >= 0x20000 && r <= 0x3FFFD)):
+			w += 2
+		default:
+			w++
+		}
+	}
+	return w
+}
+
+// padRight pads s with spaces to the given display cell width.
+func padRight(s string, width int) string {
+	w := cellWidth(s)
+	if w >= width {
+		return s
+	}
+	return s + strings.Repeat(" ", width-w)
+}
+
 // maxRowsPerPhase caps a phase's rows in the live repaint; urgent rows
 // (rank < 4) always show, the rest collapse into one summary line.
 const maxRowsPerPhase = 12
+
+// compactDisplayName returns the leading name of a compact call row: the
+// label, or the path when the label is empty, with the path appended in
+// parentheses when two calls in the phase share a label. The path is
+// tail-truncated to 48 runes so a long path cannot blow out the column.
+func compactDisplayName(c *callView, dup bool) string {
+	name := c.Label
+	if name == "" {
+		return c.Path
+	}
+	if dup {
+		p := c.Path
+		if r := []rune(p); len(r) > 48 {
+			p = "…" + string(r[len(r)-47:])
+		}
+		name += " (" + p + ")"
+	}
+	return name
+}
 
 func renderRows(b *strings.Builder, s *snapshot, calls []*callView, diags map[string][]*callView, o renderOpts, now time.Time) {
 	slices.SortStableFunc(calls, func(a, b *callView) int {
@@ -213,9 +362,29 @@ func renderRows(b *strings.Builder, s *snapshot, calls []*callView, diags map[st
 			dup[l] = n > 1
 		}
 	}
+	// Column widths for the aligned compact layout: the label column caps at
+	// 32 cells, the state column fits the widest state label in the phase,
+	// and the elapsed column right-aligns to the widest elapsed text.
+	labelWidth, stateWidth, elapsedWidth := 0, 0, 0
+	if o.Compact {
+		for _, c := range calls {
+			if w := cellWidth(compactDisplayName(c, dup[c.Label])); w > labelWidth {
+				labelWidth = w
+			}
+			if w := cellWidth(c.State.label()); w > stateWidth {
+				stateWidth = w
+			}
+			if w := cellWidth(ageString(secs(c.ElapsedS))); w > elapsedWidth {
+				elapsedWidth = w
+			}
+		}
+		if labelWidth > 32 {
+			labelWidth = 32
+		}
+	}
 	row := func(c *callView) string {
 		if o.Compact {
-			return "  " + renderCallCompact(c, now, dup[c.Label])
+			return "  " + renderCallCompact(c, now, dup[c.Label], labelWidth, stateWidth, elapsedWidth)
 		}
 		return renderCall(s, c, now)
 	}
@@ -336,18 +505,11 @@ var compactGlyphs = map[callState]string{
 // hidden on routine rows but always preserved on unresolved and superseded
 // rows, which carry no herder run ID. The raw herder run ID is hidden on
 // compact TTY (it stays in -v and non-TTY output); in-flight rows show
-// "active <age> ago" as the plain-English live-activity gloss.
-func renderCallCompact(c *callView, now time.Time, dup bool) string {
-	name := c.Label
-	if name == "" {
-		name = c.Path
-	} else if dup {
-		p := c.Path
-		if r := []rune(p); len(r) > 48 {
-			p = "…" + string(r[len(r)-47:])
-		}
-		name += " (" + p + ")"
-	}
+// "active <age> ago" as the plain-English live-activity gloss. Columns are
+// padded to the phase's labelWidth, stateWidth and elapsedWidth so rows
+// align cleanly.
+func renderCallCompact(c *callView, now time.Time, dup bool, labelWidth, stateWidth, elapsedWidth int) string {
+	name := compactDisplayName(c, dup)
 	g := compactGlyphs[c.State]
 	if c.Superseded {
 		return fmt.Sprintf("%s %s  superseded (attempt %d, by attempt %d) · request ID %s", g, name, c.Attempt, c.supersededBy, c.reqID)
@@ -355,7 +517,13 @@ func renderCallCompact(c *callView, now time.Time, dup bool) string {
 	if c.State == stUnresolved {
 		return fmt.Sprintf("%s %s  %s · attempt %d · request ID %s", g, name, c.State.label(), c.Attempt, c.reqID)
 	}
-	line := fmt.Sprintf("%s %s  %s · %s", g, name, c.State.label(), ageString(secs(c.ElapsedS)))
+	elapsed := ageString(secs(c.ElapsedS))
+	// Right-align the elapsed column.
+	elapsedPad := ""
+	if w := cellWidth(elapsed); w < elapsedWidth {
+		elapsedPad = strings.Repeat(" ", elapsedWidth-w)
+	}
+	line := fmt.Sprintf("%s %s  %s  %s%s", g, padRight(name, labelWidth), padRight(c.State.label(), stateWidth), elapsedPad, elapsed)
 	if c.State == stVerifyFailed && c.Worktree != "" {
 		line += " · worktree " + oneLine(c.Worktree, 60)
 	}

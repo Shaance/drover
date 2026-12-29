@@ -59,7 +59,8 @@ def thunk(prompt, model, effort, schema, label, artifact):
     return lambda: agent(prompt, model=model, effort=effort, schema=schema, label=label, artifact=artifact)
 
 def main():
-    phase("positions")
+    plan(["round-1", "round-2", "synthesis"])
+    phase("round-1")
     brief = brief_section()
     members = args.get("members")
     if not members or len(members) < 2:
@@ -114,7 +115,7 @@ def main():
         thunks.append(thunk(prompt, m["model"], effort, None, "r1-" + label, a1))
     r1 = parallel(thunks)
     # Round 2: cross-examination on the OTHER members' positions only.
-    phase("cross_exam")
+    phase("round-2")
     thunks = []
     for i in range(len(meta)):
         m, label, a1, a2, effort = meta[i]
@@ -138,7 +139,7 @@ def main():
     synthesis = None
     if syn_meta != None:
         syn, syn_label, syn_artifact, syn_effort = syn_meta
-        phase("synthesize")
+        phase("synthesis")
         blocks = [
             "You are the synthesizer of a structured two-round debate.",
             brief,

@@ -680,9 +680,9 @@ func TestCapRange(t *testing.T) {
 	fake := &fakeExec{}
 	cfg := testConfig(t, fake, fakeResolver{})
 	script := "def main():\n    return agent(\"p\", model=\"m\")\n"
-	cfg.Cap = 17
+	cfg.Cap = 33
 	if _, err := runScript(t, cfg, script, ""); err == nil {
-		t.Error("want error for cap 17")
+		t.Error("want error for cap 33")
 	}
 	cfg.Cap = -1
 	if _, err := runScript(t, cfg, script, ""); err == nil {

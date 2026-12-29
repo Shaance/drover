@@ -150,9 +150,9 @@ func TestDebateFullRounds(t *testing.T) {
 		}
 	}
 	p := h.progress.String()
-	ip, ic, is := strings.Index(p, "phase: positions\n"), strings.Index(p, "phase: cross_exam\n"), strings.Index(p, "phase: synthesize\n")
+	ip, ic, is := strings.Index(p, "phase: round-1\n"), strings.Index(p, "phase: round-2\n"), strings.Index(p, "phase: synthesis\n")
 	if ip < 0 || ic < 0 || is < 0 || ip > ic || ic > is {
-		t.Errorf("progress %q misses the ordered positions, cross_exam, synthesize phases", p)
+		t.Errorf("progress %q misses the ordered round-1, round-2, synthesis phases", p)
 	}
 }
 

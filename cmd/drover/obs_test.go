@@ -6,10 +6,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/Shaance/drover/internal/checkout"
+	"github.com/Shaance/drover/internal/engine"
 	"github.com/Shaance/drover/internal/herdertest"
 	"github.com/Shaance/drover/internal/proc"
 )
@@ -413,7 +415,7 @@ func TestResolveRunMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("multiple live runs refuse with candidates", func(t *testing.T) {
+	t.Run("multiple live runs render stacked", func(t *testing.T) {
 		e := newCLIEnv(t, herdertest.Scenario{})
 		canon, err := canonicalRepo(e.repo)
 		if err != nil {
@@ -433,18 +435,15 @@ func TestResolveRunMatrix(t *testing.T) {
 				locks[i].Close()
 			}
 		}()
-		_, stderr, code := runInDir(e, e.repo, "status")
-		if code != 2 || !strings.Contains(stderr, "run-c1") || !strings.Contains(stderr, "run-c2") {
-			t.Errorf("status exit %d stderr %q, want exit 2 with both candidates", code, stderr)
+		// Human mode renders all live runs stacked, exit 0.
+		stdout, _, code := runInDir(e, e.repo, "status")
+		if code != 0 || !strings.Contains(stdout, "2 live runs") || !strings.Contains(stdout, "run-c1") || !strings.Contains(stdout, "run-c2") {
+			t.Errorf("status exit %d stdout %q, want exit 0 with both runs stacked", code, stdout)
 		}
-		stdout, _, code := runInDir(e, e.repo, "status", "--json")
-		if code != 2 || stdout != "" {
-			t.Errorf("status --json exit %d stdout %q, want exit 2 and zero stdout", code, stdout)
-		}
-		// -w refuses before any watch poll starts.
-		_, _, code = runInDir(e, e.repo, "status", "-w")
-		if code != 2 {
-			t.Errorf("status -w exit %d, want 2", code)
+		// --json still refuses with a diagnostic naming the run IDs.
+		stdout, stderr, code := runInDir(e, e.repo, "status", "--json")
+		if code != 2 || stdout != "" || !strings.Contains(stderr, "run-c1") || !strings.Contains(stderr, "run-c2") {
+			t.Errorf("status --json exit %d stdout %q stderr %q, want exit 2, zero stdout, both IDs on stderr", code, stdout, stderr)
 		}
 	})
 
@@ -459,9 +458,7 @@ func TestResolveRunMatrix(t *testing.T) {
 		if code != 2 || stdout != "" {
 			t.Errorf("status --json exit %d stdout %q, want exit 2 and zero stdout", code, stdout)
 		}
-		if _, _, code := runInDir(e, e.repo, "status", "-w"); code != 2 {
-			t.Errorf("status -w exit %d, want 2", code)
-		}
+		// -w waits for the next run (blocking); tested separately with SIGINT.
 		if _, _, code := e.run("result"); code != 2 {
 			t.Errorf("result exit %d, want 2", code)
 		}
@@ -503,9 +500,10 @@ func TestCompactRenderWaveLabels(t *testing.T) {
 		"▸ Wave  1/4",                       // phase header with done/seen and failure count
 		"  ✓ review (main/wave0[0]/agent0)", // rows indented 2 spaces, duplicate label disambiguated by path
 		"  ● review (main/wave0[1]/agent0)",
-		"  ✗ vf  verify failed", // verify failed glyph and gloss
-		"1.5k tok",              // compact usage gloss
-		"  ! solo  needs check", // unique label leads without a path suffix
+		"✗ vf",                     // verify failed glyph and label
+		"verify failed (terminal)", // verify failed state (column-aligned)
+		"1.5k tok",                 // compact usage gloss
+		"  ! solo  needs check",    // unique label leads without a path suffix
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("compact output missing %q\n%s", want, out)
@@ -923,5 +921,279 @@ func TestObsHelp(t *testing.T) {
 		if !strings.Contains(stdout, want) {
 			t.Errorf("top-level usage missing %q", want)
 		}
+	}
+}
+
+// ---- plan projection and rendering ----
+
+// planFixture builds a snapshot with a rawPlan and calls in various states,
+// then runs projectPlan to compute the display statuses.
+func planFixture(t *testing.T, rawPlan []engine.PlanStage, calls []*callView, latestPhase, status string) *snapshot {
+	t.Helper()
+	s := &snapshot{
+		RunID: "run-plan", Script: "ship.star", Status: status, hasMeta: true,
+		Calls: calls, rawPlan: rawPlan, latestPhase: latestPhase,
+	}
+	s.countAndGroup()
+	s.projectPlan()
+	return s
+}
+
+func TestPlanStageStatuses(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	at := func(d time.Duration) time.Time { return now.Add(-d) }
+
+	// done: all calls settled ok; active: latest phase or open calls;
+	// failed: any failed/verify_failed/unresolved call; skipped: optional
+	// stage when a later stage started; pending: nothing yet.
+	calls := []*callView{
+		{Path: "main/a0", Key: "k1", Phase: "implement", State: stOK, Attempt: 1, startedAt: at(10 * time.Minute), settled: at(6 * time.Minute), ElapsedS: 240},
+		{Path: "main/a1", Key: "k2", Phase: "review", State: stRunning, Attempt: 1, startedAt: at(5 * time.Minute), ElapsedS: 300},
+	}
+	s := planFixture(t,
+		[]engine.PlanStage{{Name: "implement"}, {Name: "review"}, {Name: "fix", Optional: true}, {Name: "recheck", Optional: true}},
+		calls, "review", "running")
+
+	if len(s.Plan) != 4 {
+		t.Fatalf("plan stages %d, want 4", len(s.Plan))
+	}
+	want := []struct {
+		name   string
+		status planStageStatus
+	}{
+		{"implement", planDone},
+		{"review", planActive},
+		{"fix", planPending},
+		{"recheck", planPending},
+	}
+	for i, w := range want {
+		if s.Plan[i].Name != w.name || s.Plan[i].Status != w.status {
+			t.Errorf("stage %d = %s/%s, want %s/%s", i, s.Plan[i].Name, s.Plan[i].Status, w.name, w.status)
+		}
+	}
+}
+
+func TestPlanStageFailedAndSkipped(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	at := func(d time.Duration) time.Time { return now.Add(-d) }
+
+	// implement failed; review done; fix optional and skipped because recheck
+	// (a later stage) has started; recheck active.
+	calls := []*callView{
+		{Path: "main/a0", Key: "k1", Phase: "implement", State: stFailed, Attempt: 1, startedAt: at(10 * time.Minute), settled: at(9 * time.Minute), ElapsedS: 60},
+		{Path: "main/a1", Key: "k2", Phase: "review", State: stOK, Attempt: 1, startedAt: at(8 * time.Minute), settled: at(7 * time.Minute), ElapsedS: 60},
+		{Path: "main/a2", Key: "k3", Phase: "recheck", State: stRunning, Attempt: 1, startedAt: at(2 * time.Minute), ElapsedS: 120},
+	}
+	s := planFixture(t,
+		[]engine.PlanStage{{Name: "implement"}, {Name: "review"}, {Name: "fix", Optional: true}, {Name: "recheck", Optional: true}},
+		calls, "recheck", "running")
+
+	want := []planStageStatus{planFailed, planDone, planSkipped, planActive}
+	for i, w := range want {
+		if s.Plan[i].Status != w {
+			t.Errorf("stage %d (%s) = %s, want %s", i, s.Plan[i].Name, s.Plan[i].Status, w)
+		}
+	}
+}
+
+func TestPlanStageSkippedOnRunOK(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	at := func(d time.Duration) time.Time { return now.Add(-d) }
+
+	// Run finished ok; optional stages that never ran are skipped, not pending.
+	calls := []*callView{
+		{Path: "main/a0", Key: "k1", Phase: "implement", State: stOK, Attempt: 1, startedAt: at(10 * time.Minute), settled: at(9 * time.Minute), ElapsedS: 60},
+		{Path: "main/a1", Key: "k2", Phase: "review", State: stOK, Attempt: 1, startedAt: at(8 * time.Minute), settled: at(7 * time.Minute), ElapsedS: 60},
+	}
+	s := planFixture(t,
+		[]engine.PlanStage{{Name: "implement"}, {Name: "review"}, {Name: "fix", Optional: true}, {Name: "recheck", Optional: true}},
+		calls, "review", "ok")
+
+	want := []planStageStatus{planDone, planDone, planSkipped, planSkipped}
+	for i, w := range want {
+		if s.Plan[i].Status != w {
+			t.Errorf("stage %d (%s) = %s, want %s", i, s.Plan[i].Name, s.Plan[i].Status, w)
+		}
+	}
+}
+
+func TestPlanStageNotSkippedOnInterrupted(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	at := func(d time.Duration) time.Time { return now.Add(-d) }
+
+	// Run interrupted: optional stages that never ran stay pending, NOT skipped.
+	calls := []*callView{
+		{Path: "main/a0", Key: "k1", Phase: "implement", State: stOK, Attempt: 1, startedAt: at(10 * time.Minute), settled: at(9 * time.Minute), ElapsedS: 60},
+	}
+	s := planFixture(t,
+		[]engine.PlanStage{{Name: "implement"}, {Name: "review"}, {Name: "fix", Optional: true}},
+		calls, "implement", "interrupted")
+
+	want := []planStageStatus{planDone, planPending, planPending}
+	for i, w := range want {
+		if s.Plan[i].Status != w {
+			t.Errorf("stage %d (%s) = %s, want %s (interrupted must not skip)", i, s.Plan[i].Name, s.Plan[i].Status, w)
+		}
+	}
+}
+
+func TestPlanStageUnresolvedNotDone(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	at := func(d time.Duration) time.Time { return now.Add(-d) }
+
+	// A stage with an unresolved call is failed, never done.
+	calls := []*callView{
+		{Path: "main/a0", Key: "k1", Phase: "implement", State: stOK, Attempt: 1, startedAt: at(10 * time.Minute), settled: at(9 * time.Minute), ElapsedS: 60},
+		{Path: "main/a1", Key: "k2", Phase: "implement", State: stUnresolved, Attempt: 1, startedAt: at(8 * time.Minute), settled: at(7 * time.Minute), ElapsedS: 60},
+	}
+	s := planFixture(t,
+		[]engine.PlanStage{{Name: "implement"}, {Name: "review"}},
+		calls, "implement", "running")
+
+	if s.Plan[0].Status != planFailed {
+		t.Errorf("implement = %s, want failed (unresolved call present)", s.Plan[0].Status)
+	}
+}
+
+func TestPlanEmptyCallsRendersTree(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	s := &snapshot{
+		RunID: "run-plan", Script: "ship.star", Status: "running", hasMeta: true,
+		rawPlan:     []engine.PlanStage{{Name: "implement"}, {Name: "review"}, {Name: "fix", Optional: true}},
+		latestPhase: "implement",
+	}
+	s.countAndGroup()
+	s.projectPlan()
+
+	out := renderText(s, renderOpts{Compact: true}, now)
+	if strings.Contains(out, "no calls journaled") {
+		t.Errorf("plan tree not rendered when calls are empty:\n%s", out)
+	}
+	for _, want := range []string{"implement", "review", "fix", "(if needed)"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("plan tree missing %q:\n%s", want, out)
+		}
+	}
+	// Status glyphs: implement is active (latest phase), review and fix pending.
+	if !strings.Contains(out, "●") {
+		t.Errorf("plan tree missing active glyph:\n%s", out)
+	}
+	if !strings.Contains(out, "○") {
+		t.Errorf("plan tree missing pending glyph:\n%s", out)
+	}
+}
+
+func TestPlanTreeRendersUnplannedPhasesAfter(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	at := func(d time.Duration) time.Time { return now.Add(-d) }
+
+	// A runtime phase not in the plan appends after the planned stages.
+	calls := []*callView{
+		{Path: "main/a0", Key: "k1", Phase: "implement", State: stOK, Attempt: 1, startedAt: at(10 * time.Minute), settled: at(9 * time.Minute), ElapsedS: 60},
+		{Path: "main/a1", Key: "k2", Phase: "custom", State: stOK, Attempt: 1, startedAt: at(8 * time.Minute), settled: at(7 * time.Minute), ElapsedS: 60},
+	}
+	s := planFixture(t,
+		[]engine.PlanStage{{Name: "implement"}, {Name: "review"}},
+		calls, "custom", "running")
+
+	out := renderText(s, renderOpts{Compact: true}, now)
+	// The planned stages render first, then the unplanned "custom" phase.
+	ip := strings.Index(out, "implement")
+	cp := strings.Index(out, "custom")
+	if ip < 0 || cp < 0 || ip > cp {
+		t.Errorf("unplanned phase not appended after plan:\n%s", out)
+	}
+}
+
+func TestCompactAlignedColumns(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	tok := int64(1500)
+	s := &snapshot{
+		RunID: "run0001", Script: "wave.star", Status: "running", Alive: true, hasMeta: true,
+		Calls: []*callView{
+			{Path: "main/a0", Key: "k1", Label: "x", Phase: "Wave", State: stOK, Attempt: 1, ElapsedS: 5, Tokens: &tok},
+			{Path: "main/a1", Key: "k2", Label: "much-longer-label", Phase: "Wave", State: stRunning, Attempt: 1, ElapsedS: 120, noStream: true},
+			{Path: "main/a2", Key: "k3", Label: "mid", Phase: "Wave", State: stFailed, Attempt: 1, ElapsedS: 30},
+		},
+		Phases: []*phaseView{{Name: "Wave", Done: 1, Seen: 3, Failed: 1}},
+	}
+	out := renderText(s, renderOpts{Compact: true}, now)
+	// Rows are sorted by rank: failed(1), running(3), ok(5). The label column
+	// pads to the widest label (17 cells for "much-longer-label"), so the
+	// state column aligns across all rows.
+	for _, want := range []string{
+		"  ✗ mid                failed",
+		"  ● much-longer-label  running",
+		"  ✓ x                  ok",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("aligned output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestStatusWatchMultiRun: "drover status -w" with 2 live runs renders both
+// stacked, then exits 0 on Ctrl-C.
+func TestStatusWatchMultiRun(t *testing.T) {
+	t.Parallel()
+	e := newCLIEnv(t, herdertest.Scenario{})
+	now := time.Now().UTC()
+	at := func(d time.Duration) string { return now.Add(-d).UTC().Format(time.RFC3339Nano) }
+	canon, err := canonicalRepo(e.repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var locks []proc.Lock
+	for _, id := range []string{"run-w1", "run-w2"} {
+		dir := craftRun(t, e, id, &meta{Status: "running", Repo: canon, Started: at(time.Minute), ScriptName: "ship.star"})
+		l, err := proc.TryLock(lockPath(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		locks = append(locks, *l)
+	}
+	defer func() {
+		for i := range locks {
+			locks[i].Close()
+		}
+	}()
+
+	c := e.startChildDir(e.repo, "status", "-w", "--interval", "100ms")
+	// Wait for both runs to appear in the output.
+	waitForCondition(t, "both runs in watch output", func() bool {
+		out := c.stdout.String()
+		return strings.Contains(out, "run-w1") && strings.Contains(out, "run-w2")
+	})
+	// status does not lead a process group, so signal the process directly.
+	if err := c.cmd.Process.Signal(syscall.SIGINT); err != nil {
+		t.Fatalf("signalling: %v", err)
+	}
+	if code := c.wait(t); code != 0 {
+		t.Errorf("status -w exit %d, want 0 on Ctrl-C\nstdout:\n%s\nstderr:\n%s", code, c.stdout, c.stderr)
+	}
+}
+
+// TestStatusWatchWaitsForNextRun: "drover status -w" with 0 live runs prints
+// the waiting line and exits 0 on Ctrl-C.
+func TestStatusWatchWaitsForNextRun(t *testing.T) {
+	t.Parallel()
+	e := newCLIEnv(t, herdertest.Scenario{})
+	c := e.startChildDir(e.repo, "status", "-w", "--interval", "100ms")
+	waitForCondition(t, "waiting line", func() bool {
+		return strings.Contains(c.stdout.String(), "waiting for next run")
+	})
+	if err := c.cmd.Process.Signal(syscall.SIGINT); err != nil {
+		t.Fatalf("signalling: %v", err)
+	}
+	if code := c.wait(t); code != 0 {
+		t.Errorf("status -w exit %d, want 0 on Ctrl-C\nstdout:\n%s\nstderr:\n%s", code, c.stdout, c.stderr)
 	}
 }

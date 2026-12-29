@@ -45,6 +45,7 @@ def member_thunk(prompt, model, effort, schema, label, artifact):
     return lambda: agent(prompt, model=model, effort=effort, schema=schema, label=label, artifact=artifact)
 
 def main():
+    plan(["panel"])
     phase(args.get("phase") or "panel")
     brief = brief_section()
     members = args.get("members")

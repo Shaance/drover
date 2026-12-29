@@ -1,9 +1,11 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/Shaance/drover/internal/engine"
@@ -15,17 +17,13 @@ const stallAfter = 20 * time.Minute
 
 // cmdStatus prints one read-only frame of the run: the shared snapshot
 // rendered as text or --json, optionally followed live with --watch. Nothing
-// here writes to the run directory. [run] may be omitted when exactly one run
-// is live; the compact human view renders on a TTY unless --verbose.
+// here writes to the run directory. [run] may be omitted: with no argument the
+// command renders every live run stacked (the multi-run matrix), and --repo
+// filters that view to one repository.
 func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	var cli statusCLI
 	if code := parseCommandArgs("status", args, &cli, stdout, stderr); code >= 0 {
 		return code
-	}
-	var runArg string
-	hasArg := cli.Run != nil
-	if hasArg {
-		runArg = *cli.Run
 	}
 	stateDir, err := stateDir()
 	if err != nil {
@@ -45,27 +43,82 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	all := cli.All
 	jsonOut := cli.JSON
 	verbose := cli.Verbose
-	res, err := resolveRun(runArg, hasArg, "", stateDir)
-	if err != nil {
-		if errors.Is(err, errNoLiveRuns) && !watch && !jsonOut {
-			return showRecentRuns(stateDir, stdout, stderr)
+
+	// Explicit run ID: zoom into that single run, exactly as before.
+	if cli.Run != nil {
+		res, err := resolveRun(*cli.Run, true, "", stateDir)
+		if err != nil {
+			fmt.Fprintf(stderr, "drover: %v\n", err)
+			return 2
 		}
+		if watch {
+			return watchStatusV(res.dir, res.id, interval, all, jsonOut, verbose, stdout, stderr)
+		}
+		return renderOneRun(res.dir, res.id, res.repo, all, jsonOut, verbose, stdout, stderr)
+	}
+
+	// No run argument: the multi-run matrix.
+	live, err := scanLiveRuns(stateDir, cli.Repo)
+	if err != nil {
 		fmt.Fprintf(stderr, "drover: %v\n", err)
 		return 2
 	}
-	if res.repo != "" {
-		// Picked outside this repo's scope: say so (stderr under --json, so
-		// stdout stays one clean snapshot).
+	switch len(live) {
+	case 0:
+		if jsonOut {
+			fmt.Fprintf(stderr, "drover: no live runs anywhere; pass a run ID explicitly (drover ls lists runs)\n")
+			return 2
+		}
+		if watch {
+			return watchWaitForRun(stateDir, cli.Repo, interval, all, verbose, stdout, stderr)
+		}
+		return showRecentRuns(stateDir, stdout, stderr)
+	case 1:
+		row := live[0]
+		dir := runDirPath(stateDir, row.RunID)
+		// Auto-discover the repo when the run is outside the caller's scope.
+		repo := ""
+		scope := cli.Repo
+		if scope == "" {
+			scope, _ = os.Getwd()
+		}
+		if canon, cerr := canonicalRepo(scope); cerr == nil && row.Repo != canon {
+			repo = row.Repo
+		}
+		if jsonOut {
+			return renderOneRun(dir, row.RunID, repo, all, true, verbose, stdout, stderr)
+		}
+		if watch {
+			return watchMultiRun(stateDir, cli.Repo, interval, all, verbose, stdout, stderr)
+		}
+		return renderOneRun(dir, row.RunID, repo, all, false, verbose, stdout, stderr)
+	default:
+		if jsonOut {
+			ids := make([]string, 0, len(live))
+			for _, r := range live {
+				ids = append(ids, r.RunID)
+			}
+			fmt.Fprintf(stderr, "drover: multiple live runs: %s; pass one explicitly\n", strings.Join(ids, " "))
+			return 2
+		}
+		if watch {
+			return watchMultiRun(stateDir, cli.Repo, interval, all, verbose, stdout, stderr)
+		}
+		return renderMultiRun(stateDir, live, all, verbose, stdout, stderr)
+	}
+}
+
+// renderOneRun builds and renders a single run's snapshot, the shared path
+// for the explicit-run and one-live-run cases.
+func renderOneRun(dir, id, repo string, all, jsonOut, verbose bool, stdout, stderr io.Writer) int {
+	if repo != "" {
 		w := stdout
 		if jsonOut {
 			w = stderr
 		}
-		fmt.Fprintf(w, "repo: %s\n", res.repo)
+		fmt.Fprintf(w, "repo: %s\n", repo)
 	}
-	if watch {
-		return watchStatusV(res.dir, res.id, interval, all, jsonOut, verbose, stdout, stderr)
-	}
-	s, err := buildSnapshot(res.dir, res.id, time.Now(), false)
+	s, err := buildSnapshot(dir, id, time.Now(), false)
 	if err != nil {
 		fmt.Fprintf(stderr, "drover: %v\n", err)
 		return 1
@@ -77,8 +130,25 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
-	// Pipes, scripts and --verbose keep the full legacy output byte-identical.
 	fmt.Fprint(stdout, renderText(s, renderOpts{All: all, Compact: isTTY(stdout) && !verbose}, time.Now()))
+	return 0
+}
+
+// renderMultiRun renders every live run stacked under an "<N> live runs"
+// header, newest first, each block tagged with its repo basename.
+func renderMultiRun(stateDir string, live []runRow, all, verbose bool, stdout, stderr io.Writer) int {
+	now := time.Now()
+	compact := isTTY(stdout) && !verbose
+	fmt.Fprintf(stdout, "%d live runs\n", len(live))
+	for _, row := range live {
+		s, err := buildSnapshot(runDirPath(stateDir, row.RunID), row.RunID, now, false)
+		if err != nil {
+			fmt.Fprintf(stderr, "drover: %s: %v\n", row.RunID, err)
+			continue
+		}
+		fmt.Fprintf(stdout, "── %s (%s) ──\n", row.RunID, filepath.Base(row.Repo))
+		fmt.Fprint(stdout, renderText(s, renderOpts{All: all, Compact: compact}, now))
+	}
 	return 0
 }
 

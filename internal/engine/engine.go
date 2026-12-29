@@ -304,7 +304,7 @@ func Run(ctx context.Context, cfg Config, script []byte, filename string, args j
 // isPredeclared reports the script surface names to the resolver.
 func isPredeclared(name string) bool {
 	switch name {
-	case "agent", "implement", "parallel", "pipeline", "phase", "log", "args":
+	case "agent", "implement", "parallel", "pipeline", "phase", "log", "args", "plan":
 		return true
 	}
 	return false
@@ -313,10 +313,10 @@ func isPredeclared(name string) bool {
 func checkConfig(cfg Config) (int, error) {
 	capLimit := cfg.Cap
 	if capLimit == 0 {
-		capLimit = 4
+		capLimit = 8
 	}
-	if capLimit < 1 || capLimit > 16 {
-		return 0, fmt.Errorf("cap %d out of range 1..16", cfg.Cap)
+	if capLimit < 1 || capLimit > 32 {
+		return 0, fmt.Errorf("cap %d out of range 1..32", cfg.Cap)
 	}
 	if cfg.MaxCalls < 0 {
 		return 0, fmt.Errorf("max calls %d out of range (0 means no cap)", cfg.MaxCalls)

@@ -110,6 +110,93 @@ func phaseComplete(calls []*callView) bool {
 	return true
 }
 
+// projectPlan computes the display status of each planned stage from the
+// run's calls and the latest phase() title. The rules, in priority order:
+//   - failed: any call in the stage settled failed, verify_failed or
+//     unresolved (never marked done, per the fail-closed rule);
+//   - done: at least one call and every call settled ok or schema_null;
+//   - active: the stage is the latest phase() title or has open/queued calls;
+//   - skipped: optional stages only, when a later planned stage has started
+//     or the run finished ok (never on interrupted/error);
+//   - pending: everything else.
+//
+// Stages not named in plan() are ignored here; they render through the
+// existing phase tree, so scripts without plan() are unaffected.
+func (s *snapshot) projectPlan() {
+	if len(s.rawPlan) == 0 {
+		return
+	}
+	// Group headline (non-superseded) calls by phase name.
+	byPhase := map[string][]*callView{}
+	for _, c := range s.Calls {
+		if c.Superseded {
+			continue
+		}
+		name := c.Phase
+		if name == "" {
+			name = "(default)"
+		}
+		byPhase[name] = append(byPhase[name], c)
+	}
+	// phaseStarted reports whether any call has been seen in the named phase.
+	phaseStarted := func(name string) bool { return len(byPhase[name]) > 0 }
+	// laterStarted reports whether any planned stage after index i has
+	// started (has calls or is the current phase).
+	laterStarted := func(i int) bool {
+		for j := i + 1; j < len(s.rawPlan); j++ {
+			if phaseStarted(s.rawPlan[j].Name) || s.rawPlan[j].Name == s.latestPhase {
+				return true
+			}
+		}
+		return false
+	}
+	runOK := s.hasMeta && s.Status == "ok"
+	for i, ps := range s.rawPlan {
+		stage := planStage{Name: ps.Name, Optional: ps.Optional}
+		calls := byPhase[ps.Name]
+		stage.Seen = len(calls)
+		var minStart, maxEnd time.Time
+		hasBad, hasOpen, allSuccess := false, false, len(calls) > 0
+		for _, c := range calls {
+			switch {
+			case c.State == stFailed || c.State == stVerifyFailed || c.State == stUnresolved:
+				hasBad = true
+				allSuccess = false
+			case c.State.isOpen():
+				hasOpen = true
+				allSuccess = false
+			case !c.State.isSuccess():
+				allSuccess = false
+			default:
+				stage.Done++
+			}
+			start := c.startedAt
+			if !start.IsZero() && (minStart.IsZero() || start.Before(minStart)) {
+				minStart = start
+			}
+			if c.State.isSettled() && !c.settled.IsZero() && c.settled.After(maxEnd) {
+				maxEnd = c.settled
+			}
+		}
+		if !minStart.IsZero() && !maxEnd.IsZero() {
+			stage.WallS = round1(maxEnd.Sub(minStart).Seconds())
+		}
+		switch {
+		case hasBad:
+			stage.Status = planFailed
+		case allSuccess:
+			stage.Status = planDone
+		case ps.Name == s.latestPhase || hasOpen:
+			stage.Status = planActive
+		case ps.Optional && (laterStarted(i) || runOK):
+			stage.Status = planSkipped
+		default:
+			stage.Status = planPending
+		}
+		s.Plan = append(s.Plan, stage)
+	}
+}
+
 func firstActivity(calls []*callView) time.Time {
 	var t time.Time
 	for _, c := range calls {

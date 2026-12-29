@@ -146,13 +146,13 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
-	capN, err := intFlag(cli.Cap, "cap", 4)
+	capN, err := intFlag(cli.Cap, "cap", 8)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
-	if capN < 1 || capN > 16 {
+	if capN < 1 || capN > 32 {
 		// Usage error before any setup: no checkout read, no run directory.
-		return fail(stderr, 2, "cap %d out of range 1..16", capN)
+		return fail(stderr, 2, "cap %d out of range 1..32", capN)
 	}
 	deadline, err := positiveDuration(cli.Deadline, "--deadline", 30*time.Minute, false)
 	if err != nil {

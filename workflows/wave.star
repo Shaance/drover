@@ -127,6 +127,7 @@ def _review_thunk(pid, prompt, member, artifact):
     )
 
 def main():
+    plan(["implement", "review?"])
     phase(args.get("phase") or "implement")
     packets = args.get("packets")
     review = args.get("review")

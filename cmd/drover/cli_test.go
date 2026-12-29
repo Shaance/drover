@@ -522,7 +522,7 @@ func TestCLIRunPanel(t *testing.T) {
 	if m["status"] != "ok" {
 		t.Errorf("meta status %v", m["status"])
 	}
-	if m["max_calls"] != float64(200) || m["cap"] != float64(4) || m["deadline"] != "30m0s" {
+	if m["max_calls"] != float64(200) || m["cap"] != float64(8) || m["deadline"] != "30m0s" {
 		t.Errorf("meta caps %v", m)
 	}
 	head := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
@@ -1419,7 +1419,7 @@ func TestCLIExit3FailedCalls(t *testing.T) {
 	})
 }
 
-// TestCLIUsageBeforeSetup: a --cap outside 1..16 and a nonpositive deadline
+// TestCLIUsageBeforeSetup: a --cap outside 1..32 and a nonpositive deadline
 // are usage errors (exit 2) before any setup: no run directory, no checkout
 // read, no herder call.
 func TestCLIUsageBeforeSetup(t *testing.T) {
@@ -1440,7 +1440,7 @@ func TestCLIUsageBeforeSetup(t *testing.T) {
 		dir        string
 		wantStderr string
 	}{
-		{"cap 17", []string{"run", script, "--repo", e.repo, "--cap", "17"}, "", ""},
+		{"cap 33", []string{"run", script, "--repo", e.repo, "--cap", "33"}, "", ""},
 		{"cap 0", []string{"run", script, "--repo", e.repo, "--cap", "0"}, "", ""},
 		{"zero deadline", []string{"run", script, "--repo", e.repo, "--deadline", "0s"}, "", ""},
 		{"negative deadline", []string{"run", script, "--repo", e.repo, "--deadline", "-5s"}, "", ""},

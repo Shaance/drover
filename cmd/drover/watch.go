@@ -100,3 +100,119 @@ func watchStatusV(runDir, runID string, interval time.Duration, all, jsonOut, ve
 func watchFinished(s *snapshot) bool {
 	return !s.hasMeta || s.Status != "running"
 }
+
+// watchWaitForRun handles "drover status -w" with zero live runs: it prints a
+// waiting line and polls every interval until a run starts, then transitions
+// into the multi-run watch. Ctrl-C exits cleanly with code 0.
+func watchWaitForRun(stateDir, repoFilter string, interval time.Duration, all, verbose bool, stdout, stderr io.Writer) int {
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT)
+	defer signal.Stop(sig)
+	fmt.Fprintf(stdout, "no live runs — waiting for next run...\n")
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-sig:
+			return 0
+		case <-ticker.C:
+			live, err := scanLiveRuns(stateDir, repoFilter)
+			if err != nil {
+				fmt.Fprintf(stderr, "drover: %v\n", err)
+				return 2
+			}
+			if len(live) > 0 {
+				return watchMultiRun(stateDir, repoFilter, interval, all, verbose, stdout, stderr)
+			}
+		}
+	}
+}
+
+// watchMultiRun live-watches every active run stacked together, repainting
+// every interval. New live runs are auto-added; runs that finish during the
+// watch stay visible with their final status until all settle or Ctrl-C.
+func watchMultiRun(stateDir, repoFilter string, interval time.Duration, all, verbose bool, stdout, stderr io.Writer) int {
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT)
+	defer signal.Stop(sig)
+	tty := isTTY(stdout)
+	var prevLines int
+	// tracked holds every run seen during the watch, including ones that
+	// have since finished, so a settled run stays visible until the end.
+	tracked := map[string]bool{}
+	var order []string
+
+	emit := func(now time.Time) int {
+		live, err := scanLiveRuns(stateDir, repoFilter)
+		if err != nil {
+			fmt.Fprintf(stderr, "drover: %v\n", err)
+			return 2
+		}
+		for _, r := range live {
+			if !tracked[r.RunID] {
+				tracked[r.RunID] = true
+				order = append(order, r.RunID)
+			}
+		}
+		// Build snapshots for all tracked runs; finished ones keep their
+		// final frame visible.
+		var b []string
+		activeCount := 0
+		for _, id := range order {
+			s, err := buildSnapshot(runDirPath(stateDir, id), id, now, false)
+			if err != nil {
+				continue
+			}
+			if s.Status == "running" && s.Alive {
+				activeCount++
+			}
+			block := renderText(s, renderOpts{All: all, Watch: true, Compact: tty && !verbose, Interval: interval}, now)
+			b = append(b, fmt.Sprintf("── %s ──\n%s", id, block))
+		}
+		if activeCount == 0 && len(order) > 0 {
+			// All tracked runs have settled: print the final frame once and exit.
+			out := fmt.Sprintf("all runs settled\n%s", joinBlocks(b))
+			if tty {
+				repaint(stdout, &prevLines, out)
+			} else {
+				fmt.Fprint(stdout, out)
+			}
+			return 0
+		}
+		out := fmt.Sprintf("%d live runs\n%s", activeCount, joinBlocks(b))
+		if tty {
+			repaint(stdout, &prevLines, out)
+		} else {
+			fmt.Fprint(stdout, out)
+		}
+		return -1
+	}
+
+	if code := emit(time.Now()); code >= 0 {
+		return code
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-sig:
+			return 0
+		case now := <-ticker.C:
+			if code := emit(now); code >= 0 {
+				return code
+			}
+		}
+	}
+}
+
+// joinBlocks concatenates rendered run blocks with a blank line between them.
+func joinBlocks(blocks []string) string {
+	out := ""
+	for i, b := range blocks {
+		if i > 0 {
+			out += "\n"
+		}
+		out += b
+	}
+	return out
+}

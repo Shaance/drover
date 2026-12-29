@@ -183,6 +183,34 @@ func resolveRun(runArg string, hasArg bool, repoFlag, stateDir string) (resolved
 	return res, nil
 }
 
+// scanLiveRuns returns all live runs, optionally filtered to one canonical
+// repo path. Rows sort newest first. A repoFilter of "" matches all repos.
+func scanLiveRuns(stateDir, repoFilter string) ([]runRow, error) {
+	rows, err := scanRuns(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	var canon string
+	if repoFilter != "" {
+		c, err := canonicalRepo(repoFilter)
+		if err != nil {
+			return nil, err
+		}
+		canon = c
+	}
+	var live []runRow
+	for _, r := range rows {
+		if !r.Live {
+			continue
+		}
+		if canon != "" && r.Repo != canon {
+			continue
+		}
+		live = append(live, r)
+	}
+	return live, nil
+}
+
 // projectLiveCounts fills the tier-2 counts and elapsed for one visible live
 // row from a fresh snapshot. done/seen project the phases' Done/Seen (never
 // Done/Total: conditional phases make a total unknowable).

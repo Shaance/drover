@@ -116,6 +116,7 @@ def _arm_thunk(a):
 
 def main():
     arms, judge, default_effort = _resolve_arms()
+    plan(["race", "judge?"])
     phase("race")
     receipts = parallel([_arm_thunk(a) for a in arms])
     entries = []

@@ -147,15 +147,27 @@ func TestCompactHeaderStripsStarAndHidesSlots(t *testing.T) {
 		t.Errorf("compact header keeps the drover prefix: %q", header)
 	}
 
-	// Running run: slots gloss appears.
+	// Running run with no queued calls: slots gloss is hidden.
 	running := &snapshot{
 		RunID: "run0002", Script: "wave.star", Status: "running", hasMeta: true,
 		SlotsUsed: 2, SlotsCap: 4, ElapsedS: 10,
 	}
 	out = renderText(running, renderOpts{Compact: true}, now)
 	header = strings.SplitN(out, "\n", 2)[0]
-	if !strings.Contains(header, "2/4 slots") {
-		t.Errorf("compact header %q, want 2/4 slots on a running run", header)
+	if strings.Contains(header, "slots") {
+		t.Errorf("compact header %q, want no slots gloss when nothing is queued", header)
+	}
+
+	// Running run with queued calls: running/queued gloss appears instead.
+	queued := &snapshot{
+		RunID: "run0003", Script: "wave.star", Status: "running", hasMeta: true,
+		SlotsUsed: 2, SlotsCap: 8, ElapsedS: 10,
+		Counts: countsView{Running: 2, Queued: 3},
+	}
+	out = renderText(queued, renderOpts{Compact: true}, now)
+	header = strings.SplitN(out, "\n", 2)[0]
+	if !strings.Contains(header, "2 running (3 queued)") {
+		t.Errorf("compact header %q, want 2 running (3 queued) on a running run with queued calls", header)
 	}
 
 	// Non-compact (legacy) header is byte-identical to the old format.
@@ -329,10 +341,12 @@ func TestKongShortFlagDuplicateDetection(t *testing.T) {
 		}
 	}
 	// Distinct flags and single uses parse cleanly: no duplicate error.
+	// -w is tested with an explicit (nonexistent) run ID so it refuses
+	// immediately instead of entering the multi-run watch.
 	for _, args := range [][]string{
 		{"status", "-v"},
-		{"status", "-w"},
-		{"status", "-wv"},
+		{"status", "-w", "nonexistent-run"},
+		{"status", "-wv", "nonexistent-run"},
 		{"status", "--watch=false"},
 	} {
 		_, stderr, _ := e.run(args...)

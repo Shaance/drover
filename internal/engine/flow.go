@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 
 	"go.starlark.net/starlark"
@@ -50,6 +51,7 @@ func (h *host) fanout(parent *starlark.Thread, base string, n int, fn func(i int
 		go func(i int) {
 			defer wg.Done()
 			ct := h.newThread(parent, fmt.Sprintf("%s[%d]", base, i))
+			ts(ct).inFanout = true
 			v, err := fn(i, ct)
 			if err == nil && v != nil {
 				err = freezeForSharing(v)
@@ -168,4 +170,58 @@ func (h *host) runStage(itemThread *starlark.Thread, stage starlark.Value, args 
 		}
 	}
 	return v, nil
+}
+
+// plan declares the workflow's upfront pipeline tree: a non-empty list of
+// stage names, where a trailing "?" marks an optional stage (rendered "if
+// needed" until a later stage starts). It is callable only from main(),
+// outside any parallel()/pipeline() fanout and never during module load. The
+// declaration is emitted once to progress.jsonl as a "plan" event (never to
+// journal.jsonl, which fails closed on unknown line types); the first call
+// wins, so a resume replaying the script re-emits nothing.
+func (h *host) plan(t *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+	if h.loading {
+		return nil, h.r.fail(fmt.Errorf("plan() called while the module is loading; call it from main()"))
+	}
+	if ts(t).inFanout {
+		return nil, h.r.fail(fmt.Errorf("plan() called inside a parallel()/pipeline() branch; call it from main() before any fanout"))
+	}
+	if h.planDeclared {
+		return starlark.None, nil // first call wins on replay
+	}
+	if len(kwargs) > 0 || len(args) != 1 {
+		return nil, h.r.fail(fmt.Errorf("plan: want plan(stages)"))
+	}
+	seq, ok := asSequence(args[0])
+	if !ok {
+		return nil, h.r.fail(fmt.Errorf("plan: stages must be a list or tuple, got %s", args[0].Type()))
+	}
+	if seq.Len() == 0 {
+		return nil, h.r.fail(fmt.Errorf("plan: stages must be a non-empty list"))
+	}
+	stages := make([]PlanStage, 0, seq.Len())
+	seen := map[string]bool{}
+	for i := 0; i < seq.Len(); i++ {
+		s, ok := seq.Index(i).(starlark.String)
+		if !ok {
+			return nil, h.r.fail(fmt.Errorf("plan: stage %d is not a string (got %s)", i, seq.Index(i).Type()))
+		}
+		name := string(s)
+		optional := false
+		if strings.HasSuffix(name, "?") {
+			name = strings.TrimSuffix(name, "?")
+			optional = true
+		}
+		if name == "" {
+			return nil, h.r.fail(fmt.Errorf("plan: stage %d has an empty name", i))
+		}
+		if seen[name] {
+			return nil, h.r.fail(fmt.Errorf("plan: duplicate stage name %q", name))
+		}
+		seen[name] = true
+		stages = append(stages, PlanStage{Name: name, Optional: optional})
+	}
+	h.planDeclared = true
+	h.r.telemetry.emitPlan(stages)
+	return starlark.None, nil
 }
