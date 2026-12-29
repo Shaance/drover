@@ -74,6 +74,9 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 		if watch {
+			if res.repo != "" {
+				fmt.Fprintf(stderr, "repo: %s\n", res.repo)
+			}
 			return watchStatusV(res.dir, res.id, interval, all, true, verbose, stdout, stderr)
 		}
 		return renderOneRun(res.dir, res.id, res.repo, all, true, verbose, stdout, stderr)

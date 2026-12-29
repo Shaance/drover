@@ -46,7 +46,8 @@ def member_thunk(prompt, model, effort, schema, label, artifact):
 
 def main():
     p = args.get("phase") or "panel"
-    plan([p])
+    if not p.endswith("?"):
+        plan([p])
     phase(p)
     brief = brief_section()
     members = args.get("members")

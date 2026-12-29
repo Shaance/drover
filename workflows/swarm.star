@@ -33,7 +33,8 @@ def task_thunk(prompt, model, effort, schema, label, artifact):
 
 def main():
     p = args.get("phase") or "swarm"
-    plan([p, "synthesize?"])
+    if not p.endswith("?"):
+        plan([p] if p == "synthesize" else [p, "synthesize?"])
     phase(p)
     tasks = args.get("tasks")
     if not tasks:

@@ -163,7 +163,12 @@ func resolveRun(runArg string, hasArg bool, repoFlag, stateDir string) (resolved
 		}
 	}
 	pick, global := live, true
-	if len(scoped) > 0 {
+	if repoFlag != "" {
+		if cerr != nil {
+			return resolvedRun{}, fmt.Errorf("repo: %w", cerr)
+		}
+		pick, global = scoped, false
+	} else if len(scoped) > 0 {
 		pick, global = scoped, false
 	}
 	if len(pick) == 0 {

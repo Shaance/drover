@@ -153,6 +153,9 @@ func watchMultiRun(stateDir, repoFilter string, initial []runRow, interval time.
 				settled[r.RunID] = false
 				repoOf[r.RunID] = r.Repo
 				order = append(order, r.RunID)
+			} else if settled[r.RunID] {
+				// Resumed while still tracked: mark active again.
+				settled[r.RunID] = false
 			}
 		}
 	}
