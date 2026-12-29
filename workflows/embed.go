@@ -52,16 +52,19 @@ func BuiltinNames() []string {
 	return names
 }
 
-// ModuleSource returns the source of a load("@drover/<name>") module: "lib"
-// serves the shared library from Lib, and every built-in workflow name serves
-// from Builtin. It returns the source bytes, the canonical module ID
-// ("@drover/<name>"), and whether the module exists. Repo and user workflow
-// overrides can NEVER hijack a @drover/ specifier: this lookup reads only
-// the embedded filesystems.
+// ModuleSource returns the source of a load("@drover/<name>") module.
+// "lib", "council", "wave", "debate" and "race" serve the pure library
+// modules from Lib (workflows/lib/*.star) — never the runnable entrypoints,
+// which reference args and main() and would fail inside a module. The
+// remaining built-in names (ab_eval, panel, ship, swarm) serve from Builtin.
+// It returns the source bytes, the canonical module ID ("@drover/<name>"),
+// and whether the module exists. Repo and user workflow overrides can NEVER
+// hijack a @drover/ specifier: this lookup reads only the embedded
+// filesystems.
 func ModuleSource(name string) (src []byte, moduleID string, ok bool) {
 	moduleID = "@drover/" + name
-	if name == "lib" {
-		src, err := Lib.ReadFile("lib/lib.star")
+	if name == "lib" || name == "council" || name == "wave" || name == "debate" || name == "race" {
+		src, err := Lib.ReadFile("lib/" + name + ".star")
 		if err != nil {
 			return nil, "", false
 		}

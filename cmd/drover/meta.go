@@ -18,14 +18,21 @@ import (
 // understands. readMeta fails closed on anything newer; an absent version
 // decodes as 0 (a v0 run) and stays resumable. Version 2 marks runs carrying
 // F1 budgets, so a pre-F1 drover (version 1) refuses to resume them instead
-// of silently stripping the limits.
-const metaVersion = 2
+// of silently stripping the limits. Version 3 marks runs carrying load()
+// module snapshots, so a pre-module drover refuses to resume them instead of
+// silently running without the pinned modules.
+const metaVersion = 3
 
-// metaVersionFor returns the version a run writes: 2 when F1 budgets are
-// set, 1 — byte-identical to pre-F1 — when both are zero.
-func metaVersionFor(maxTokens int64, maxUSD float64) int {
-	if maxTokens > 0 || maxUSD > 0 {
+// metaVersionFor returns the version a run writes: 3 when the script loads
+// modules (snapshotted under <runDir>/modules/ with ModuleHashes pinning
+// them), 2 when F1 budgets are set, 1 — byte-identical to pre-F1 — when
+// neither applies.
+func metaVersionFor(maxTokens int64, maxUSD float64, hasModules bool) int {
+	if hasModules {
 		return metaVersion
+	}
+	if maxTokens > 0 || maxUSD > 0 {
+		return 2
 	}
 	return 1
 }
@@ -45,14 +52,21 @@ type meta struct {
 	MaxCalls       int             `json:"max_calls"`
 	MaxTokens      int64           `json:"max_tokens,omitempty"`
 	MaxUSD         float64         `json:"max_usd,omitempty"`
-	Cap            int             `json:"cap"`
-	Deadline       string          `json:"deadline"`
-	VerifyCap      int             `json:"verify_cap,omitempty"`
-	VerifyDeadline string          `json:"verify_deadline,omitempty"`
-	PGID           int             `json:"pgid"`
-	BootID         string          `json:"boot_id"`
-	Started        string          `json:"started"`
-	Status         string          `json:"status"`
+	// ModuleHashes pins every loaded module's SHA256 by canonical module ID
+	// ("@drover/lib" or "./helpers/a.star"). The module bytes are snapshotted
+	// at <runDir>/modules/<sha256>.star; resume reloads and re-verifies each
+	// one, failing closed on a missing or tampered snapshot. Empty (omitted)
+	// for runs whose script has no load() statements: those stay v1/v2
+	// byte-compatible.
+	ModuleHashes   map[string]string `json:"module_hashes,omitempty"`
+	Cap            int               `json:"cap"`
+	Deadline       string            `json:"deadline"`
+	VerifyCap      int               `json:"verify_cap,omitempty"`
+	VerifyDeadline string            `json:"verify_deadline,omitempty"`
+	PGID           int               `json:"pgid"`
+	BootID         string            `json:"boot_id"`
+	Started        string            `json:"started"`
+	Status         string            `json:"status"`
 	// Terminal display summary for ls, stamped at the final status write,
 	// cleared on resume; additive, so pre-upgrade meta.json still shows "-".
 	Finished    string `json:"finished,omitempty"`

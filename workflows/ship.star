@@ -26,6 +26,10 @@
 # "ready": [id], "blocked": [id], "overlaps": [{"packets": [a, b], "files": [...]}]}
 load("@drover/lib", "check_path", "check_name", "overlap", "REVIEW_RUBRIC")
 
+# Ship-specific rubric addition (Astra C21): alongside the shared
+# REVIEW_RUBRIC, a ship review with only non-blocking findings must approve.
+SHIP_RUBRIC = REVIEW_RUBRIC + "\nWhen all your findings are non-blocking, your verdict must be approve."
+
 REVIEW_SCHEMA = {
     "type": "object",
     "properties": {
@@ -134,7 +138,7 @@ def main():
         pid = packets[i]["id"]
         prompt = _ctx("Read-only review of packet " + pid + ": edit no files.", r, "Worktree")
         if contract: prompt += "\n" + contract
-        prompt += "\n" + REVIEW_RUBRIC
+        prompt += "\n" + SHIP_RUBRIC
         mins = []
         for m in members:
             artifact = artifact_dir + "/" + pid + "-" + m["label"] + ".md" if artifact_dir else ""

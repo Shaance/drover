@@ -18,7 +18,8 @@ func solveReport(decision, rationale string) string {
 }
 
 // abJudgeReport builds a fenced-json report matching ab_eval.star's
-// JUDGE_SCHEMA: {x_score, y_score, winner, reason}.
+// JUDGE_SCHEMA: {x_score, y_score, winner, reason} with 0-2 scores and
+// winner in {X, Y, tie_both_match, tie_both_partial, tie_both_miss}.
 func abJudgeReport(xScore, yScore int, winner, reason string) string {
 	block, _ := json.Marshal(map[string]any{
 		"x_score": xScore, "y_score": yScore, "winner": winner, "reason": reason,
@@ -48,7 +49,8 @@ func abEvalArgs(n int, swaps []any) string {
 
 // abEvalReports builds canned reports for n cases. controlDecisions and
 // treatmentDecisions carry the solve replies; xScores/yScores carry the
-// judge's blinded scores per case.
+// judge's blinded scores per case (0-2 scale); winners carry the judge's
+// winner per case.
 func abEvalReports(n int, controlDecisions, treatmentDecisions []string, xScores, yScores []int, winners []string) map[string]string {
 	reports := map[string]string{}
 	for i := 0; i < n; i++ {
@@ -61,10 +63,13 @@ func abEvalReports(n int, controlDecisions, treatmentDecisions []string, xScores
 }
 
 type abEvalRow struct {
-	ID     string `json:"id"`
-	Swap   bool   `json:"swap"`
-	Split  bool   `json:"split"`
-	Control struct {
+	ID         string  `json:"id"`
+	Swap       bool    `json:"swap"`
+	Split      bool    `json:"split"`
+	Outcome    string  `json:"outcome"`
+	Consistent bool    `json:"consistent"`
+	Reason     *string `json:"reason"`
+	Control    struct {
 		Decision  *string `json:"decision"`
 		Rationale *string `json:"rationale"`
 		Score     *int    `json:"score"`
@@ -104,17 +109,18 @@ func decodeABEval(t *testing.T, result json.RawMessage) abEvalResult {
 
 // TestABEvalPairedUnblinding: with swap=false, X maps to control and Y to
 // treatment; with swap=true the mapping reverses. The unblinded scores must
-// follow the swap flag exactly.
+// follow the swap flag exactly, and the judge's winner must be consistent
+// with its scores.
 func TestABEvalPairedUnblinding(t *testing.T) {
 	t.Parallel()
 	// Two cases: c0 has swap=false, c1 has swap=true.
-	// c0: judge says X=8, Y=5 → control=8, treatment=5 → control wins.
-	// c1: judge says X=3, Y=9 → swap=true so control=Y=9, treatment=X=3 → control wins.
+	// c0: judge says X=2, Y=1, winner=X → consistent (2>1). control=2, treatment=1 → control wins.
+	// c1: judge says X=0, Y=2, winner=Y → consistent (2>0). swap=true so control=Y=2, treatment=X=0 → control wins.
 	reports := abEvalReports(2,
 		[]string{"ship", "ship"},
 		[]string{"ship", "don't ship"},
-		[]int{8, 3},
-		[]int{5, 9},
+		[]int{2, 0},
+		[]int{1, 2},
 		[]string{"X", "Y"},
 	)
 	h := newScriptRun(t, "ab_eval.star", abEvalArgs(2, []any{false, true}), reports, nil, nil)
@@ -123,33 +129,39 @@ func TestABEvalPairedUnblinding(t *testing.T) {
 	if res.Summary.Cases != 2 {
 		t.Errorf("cases = %d, want 2", res.Summary.Cases)
 	}
-	// c0: control=8, treatment=5. c1: control=9, treatment=3.
-	if res.Summary.ControlTotal != 17 {
-		t.Errorf("control_total = %d, want 17 (8+9)", res.Summary.ControlTotal)
+	// c0: control=2, treatment=1. c1: control=2, treatment=0.
+	if res.Summary.ControlTotal != 4 {
+		t.Errorf("control_total = %d, want 4 (2+2)", res.Summary.ControlTotal)
 	}
-	if res.Summary.TreatmentTotal != 8 {
-		t.Errorf("treatment_total = %d, want 8 (5+3)", res.Summary.TreatmentTotal)
+	if res.Summary.TreatmentTotal != 1 {
+		t.Errorf("treatment_total = %d, want 1 (1+0)", res.Summary.TreatmentTotal)
 	}
-	if res.Summary.Delta != -9 {
-		t.Errorf("delta = %d, want -9", res.Summary.Delta)
+	if res.Summary.Delta != -3 {
+		t.Errorf("delta = %d, want -3", res.Summary.Delta)
 	}
 	if res.Summary.ControlWins != 2 || res.Summary.TreatmentWins != 0 || res.Summary.Ties != 0 {
 		t.Errorf("wins: control=%d treatment=%d ties=%d, want 2/0/0",
 			res.Summary.ControlWins, res.Summary.TreatmentWins, res.Summary.Ties)
 	}
-	if res.Summary.MaxScore != 20 {
-		t.Errorf("max_score = %d, want 20 (10*2)", res.Summary.MaxScore)
+	if res.Summary.MaxScore != 4 {
+		t.Errorf("max_score = %d, want 4 (2*2)", res.Summary.MaxScore)
 	}
 	// Row-level unblinding.
 	r0 := res.Rows[0]
 	if r0.Swap != false {
 		t.Errorf("row c0 swap = %v, want false", r0.Swap)
 	}
-	if r0.Control.Score == nil || *r0.Control.Score != 8 {
-		t.Errorf("row c0 control score = %v, want 8", r0.Control.Score)
+	if r0.Outcome != "ok" || !r0.Consistent {
+		t.Errorf("row c0 outcome=%q consistent=%v, want ok/true", r0.Outcome, r0.Consistent)
 	}
-	if r0.Treatment.Score == nil || *r0.Treatment.Score != 5 {
-		t.Errorf("row c0 treatment score = %v, want 5", r0.Treatment.Score)
+	if r0.Reason == nil || *r0.Reason != "reason c0" {
+		t.Errorf("row c0 reason = %v, want \"reason c0\"", r0.Reason)
+	}
+	if r0.Control.Score == nil || *r0.Control.Score != 2 {
+		t.Errorf("row c0 control score = %v, want 2", r0.Control.Score)
+	}
+	if r0.Treatment.Score == nil || *r0.Treatment.Score != 1 {
+		t.Errorf("row c0 treatment score = %v, want 1", r0.Treatment.Score)
 	}
 	if r0.Winner != "control" {
 		t.Errorf("row c0 winner = %q, want control", r0.Winner)
@@ -162,12 +174,19 @@ func TestABEvalPairedUnblinding(t *testing.T) {
 	if r1.Swap != true {
 		t.Errorf("row c1 swap = %v, want true", r1.Swap)
 	}
-	// swap=true: X=treatment, Y=control. Judge said X=3, Y=9.
-	if r1.Control.Score == nil || *r1.Control.Score != 9 {
-		t.Errorf("row c1 control score = %v, want 9 (Y when swap=true)", r1.Control.Score)
+	if r1.Outcome != "ok" || !r1.Consistent {
+		t.Errorf("row c1 outcome=%q consistent=%v, want ok/true", r1.Outcome, r1.Consistent)
 	}
-	if r1.Treatment.Score == nil || *r1.Treatment.Score != 3 {
-		t.Errorf("row c1 treatment score = %v, want 3 (X when swap=true)", r1.Treatment.Score)
+	// swap=true: X=treatment, Y=control. Judge said X=0, Y=2, winner=Y.
+	if r1.Control.Score == nil || *r1.Control.Score != 2 {
+		t.Errorf("row c1 control score = %v, want 2 (Y when swap=true)", r1.Control.Score)
+	}
+	if r1.Treatment.Score == nil || *r1.Treatment.Score != 0 {
+		t.Errorf("row c1 treatment score = %v, want 0 (X when swap=true)", r1.Treatment.Score)
+	}
+	// swap=true, judge winner=Y → Y is control → winner=control.
+	if r1.Winner != "control" {
+		t.Errorf("row c1 winner = %q, want control (Y=control when swap=true)", r1.Winner)
 	}
 	// c1: treatment decision "don't ship" != owner_decision "ship" → regression.
 	if !r1.Regression {
@@ -186,9 +205,9 @@ func TestABEvalSwapAutoBalance(t *testing.T) {
 	reports := abEvalReports(n,
 		[]string{"ship", "ship", "ship", "ship"},
 		[]string{"ship", "ship", "ship", "ship"},
-		[]int{5, 5, 5, 5},
-		[]int{5, 5, 5, 5},
-		[]string{"tie", "tie", "tie", "tie"},
+		[]int{1, 1, 1, 1},
+		[]int{1, 1, 1, 1},
+		[]string{"tie_both_partial", "tie_both_partial", "tie_both_partial", "tie_both_partial"},
 	)
 	// No explicit swaps: all auto-balanced.
 	h := newScriptRun(t, "ab_eval.star", abEvalArgs(n, nil), reports, nil, nil)
@@ -197,6 +216,9 @@ func TestABEvalSwapAutoBalance(t *testing.T) {
 	for i, row := range res.Rows {
 		if row.Swap != wantSwap[i] {
 			t.Errorf("row c%d swap = %v, want %v (auto-balanced i%%2==1)", i, row.Swap, wantSwap[i])
+		}
+		if row.Outcome != "ok" || !row.Consistent {
+			t.Errorf("row c%d outcome=%q consistent=%v, want ok/true", i, row.Outcome, row.Consistent)
 		}
 	}
 	// All ties: equal scores.
@@ -209,15 +231,15 @@ func TestABEvalSwapAutoBalance(t *testing.T) {
 }
 
 // TestABEvalMissingJudgeFailClosed: when a judge call returns no value, the
-// case records null scores, counts as a tie, and flags a regression (fail
-// closed).
+// case records null scores, outcome incomplete, and counts as a tie with
+// regression true (fail closed).
 func TestABEvalMissingJudgeFailClosed(t *testing.T) {
 	t.Parallel()
 	reports := abEvalReports(2,
 		[]string{"ship", "ship"},
 		[]string{"ship", "ship"},
-		[]int{8, 8},
-		[]int{5, 5},
+		[]int{2, 2},
+		[]int{1, 1},
 		[]string{"X", "X"},
 	)
 	// c1's judge call fails: no value returned.
@@ -226,8 +248,8 @@ func TestABEvalMissingJudgeFailClosed(t *testing.T) {
 	res := decodeABEval(t, h.run())
 
 	r0 := res.Rows[0]
-	if r0.Control.Score == nil || *r0.Control.Score != 8 {
-		t.Errorf("row c0 control score = %v, want 8 (judge succeeded)", r0.Control.Score)
+	if r0.Control.Score == nil || *r0.Control.Score != 2 {
+		t.Errorf("row c0 control score = %v, want 2 (judge succeeded)", r0.Control.Score)
 	}
 	r1 := res.Rows[1]
 	if r1.Control.Score != nil {
@@ -236,15 +258,21 @@ func TestABEvalMissingJudgeFailClosed(t *testing.T) {
 	if r1.Treatment.Score != nil {
 		t.Errorf("row c1 treatment score = %v, want nil (judge failed closed)", *r1.Treatment.Score)
 	}
+	if r1.Outcome != "incomplete" {
+		t.Errorf("row c1 outcome = %q, want incomplete (fail closed)", r1.Outcome)
+	}
+	if r1.Consistent {
+		t.Errorf("row c1 consistent = true, want false (fail closed)")
+	}
 	if r1.Winner != "tie" {
 		t.Errorf("row c1 winner = %q, want tie (fail closed)", r1.Winner)
 	}
 	if !r1.Regression {
 		t.Errorf("row c1 regression = false, want true (fail closed)")
 	}
-	// Summary: c0 contributes 8/5, c1 contributes nothing (null scores).
-	if res.Summary.ControlTotal != 8 || res.Summary.TreatmentTotal != 5 {
-		t.Errorf("totals = %d/%d, want 8/5 (only c0 counted)",
+	// Summary: c0 contributes 2/1, c1 contributes nothing (null scores).
+	if res.Summary.ControlTotal != 2 || res.Summary.TreatmentTotal != 1 {
+		t.Errorf("totals = %d/%d, want 2/1 (only c0 counted)",
 			res.Summary.ControlTotal, res.Summary.TreatmentTotal)
 	}
 	if res.Summary.Ties != 1 {
@@ -262,8 +290,8 @@ func TestABEvalMissingSolveFailClosed(t *testing.T) {
 	reports := abEvalReports(2,
 		[]string{"ship", "ship"},
 		[]string{"ship", "ship"},
-		[]int{8, 8},
-		[]int{5, 5},
+		[]int{2, 2},
+		[]int{1, 1},
 		[]string{"X", "X"},
 	)
 	// c0's treatment solve fails: the judge slot for c0 becomes a no-op.
@@ -279,13 +307,157 @@ func TestABEvalMissingSolveFailClosed(t *testing.T) {
 		t.Errorf("row c0 scores = %v/%v, want nil/nil (judge slot was no-op)",
 			r0.Control.Score, r0.Treatment.Score)
 	}
+	if r0.Outcome != "incomplete" {
+		t.Errorf("row c0 outcome = %q, want incomplete", r0.Outcome)
+	}
 	if !r0.Regression {
 		t.Errorf("row c0 regression = false, want true (fail closed)")
 	}
 	// c1 is unaffected.
 	r1 := res.Rows[1]
-	if r1.Control.Score == nil || *r1.Control.Score != 8 {
-		t.Errorf("row c1 control score = %v, want 8", r1.Control.Score)
+	if r1.Control.Score == nil || *r1.Control.Score != 2 {
+		t.Errorf("row c1 control score = %v, want 2", r1.Control.Score)
+	}
+}
+
+// TestABEvalContradictoryJudgeFailClosed: a judge whose winner contradicts
+// its scores fails the row closed: outcome incomplete, null scores,
+// consistent false. The judge's winner is never trusted over its scores.
+func TestABEvalContradictoryJudgeFailClosed(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		xScore int
+		yScore int
+		winner string
+	}{
+		{"X with x<y", 0, 2, "X"},
+		{"X with x==y", 1, 1, "X"},
+		{"Y with y<x", 2, 0, "Y"},
+		{"Y with x==y", 1, 1, "Y"},
+		{"tie_both_match with scores != (2,2)", 2, 1, "tie_both_match"},
+		{"tie_both_match with scores (1,1)", 1, 1, "tie_both_match"},
+		{"tie_both_partial with scores != (1,1)", 2, 2, "tie_both_partial"},
+		{"tie_both_partial with scores (0,0)", 0, 0, "tie_both_partial"},
+		{"tie_both_miss with scores != (0,0)", 1, 1, "tie_both_miss"},
+		{"tie_both_miss with scores (2,2)", 2, 2, "tie_both_miss"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reports := abEvalReports(1,
+				[]string{"ship"},
+				[]string{"ship"},
+				[]int{tc.xScore},
+				[]int{tc.yScore},
+				[]string{tc.winner},
+			)
+			h := newScriptRun(t, "ab_eval.star", abEvalArgs(1, []any{false}), reports, nil, nil)
+			res := decodeABEval(t, h.run())
+			r := res.Rows[0]
+			if r.Outcome != "incomplete" {
+				t.Errorf("outcome = %q, want incomplete (contradictory judge fails closed)", r.Outcome)
+			}
+			if r.Consistent {
+				t.Errorf("consistent = true, want false (contradictory judge)")
+			}
+			if r.Control.Score != nil || r.Treatment.Score != nil {
+				t.Errorf("scores = %v/%v, want nil/nil (contradictory judge fails closed)",
+					r.Control.Score, r.Treatment.Score)
+			}
+			if res.Summary.ControlTotal != 0 || res.Summary.TreatmentTotal != 0 {
+				t.Errorf("totals = %d/%d, want 0/0 (contradictory row contributes nothing)",
+					res.Summary.ControlTotal, res.Summary.TreatmentTotal)
+			}
+		})
+	}
+}
+
+// TestABEvalConsistentTies: each tie_both_* winner with matching scores is
+// consistent and unblinds to a tie.
+func TestABEvalConsistentTies(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		winner string
+		score  int
+	}{
+		{"tie_both_match", 2},
+		{"tie_both_partial", 1},
+		{"tie_both_miss", 0},
+	} {
+		t.Run(tc.winner, func(t *testing.T) {
+			t.Parallel()
+			reports := abEvalReports(1,
+				[]string{"ship"},
+				[]string{"ship"},
+				[]int{tc.score},
+				[]int{tc.score},
+				[]string{tc.winner},
+			)
+			h := newScriptRun(t, "ab_eval.star", abEvalArgs(1, []any{false}), reports, nil, nil)
+			res := decodeABEval(t, h.run())
+			r := res.Rows[0]
+			if r.Outcome != "ok" || !r.Consistent {
+				t.Errorf("outcome=%q consistent=%v, want ok/true", r.Outcome, r.Consistent)
+			}
+			if r.Winner != "tie" {
+				t.Errorf("winner = %q, want tie", r.Winner)
+			}
+			if r.Control.Score == nil || *r.Control.Score != tc.score {
+				t.Errorf("control score = %v, want %d", r.Control.Score, tc.score)
+			}
+		})
+	}
+}
+
+// TestABEvalJudgePromptContract: the recorded judge prompts carry the
+// owner_rationale and place X/Y correctly under swap=false vs swap=true.
+func TestABEvalJudgePromptContract(t *testing.T) {
+	t.Parallel()
+	reports := abEvalReports(2,
+		[]string{"ship", "ship"},
+		[]string{"don't ship", "ship"},
+		[]int{2, 2},
+		[]int{1, 1},
+		[]string{"X", "X"},
+	)
+	h := newScriptRun(t, "ab_eval.star", abEvalArgs(2, []any{false, true}), reports, nil, nil)
+	h.run()
+
+	byLabel := callByLabel(h.fake.calls)
+	// c0: swap=false → X=control, Y=treatment.
+	j0, ok := byLabel["judge-c0"]
+	if !ok {
+		t.Fatalf("no judge-c0 call recorded")
+	}
+	if !strings.Contains(j0.Prompt, "Owner rationale:\nOwner reason 0.") {
+		t.Errorf("judge-c0 prompt missing owner_rationale:\n%s", j0.Prompt)
+	}
+	// X should be the control solution (decision "ship"), Y the treatment
+	// (decision "don't ship") for c0.
+	xIdx := strings.Index(j0.Prompt, "Solution X:")
+	yIdx := strings.Index(j0.Prompt, "Solution Y:")
+	if xIdx < 0 || yIdx < 0 {
+		t.Fatalf("judge-c0 prompt missing Solution X/Y blocks:\n%s", j0.Prompt)
+	}
+	xBlock := j0.Prompt[xIdx:yIdx]
+	if !strings.Contains(xBlock, "Decision: ship") {
+		t.Errorf("c0 swap=false: X should be control (ship), got:\n%s", xBlock)
+	}
+	// c1: swap=true → X=treatment, Y=control. Both decisions are "ship" here
+	// so we distinguish by rationale text.
+	j1, ok := byLabel["judge-c1"]
+	if !ok {
+		t.Fatalf("no judge-c1 call recorded")
+	}
+	if !strings.Contains(j1.Prompt, "Owner rationale:\nOwner reason 1.") {
+		t.Errorf("judge-c1 prompt missing owner_rationale:\n%s", j1.Prompt)
+	}
+	xIdx1 := strings.Index(j1.Prompt, "Solution X:")
+	yIdx1 := strings.Index(j1.Prompt, "Solution Y:")
+	xBlock1 := j1.Prompt[xIdx1:yIdx1]
+	// c1 swap=true: X is the treatment solution ("treatment rationale c1").
+	if !strings.Contains(xBlock1, "treatment rationale c1") {
+		t.Errorf("c1 swap=true: X should be treatment, got:\n%s", xBlock1)
 	}
 }
 
@@ -331,8 +503,8 @@ func TestABEvalReplay(t *testing.T) {
 	reports := abEvalReports(2,
 		[]string{"ship", "ship"},
 		[]string{"ship", "don't ship"},
-		[]int{8, 3},
-		[]int{5, 9},
+		[]int{2, 0},
+		[]int{1, 2},
 		[]string{"X", "Y"},
 	)
 	h := newScriptRun(t, "ab_eval.star", abEvalArgs(2, []any{false, true}), reports, nil, nil)

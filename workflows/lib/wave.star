@@ -1,0 +1,192 @@
+# Wave library module: the composable run_wave(cfg) implementation.
+# Load with: load("@drover/wave", "run_wave")
+#
+# Pure module: no args, no plan(), no main(). run_wave takes an explicit
+# config dict (the same shape as the standalone workflow's args) and never
+# reads the module global args. The runnable workflows/wave.star is a thin
+# entrypoint that declares plan(...) inside main() and returns
+# run_wave(args); composing workflows load this module directly and declare
+# their own plan().
+#
+# cfg shape: packets, default_model, default_effort, default_checks,
+# default_ignore_globs, phase, review: see workflows/wave.star.
+#
+load("@drover/lib", "check_path", "overlap")
+
+def _validate(cfg):
+    packets = cfg.get("packets")
+    review = cfg.get("review")
+    default_checks = cfg.get("default_checks")
+    default_globs = cfg.get("default_ignore_globs") or []
+    if default_checks != None:
+        if not default_checks:
+            fail("wave: default_checks must be a non-empty list")
+        for c in default_checks:
+            if not c:
+                fail("wave: default_checks has an empty check")
+    if not packets:
+        fail("wave: args needs a non-empty packets list")
+    seen = {}
+    for p in packets:
+        pid = p.get("id")
+        if not pid:
+            fail("wave: every packet needs an id")
+        if pid in seen:
+            fail("wave: duplicate packet id " + pid)
+        seen[pid] = True
+        if not p.get("prompt"):
+            fail("wave: packet " + pid + " needs a prompt")
+        if not p.get("paths"):
+            fail("wave: packet " + pid + " needs a non-empty paths list")
+        checks = p.get("checks") or default_checks
+        if not checks:
+            fail("wave: packet " + pid + " needs a non-empty checks list")
+        for path in p["paths"]:
+            check_path("wave", "packet " + pid, path)
+        for c in checks:
+            if not c:
+                fail("wave: packet " + pid + " has an empty check")
+        for g in p.get("ignore_globs") or default_globs:
+            if not g:
+                fail("wave: packet " + pid + " has an empty ignore_globs entry")
+    # Pairwise-disjoint paths across the packets that do not allow overlap.
+    reserved = []
+    for p in packets:
+        if p.get("allow_overlap"):
+            continue
+        for path in p["paths"]:
+            for rid, rpath in reserved:
+                if overlap(path, rpath):
+                    fail("wave: packet " + p["id"] + " path " + path + " overlaps packet " + rid + " path " + rpath + " (give each packet disjoint paths or pass allow_overlap=True to race them)")
+            reserved.append([p["id"], path])
+    if review != None:
+        members = review.get("members")
+        if not members:
+            fail("wave: review needs a non-empty members list")
+        models = {}
+        for m in members:
+            if not m.get("model"):
+                fail("wave: every review member needs a model")
+            if m["model"] in models:
+                fail("wave: duplicate review member model " + m["model"])
+            models[m["model"]] = True
+
+def _implement_thunk(p, model, effort, checks, globs):
+    return lambda: implement(
+        p["prompt"],
+        model = model,
+        effort = effort,
+        paths = p["paths"],
+        checks = checks,
+        ignore_globs = globs,
+        label = p["id"],
+        allow_overlap = p.get("allow_overlap") or False,
+    )
+
+def _review_thunk(pid, prompt, member, artifact):
+    label = "review-" + pid + "-" + member["model"]
+    return lambda: agent(
+        prompt,
+        model = member["model"],
+        effort = member.get("effort") or "",
+        label = label,
+        artifact = artifact,
+    )
+
+def run_wave(cfg):
+    p = cfg.get("phase") or "implement"
+    phase(p)
+    packets = cfg.get("packets")
+    review = cfg.get("review")
+    default_checks = cfg.get("default_checks")
+    default_globs = cfg.get("default_ignore_globs") or []
+    _validate(cfg)
+    default_model = cfg.get("default_model")
+    default_effort = cfg.get("default_effort") or ""
+    thunks = []
+    for pkt in packets:
+        model = pkt.get("model") or default_model
+        if not model:
+            fail("wave: packet " + pkt["id"] + " has no model and no default_model")
+        thunks.append(_implement_thunk(pkt, model, pkt.get("effort") or default_effort,
+            pkt.get("checks") or default_checks, pkt.get("ignore_globs") or default_globs))
+    results = parallel(thunks)
+    entries = []
+    passed = []
+    failed = []
+    changed = []
+    for i in range(len(packets)):
+        r = results[i]
+        pid = packets[i]["id"]
+        entries.append({"id": pid, "receipt": r})
+        if r["status"] == "ok":
+            passed.append(pid)
+            changed.append([pid, r["changed_files"]])
+        else:
+            failed.append(pid)
+    overlaps = []
+    for i in range(len(changed)):
+        for j in range(i + 1, len(changed)):
+            shared = [f for f in changed[i][1] if f in changed[j][1]]
+            if shared:
+                overlaps.append({"packets": [changed[i][0], changed[j][0]], "files": shared})
+    reviews = []
+    if review != None:
+        members = review["members"]
+        contract = review.get("contract") or ""
+        artifact_dir = review.get("artifact_dir") or ""
+        phase("review")
+        # One fixed slot per (packet, member) pair in packet order, with a
+        # no-op thunk for each member of a failed packet: a single flat
+        # parallel() reviews every passing packet at once and keeps each
+        # review's call-tree position stable, so a packet that recovers on
+        # resume fills its own slots without shifting any sibling's
+        # journaled review keys (the ship.star C3 pattern).
+        slots = []
+        for i in range(len(packets)):
+            r = results[i]
+            pid = packets[i]["id"]
+            if r["status"] != "ok":
+                for m in members:
+                    slots.append(lambda: None)
+                continue
+            blocks = [
+                "Read-only review of packet " + pid + ": edit no files.",
+                "Worktree: " + r["worktree"],
+                "Base SHA: " + r["base_sha"],
+                "Changed files: " + ", ".join(r["changed_files"]),
+                "Checks: " + str(r["checks"]),
+            ]
+            if contract:
+                blocks.append(contract)
+            prompt = "\n".join(blocks)
+            for m in members:
+                role = m.get("role") or "Reviewer"
+                artifact = ""
+                if artifact_dir:
+                    artifact = artifact_dir + "/" + pid + "-" + m["model"] + ".md"
+                slots.append(_review_thunk(pid, prompt + "\n\nYou are the " + role + ".", m, artifact))
+        refs = parallel(slots)
+        k = 0
+        for i in range(len(packets)):
+            r = results[i]
+            if r["status"] != "ok":
+                k += len(members)
+                continue
+            pid = packets[i]["id"]
+            reviews.append({
+                "id": pid,
+                "worktree": r["worktree"],
+                "reviews": [
+                    {"model": members[j]["model"], "role": members[j].get("role") or "Reviewer", "value": refs[k + j]}
+                    for j in range(len(members))
+                ],
+            })
+            k += len(members)
+    return {
+        "packets": entries,
+        "passed": passed,
+        "failed": failed,
+        "overlaps": overlaps,
+        "reviews": reviews,
+    }

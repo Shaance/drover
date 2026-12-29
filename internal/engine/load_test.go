@@ -30,7 +30,7 @@ func TestResolveModulesDrover(t *testing.T) {
 def main():
     return helper()
 `
-	modules, err := ResolveModules([]byte(root), t.TempDir(), lookupStub(map[string]string{
+	modules, err := ResolveModules([]byte(root), t.TempDir(), "", lookupStub(map[string]string{
 		"lib": "def helper():\n    return 42\n",
 	}))
 	if err != nil {
@@ -59,7 +59,7 @@ func TestResolveModulesRelative(t *testing.T) {
 def main():
     return value
 `
-	modules, err := ResolveModules([]byte(root), dir, nil)
+	modules, err := ResolveModules([]byte(root), dir, "", nil)
 	if err != nil {
 		t.Fatalf("ResolveModules: %v", err)
 	}
@@ -86,7 +86,7 @@ func TestResolveModulesTransitive(t *testing.T) {
 def main():
     return a
 `
-	modules, err := ResolveModules([]byte(root), dir, nil)
+	modules, err := ResolveModules([]byte(root), dir, "", nil)
 	if err != nil {
 		t.Fatalf("ResolveModules: %v", err)
 	}
@@ -114,7 +114,7 @@ func TestResolveModulesCycle(t *testing.T) {
 def main():
     return a
 `
-	_, err := ResolveModules([]byte(root), dir, nil)
+	_, err := ResolveModules([]byte(root), dir, "", nil)
 	if err == nil || !strings.Contains(err.Error(), "cycle") {
 		t.Errorf("got err %v, want a cycle error", err)
 	}
@@ -131,7 +131,7 @@ func TestResolveModulesSelfCycle(t *testing.T) {
 def main():
     return a
 `
-	_, err := ResolveModules([]byte(root), dir, nil)
+	_, err := ResolveModules([]byte(root), dir, "", nil)
 	if err == nil || !strings.Contains(err.Error(), "cycle") {
 		t.Errorf("got err %v, want a cycle error", err)
 	}
@@ -156,7 +156,7 @@ func TestResolveModulesDotDotEscape(t *testing.T) {
 def main():
     return secret
 `
-	_, err := ResolveModules([]byte(root), sub, nil)
+	_, err := ResolveModules([]byte(root), sub, "", nil)
 	if err == nil || !strings.Contains(err.Error(), "escapes") {
 		t.Errorf("got err %v, want an escape error", err)
 	}
@@ -169,7 +169,7 @@ func TestResolveModulesAbsoluteRefused(t *testing.T) {
 def main():
     return x
 `
-	_, err := ResolveModules([]byte(root), t.TempDir(), nil)
+	_, err := ResolveModules([]byte(root), t.TempDir(), "", nil)
 	if err == nil {
 		t.Error("absolute specifier accepted, want refusal")
 	}
@@ -193,7 +193,7 @@ func TestResolveModulesSymlinkEscape(t *testing.T) {
 def main():
     return secret
 `
-	_, err := ResolveModules([]byte(root), dir, nil)
+	_, err := ResolveModules([]byte(root), dir, "", nil)
 	if err == nil {
 		t.Error("symlink escape accepted, want refusal")
 	}
@@ -206,7 +206,7 @@ func TestResolveModulesUnknownDrover(t *testing.T) {
 def main():
     return x
 `
-	_, err := ResolveModules([]byte(root), t.TempDir(), lookupStub(map[string]string{}))
+	_, err := ResolveModules([]byte(root), t.TempDir(), "", lookupStub(map[string]string{}))
 	if err == nil || !strings.Contains(err.Error(), "unknown") {
 		t.Errorf("got err %v, want an unknown-module error", err)
 	}
@@ -220,7 +220,7 @@ func TestResolveModulesUnsupportedSpecifier(t *testing.T) {
 def main():
     return x
 `
-	_, err := ResolveModules([]byte(root), t.TempDir(), nil)
+	_, err := ResolveModules([]byte(root), t.TempDir(), "", nil)
 	if err == nil || !strings.Contains(err.Error(), "unsupported") {
 		t.Errorf("got err %v, want an unsupported-specifier error", err)
 	}
@@ -230,7 +230,7 @@ def main():
 // an empty module map.
 func TestResolveModulesNoLoads(t *testing.T) {
 	t.Parallel()
-	modules, err := ResolveModules([]byte("def main():\n    return 1\n"), t.TempDir(), nil)
+	modules, err := ResolveModules([]byte("def main():\n    return 1\n"), t.TempDir(), "", nil)
 	if err != nil {
 		t.Fatalf("ResolveModules: %v", err)
 	}
@@ -585,6 +585,158 @@ def main():
 		t.Errorf("run 2: got calls %v, want exactly [judge] (after must replay)", labels)
 	}
 	_ = result1
+}
+
+// ---- Pre-populated Config.Modules: cycle guard, phase guard, precompile ----
+
+// TestPrepopulatedModulesCycleRefused: a pre-populated Config.Modules map
+// with a load cycle (A loads B, B loads A) fails with a clean cycle error
+// from the host's loadingSet guard, not a stack overflow.
+func TestPrepopulatedModulesCycleRefused(t *testing.T) {
+	t.Parallel()
+	script := `
+load("@drover/a", "x")
+def main():
+    return x
+`
+	cfg := testConfig(t, &fakeExec{}, fakeResolver{})
+	cfg.Modules = map[string][]byte{
+		"@drover/a": []byte("load(\"@drover/b\", \"y\")\nx = y\n"),
+		"@drover/b": []byte("load(\"@drover/a\", \"x\")\ny = x\n"),
+	}
+	_, err := Run(context.Background(), cfg, []byte(script), "test.star", json.RawMessage("{}"))
+	if err == nil || !strings.Contains(err.Error(), "cycle") {
+		t.Errorf("got err %v, want a cycle error", err)
+	}
+}
+
+// TestPrepopulatedModulesSelfCycleRefused: a pre-populated module that loads
+// itself fails with a clean cycle error.
+func TestPrepopulatedModulesSelfCycleRefused(t *testing.T) {
+	t.Parallel()
+	script := `
+load("@drover/a", "x")
+def main():
+    return x
+`
+	cfg := testConfig(t, &fakeExec{}, fakeResolver{})
+	cfg.Modules = map[string][]byte{
+		"@drover/a": []byte("load(\"@drover/a\", \"y\")\nx = y\n"),
+	}
+	_, err := Run(context.Background(), cfg, []byte(script), "test.star", json.RawMessage("{}"))
+	if err == nil || !strings.Contains(err.Error(), "cycle") {
+		t.Errorf("got err %v, want a cycle error", err)
+	}
+}
+
+// TestModuleTopLevelPhaseRefused: phase() at a module's top level fails
+// closed (the host.phase loading guard), like every other flow builtin.
+func TestModuleTopLevelPhaseRefused(t *testing.T) {
+	t.Parallel()
+	script := `
+load("@drover/bad", "x")
+def main():
+    return x
+`
+	cfg := testConfig(t, &fakeExec{}, fakeResolver{})
+	cfg.ModuleLookup = lookupStub(map[string]string{
+		"bad": `phase("sneaky")
+x = 1
+`,
+	})
+	_, err := Run(context.Background(), cfg, []byte(script), "test.star", json.RawMessage("{}"))
+	if err == nil || !strings.Contains(err.Error(), "loading") {
+		t.Errorf("got err %v, want a loading-side-effect error", err)
+	}
+}
+
+// TestModulePrecompileBeforeRunDir: a module with a syntax error fails before
+// reports/ is created in RunDir (the engine pre-compiles every resolved
+// module upfront).
+func TestModulePrecompileBeforeRunDir(t *testing.T) {
+	t.Parallel()
+	script := `
+load("@drover/bad", "x")
+def main():
+    return x
+`
+	cfg := testConfig(t, &fakeExec{}, fakeResolver{})
+	cfg.ModuleLookup = lookupStub(map[string]string{
+		"bad": "def broken(:\n    pass\n",
+	})
+	_, err := Run(context.Background(), cfg, []byte(script), "test.star", json.RawMessage("{}"))
+	if err == nil {
+		t.Fatal("syntax error in module accepted, want refusal")
+	}
+	if _, statErr := os.Stat(filepath.Join(cfg.RunDir, "reports")); !os.IsNotExist(statErr) {
+		t.Errorf("reports/ exists after module syntax error: %v", statErr)
+	}
+}
+
+// TestModuleStaticErrorBeforeRunDir: a module with a static error (bad
+// agent() option) fails before reports/ is created in RunDir.
+func TestModuleStaticErrorBeforeRunDir(t *testing.T) {
+	t.Parallel()
+	script := `
+load("@drover/bad", "x")
+def main():
+    return x
+`
+	cfg := testConfig(t, &fakeExec{}, fakeResolver{})
+	cfg.ModuleLookup = lookupStub(map[string]string{
+		"bad": `def f():
+    return agent("p", model="m", bogus_option=1)
+x = 1
+`,
+	})
+	_, err := Run(context.Background(), cfg, []byte(script), "test.star", json.RawMessage("{}"))
+	if err == nil || !strings.Contains(err.Error(), "bogus_option") {
+		t.Errorf("got err %v, want a static-check error naming bogus_option", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(cfg.RunDir, "reports")); !os.IsNotExist(statErr) {
+		t.Errorf("reports/ exists after module static error: %v", statErr)
+	}
+}
+
+// TestResolveModulesRootSelfLoad: a script that loads itself via a relative
+// specifier is detected as a cycle when the root's relative path is known.
+func TestResolveModulesRootSelfLoad(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	root := `load("./main.star", "x")
+def main():
+    return x
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.star"), []byte(root), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := ResolveModules([]byte(root), dir, "main.star", nil)
+	if err == nil || !strings.Contains(err.Error(), "cycle") {
+		t.Errorf("got err %v, want a cycle error for root self-load", err)
+	}
+}
+
+// TestRunRelativeOnlyNoLookup: a script with only ./relative.star loads runs
+// with ScriptRootDir set and ModuleLookup nil (no @drover/ loads needed).
+func TestRunRelativeOnlyNoLookup(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "helper.star"), []byte("def triple(x):\n    return x * 3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script := `
+load("./helper.star", "triple")
+def main():
+    return triple(7)
+`
+	cfg := testConfig(t, &fakeExec{}, fakeResolver{})
+	cfg.ScriptRootDir = dir
+	// ModuleLookup is deliberately nil: relative-only scripts need no lookup.
+	result, err := Run(context.Background(), cfg, []byte(script), "test.star", json.RawMessage("{}"))
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	assertJSONEqual(t, "result", result, "21")
 }
 
 // ---- helpers ----

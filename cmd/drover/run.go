@@ -188,7 +188,32 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	// The script resolves after the repo so a bare name can find the repo's
 	// .drover/workflows override; all usage validation above stays I/O-free.
-	script, scriptName, _, err := resolveWorkflow(repo, cli.Script, stderr)
+	script, scriptName, sourceLabel, err := resolveWorkflow(repo, cli.Script, stderr)
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
+	// Determine the script root directory for ./relative.star resolution:
+	// the directory containing the script file for file/override scripts,
+	// or "" for embedded built-ins (which only use @drover/ loads resolved
+	// through the embedded module lookup).
+	var scriptRootDir, rootRelPath string
+	if strings.ContainsRune(cli.Script, '/') || strings.ContainsRune(cli.Script, os.PathSeparator) || strings.HasSuffix(cli.Script, ".star") {
+		abs, err := filepath.Abs(cli.Script)
+		if err != nil {
+			return fail(stderr, 2, "script path: %v", err)
+		}
+		scriptRootDir = filepath.Dir(abs)
+		rootRelPath = filepath.Base(abs)
+	} else if i := strings.Index(sourceLabel, ":"); i >= 0 {
+		// Override: the label is "repo:<path>" or "user:<path>".
+		overridePath := sourceLabel[i+1:]
+		scriptRootDir = filepath.Dir(overridePath)
+		rootRelPath = filepath.Base(overridePath)
+	}
+	// Resolve the full transitive module graph BEFORE creating the run
+	// directory: a resolution failure (syntax error, static error, cycle,
+	// missing module) leaves no run artifacts behind.
+	modules, err := engine.ResolveModules(script, scriptRootDir, rootRelPath, moduleLookup())
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
@@ -235,7 +260,7 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	defer lock.Close()
 	sum := sha256.Sum256(script)
 	m := &meta{
-		Version: metaVersionFor(maxTokens, maxUSD),
+		Version: metaVersionFor(maxTokens, maxUSD, len(modules) > 0),
 		RunID:   runID, Repo: repo, Pin: pin,
 		ScriptName: scriptName, ScriptSHA256: hex.EncodeToString(sum[:]),
 		Title:     deriveRunTitle(cli.Title, scriptName, argsJSON),
@@ -252,6 +277,25 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if err := atomicfile.Write(filepath.Join(runDir, "args.json"), argsJSON, 0o644); err != nil {
 		return fail(stderr, 1, "storing args: %v", err)
 	}
+	// Snapshot every resolved module into <runDir>/modules/<sha256>.star
+	// (content-addressed: the filename derives from the content hash, never
+	// from the module ID, so no path traversal is possible) and record the
+	// canonical-ID -> SHA256 map in meta.json for resume verification.
+	if len(modules) > 0 {
+		m.ModuleHashes = make(map[string]string, len(modules))
+		modulesDir := filepath.Join(runDir, "modules")
+		if err := os.MkdirAll(modulesDir, 0o755); err != nil {
+			return fail(stderr, 1, "modules dir: %v", err)
+		}
+		for canonID, src := range modules {
+			msum := sha256.Sum256(src)
+			hash := hex.EncodeToString(msum[:])
+			m.ModuleHashes[canonID] = hash
+			if err := atomicfile.Write(filepath.Join(modulesDir, hash+".star"), src, 0o644); err != nil {
+				return fail(stderr, 1, "storing module %s: %v", canonID, err)
+			}
+		}
+	}
 	if err := recordProcess(m); err != nil {
 		return fail(stderr, 1, "%v", err)
 	}
@@ -261,7 +305,7 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	// The run ID is durable: print it before the script runs so an operator
 	// can resume after a crash without scanning the state directory.
 	fmt.Fprintf(stderr, "drover: run %s\n", runID)
-	return startAndExecute(m, runDir, table, deadline, verifyDeadline, script, argsJSON, stdout, stderr)
+	return startAndExecute(m, runDir, table, deadline, verifyDeadline, script, argsJSON, modules, scriptRootDir, stdout, stderr)
 }
 
 func cmdResume(args []string, stdout, stderr io.Writer) int {
@@ -324,6 +368,25 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if hex.EncodeToString(sum[:]) != m.ScriptSHA256 {
 		return fail(stderr, 1, "resume refused: the stored script's hash differs from meta.json")
 	}
+	// Reload every snapshotted module and re-verify its SHA256 against
+	// meta.ModuleHashes: a missing or tampered snapshot fails closed rather
+	// than silently running different module code under the same replay keys.
+	var modules map[string][]byte
+	if len(m.ModuleHashes) > 0 {
+		modules = make(map[string][]byte, len(m.ModuleHashes))
+		modulesDir := filepath.Join(runDir, "modules")
+		for canonID, wantHash := range m.ModuleHashes {
+			data, err := os.ReadFile(filepath.Join(modulesDir, wantHash+".star"))
+			if err != nil {
+				return fail(stderr, 1, "resume refused: module %s snapshot missing: %v", canonID, err)
+			}
+			msum := sha256.Sum256(data)
+			if hex.EncodeToString(msum[:]) != wantHash {
+				return fail(stderr, 1, "resume refused: module %s snapshot hash mismatch (tampered?)", canonID)
+			}
+			modules[canonID] = data
+		}
+	}
 	argsJSON, err := os.ReadFile(filepath.Join(runDir, "args.json"))
 	if err != nil {
 		// Stored inputs are part of the work: never substitute {} for a
@@ -376,10 +439,10 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	m.MaxCalls = maxCalls
 	m.MaxTokens = maxTokens
 	m.MaxUSD = maxUSD
-	if m.MaxTokens > 0 || m.MaxUSD > 0 {
-		// A run carrying F1 budgets writes version 2, so a pre-F1 drover
-		// refuses to resume it rather than stripping the limits.
-		m.Version = metaVersion
+	// The version reflects the run's current semantics: 3 when modules are
+	// pinned, 2 when budgets are set, 1 otherwise. It never decreases.
+	if v := metaVersionFor(maxTokens, maxUSD, len(m.ModuleHashes) > 0); v > m.Version {
+		m.Version = v
 	}
 	m.RouteFlags = flags
 	m.Routes = table.Snapshot()
@@ -398,12 +461,12 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if err := writeMeta(runDir, m); err != nil {
 		return fail(stderr, 1, "writing meta.json: %v", err)
 	}
-	return startAndExecute(m, runDir, table, deadline, verifyDeadline, script, argsJSON, stdout, stderr)
+	return startAndExecute(m, runDir, table, deadline, verifyDeadline, script, argsJSON, modules, "", stdout, stderr)
 }
 
 // engineFor builds the herder backend and the engine config. startAndExecute
 // installs the live view into engCfg.Progress once the view exists.
-func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDeadline time.Duration) (*herder.Backend, engine.Config) {
+func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDeadline time.Duration, modules map[string][]byte, scriptRootDir string) (*herder.Backend, engine.Config) {
 	verifyCap := m.VerifyCap
 	if verifyCap <= 0 {
 		verifyCap = 1
@@ -422,6 +485,15 @@ func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDead
 		// fully replayed resumes keep allowing dirty working trees.
 		CleanTracks: func(ctx context.Context) error { return checkout.RequireCleanTracked(ctx, m.Repo) },
 		Exec:        backend, Routes: table,
+		Modules: modules,
+	}
+	if modules != nil {
+		// Module-bearing runs resolve @drover/ specifiers through the
+		// embedded lookup and ./relative.star specifiers against the
+		// script's root directory. On resume the modules come from verified
+		// snapshots, so the lookup is a harmless fallback.
+		cfg.ModuleLookup = moduleLookup()
+		cfg.ScriptRootDir = scriptRootDir
 	}
 	return backend, cfg
 }
@@ -430,8 +502,8 @@ func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDead
 // The backend comes first so its InFlight callback is installed before the
 // view's goroutine starts; the deferred Close is a no-op safety net because
 // execute closes the view itself before any final output.
-func startAndExecute(m *meta, runDir string, table *routes.Table, deadline, verifyDeadline time.Duration, script, argsJSON []byte, stdout, stderr io.Writer) int {
-	backend, engCfg := engineFor(m, runDir, table, deadline, verifyDeadline)
+func startAndExecute(m *meta, runDir string, table *routes.Table, deadline, verifyDeadline time.Duration, script, argsJSON []byte, modules map[string][]byte, scriptRootDir string, stdout, stderr io.Writer) int {
+	backend, engCfg := engineFor(m, runDir, table, deadline, verifyDeadline, modules, scriptRootDir)
 	view := newLiveView(stderr, runDir, m.RunID, backend.InFlight)
 	defer view.Close()
 	engCfg.Progress = view

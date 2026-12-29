@@ -36,7 +36,7 @@ func TestMetaVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A newer version refuses resume and status before anything else.
-	newer := bytes.Replace(data, []byte(`"version": 1`), []byte(`"version": 3`), 1)
+	newer := bytes.Replace(data, []byte(`"version": 1`), []byte(`"version": 4`), 1)
 	if bytes.Equal(newer, data) {
 		t.Fatal(`"version": 1 not found in meta.json`)
 	}
@@ -45,8 +45,8 @@ func TestMetaVersion(t *testing.T) {
 	}
 	for _, args := range [][]string{{"resume", e.runs()[0]}, {"status", e.runs()[0]}} {
 		_, stderr, code := e.run(args...)
-		if code != 1 || !strings.Contains(stderr, "version 3") {
-			t.Errorf("%v: exit %d stderr %q, want exit 1 naming version 3", args, code, stderr)
+		if code != 1 || !strings.Contains(stderr, "version 4") {
+			t.Errorf("%v: exit %d stderr %q, want exit 1 naming version 4", args, code, stderr)
 		}
 	}
 	// A v0 meta without the version field stays resumable.

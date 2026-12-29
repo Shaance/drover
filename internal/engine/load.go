@@ -34,13 +34,21 @@ type ModuleLookup func(name string) (src []byte, moduleID string, ok bool)
 // Import cycles are detected via a 3-state memo table (loading/loaded)
 // keyed by canonical ID. The returned map does not include the root script
 // itself; it contains only modules reachable through load() statements.
-func ResolveModules(scriptSrc []byte, scriptRootDir string, lookup ModuleLookup) (map[string][]byte, error) {
+//
+// rootRelPath is the root script's path relative to scriptRootDir (e.g.
+// "main.star"); when non-empty, its canonical module ID ("./"+rootRelPath)
+// is marked as loading so a module that loads the root script back is
+// refused as a cycle. Empty for embedded built-ins with no filesystem root.
+func ResolveModules(scriptSrc []byte, scriptRootDir, rootRelPath string, lookup ModuleLookup) (map[string][]byte, error) {
 	modules := make(map[string][]byte)
 	state := make(map[string]int) // 0=unvisited, 1=loading, 2=loaded
 	// The root script is the entry point, not a loadable module; mark its
 	// sentinel ID as loading so a relative specifier that resolves back to
 	// the root file is refused as a cycle rather than silently re-read.
 	state[rootModuleID] = 1
+	if rootRelPath != "" {
+		state["./"+filepath.ToSlash(filepath.Clean(rootRelPath))] = 1
+	}
 	if err := resolveInto(scriptSrc, "", scriptRootDir, lookup, modules, state); err != nil {
 		return nil, err
 	}
@@ -48,9 +56,9 @@ func ResolveModules(scriptSrc []byte, scriptRootDir string, lookup ModuleLookup)
 }
 
 // rootModuleID is the sentinel canonical ID of the root script (the entry
-// point, never stored in the modules map). A relative load that resolves to
-// the root script's own file is a cycle.
-const rootModuleID = ""
+// point, never stored in the modules map). It is concrete and non-empty so
+// the root thread's canonID is distinguishable from an unset thread local.
+const rootModuleID = "@root"
 
 // resolveInto parses src for load() statements and recursively resolves
 // each specifier. dir is the importing module's root-relative directory

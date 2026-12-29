@@ -33,10 +33,14 @@ type host struct {
 	// program initializes. modules maps a canonical module ID
 	// ("@drover/lib" or "./helpers/a.star") to its source; programs holds the
 	// compiled module programs; cache memoizes each module's init result so
-	// repeated loads return the same frozen globals or the same error.
-	modules  map[string][]byte
-	programs map[string]*starlark.Program
-	cache    map[string]*moduleEntry
+	// repeated loads return the same frozen globals or the same error;
+	// loadingSet tracks modules whose Init is currently executing, so a
+	// cyclic pre-populated Config.Modules fails with a clean cycle error
+	// instead of stack-overflowing.
+	modules    map[string][]byte
+	programs   map[string]*starlark.Program
+	cache      map[string]*moduleEntry
+	loadingSet map[string]bool
 }
 
 // moduleEntry is one loaded module's memoized init result.
@@ -121,6 +125,9 @@ func (s *threadState) next(kind string) string {
 }
 
 func (h *host) phase(t *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+	if h.loading > 0 {
+		return nil, h.r.fail(fmt.Errorf("phase() called while the module is loading; call it from main()"))
+	}
 	var title string
 	if err := starlark.UnpackPositionalArgs(b.Name(), args, kwargs, 1, &title); err != nil {
 		return nil, h.r.fail(err)
@@ -209,6 +216,9 @@ func (h *host) loadModule(thread *starlark.Thread, spec string) (starlark.String
 	if entry, ok := h.cache[canonID]; ok {
 		return entry.globals, entry.err
 	}
+	if h.loadingSet[canonID] {
+		return nil, fmt.Errorf("load %q: cycle detected: module %q is already loading", spec, canonID)
+	}
 	src, ok := h.modules[canonID]
 	if !ok {
 		return nil, fmt.Errorf("load %q: module %q was not pre-resolved by ResolveModules", spec, canonID)
@@ -236,7 +246,9 @@ func (h *host) loadModule(thread *starlark.Thread, spec string) (starlark.String
 	// incremented so every flow builtin fails closed.
 	mt := h.newModuleThread(canonID)
 	h.loading++
+	h.loadingSet[canonID] = true
 	globals, err := prog.Init(mt, h.modulePredeclared())
+	delete(h.loadingSet, canonID)
 	h.loading--
 	if err != nil {
 		err = fmt.Errorf("load %q: %s", spec, errText(err))
@@ -262,6 +274,7 @@ func (h *host) run(prog *starlark.Program, modules map[string][]byte) (json.RawM
 	if modules != nil {
 		h.cache = make(map[string]*moduleEntry)
 		h.programs = make(map[string]*starlark.Program)
+		h.loadingSet = make(map[string]bool)
 	}
 	pre, err := h.predeclared()
 	if err != nil {

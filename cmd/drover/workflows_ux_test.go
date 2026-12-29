@@ -379,3 +379,175 @@ func TestCLIRunBuiltinPanel(t *testing.T) {
 		t.Errorf("stored script is not the embedded panel.star")
 	}
 }
+
+// ---- Built-in workflows with load("@drover/...") modules, end to end ----
+
+// councilReviewReport is a stub report validating against the council
+// REVIEW schema: approve with zero findings.
+const councilReviewReport = "Review done.\n\n```json\n" +
+	`{"verdict":"approve","counts":{"p0":0,"p1":0,"p2":0},"findings":[]}` +
+	"\n```\n"
+
+// TestCLIRunBuiltinCouncilModules: drover run council executes the embedded
+// built-in end to end through the CLI binary. The thin entrypoint loads
+// @drover/council (the pure library), which loads @drover/lib; the run
+// snapshots every resolved module under metaVersion 3 with ModuleHashes.
+func TestCLIRunBuiltinCouncilModules(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "dispatch", CreateRun: true, SetState: "finished", SetReport: councilReviewReport},
+	}})
+	stdout, stderr, code := e.run("run", "council", "--repo", e.repo,
+		"--arg", "target=src/",
+		"--arg", "contract=Review the retry policy.",
+		"--arg", "identity=0123456789abcdef0123456789abcdef01234567",
+		"--arg-json", `members=[{"model":"rev1","effort":"high","role":"Reviewer"}]`,
+		"--arg-json", `check=false`,
+		"--route", "rev1=vibe:m1")
+	if code != 0 {
+		t.Fatalf("exit %d, stderr:\n%s", code, stderr)
+	}
+	if !strings.Contains(stdout, `"status":"pass"`) {
+		t.Errorf("stdout %q, want gate status pass", stdout)
+	}
+	runDir := e.runDir()
+	m := e.readMeta(t, runDir)
+	if m["version"] != float64(3) {
+		t.Errorf("meta version %v, want 3 (module-bearing run)", m["version"])
+	}
+	hashes, ok := m["module_hashes"].(map[string]any)
+	if !ok || len(hashes) == 0 {
+		t.Fatalf("meta module_hashes %v, want non-empty (council loads @drover/council + @drover/lib)", m["module_hashes"])
+	}
+	if _, ok := hashes["@drover/council"]; !ok {
+		t.Errorf("module_hashes missing @drover/council: %v", hashes)
+	}
+	if _, ok := hashes["@drover/lib"]; !ok {
+		t.Errorf("module_hashes missing @drover/lib: %v", hashes)
+	}
+	// Every recorded module snapshot exists under <runDir>/modules/<sha>.star.
+	for id, h := range hashes {
+		hash, ok := h.(string)
+		if !ok {
+			t.Fatalf("module_hashes[%q] = %v, want a string", id, h)
+		}
+		if _, err := os.Stat(filepath.Join(runDir, "modules", hash+".star")); err != nil {
+			t.Errorf("module snapshot for %s missing: %v", id, err)
+		}
+	}
+}
+
+// abSolveReport and abJudgeReport are stub reports validating against
+// ab_eval's SOLVE_SCHEMA and JUDGE_SCHEMA.
+const abSolveReport = "Solution.\n\n```json\n" +
+	`{"decision":"ship","rationale":"looks good"}` +
+	"\n```\n"
+
+const abJudgeReportX = "Judgment.\n\n```json\n" +
+	`{"x_score":2,"y_score":1,"winner":"X","reason":"X is more complete"}` +
+	"\n```\n"
+
+// TestCLIRunBuiltinABEvalModules: drover run ab_eval executes the embedded
+// built-in end to end through the CLI binary, resolving load("@drover/lib")
+// and snapshotting modules under metaVersion 3.
+func TestCLIRunBuiltinABEvalModules(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "dispatch", Match: map[string]string{"executor": "vibe"}, CreateRun: true, SetState: "finished", SetReport: abSolveReport},
+		{Cmd: "dispatch", Match: map[string]string{"executor": "codex"}, CreateRun: true, SetState: "finished", SetReport: abSolveReport},
+		{Cmd: "dispatch", Match: map[string]string{"executor": "claude"}, CreateRun: true, SetState: "finished", SetReport: abJudgeReportX},
+	}})
+	argsPath := filepath.Join(t.TempDir(), "args.json")
+	mustWrite(t, argsPath, []byte(`{
+		"cases": [{"id": "c0", "prompt": "Ship it?", "owner_decision": "ship", "owner_rationale": "It works.", "swap": false}],
+		"control": {"model": "ctrl"},
+		"treatment": {"model": "treat"},
+		"judge": {"model": "judge"}
+	}`))
+	stdout, stderr, code := e.run("run", "ab_eval", "--repo", e.repo, "--args", argsPath,
+		"--route", "ctrl=vibe:m1", "--route", "treat=codex:m2", "--route", "judge=claude:m3")
+	if code != 0 {
+		t.Fatalf("exit %d, stderr:\n%s", code, stderr)
+	}
+	if !strings.Contains(stdout, `"winner":"control"`) {
+		t.Errorf("stdout %q, want winner control (X=control when swap=false, x_score 2 > y_score 1)", stdout)
+	}
+	runDir := e.runDir()
+	m := e.readMeta(t, runDir)
+	if m["version"] != float64(3) {
+		t.Errorf("meta version %v, want 3 (module-bearing run)", m["version"])
+	}
+	if hashes, ok := m["module_hashes"].(map[string]any); !ok || len(hashes) == 0 {
+		t.Errorf("meta module_hashes %v, want non-empty (ab_eval loads @drover/lib)", m["module_hashes"])
+	}
+}
+
+// TestCLIRunRelativeModuleSnapshotAndTamper: drover run on a script using
+// ./helper.star snapshots the module under metaVersion 3; drover resume
+// fails closed when the snapshot is tampered with.
+func TestCLIRunRelativeModuleSnapshotAndTamper(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	// A script directory with a relative helper module.
+	scriptDir := t.TempDir()
+	mustWrite(t, filepath.Join(scriptDir, "helper.star"), []byte("def triple(x):\n    return x * 3\n"))
+	scriptPath := filepath.Join(scriptDir, "main.star")
+	mustWrite(t, scriptPath, []byte(`load("./helper.star", "triple")
+def main():
+    return triple(7)
+`))
+	stdout, stderr, code := e.run("run", scriptPath, "--repo", e.repo)
+	if code != 0 {
+		t.Fatalf("exit %d, stderr:\n%s", code, stderr)
+	}
+	if strings.TrimSpace(stdout) != "21" {
+		t.Errorf("stdout %q, want 21", stdout)
+	}
+	runDir := e.runDir()
+	m := e.readMeta(t, runDir)
+	if m["version"] != float64(3) {
+		t.Errorf("meta version %v, want 3 (module-bearing run)", m["version"])
+	}
+	hashes, ok := m["module_hashes"].(map[string]any)
+	if !ok || len(hashes) != 1 {
+		t.Fatalf("meta module_hashes %v, want exactly 1 entry", m["module_hashes"])
+	}
+	hash, ok := hashes["./helper.star"].(string)
+	if !ok {
+		t.Fatalf("module_hashes[./helper.star] = %v, want a string", hashes["./helper.star"])
+	}
+	snapPath := filepath.Join(runDir, "modules", hash+".star")
+	snap, err := os.ReadFile(snapPath)
+	if err != nil {
+		t.Fatalf("reading module snapshot: %v", err)
+	}
+	if !strings.Contains(string(snap), "triple") {
+		t.Errorf("snapshot content %q, want the helper module source", snap)
+	}
+	// A clean resume replays with zero new calls and exits 0.
+	if _, stderr, code := e.run("resume", e.runs()[0]); code != 0 {
+		t.Fatalf("clean resume exit %d, want 0\n%s", code, stderr)
+	}
+	// Tamper with the snapshot: resume must fail closed.
+	mustWrite(t, snapPath, []byte("def triple(x):\n    return x * 99\n"))
+	_, stderr, code = e.run("resume", e.runs()[0])
+	if code != 1 || !strings.Contains(stderr, "hash mismatch") {
+		t.Errorf("tampered resume: exit %d stderr %q, want exit 1 naming hash mismatch", code, stderr)
+	}
+	// Restore the snapshot: resume succeeds again.
+	mustWrite(t, snapPath, snap)
+	if _, stderr, code := e.run("resume", e.runs()[0]); code != 0 {
+		t.Errorf("restored resume: exit %d, want 0\n%s", code, stderr)
+	}
+	// A missing snapshot also fails closed.
+	if err := os.Remove(snapPath); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, code = e.run("resume", e.runs()[0])
+	if code != 1 || !strings.Contains(stderr, "snapshot missing") {
+		t.Errorf("missing snapshot resume: exit %d stderr %q, want exit 1 naming snapshot missing", code, stderr)
+	}
+}

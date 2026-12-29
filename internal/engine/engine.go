@@ -304,20 +304,40 @@ func Run(ctx context.Context, cfg Config, script []byte, filename string, args j
 		return nil, err
 	}
 	// Resolve the module load graph before anything is created in RunDir.
-	// A script with load() statements and no Modules and no ModuleLookup
-	// fails closed; a script with no loads needs neither.
+	// Resolution runs whenever ModuleLookup or ScriptRootDir is set (a
+	// ./relative.star-only script needs no ModuleLookup); a script with
+	// load() statements and neither Modules nor any resolution source fails
+	// closed.
 	modules := cfg.Modules
-	if prog.NumLoads() > 0 && modules == nil {
-		if cfg.ModuleLookup == nil {
-			return nil, fmt.Errorf("script loads modules but Config.Modules and Config.ModuleLookup are both nil; resolve them with ResolveModules first")
-		}
+	if modules == nil && (cfg.ModuleLookup != nil || cfg.ScriptRootDir != "") {
 		rootDir := cfg.ScriptRootDir
+		relPath := ""
 		if rootDir == "" {
 			rootDir = cfg.WorkDir
+		} else {
+			// The root script lives at <ScriptRootDir>/<filename>; mark its
+			// canonical module ID as loading so a relative self-load is
+			// refused as a cycle.
+			relPath = filepath.Base(filename)
 		}
-		modules, err = ResolveModules(script, rootDir, cfg.ModuleLookup)
+		modules, err = ResolveModules(script, rootDir, relPath, cfg.ModuleLookup)
 		if err != nil {
 			return nil, err
+		}
+	}
+	if prog.NumLoads() > 0 && modules == nil {
+		return nil, fmt.Errorf("script loads modules but Config.Modules, Config.ModuleLookup and Config.ScriptRootDir are all unset; resolve them with ResolveModules first")
+	}
+	// Pre-compile and static-check EVERY resolved module before creating
+	// RunDir/reports/ or opening journal.jsonl: a syntax error, static
+	// error, or cycle in any module fails here, leaving no run artifacts.
+	for canonID, src := range modules {
+		mfile, _, err := starlark.SourceProgramOptions(&syntax.FileOptions{}, canonID, src, isModulePredeclared)
+		if err != nil {
+			return nil, fmt.Errorf("module %s: %w", canonID, err)
+		}
+		if err := staticChecks(cfg, mfile, false); err != nil {
+			return nil, fmt.Errorf("module %s: %w", canonID, err)
 		}
 	}
 	if err := os.MkdirAll(filepath.Join(cfg.RunDir, "reports"), 0o755); err != nil {
