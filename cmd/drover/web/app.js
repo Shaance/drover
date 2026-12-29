@@ -679,7 +679,10 @@
     state.runs[id] = payload;
     detectMotionTransitions();
     renderTopbar();
-    if (state.view === 'run' && state.runId === id) renderRunDetail();
+    if (state.view === 'run' && state.runId === id) {
+      document.title = `${runTitle(payload)} · drover`;
+      renderRunDetail();
+    }
   }
 
   // tabCacheKey returns the shared liveCache key for a call's report/json
@@ -1521,16 +1524,59 @@
   }
 
   // ── Navigation, Shortcuts & Simulation ───────────────────────────────────
-  function openRun(id) {
-    state.view = 'run'; state.runId = id; state.phaseFilter = null; state.swarmFilter = 'all';
-    closeDrawer(); renderTopbar(); renderRunDetail(); window.scrollTo({ top: 0 });
-    if (!DEMO_MODE) { loadRunDetailFromAPI(id).catch(() => {}); connectSSE(); }
+  function parseRunFromLocation() {
+    const m = location.pathname.match(/^\/runs\/([^/]+)$/);
+    if (m) {
+      try { return decodeURIComponent(m[1]); } catch { return null; }
+    }
+    return new URLSearchParams(location.search).get('run');
   }
 
-  function openHome() {
-    state.view = 'overview'; state.runId = null; closeDrawer(); renderTopbar(); renderOverview(); window.scrollTo({ top: 0 });
+  function syncHistory(runId) {
+    if (location.protocol === 'file:') return;
+    const base = runId ? `/runs/${encodeURIComponent(runId)}` : '/';
+    const search = DEMO_MODE ? '?demo=1' : '';
+    const next = base + search;
+    if (location.pathname + location.search !== next) {
+      history.pushState({ runId: runId || null }, '', next);
+    }
+  }
+
+  function openRun(id, { push = true } = {}) {
+    state.view = 'run'; state.runId = id; state.phaseFilter = null; state.swarmFilter = 'all';
+    if (push) syncHistory(id);
+    const title = state.runs[id] ? runTitle(state.runs[id]) : null;
+    document.title = title ? `${title} · drover` : 'drover';
+    closeDrawer(); renderTopbar(); renderRunDetail(); window.scrollTo({ top: 0 });
+    if (!DEMO_MODE) {
+      loadRunDetailFromAPI(id).catch((err) => {
+        if (state.view === 'run' && state.runId === id && !state.runs[id]) {
+          document.getElementById('app').innerHTML = `
+            <div class="callout warn" style="margin:24px auto;max-width:520px;display:flex;flex-direction:column;gap:12px;align-items:flex-start">
+              <strong>Run not found: ${esc(id)}</strong>
+              <span style="font-size:13px;color:var(--ink-2)">${esc(err.message)}</span>
+              <button class="btn btn-primary" id="backToOverview" type="button">Back to all runs</button>
+            </div>`;
+          document.getElementById('backToOverview')?.addEventListener('click', () => openHome());
+        }
+      });
+      connectSSE();
+    }
+  }
+
+  function openHome({ push = true } = {}) {
+    state.view = 'overview'; state.runId = null;
+    if (push) syncHistory(null);
+    document.title = 'drover';
+    closeDrawer(); renderTopbar(); renderOverview(); window.scrollTo({ top: 0 });
     if (!DEMO_MODE) connectSSE();
   }
+
+  window.addEventListener('popstate', () => {
+    const id = parseRunFromLocation();
+    if (id && (DEMO_MODE ? Boolean(state.runs[id]) : true)) openRun(id, { push: false });
+    else openHome({ push: false });
+  });
 
   function stepDrawer(dir) {
     if (!state.drawer.open || state.drawer.mode !== 'call') return;
@@ -1646,7 +1692,7 @@
     }
   }
 
-  document.getElementById('navHome').addEventListener('click', openHome);
+  document.getElementById('navHome').addEventListener('click', () => openHome());
   document.getElementById('drawerClose').addEventListener('click', closeDrawer);
   document.getElementById('drawerBackdrop').addEventListener('click', closeDrawer);
   document.getElementById('drawerPrev').addEventListener('click', () => stepDrawer(-1));
@@ -1674,19 +1720,12 @@
 
   detectMotionTransitions();
   renderTopbar();
-  const initRun = params.get('run');
   const initCall = params.get('call');
   const initTab = params.get('tab');
-  // SPA deep link: /runs/<id> in the path opens that run directly.
-  let pathRun = null;
-  const pathMatch = location.pathname.match(/^\/runs\/([^/]+)$/);
-  if (pathMatch) {
-    try { pathRun = decodeURIComponent(pathMatch[1]); } catch { pathRun = null; }
-  }
-  const effectiveInitRun = initRun || pathRun;
+  const effectiveInitRun = parseRunFromLocation();
   if (DEMO_MODE) {
     if (effectiveInitRun && state.runs[effectiveInitRun]) {
-      openRun(effectiveInitRun);
+      openRun(effectiveInitRun, { push: false });
       if (initCall) openCallDrawer(state.runs[effectiveInitRun], initCall, initTab || undefined);
     } else {
       renderOverview();
@@ -1694,7 +1733,7 @@
     setInterval(tickSimulation, 1000);
   } else {
     loadRunsFromAPI().then(() => {
-      if (effectiveInitRun && state.runs[effectiveInitRun]) openRun(effectiveInitRun);
+      if (effectiveInitRun) openRun(effectiveInitRun, { push: false });
     }).catch((err) => {
       // Live mode: never silently substitute fake data. Show an honest
       // error banner with a Retry button.
@@ -1709,7 +1748,7 @@
         </div>`;
       document.getElementById('retryLoadRuns')?.addEventListener('click', () => {
         loadRunsFromAPI().then(() => {
-          if (effectiveInitRun && state.runs[effectiveInitRun]) openRun(effectiveInitRun);
+          if (effectiveInitRun) openRun(effectiveInitRun, { push: false });
           else renderOverview();
         }).catch(() => {});
       });
