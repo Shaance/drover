@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -9,8 +10,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/Shaance/drover/internal/engine"
 	"github.com/Shaance/drover/internal/herdertest"
+	"github.com/Shaance/drover/internal/proc"
 	"github.com/Shaance/drover/internal/routes"
 )
 
@@ -380,5 +384,230 @@ model = "alpha-model"
 	}
 	if env.FetchError != "" {
 		t.Errorf("fetch_error = %q, want empty", env.FetchError)
+	}
+}
+
+// TestLimitsAliasKeyedRouting: a [limits.<alias>] entry keyed by the script's
+// requested model name governs the run's slot pool under the exact SlotKey
+// `drover limits` reports for that model, even when the route resolves to a
+// different upstream model name. Both write and read surfaces go through the
+// alias, so the slot the run holds and the cooldown a 429 records land in the
+// one directory the limits table inspects.
+func TestLimitsAliasKeyedRouting(t *testing.T) {
+	// No t.Parallel: routeSources reads $HOME for routes.toml.
+	e := newCLIEnv(t, herdertest.Scenario{})
+	t.Setenv("HOME", e.home)
+	e.writeRoutesTOML(t, `
+[models.fast]
+executor = "vibe"
+model = "upstream-x"
+
+[limits.fast]
+max_concurrent = 2
+`)
+	// The table `drover limits --json` prints for this model.
+	stdout, stderr, code := e.run("limits", "--json")
+	if code != 0 {
+		t.Fatalf("limits --json exit %d, stderr %q", code, stderr)
+	}
+	var env limitsEnvelope
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &env); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, stdout)
+	}
+	if len(env.Models) != 1 || env.Models[0].Model != "fast" {
+		t.Fatalf("limits models = %+v, want one row for fast", env.Models)
+	}
+	row := env.Models[0]
+	if row.MaxConcurrent != 2 || row.Source != "routes" {
+		t.Errorf("fast row = %+v, want max_concurrent 2 with source routes", row)
+	}
+	wantKey := routes.SlotKey("vibe:upstream-x")
+
+	// The same resolution the run's limiter performs, reached through the
+	// alias the script requested (the route's own Model is the upstream one).
+	src, err := routeSources(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	table, err := routes.Load(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lim := &limitsContext{table: table, pool: proc.NewSlotPool(e.stateDir)}
+	route := engine.Route{Executor: "vibe", Model: "upstream-x"}
+
+	rel1, _, _, ok, err := lim.TryAcquire("fast", route)
+	if err != nil || !ok {
+		t.Fatalf("first TryAcquire: ok=%v err=%v", ok, err)
+	}
+	rel2, _, _, ok, err := lim.TryAcquire("fast", route)
+	if err != nil || !ok {
+		t.Fatalf("second TryAcquire: ok=%v err=%v", ok, err)
+	}
+	if _, _, reason, ok, err := lim.TryAcquire("fast", route); err != nil || ok || reason != "slots" {
+		t.Errorf("third TryAcquire: ok=%v reason=%q err=%v, want a saturated pool", ok, reason, err)
+	}
+	// The alias-resolved limit landed in the one canonical slot directory.
+	snap := lim.pool.Inspect(wantKey, 2)
+	if snap.ActiveSlots != 2 {
+		t.Errorf("Inspected slots under %s = %d, want 2", wantKey, snap.ActiveSlots)
+	}
+	rel1()
+	rel2()
+
+	// A recorded 429 cools the same slot key the limits table reports.
+	lim.RecordRateLimit("fast", route, time.Second)
+	snap = lim.pool.Inspect(wantKey, 2)
+	if snap.CooldownRemaining <= 0 || snap.Recent429s != 1 {
+		t.Errorf("after 429 under %s: cooldown=%d 429s=%d, want a live cooldown and 1 429", wantKey, snap.CooldownRemaining, snap.Recent429s)
+	}
+	if _, _, reason, ok, _ := lim.TryAcquire("fast", route); ok || reason != "cooldown" {
+		t.Errorf("TryAcquire after 429: ok=%v reason=%q, want cooldown", ok, reason)
+	}
+	// The limits table reads the very same frozen snapshot.
+	stdout, stderr, code = e.run("limits", "--json")
+	if code != 0 {
+		t.Fatalf("limits --json exit %d, stderr %q", code, stderr)
+	}
+	env = limitsEnvelope{}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &env); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(env.Models) != 1 || env.Models[0].CooldownS <= 0 || env.Models[0].Recent429s != 1 {
+		t.Errorf("limits row after 429 = %+v, want a live cooldown and 1 recent 429", env.Models)
+	}
+}
+
+// TestCachedGatewayLimitsOptIn: the read-only gateway cache is consulted only
+// for a configured [gateway] table, and never when the cached snapshot names a
+// different gateway. `drover limits`, GET /api/limits and `drover run` all
+// project the same limits, so a gateway nobody configured can never appear in
+// a surface the run would not enforce.
+func TestCachedGatewayLimitsOptIn(t *testing.T) {
+	// No t.Parallel: routeSources and the web handler read $HOME for routes.toml.
+	e := newCLIEnv(t, herdertest.Scenario{})
+	t.Setenv("HOME", e.home)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"model_name":"alpha-model","rpm_limit":60}]}`))
+	}))
+	defer srv.Close()
+	// Seed a cache that names one gateway, then point routes.toml at another.
+	if err := os.MkdirAll(e.stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stale := routes.GatewayLimitsCache{
+		FetchedAt: "2026-01-01T00:00:00Z",
+		BaseURL:   "https://stale.example.invalid",
+		Models:    map[string]routes.GatewayModelInfo{"alpha-model": {RPMLimit: 60}},
+	}
+	data, err := json.Marshal(stale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(routes.GatewayLimitsPath(e.stateDir), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// (1) No [gateway] table: the stale cache is invisible on both surfaces.
+	e.writeRoutesTOML(t, `
+[models."alpha-model"]
+executor = "vibe"
+model = "alpha-model"
+`)
+	stdout, stderr, code := e.run("limits", "--json")
+	if code != 0 {
+		t.Fatalf("limits --json exit %d, stderr %q", code, stderr)
+	}
+	var env limitsEnvelope
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &env); err != nil {
+		t.Fatal(err)
+	}
+	if len(env.Models) != 1 || env.Models[0].RPM != 0 || env.Models[0].Source != "unlimited" {
+		t.Errorf("unconfigured limits row = %+v, want unlimited (stale cache must not leak)", env.Models)
+	}
+	web := webTestServer(t, e)
+	_, _, body := webGet(t, web, "/api/limits")
+	var webEnv limitsEnvelope
+	if err := json.Unmarshal(body, &webEnv); err != nil {
+		t.Fatal(err)
+	}
+	if len(webEnv.Models) != 1 || webEnv.Models[0].RPM != 0 || webEnv.Models[0].Source != "unlimited" {
+		t.Errorf("unconfigured /api/limits row = %+v, want unlimited", webEnv.Models)
+	}
+
+	// (2) A [gateway] table naming a different base_url: the stale snapshot
+	// still never applies.
+	e.writeRoutesTOML(t, `
+[gateway]
+base_url = "`+srv.URL+`"
+
+[models."alpha-model"]
+executor = "vibe"
+model = "alpha-model"
+`)
+	stdout, stderr, code = e.run("limits", "--json")
+	if code != 0 {
+		t.Fatalf("limits --json exit %d, stderr %q", code, stderr)
+	}
+	env = limitsEnvelope{}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &env); err != nil {
+		t.Fatal(err)
+	}
+	if env.GatewayURL != srv.URL {
+		t.Errorf("gateway_url = %q, want the configured %q", env.GatewayURL, srv.URL)
+	}
+}
+
+// TestLimitsRefreshRequiresGateway: --refresh without a [gateway] table is a
+// usage error (exit 1) naming the missing section, rather than a silent no-op
+// that prints an empty table on a zero exit.
+func TestLimitsRefreshRequiresGateway(t *testing.T) {
+	// No t.Parallel: routeSources reads $HOME for routes.toml.
+	e := newCLIEnv(t, herdertest.Scenario{})
+	t.Setenv("HOME", e.home)
+	e.writeRoutesTOML(t, `
+[models."alpha-model"]
+executor = "vibe"
+model = "alpha-model"
+`)
+	_, stderr, code := e.run("limits", "--refresh")
+	if code != 1 {
+		t.Fatalf("limits --refresh exited %d, want 1 without a [gateway] table", code)
+	}
+	if !strings.Contains(stderr, "--refresh requires a [gateway] section") {
+		t.Errorf("stderr = %q, want it to name the missing [gateway] section", stderr)
+	}
+	// A [gateway] table with no usable base_url is the same refusal: the
+	// section must resolve one from base_url or $LITELLM_BASE_URL.
+	e.writeRoutesTOML(t, `
+[gateway]
+cache_ttl = "1h"
+
+[models."alpha-model"]
+executor = "vibe"
+model = "alpha-model"
+`)
+	t.Setenv("LITELLM_BASE_URL", "")
+	_, stderr, code = e.run("limits", "--refresh")
+	if code != 1 {
+		t.Fatalf("limits --refresh exited %d, want 1 with no usable base_url", code)
+	}
+	if !strings.Contains(stderr, "--refresh requires a [gateway] section") {
+		t.Errorf("stderr = %q, want the same usage diagnostic", stderr)
+	}
+}
+
+// TestDiscoverGatewayLimitsRefreshWithoutBaseURL: DiscoverGatewayLimits with
+// refresh true and no base_url returns a diagnostic rather than silently
+// reporting success.
+func TestDiscoverGatewayLimitsRefreshWithoutBaseURL(t *testing.T) {
+	t.Setenv("LITELLM_BASE_URL", "")
+	_, errStr := routes.DiscoverGatewayLimits(context.Background(), routes.GatewayConfig{}, t.TempDir(), true)
+	if errStr == "" {
+		t.Fatal("DiscoverGatewayLimits(refresh) with no base_url returned an empty diagnostic")
+	}
+	if !strings.Contains(errStr, "base_url") {
+		t.Errorf("diagnostic = %q, want it to name base_url", errStr)
 	}
 }

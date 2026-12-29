@@ -73,7 +73,7 @@ func (b *Backend) RunDirect(ctx context.Context, call engine.DirectCall) (engine
 		nil, pathArgs)
 	// allowEmptyReport: a direct writer's deliverable is its worktree diff,
 	// not a report, so an empty report never fails the call.
-	launch, out, err := b.launchAndWait(ctx, call.OnLaunched, call.DispatchedAt, directDispatchLaunch(id, !call.Reattached), args, true)
+	launch, out, err := b.launchAndWaitRoute(ctx, call.OnLaunched, call.DispatchedAt, directDispatchLaunch(id, !call.Reattached), args, true, call.Model, call.Route)
 	if err != nil {
 		// The attempt stays open.
 		return engine.DirectOutcome{}, err
@@ -142,7 +142,7 @@ func (b *Backend) CorrectDirect(ctx context.Context, call engine.DirectCall, pre
 	}
 	// The repair turn's report is a short summary, not the deliverable, so an
 	// empty report never fails the turn.
-	out, err := b.waitSettled(ctx, launch.runID, b.cfg.Deadline, false, launch.turn, true)
+	out, err := b.waitSettledRoute(ctx, launch.runID, b.cfg.Deadline, false, launch.turn, true, call.Model, call.Route)
 	if err != nil {
 		// The attempt stays open and the live run stays registered so the
 		// Ctrl-C pause message lists it.

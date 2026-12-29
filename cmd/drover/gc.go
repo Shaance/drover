@@ -109,9 +109,11 @@ func parseAgeDuration(s string) (time.Duration, error) {
 }
 
 // runStamp is a run's age: meta.Finished, then meta.Started, then meta.json's
-// own mtime — never the run directory's, which any write inside the run
-// refreshes. A zero time means no timestamp was available (no readable
-// meta.json).
+// own mtime. Only when meta.json does not exist at all does it fall back to
+// the run directory's own mtime, so a brand-new run directory with no
+// meta.json yet still respects --older-than (an existing meta.json is never
+// dated by the directory, which any write inside the run refreshes). A zero
+// time means nothing was available (the run directory is gone).
 func runStamp(runDir string) time.Time {
 	if m, err := readMeta(runDir); err == nil {
 		for _, s := range []string{m.Finished, m.Started} {
@@ -121,6 +123,11 @@ func runStamp(runDir string) time.Time {
 		}
 	}
 	if fi, err := os.Lstat(metaPath(runDir)); err == nil {
+		return fi.ModTime().UTC()
+	} else if !os.IsNotExist(err) {
+		return time.Time{}
+	}
+	if fi, err := os.Lstat(runDir); err == nil {
 		return fi.ModTime().UTC()
 	}
 	return time.Time{}

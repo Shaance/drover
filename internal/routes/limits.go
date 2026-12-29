@@ -136,10 +136,10 @@ func (t *Table) ResolveLimit(alias string, route engine.Route, gw GatewayLimitsC
 		lim, explicit = t.limits[route.Model]
 	}
 	gwName := lim.GatewayModel
+	// The configured [gateway].executors list is authoritative: gateway limits
+	// never apply to an executor the table did not list, and a table with no
+	// [gateway] (nil Executors) has opted out of the gateway entirely.
 	gwExecutors := t.gateway.Executors
-	if gwExecutors == nil && len(gw.Models) > 0 {
-		gwExecutors = []string{"vibe"}
-	}
 	if explicit {
 		eff.Source = "routes"
 		eff.MaxConcurrent, eff.RPMLimit, eff.LaunchIntervalMs = lim.MaxConcurrent, lim.RPMLimit, lim.LaunchIntervalMs
@@ -342,6 +342,12 @@ func minPositive(a, b int) int {
 func DiscoverGatewayLimits(ctx context.Context, gw GatewayConfig, stateDir string, refresh bool) (GatewayLimitsCache, string) {
 	base := gw.ResolvedBaseURL()
 	if base == "" {
+		if refresh {
+			// An explicit refresh with no gateway to reach is a usage error,
+			// never a silent success: the caller asked for fresh limits and
+			// would otherwise report "ok" nothing happened.
+			return GatewayLimitsCache{Models: map[string]GatewayModelInfo{}}, "no gateway base_url configured: set [gateway] base_url in routes.toml or $LITELLM_BASE_URL"
+		}
 		return GatewayLimitsCache{Models: map[string]GatewayModelInfo{}}, ""
 	}
 	cached := ReadGatewayLimitsCache(stateDir)

@@ -69,22 +69,15 @@ func signalOf(limited bool, retryAfterSecs int) rateLimitSignal {
 	return rateLimitSignal{limited: true, retryAfter: after}
 }
 
-// waitSettled is waitSettledRoute for callers with no route in hand (the
-// direct pipeline): a rate-limited settlement still tags its error text, and
-// the cooldown callback fires for the route-named callers.
-func (b *Backend) waitSettled(ctx context.Context, runID string, timeout time.Duration, replayed bool, turn int, allowEmptyReport bool) (engine.Outcome, error) {
-	return b.waitSettledRoute(ctx, runID, timeout, replayed, turn, allowEmptyReport, engine.Route{})
-}
-
 // waitSettledRoute runs the read-only wait and the stop / fresh-read state
 // machine until a terminal state, then reads the report. A stop happens only
 // for a structured blocked or unknown state or a timed-out wait, and the
 // state is re-read after any stop. Every observation must name this attempt's
 // turn; notFound settles unresolved only for a replayed dispatch.
 // allowEmptyReport decides how a finished run with no usable report settles
-// (see settledReport). route is passed through only so a rate-limited
-// settlement can record its cooldown against the right model.
-func (b *Backend) waitSettledRoute(ctx context.Context, runID string, timeout time.Duration, replayed bool, turn int, allowEmptyReport bool, route engine.Route) (engine.Outcome, error) {
+// (see settledReport). alias and route are passed through only so a
+// rate-limited settlement can record its cooldown against the right model.
+func (b *Backend) waitSettledRoute(ctx context.Context, runID string, timeout time.Duration, replayed bool, turn int, allowEmptyReport bool, alias string, route engine.Route) (engine.Outcome, error) {
 	var w waitData
 	if err := b.observe(ctx, opWait, runID, &w, "--timeout", waitSeconds(timeout)); err != nil {
 		return engine.Outcome{}, err
@@ -106,7 +99,7 @@ func (b *Backend) waitSettledRoute(ctx context.Context, runID string, timeout ti
 	limited, after := w.rateLimited()
 	switch entry.State {
 	case "finished", "stopped", "failed":
-		return b.settledReport(ctx, runID, entry.State, turn, allowEmptyReport, route, signalOf(limited, after))
+		return b.settledReport(ctx, runID, entry.State, turn, allowEmptyReport, alias, route, signalOf(limited, after))
 	case "blocked", "unknown":
 		// Stop, then re-read whatever the stop did.
 	default:
@@ -118,7 +111,7 @@ func (b *Backend) waitSettledRoute(ctx context.Context, runID string, timeout ti
 	if err := b.stopRun(ctx, runID); err != nil {
 		return engine.Outcome{}, err
 	}
-	return b.freshRead(ctx, runID, turn, allowEmptyReport, route)
+	return b.freshRead(ctx, runID, turn, allowEmptyReport, alias, route)
 }
 
 // stopRun sends herder stop; its own failure is not fatal (the fresh read
@@ -131,7 +124,7 @@ func (b *Backend) stopRun(ctx context.Context, runID string) error {
 	return nil
 }
 
-func (b *Backend) freshRead(ctx context.Context, runID string, turn int, allowEmptyReport bool, route engine.Route) (engine.Outcome, error) {
+func (b *Backend) freshRead(ctx context.Context, runID string, turn int, allowEmptyReport bool, alias string, route engine.Route) (engine.Outcome, error) {
 	var st statusData
 	if err := b.observe(ctx, opStatus, runID, &st); err != nil {
 		return engine.Outcome{}, err
@@ -142,7 +135,7 @@ func (b *Backend) freshRead(ctx context.Context, runID string, turn int, allowEm
 	limited, after := st.rateLimited()
 	switch st.Observation.State {
 	case "finished", "stopped", "failed":
-		return b.settledReport(ctx, runID, st.Observation.State, turn, allowEmptyReport, route, signalOf(limited, after))
+		return b.settledReport(ctx, runID, st.Observation.State, turn, allowEmptyReport, alias, route, signalOf(limited, after))
 	}
 	return engine.Outcome{}, fmt.Errorf("herder run %s is still %s after stop; the attempt stays open for the next resume", runID, st.Observation.State)
 }
@@ -159,7 +152,7 @@ func (b *Backend) freshRead(ctx context.Context, runID string, turn int, allowEm
 // evidence. A stopped or failed run carrying the rate-limit signal prefixes
 // the outcome error with "rate_limited (HTTP 429): " and invokes
 // Config.OnRateLimit so the slot pool can cool the model down.
-func (b *Backend) settledReport(ctx context.Context, runID, state string, turn int, allowEmptyReport bool, route engine.Route, rl rateLimitSignal) (engine.Outcome, error) {
+func (b *Backend) settledReport(ctx context.Context, runID, state string, turn int, allowEmptyReport bool, alias string, route engine.Route, rl rateLimitSignal) (engine.Outcome, error) {
 	if err := b.checkPin(ctx); err != nil {
 		return engine.Outcome{}, fmt.Errorf("checkout pin: %w", err)
 	}
@@ -178,7 +171,7 @@ func (b *Backend) settledReport(ctx context.Context, runID, state string, turn i
 		if rl.limited {
 			errText = "rate_limited (HTTP 429): " + errText
 			if b.cfg.OnRateLimit != nil {
-				b.cfg.OnRateLimit(route, rl.retryAfter)
+				b.cfg.OnRateLimit(alias, route, rl.retryAfter)
 			}
 		}
 		return engine.Failed(text, runID, errText).WithUsage(usage), nil

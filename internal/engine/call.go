@@ -17,10 +17,13 @@ import (
 // from it at the run boundary, so neither pipeline's machinery can mix the
 // two call kinds.
 type attemptHeader struct {
-	Key, Path    string
-	Attempt      int
-	Label        string
-	Phase        string
+	Key, Path string
+	Attempt   int
+	Label     string
+	Phase     string
+	// Model is the script's requested model name, carried alongside the
+	// resolved Route so a per-model limit keyed by the alias still resolves.
+	Model        string
 	Route        Route
 	Kind         CallKind
 	DispatchedAt time.Time
@@ -49,7 +52,7 @@ type settleOutcome struct {
 // settled lines, otherwise by dispatching to the Executor. It returns the
 // value as JSON, whether the script should see None, and a workflow error.
 func (r *runner) answer(call Call) (json.RawMessage, bool, error) {
-	h := &attemptHeader{Key: call.Key, Path: call.Path, Label: call.Options.Label, Phase: call.Options.Phase, Route: call.Route, Kind: CallKindReview}
+	h := &attemptHeader{Key: call.Key, Path: call.Path, Label: call.Options.Label, Phase: call.Options.Phase, Model: call.Options.Model, Route: call.Route, Kind: CallKindReview}
 	return r.answerCall(h, []Status{StatusOK, StatusSchemaNull}, func(s *settleLine) error {
 		if err := r.writeArtifact(call, s.Report); err != nil {
 			return r.fail(err)
@@ -236,7 +239,7 @@ func (r *runner) acquireSlots(h *attemptHeader) (func(), error) {
 			}
 			continue
 		}
-		release, wait, reason, ok, err := r.cfg.Limiter.TryAcquire(h.Route)
+		release, wait, reason, ok, err := r.cfg.Limiter.TryAcquire(h.Model, h.Route)
 		if err != nil {
 			<-r.sem
 			return nil, err

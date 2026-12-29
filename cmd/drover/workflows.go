@@ -148,6 +148,14 @@ func refusePromptFileKeys(v any) error {
 				return err
 			}
 		}
+	case []map[string]any:
+		// TOML [[tasks]] / [[packets]] / [[cases]] / [[arms]] decode to
+		// []map[string]any, which a []any-only walk would skip entirely.
+		for _, child := range t {
+			if err := refusePromptFileKeys(child); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -158,6 +166,9 @@ func refusePromptFileKeys(v any) error {
 // later edit of the source file cannot change what a resume replays.
 func expandPromptFiles(doc map[string]any, baseDir, label string) error {
 	if err := pinPromptFile(doc, "prompt", baseDir, label); err != nil {
+		return err
+	}
+	if err := pinPromptFile(doc, "prompt_suffix", baseDir, label); err != nil {
 		return err
 	}
 	if syn, ok := doc["synthesizer"].(map[string]any); ok {
@@ -174,19 +185,33 @@ func expandPromptFiles(doc map[string]any, baseDir, label string) error {
 }
 
 // pinPromptFileItems expands <field>_file on each object of a list field.
+// Both list shapes the two args decoders produce are walked: JSON's []any and
+// TOML's []map[string]any, so a [[tasks]] table pins exactly like a JSON
+// array of objects.
 func pinPromptFileItems(raw any, field, list, baseDir, label string) error {
-	items, ok := raw.([]any)
-	if !ok {
-		return nil
-	}
-	for i, it := range items {
-		obj, ok := it.(map[string]any)
-		if !ok {
-			continue
-		}
-		if err := pinPromptFile(obj, field, baseDir, fmt.Sprintf("%s: %s[%d]", label, list, i)); err != nil {
+	for i, it := range promptFileObjects(raw) {
+		if err := pinPromptFile(it, field, baseDir, fmt.Sprintf("%s: %s[%d]", label, list, i)); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// promptFileObjects returns the object elements of a decoded list, in order,
+// skipping non-objects and handling both []any (JSON) and []map[string]any
+// (TOML array of tables).
+func promptFileObjects(raw any) []map[string]any {
+	switch items := raw.(type) {
+	case []any:
+		out := make([]map[string]any, 0, len(items))
+		for _, it := range items {
+			if obj, ok := it.(map[string]any); ok {
+				out = append(out, obj)
+			}
+		}
+		return out
+	case []map[string]any:
+		return items
 	}
 	return nil
 }
@@ -320,6 +345,25 @@ func buildArgs(vals map[string][]string, stdin io.Reader, repo string) (json.Raw
 			}
 			seen[k] = true
 			if flag == "arg" {
+				// A prompt_file / prompt_suffix_file flag is pinned like the
+				// same key in an --args file: the file's bytes land under
+				// prompt / prompt_suffix and the reference key is dropped,
+				// relative to the cwd. A collision with a prompt /
+				// prompt_suffix set by another flag is refused.
+				if k == "prompt_file" || k == "prompt_suffix_file" {
+					wrapper := map[string]any{k: v}
+					if err := expandPromptFiles(wrapper, "", "--arg "+k); err != nil {
+						return nil, err
+					}
+					for wk, wv := range wrapper {
+						if wk != k && seen[wk] {
+							return nil, fmt.Errorf("--arg %s: %s is already set by another flag", k, wk)
+						}
+						seen[wk] = true
+						merged[wk] = wv
+					}
+					continue
+				}
 				merged[k] = v
 				continue
 			}

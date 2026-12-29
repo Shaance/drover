@@ -43,7 +43,7 @@ func (l *fakeLimiter) occupy(model string) func() {
 	}
 }
 
-func (l *fakeLimiter) TryAcquire(route Route) (func(), time.Duration, string, bool, error) {
+func (l *fakeLimiter) TryAcquire(alias string, route Route) (func(), time.Duration, string, bool, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	capN, ok := l.caps[route.Model]

@@ -364,3 +364,45 @@ func slotHelper() {
 	fmt.Fprintln(os.Stderr, "helper: missing -- slot <stateDir> args")
 	os.Exit(2)
 }
+
+// TestRecordRateLimitWaitsForPaceLock: a 429 recorded while another holder
+// keeps pace.lock busy for a moment still lands, rather than being silently
+// dropped on the first contention check.
+func TestRecordRateLimitWaitsForPaceLock(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	pool := NewSlotPool(stateDir)
+	dir := pool.modelDir("alpha-model")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lf, err := os.OpenFile(paceLockPath(dir), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lf.Close()
+	if err := flockNB(lf); err != nil {
+		t.Fatalf("taking pace.lock: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pool.RecordRateLimit("alpha-model", time.Second)
+	}()
+	// Hold the lock a beat: the recorder must wait, not give up outright.
+	select {
+	case <-done:
+		t.Fatal("RecordRateLimit returned while pace.lock was held")
+	case <-time.After(150 * time.Millisecond):
+	}
+	unlock(lf)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RecordRateLimit never completed after pace.lock was released")
+	}
+	if snap := pool.Inspect("alpha-model", 0); snap.CooldownRemaining <= 0 || snap.Recent429s != 1 {
+		t.Errorf("after contention: cooldown=%d 429s=%d, want the recorded cooldown and 429", snap.CooldownRemaining, snap.Recent429s)
+	}
+}

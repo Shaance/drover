@@ -439,11 +439,21 @@ func TestGatewayDiscoveryLiteLLMParamsAndDefaults(t *testing.T) {
 	if got := gw.Models["provider/beta"].RPMLimit; got != 300 {
 		t.Errorf("provider/beta rpm = %d, want 300", got)
 	}
-	// ResolveLimit without [gateway] table still resolves vibe against cached models, skipping zero-RPM suffix matches.
-	tbl := &Table{byModel: map[string]entry{"alpha": {executor: "vibe", model: "alpha"}}}
+	// ResolveLimit applies the cached models only to the executors the
+	// table's [gateway].executors names, skipping zero-RPM suffix matches.
+	tbl := &Table{
+		byModel: map[string]entry{"alpha": {executor: "vibe", model: "alpha"}},
+		gateway: GatewayConfig{Executors: []string{"vibe"}},
+	}
 	eff := tbl.ResolveLimit("alpha", engine.Route{Executor: "vibe", Model: "alpha"}, gw)
 	if eff.RPMLimit != 60 || eff.MaxConcurrent != 6 || eff.Source != "gateway" {
 		t.Errorf("ResolveLimit(alpha) = %+v, want rpm=60 max_concurrent=6 source=gateway", eff)
+	}
+	// Without a [gateway] table (nil Executors) the cached models never apply:
+	// an unconfigured table has opted out of the gateway.
+	bare := &Table{byModel: map[string]entry{"alpha": {executor: "vibe", model: "alpha"}}}
+	if got := bare.ResolveLimit("alpha", engine.Route{Executor: "vibe", Model: "alpha"}, gw); got.Source != "unlimited" || got.RPMLimit != 0 {
+		t.Errorf("ResolveLimit without [gateway] = %+v, want unlimited (nil executors is authoritative)", got)
 	}
 }
 

@@ -30,13 +30,15 @@ type Resolver interface {
 }
 
 // SlotLimiter is the optional cross-run per-model concurrency pool the engine
-// arbitrates against when Config.Limiter is set. TryAcquire must be
-// non-blocking: it returns a release func and ok true only when a slot is
-// held. wait and reason describe why the attempt cannot launch yet; the
-// engine releases the run-level cap slot before sleeping, so a saturated
-// model never starves a healthy one in a mixed swarm.
+// arbitrates against when Config.Limiter is set. alias is the script's
+// requested model name and route its resolved executor/model: a limit may be
+// keyed by either, so both travel together. TryAcquire must be non-blocking:
+// it returns a release func and ok true only when a slot is held. wait and
+// reason describe why the attempt cannot launch yet; the engine releases the
+// run-level cap slot before sleeping, so a saturated model never starves a
+// healthy one in a mixed swarm.
 type SlotLimiter interface {
-	TryAcquire(route Route) (release func(), wait time.Duration, reason string, ok bool, err error)
+	TryAcquire(alias string, route Route) (release func(), wait time.Duration, reason string, ok bool, err error)
 }
 
 // Options are the agent() keyword options. Label, Phase and Artifact are not
@@ -202,8 +204,11 @@ type DirectCall struct {
 	Reattached   bool
 	Prompt       string
 	Label, Phase string
-	Route        Route
-	Direct       DirectSpec
+	// Model is the script's requested model name (implement(model=...)), the
+	// alias a per-model limit may be keyed by.
+	Model  string
+	Route  Route
+	Direct DirectSpec
 	// OnLaunched is Call's hook, wired by the engine before RunDirect.
 	OnLaunched func(runRef string)
 }

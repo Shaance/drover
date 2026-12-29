@@ -1006,6 +1006,7 @@
     if (state.view !== 'overview') return;
     const before = renderSlotsStrip();
     await loadLimitsFromAPI();
+    if (state.view !== 'overview') return;
     if (renderSlotsStrip() !== before) renderOverview({ preserveSearchFocus: true });
   }
 

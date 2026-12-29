@@ -76,17 +76,20 @@ func cmdLimits(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
-	gwCfg := table.Gateway()
 	// Gateway discovery is opt-in through a [gateway] table: without one the
-	// ambient $LITELLM_BASE_URL is never contacted and the cache, if any, is
-	// not consulted. With one, an explicit --refresh forces the fetch and a
-	// failure is fatal; without --refresh the failure is reported only.
+	// ambient $LITELLM_BASE_URL is never contacted and no cached gateway
+	// limits are consulted, so `drover limits` shows exactly what `drover run`
+	// enforces. --refresh without a gateway is a usage error rather than a
+	// silent no-op.
+	if cli.Refresh && !table.GatewayConfigured() {
+		return fail(stderr, 1, "drover limits: --refresh requires a [gateway] section in routes.toml (with base_url or $LITELLM_BASE_URL)")
+	}
 	var gw routes.GatewayLimitsCache
 	var fetchErr string
-	if table.GatewayConfigured() || cli.Refresh {
-		gw, fetchErr = routes.DiscoverGatewayLimits(context.Background(), gwCfg, stateDirPath, cli.Refresh)
+	if table.GatewayConfigured() {
+		gw, fetchErr = routes.DiscoverGatewayLimits(context.Background(), table.Gateway(), stateDirPath, cli.Refresh)
 	} else {
-		gw = routes.ReadGatewayLimitsCache(stateDirPath)
+		gw = cachedGatewayLimits(table, stateDirPath)
 	}
 	rows := buildLimitRows(table, gw, proc.NewSlotPool(stateDirPath))
 	if cli.JSON {
@@ -114,6 +117,22 @@ func gwURL(table *routes.Table) string {
 	return table.Gateway().ResolvedBaseURL()
 }
 
+// cachedGatewayLimits is the read-only gateway limits view shared by
+// `drover limits` (when not fetching) and GET /api/limits: empty when
+// routes.toml carries no [gateway] table, and empty when the cached snapshot
+// names a different gateway than the configured one. Nothing `drover run`
+// would not enforce is ever projected.
+func cachedGatewayLimits(table *routes.Table, stateDir string) routes.GatewayLimitsCache {
+	if !table.GatewayConfigured() {
+		return routes.GatewayLimitsCache{}
+	}
+	cached := routes.ReadGatewayLimitsCache(stateDir)
+	if cached.BaseURL != table.Gateway().ResolvedBaseURL() {
+		return routes.GatewayLimitsCache{}
+	}
+	return cached
+}
+
 // printLimitsTable prints the aligned MODEL/RPM/SLOTS/COOLDOWN/429s(5m)/SOURCE
 // table for the TTY view.
 func printLimitsTable(w io.Writer, rows []limitsRow) {
@@ -134,13 +153,13 @@ func printLimitsTable(w io.Writer, rows []limitsRow) {
 		slots[i] = fmt.Sprintf("%d/%s", r.ActiveSlots, limitCapText(r.MaxConcurrent))
 		cooldowns[i] = limitCooldownText(r.CooldownS)
 	}
-	fmt.Fprintf(w, "%-*s  %5s  %-8s  %-8s  %6s  %-*s\n", modelW, "MODEL", "RPM", "SLOTS", "COOLDOWN", "429s(5m)", sourceW, "SOURCE")
+	fmt.Fprintf(w, "%-*s  %9s  %-8s  %-8s  %8s  %-*s\n", modelW, "MODEL", "RPM", "SLOTS", "COOLDOWN", "429s(5m)", sourceW, "SOURCE")
 	for i, r := range rows {
 		rpm := "unlimited"
 		if r.RPM > 0 {
 			rpm = fmt.Sprintf("%d", r.RPM)
 		}
-		fmt.Fprintf(w, "%-*s  %5s  %-8s  %-8s  %6d  %-*s\n",
+		fmt.Fprintf(w, "%-*s  %9s  %-8s  %-8s  %8d  %-*s\n",
 			modelW, r.Model, rpm, slots[i], cooldowns[i], r.Recent429s, sourceW, r.Source)
 	}
 }
@@ -175,7 +194,7 @@ func (s *webServer) handleLimits(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, limitsEnvelope{FetchError: err.Error(), Models: []limitsRow{}})
 		return
 	}
-	gw := routes.ReadGatewayLimitsCache(s.stateDir)
+	gw := cachedGatewayLimits(table, s.stateDir)
 	rows := buildLimitRows(table, gw, proc.NewSlotPool(s.stateDir))
 	respondJSON(w, limitsEnvelope{GatewayURL: gwURL(table), FetchedAt: gw.FetchedAt, Models: rows})
 }
@@ -206,21 +225,23 @@ func newLimitsFor(table *routes.Table, stateDirPath string, disabled bool) *limi
 	return c
 }
 
-// TryAcquire resolves the route's canonical slot key and effective limit and
-// asks the pool for one slot. An unlimited route (no [limits] entry and no
-// gateway match) acquires nothing: it honours only the run-level cap.
-func (c *limitsContext) TryAcquire(route engine.Route) (func(), time.Duration, string, bool, error) {
-	eff := c.table.ResolveLimit(route.Model, route, c.gw)
+// TryAcquire resolves the alias's canonical slot key and effective limit and
+// asks the pool for one slot. alias is the script's requested model name and
+// route its resolved executor/model: a limit may be keyed by either. An
+// unlimited route (no [limits] entry and no gateway match) acquires nothing:
+// it honours only the run-level cap.
+func (c *limitsContext) TryAcquire(alias string, route engine.Route) (func(), time.Duration, string, bool, error) {
+	eff := c.table.ResolveLimit(alias, route, c.gw)
 	if eff.MaxConcurrent == 0 && eff.RPMLimit == 0 && eff.LaunchIntervalMs == 0 {
 		return func() {}, 0, "", true, nil
 	}
 	return c.pool.TryAcquire(eff.SlotKey, eff.MaxConcurrent, eff.LaunchIntervalMs)
 }
 
-// RecordRateLimit records one HTTP 429 against the route's canonical slot
-// key so the next attempt of that model cools down.
-func (c *limitsContext) RecordRateLimit(route engine.Route, retryAfter time.Duration) {
-	eff := c.table.ResolveLimit(route.Model, route, c.gw)
+// RecordRateLimit records one HTTP 429 against the alias's canonical slot key
+// so the next attempt of that model cools down.
+func (c *limitsContext) RecordRateLimit(alias string, route engine.Route, retryAfter time.Duration) {
+	eff := c.table.ResolveLimit(alias, route, c.gw)
 	c.pool.RecordRateLimit(eff.SlotKey, retryAfter)
 }
 

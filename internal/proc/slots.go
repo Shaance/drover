@@ -153,8 +153,7 @@ func (p *SlotPool) TryAcquire(modelKey string, maxConcurrent, launchIntervalMs i
 		var once sync.Once
 		return func() {
 			once.Do(func() {
-				// Free the slot and clear the stagger the hold imposed, so
-				// the next launch is paced from this release, not the stale
+				// Free the flock slot; the launch stagger stays anchored to
 				// acquisition time.
 				unlockAndClose(f)
 			})
@@ -167,7 +166,11 @@ func (p *SlotPool) TryAcquire(modelKey string, maxConcurrent, launchIntervalMs i
 // RecordRateLimit records one HTTP 429 for the model: under pace.lock it
 // appends now to the 5m sliding window (capped at 64 entries) and extends the
 // cooldown to at least now + clamp(retryAfter, 15s, 60s), defaulting to 30s
-// when retryAfter <= 0. A failure is ignored: cooldown is advisory.
+// when retryAfter <= 0. The pace.lock hold blocks rather than giving up on
+// contention: pace.lock is only ever held for the length of one small
+// read-modify-write, so waiting a moment beats silently dropping a cooldown an
+// operator or sibling run is relying on. A write failure is still ignored:
+// cooldown is advisory.
 func (p *SlotPool) RecordRateLimit(modelKey string, retryAfter time.Duration) {
 	dir := p.modelDir(modelKey)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -178,7 +181,7 @@ func (p *SlotPool) RecordRateLimit(modelKey string, retryAfter time.Duration) {
 		return
 	}
 	defer lf.Close()
-	if err := flockNB(lf); err != nil {
+	if err := unix.Flock(int(lf.Fd()), unix.LOCK_EX); err != nil {
 		return
 	}
 	defer unlock(lf)

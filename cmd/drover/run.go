@@ -575,6 +575,9 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, 1, "writing meta.json: %v", err)
 	}
 	lim := newLimitsFor(table, stateDir, cli.NoGlobalCap)
+	if lim != nil && lim.Warning() != "" {
+		fmt.Fprintf(stderr, "drover: warning: gateway limits unavailable: %s\n", lim.Warning())
+	}
 	return startAndExecute(m, runDir, table, deadline, verifyDeadline, script, argsJSON, modules, "", lim, stdout, stderr, liveOpts{})
 }
 

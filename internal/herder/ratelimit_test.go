@@ -27,12 +27,13 @@ type rateLimitRecorder struct {
 }
 
 type rateLimitCall struct {
+	alias string
 	route engine.Route
 	after time.Duration
 }
 
-func (r *rateLimitRecorder) record(route engine.Route, after time.Duration) {
-	r.calls = append(r.calls, rateLimitCall{route: route, after: after})
+func (r *rateLimitRecorder) record(alias string, route engine.Route, after time.Duration) {
+	r.calls = append(r.calls, rateLimitCall{alias: alias, route: route, after: after})
 }
 
 func (r *rateLimitRecorder) count() int { return len(r.calls) }
@@ -189,7 +190,9 @@ func TestRateLimitedDirectOutcome(t *testing.T) {
 	b, _, _ := newDirectBackend(t, repo, head, sc, nil, 0)
 	rec := &rateLimitRecorder{}
 	b.cfg.OnRateLimit = rec.record
-	out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
+	call := directCall(t, head, 1, "true")
+	call.Model = "fast"
+	out, err := b.RunDirect(context.Background(), call)
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)
 	}
@@ -204,5 +207,11 @@ func TestRateLimitedDirectOutcome(t *testing.T) {
 	}
 	if got := rec.calls[0].after; got != 20*time.Second {
 		t.Errorf("retryAfter = %v, want 20s", got)
+	}
+	if got := rec.calls[0].route; got.Model != "m" || got.Executor != "vibe" {
+		t.Errorf("route = %+v, want the call's route", got)
+	}
+	if got := rec.calls[0].alias; got != "fast" {
+		t.Errorf("alias = %q, want the call's requested model %q", got, "fast")
 	}
 }

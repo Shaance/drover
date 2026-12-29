@@ -420,3 +420,45 @@ func TestCmdGCForceRefusesLiveRun(t *testing.T) {
 	}
 	_ = dir
 }
+
+// TestCmdGCPreMetaDirRespectsAge: a brand-new run directory with no meta.json
+// yet (the window between mkdir and the first meta write) is dated by the
+// directory's own mtime, so --older-than still protects it under --force
+// instead of an unstamped directory being treated as infinitely old.
+func TestCmdGCPreMetaDirRespectsAge(t *testing.T) {
+	_, dir := gcRunEnv(t)
+	bare := filepath.Join(dir, "20260101-000000-aaaa")
+	if err := os.MkdirAll(bare, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A pre-meta dir with an old mtime is past --older-than: it is eligible.
+	old := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(bare, old, old); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, code := runGC("--older-than", "24h", "--keep", "0", "--force", "--json")
+	if code != 0 {
+		t.Fatalf("gc --force exit %d stderr %q", code, stderr)
+	}
+	res := decodeGC(t, stdout)
+	if len(res.Removed) != 1 || res.Removed[0].RunID != "20260101-000000-aaaa" {
+		t.Errorf("removed %+v, want the aged pre-meta dir gone", res.Removed)
+	}
+
+	// A fresh pre-meta dir is inside --older-than and must survive --force.
+	fresh := filepath.Join(dir, "20260101-000000-bbbb")
+	if err := os.MkdirAll(fresh, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, code = runGC("--older-than", "24h", "--keep", "0", "--force", "--json")
+	if code != 0 {
+		t.Fatalf("gc --force exit %d stderr %q", code, stderr)
+	}
+	res = decodeGC(t, stdout)
+	if len(res.Removed) != 0 {
+		t.Errorf("removed %+v, want the fresh pre-meta dir kept inside --older-than", res.Removed)
+	}
+	if _, err := os.Lstat(fresh); err != nil {
+		t.Errorf("fresh pre-meta dir removed: %v", err)
+	}
+}
