@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
+	"github.com/Shaance/drover/internal/engine"
 	"github.com/Shaance/drover/workflows"
 )
 
@@ -70,6 +71,19 @@ func resolveWorkflow(repo, scriptArg string, stderr io.Writer) (src []byte, scri
 		return data, filename, "builtin", nil
 	}
 	return nil, "", "", fmt.Errorf("unknown workflow %q; built-ins: %s", scriptArg, strings.Join(workflows.BuiltinNames(), ", "))
+}
+
+// moduleLookup returns an engine.ModuleLookup backed by the embedded
+// workflows.ModuleSource, so load("@drover/<name>") resolves strictly from
+// embedded built-ins and the shared library (workflows/lib/) — never from
+// repo or user override directories, which can never hijack a @drover/
+// specifier. run.go wires this into engine.Config.ModuleLookup so built-in
+// workflows that load("@drover/lib", ...) work immediately; the same lookup
+// feeds ResolveModules for metaVersion = 3 module snapshotting.
+func moduleLookup() engine.ModuleLookup {
+	return func(name string) ([]byte, string, bool) {
+		return workflows.ModuleSource(name)
+	}
 }
 
 // decodeArgsInto decodes one JSON or TOML args document into dst's keys. The

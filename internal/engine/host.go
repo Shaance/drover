@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"go.starlark.net/starlark"
+	"go.starlark.net/syntax"
 )
 
 // maxSteps bounds each Starlark thread so a runaway loop ends the workflow
@@ -16,12 +17,32 @@ const maxSteps = 1 << 20
 // host is the Starlark side of the engine: predeclared builtins, per-thread
 // call-tree paths and the module load / main() invocation.
 type host struct {
-	r       *runner
-	loading bool // true while the module body executes; no fanout exists yet
+	r *runner
+	// loading counts the module bodies currently executing (root script plus
+	// any nested load() init): >0 means no fanout exists yet, so every flow
+	// builtin (agent, implement, parallel, pipeline, phase, plan) fails.
+	// Only ever touched on the single goroutine running prog.Init, so no
+	// synchronization is needed.
+	loading int
 	args    json.RawMessage
 	// planDeclared latches the first plan() call: a resume replays the script
 	// and would call plan() again, but the first declaration wins.
 	planDeclared bool
+
+	// Module loading state, set by run() from Config.Modules before the root
+	// program initializes. modules maps a canonical module ID
+	// ("@drover/lib" or "./helpers/a.star") to its source; programs holds the
+	// compiled module programs; cache memoizes each module's init result so
+	// repeated loads return the same frozen globals or the same error.
+	modules  map[string][]byte
+	programs map[string]*starlark.Program
+	cache    map[string]*moduleEntry
+}
+
+// moduleEntry is one loaded module's memoized init result.
+type moduleEntry struct {
+	globals starlark.StringDict
+	err     error
 }
 
 // threadState is a thread's position in the call tree, its per-builtin call
@@ -53,6 +74,7 @@ func newHost(r *runner, args json.RawMessage) *host {
 
 func (h *host) newThread(parent *starlark.Thread, path string) *starlark.Thread {
 	t := &starlark.Thread{Name: path}
+	t.Load = h.loadModule
 	ancestors := map[string]string{}
 	var phase string
 	var scope *pathScope
@@ -75,6 +97,16 @@ func (h *host) newThread(parent *starlark.Thread, path string) *starlark.Thread 
 	t.OnMaxSteps = func(th *starlark.Thread) {
 		th.Cancel(fmt.Sprintf("step limit of %d exceeded", maxSteps))
 	}
+	return t
+}
+
+// newModuleThread creates the thread a loaded module's top-level code runs
+// on. It carries the module's canonical ID so the Load callback can resolve
+// nested relative specifiers against the importing module's directory.
+func (h *host) newModuleThread(canonID string) *starlark.Thread {
+	t := h.newThread(nil, "load "+canonID)
+	t.SetLocal("canonID", canonID)
+	t.Print = func(_ *starlark.Thread, msg string) { h.r.prog.Printf("print: %s\n", msg) }
 	return t
 }
 
@@ -129,18 +161,118 @@ func (h *host) predeclared() (starlark.StringDict, error) {
 	}, nil
 }
 
+// modulePredeclared returns the predeclared globals for a loaded module's
+// top-level pass. Unlike the root script's predeclared, modules get no
+// "args" (their exports take explicit config dicts) and no "plan" (only
+// main() declares the pipeline tree). The flow builtins are present but
+// fail at call time while h.loading > 0, so a module that calls agent() or
+// parallel() at its top level fails closed.
+func (h *host) modulePredeclared() starlark.StringDict {
+	return starlark.StringDict{
+		"agent":     starlark.NewBuiltin("agent", h.agent),
+		"implement": starlark.NewBuiltin("implement", h.implement),
+		"parallel":  starlark.NewBuiltin("parallel", h.parallel),
+		"pipeline":  starlark.NewBuiltin("pipeline", h.pipeline),
+		"phase":     starlark.NewBuiltin("phase", h.phase),
+		"log":       starlark.NewBuiltin("log", h.log),
+	}
+}
+
+// isModulePredeclared reports the module surface names to the resolver: the
+// root script's predeclared minus "args" and "plan".
+func isModulePredeclared(name string) bool {
+	switch name {
+	case "agent", "implement", "parallel", "pipeline", "phase", "log":
+		return true
+	}
+	return false
+}
+
+// loadModule is the starlark.Thread.Load callback. It resolves the raw
+// specifier against the importing module's canonical ID (carried as a
+// thread local), then returns the memoized init result for the canonical
+// module. Module init runs a pure top-level pass: no args, no plan,
+// h.loading incremented so every flow builtin fails, maxSteps enforced,
+// staticChecks with requireMain=false, and every exported global frozen via
+// freezeForSharing before caching.
+func (h *host) loadModule(thread *starlark.Thread, spec string) (starlark.StringDict, error) {
+	if h.modules == nil {
+		return nil, fmt.Errorf("load %q: no modules configured on Config.Modules", spec)
+	}
+	// The importer's canonical ID: the root script's main thread carries
+	// "" (rootModuleID); module threads carry their own canonical ID.
+	importer, _ := thread.Local("canonID").(string)
+	canonID, err := resolveLoadSpecifier(spec, importer)
+	if err != nil {
+		return nil, err
+	}
+	if entry, ok := h.cache[canonID]; ok {
+		return entry.globals, entry.err
+	}
+	src, ok := h.modules[canonID]
+	if !ok {
+		return nil, fmt.Errorf("load %q: module %q was not pre-resolved by ResolveModules", spec, canonID)
+	}
+	// Compile the module. Parse and resolve errors fail here, before any
+	// execution.
+	prog, ok := h.programs[canonID]
+	if !ok {
+		file, p, err := starlark.SourceProgramOptions(&syntax.FileOptions{}, canonID, src, isModulePredeclared)
+		if err != nil {
+			h.cache[canonID] = &moduleEntry{err: err}
+			return nil, err
+		}
+		if err := staticChecks(h.r.cfg, file, false); err != nil {
+			h.cache[canonID] = &moduleEntry{err: err}
+			return nil, err
+		}
+		prog = p
+		if h.programs == nil {
+			h.programs = make(map[string]*starlark.Program)
+		}
+		h.programs[canonID] = prog
+	}
+	// Execute the module's top-level code on its own thread, with h.loading
+	// incremented so every flow builtin fails closed.
+	mt := h.newModuleThread(canonID)
+	h.loading++
+	globals, err := prog.Init(mt, h.modulePredeclared())
+	h.loading--
+	if err != nil {
+		err = fmt.Errorf("load %q: %s", spec, errText(err))
+		h.cache[canonID] = &moduleEntry{err: err}
+		return nil, err
+	}
+	// Freeze every exported global before caching: module globals are
+	// shared with every script thread that loads this module.
+	for _, v := range globals {
+		if err := freezeForSharing(v); err != nil {
+			h.cache[canonID] = &moduleEntry{err: err}
+			return nil, fmt.Errorf("load %q: %w", spec, err)
+		}
+	}
+	h.cache[canonID] = &moduleEntry{globals: globals}
+	return globals, nil
+}
+
 // run executes the compiled module (with the dispatching builtins disabled
 // while it loads), then calls main() and encodes its return value as JSON.
-func (h *host) run(prog *starlark.Program) (json.RawMessage, error) {
+func (h *host) run(prog *starlark.Program, modules map[string][]byte) (json.RawMessage, error) {
+	h.modules = modules
+	if modules != nil {
+		h.cache = make(map[string]*moduleEntry)
+		h.programs = make(map[string]*starlark.Program)
+	}
 	pre, err := h.predeclared()
 	if err != nil {
 		return nil, err
 	}
 	main := h.newThread(nil, "main")
+	main.SetLocal("canonID", rootModuleID)
 	main.Print = func(_ *starlark.Thread, msg string) { h.r.prog.Printf("print: %s\n", msg) }
-	h.loading = true
+	h.loading++
 	globals, err := prog.Init(main, pre)
-	h.loading = false
+	h.loading--
 	if err != nil {
 		return nil, fmt.Errorf("%s", errText(err))
 	}

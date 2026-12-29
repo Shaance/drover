@@ -60,7 +60,7 @@ func unpackAgentArgs(args starlark.Tuple, kwargs []starlark.Tuple, t *starlark.T
 }
 
 func (h *host) agent(t *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
-	if h.loading {
+	if h.loading > 0 {
 		return nil, h.r.fail(fmt.Errorf("agent() called while the module is loading; call it from main()"))
 	}
 	if err := h.flowGuard(t, "agent"); err != nil {

@@ -215,11 +215,12 @@ func newHarness(t *testing.T, argsJSON string, reports, fixes map[string]string,
 	h := &harness{t: t, script: script, args: []byte(argsJSON), progress: &bytes.Buffer{}}
 	h.fake = &fakeExec{reports: reports, fixes: fixes, statuses: statuses}
 	h.cfg = engine.Config{
-		RunDir:   filepath.Join(dir, "run"),
-		WorkDir:  filepath.Join(dir, "work"),
-		Exec:     h.fake,
-		Routes:   fakeResolver{},
-		Progress: h.progress,
+		RunDir:       filepath.Join(dir, "run"),
+		WorkDir:      filepath.Join(dir, "work"),
+		Exec:         h.fake,
+		Routes:       fakeResolver{},
+		Progress:     h.progress,
+		ModuleLookup: ModuleSource,
 	}
 	return h
 }

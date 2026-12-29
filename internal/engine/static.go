@@ -9,12 +9,14 @@ import (
 )
 
 // staticChecks validates the resolved script before anything is created in
-// RunDir: a top-level def main() with no parameters, and every literal
-// agent(...) or implement(...) call that resolves to the predeclared builtin
-// (arity, no *args/**kwargs, allowed options, model present, literal
-// model/effort resolvable). Calls to a local or parameter named agent or
-// implement are left to the call-time checks.
-func staticChecks(cfg Config, f *syntax.File) error {
+// RunDir: when requireMain is true (the root workflow script), a top-level
+// def main() with no parameters; and every literal agent(...) or
+// implement(...) call that resolves to the predeclared builtin (arity, no
+// *args/**kwargs, allowed options, model present, literal model/effort
+// resolvable). Calls to a local or parameter named agent or implement are
+// left to the call-time checks. Loaded modules pass requireMain=false: they
+// export helpers, not a main() entry point.
+func staticChecks(cfg Config, f *syntax.File, requireMain bool) error {
 	var errs []error
 	haveMain := false
 	for _, stmt := range f.Stmts {
@@ -25,7 +27,7 @@ func staticChecks(cfg Config, f *syntax.File) error {
 			}
 		}
 	}
-	if !haveMain {
+	if requireMain && !haveMain {
 		errs = append(errs, fmt.Errorf("%s: workflow must define main()", f.Path))
 	}
 	syntax.Walk(f, func(n syntax.Node) bool {

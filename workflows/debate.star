@@ -4,6 +4,11 @@
 # positions to challenge; an optional synthesizer then reads both rounds and
 # produces the final synthesis.
 #
+# Composable: load("@drover/debate", "run_debate") exports run_debate(cfg),
+# which takes an explicit config dict (the same shape as args) and never
+# reads the module global args. main() is the thin standalone wrapper:
+# run_debate(args).
+#
 # artifact_dir must be ignored or excluded from git (for example
 # .vibe-council/ in .git/info/exclude): drover's checkout pin counts
 # untracked files that are not ignored, so artifacts written inside the
@@ -26,19 +31,21 @@
 # "round2": [...], "synthesis": {"model", "label", "status", "artifact",
 # "value"} or None}. status is "ok", or "incomplete" when the call returned
 # no value; artifact is null when artifact_dir is omitted.
+load("@drover/lib", "check_name")
+
 DEFAULT_CONTRACT = "Read-only: do not edit any file. Put the full position in your final message; drover saves it as your artifact."
 
-def brief_section():
+def _brief_section(cfg):
     parts = []
-    if args.get("prompt"):
-        parts.append(args["prompt"])
-    if args.get("brief_path"):
-        parts.append("Read the brief at " + args["brief_path"] + " in the checkout before answering.")
+    if cfg.get("prompt"):
+        parts.append(cfg["prompt"])
+    if cfg.get("brief_path"):
+        parts.append("Read the brief at " + cfg["brief_path"] + " in the checkout before answering.")
     if not parts:
         fail("debate: args needs prompt or brief_path")
     return "\n\n".join(parts)
 
-def entry(model, label, artifact, value):
+def _entry(model, label, artifact, value):
     return {
         "model": model,
         "label": label,
@@ -47,28 +54,20 @@ def entry(model, label, artifact, value):
         "value": value,
     }
 
-# _check_name keeps labels out of artifact paths: filepath.Join cleans "/",
-# "\\", ".." and NUL away, so distinct raw labels could otherwise normalize to
-# the same destination file and overwrite review evidence.
-def _check_name(label):
-    for bad in ["/", "\\", "..", "\x00"]:
-        if bad in label:
-            fail("debate: member label " + label + " contains a forbidden path character")
-
-def thunk(prompt, model, effort, schema, label, artifact):
+def _thunk(prompt, model, effort, schema, label, artifact):
     return lambda: agent(prompt, model=model, effort=effort, schema=schema, label=label, artifact=artifact)
 
-def main():
+def run_debate(cfg):
     plan(["round-1", "round-2", "synthesis?"])
     phase("round-1")
-    brief = brief_section()
-    members = args.get("members")
+    brief = _brief_section(cfg)
+    members = cfg.get("members")
     if not members or len(members) < 2:
         fail("debate: args needs at least 2 members")
-    default_effort = args.get("default_effort") or ""
-    contract = args.get("contract") or DEFAULT_CONTRACT
-    artifact_dir = args.get("artifact_dir") or ""
-    syn = args.get("synthesizer")
+    default_effort = cfg.get("default_effort") or ""
+    contract = cfg.get("contract") or DEFAULT_CONTRACT
+    artifact_dir = cfg.get("artifact_dir") or ""
+    syn = cfg.get("synthesizer")
     labels = {}
     seen_artifacts = {}
     meta = []
@@ -76,7 +75,7 @@ def main():
         if not m.get("model") or not m.get("role"):
             fail("debate: every member needs model and role")
         label = m.get("label") or m["model"]
-        _check_name(label)
+        check_name("debate", "member label", label)
         if label in labels:
             fail("debate: duplicate member label " + label)
         labels[label] = True
@@ -112,7 +111,7 @@ def main():
             contract,
             "Round 1: state your independent position on the brief. You cannot see the other members' positions yet.",
         ])
-        thunks.append(thunk(prompt, m["model"], effort, None, "r1-" + label, a1))
+        thunks.append(_thunk(prompt, m["model"], effort, None, "r1-" + label, a1))
     r1 = parallel(thunks)
     # Round 2: cross-examination on the OTHER members' positions only.
     phase("round-2")
@@ -134,7 +133,7 @@ def main():
                 blocks.append(olabel + " (" + om["role"] + "): no position (Round 1 incomplete)")
             else:
                 blocks.append(olabel + " (" + om["role"] + "):\n" + str(r1[j]))
-        thunks.append(thunk("\n\n".join(blocks), m["model"], effort, None, "r2-" + label, a2))
+        thunks.append(_thunk("\n\n".join(blocks), m["model"], effort, None, "r2-" + label, a2))
     r2 = parallel(thunks)
     synthesis = None
     if syn_meta != None:
@@ -153,8 +152,11 @@ def main():
             blocks.append("Round 1, " + label + " (" + m["role"] + "): " + (str(r1[i]) if r1[i] != None else "no position (incomplete)"))
             blocks.append("Round 2, " + label + " (" + m["role"] + "): " + (str(r2[i]) if r2[i] != None else "no position (incomplete)"))
         value = agent("\n\n".join(blocks), model=syn["model"], effort=syn_effort,
-            schema=args.get("schema"), label=syn_label, artifact=syn_artifact)
-        synthesis = entry(syn["model"], syn_label, syn_artifact, value)
-    round1 = [entry(meta[i][0]["model"], meta[i][1], meta[i][2], r1[i]) for i in range(len(meta))]
-    round2 = [entry(meta[i][0]["model"], meta[i][1], meta[i][3], r2[i]) for i in range(len(meta))]
+            schema=cfg.get("schema"), label=syn_label, artifact=syn_artifact)
+        synthesis = _entry(syn["model"], syn_label, syn_artifact, value)
+    round1 = [_entry(meta[i][0]["model"], meta[i][1], meta[i][2], r1[i]) for i in range(len(meta))]
+    round2 = [_entry(meta[i][0]["model"], meta[i][1], meta[i][3], r2[i]) for i in range(len(meta))]
     return {"round1": round1, "round2": round2, "synthesis": synthesis}
+
+def main():
+    return run_debate(args)

@@ -96,12 +96,13 @@ func newDirectRun(t *testing.T, name, argsJSON string, outcomes map[string]engin
 	h := &directRun{t: t, code: code, name: name, args: json.RawMessage(argsJSON), progress: &bytes.Buffer{}}
 	h.fake = &directFake{outcomes: outcomes, reports: reports, statuses: statuses}
 	h.cfg = engine.Config{
-		RunDir:   filepath.Join(dir, "run"),
-		WorkDir:  filepath.Join(dir, "work"),
-		BaseSHA:  waveBaseSHA,
-		Exec:     h.fake,
-		Routes:   fakeResolver{},
-		Progress: h.progress,
+		RunDir:       filepath.Join(dir, "run"),
+		WorkDir:      filepath.Join(dir, "work"),
+		BaseSHA:      waveBaseSHA,
+		Exec:         h.fake,
+		Routes:       fakeResolver{},
+		Progress:     h.progress,
+		ModuleLookup: ModuleSource,
 	}
 	return h
 }

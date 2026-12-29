@@ -80,12 +80,13 @@ func newWaveRun(t *testing.T, argsJSON string, outcomes map[string]engine.Direct
 	h := &waveRun{t: t, code: code, args: json.RawMessage(argsJSON), progress: &bytes.Buffer{}}
 	h.fake = &waveFake{outcomes: outcomes, reports: reports}
 	h.cfg = engine.Config{
-		RunDir:   filepath.Join(dir, "run"),
-		WorkDir:  filepath.Join(dir, "work"),
-		BaseSHA:  waveBaseSHA,
-		Exec:     h.fake,
-		Routes:   fakeResolver{},
-		Progress: h.progress,
+		RunDir:       filepath.Join(dir, "run"),
+		WorkDir:      filepath.Join(dir, "work"),
+		BaseSHA:      waveBaseSHA,
+		Exec:         h.fake,
+		Routes:       fakeResolver{},
+		Progress:     h.progress,
+		ModuleLookup: ModuleSource,
 	}
 	return h
 }

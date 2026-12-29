@@ -6,6 +6,11 @@
 # pin counts untracked files, so artifacts inside the reviewed checkout would
 # change the pin and stop the run.
 #
+# Composable: load("@drover/council", "run_council") exports run_council(cfg),
+# which takes an explicit config dict (the same shape as args) and never reads
+# the module global args. main() is the thin standalone wrapper:
+# run_council(args).
+#
 # N1 (council_ctl.py verify --stamp): each member's final message must open
 # with exactly these three lines before any prose or json echo, because
 # parse_header locks the FIRST occurrence of each field word in the first 60
@@ -55,6 +60,8 @@
 # mismatch records consistent: false). status is "incomplete" when a member
 # review is missing, contradictory, or a blocking check failed, else "block"
 # when any finding blocks, else "pass".
+load("@drover/lib", "REVIEW_RUBRIC", "with_family")
+
 REVIEW = {
     "type": "object",
     "properties": {
@@ -64,49 +71,40 @@ REVIEW = {
     },
     "required": ["counts", "findings", "verdict"],
 }
-RUBRIC = """Severity and blocking rubric (set blocking on every finding):
-P0: always blocking (critical correctness, security, data loss, core break).
-P1 blocking=true: real correctness bug, security/isolation hole, data loss/corruption, race/deadlock, or broken external/persisted contract reachable from a production caller.
-P1 blocking=false: rare/defensive edge case or non-critical polish; logged to backlog, does not block moving forward.
-P2/P3: always blocking=false (backlog only, never checked)."""
-def review_prompt(m):
-    target = "Target: " + args["target"] + ("\nBase: " + args["base"] if args.get("base") else "") + ("\nPreset: " + args["preset"] if args.get("preset") else "")
+
+def _review_prompt(cfg, m):
+    target = "Target: " + cfg["target"] + ("\nBase: " + cfg["base"] if cfg.get("base") else "") + ("\nPreset: " + cfg["preset"] if cfg.get("preset") else "")
     return "\n\n".join([
         "You are a member of a multi-model review council.",
         "Role: " + m["role"],
         target,
-        args["contract"],
-        RUBRIC,
+        cfg["contract"],
+        REVIEW_RUBRIC,
         "Do not re-run the full test suite when a verification receipt is attached; only <5s probes and targeted single-test repros are acceptable.",
-        "Drover saves your final message as your review artifact, so do not write any file. Your final message is the complete review. Its first three lines are exactly:\nIdentity: " + args["identity"] + "\nVerdict: <approve|changes_requested|block|review_incomplete>\nCounts: P0=<n>, P1=<n>, P2=<n>",
+        "Drover saves your final message as your review artifact, so do not write any file. Your final message is the complete review. Its first three lines are exactly:\nIdentity: " + cfg["identity"] + "\nVerdict: <approve|changes_requested|block|review_incomplete>\nCounts: P0=<n>, P1=<n>, P2=<n>",
     ])
-def batch_prompt(chunk):
+
+def _batch_prompt(cfg, chunk):
     lines = ["- " + e["cid"] + " (" + e["severity"] + " at " + e["location"] + "): " + e["summary"] for e in chunk]
     return "\n\n".join([
         "You are checking findings from a multi-model review council.",
-        "Target: " + args["target"],
+        "Target: " + cfg["target"],
         "For each finding below, open the cited location and the code paths that reach it, and do not edit any file. Answer upheld only if the code shows the claimed problem, refuted if the code contradicts it, and unverifiable if you cannot decide from the code. Give file:line evidence for your verdict, and set blocking to whether the finding should still block moving forward. Reply with exactly one result per finding id.",
         "Findings:\n" + "\n".join(lines),
     ])
-def batch_check_schema(cids):
+
+def _batch_check_schema(cids):
     return {"type": "object", "properties": {"results": {"type": "array", "minItems": len(cids), "maxItems": len(cids), "items": {"type": "object", "properties": {"id": {"type": "string", "enum": cids}, "verdict": {"type": "string", "enum": ["upheld", "refuted", "unverifiable"]}, "blocking": {"type": "boolean"}, "evidence": {"type": "string"}}, "required": ["blocking", "evidence", "id", "verdict"]}}}, "required": ["results"]}
-def review_thunk(prompt, model, effort, artifact):
+
+def _review_thunk(prompt, model, effort, artifact):
     if artifact:
         return lambda: agent(prompt, model=model, effort=effort, schema=REVIEW, label=model, artifact=artifact)
     return lambda: agent(prompt, model=model, effort=effort, schema=REVIEW, label=model)
-def batch_thunk(prompt, model, effort, schema, label):
+
+def _batch_thunk(prompt, model, effort, schema, label):
     return lambda: agent(prompt, model=model, effort=effort, schema=schema, label=label)
-def with_family(m):
-    if m.get("family"):
-        return m
-    family = m["model"]
-    for prefix, fam in [("claude", "anthropic"), ("gpt", "openai"), ("gemini", "google"), ("mistral", "mistral"), ("deepseek", "deepseek")]:
-        if m["model"].startswith(prefix):
-            family = fam
-    m2 = dict(m)
-    m2["family"] = family
-    return m2
-def pick_checker(roster, queues, author_family, exclude_family):
+
+def _pick_checker(roster, queues, author_family, exclude_family):
     best = None
     for m in roster:
         if m["family"] == author_family or (exclude_family != None and m["family"] == exclude_family):
@@ -114,6 +112,7 @@ def pick_checker(roster, queues, author_family, exclude_family):
         if best == None or queues[m["model"]] < queues[best["model"]]:
             best = m
     return best
+
 def _consistent(r):
     # A member's reported verdict and counts must reconcile with its actual
     # findings; contradictory review output can never pass the gate (C1).
@@ -126,39 +125,40 @@ def _consistent(r):
     if r["verdict"] in ("block", "changes_requested") and p0 + p1 == 0:
         return False
     return not (r["verdict"] == "approve" and p0 > 0)
-def main():
-    check = True if args.get("check") == None else args["check"]
+
+def run_council(cfg):
+    check = True if cfg.get("check") == None else cfg["check"]
     if type(check) != "bool":
         fail("council: args.check must be a boolean")
-    if "check_mode" in args:
-        check_mode = args["check_mode"]
+    if "check_mode" in cfg:
+        check_mode = cfg["check_mode"]
         if check_mode not in ("all", "p0_only", "off"):
             fail("council: args.check_mode must be one of \"all\", \"p0_only\", \"off\"")
         if not check and check_mode != "off":
             fail("council: args.check=false conflicts with check_mode=\"" + check_mode + "\"")
     else:
         check_mode = "all" if check else "off"
-    batch_size = args.get("check_batch_size")
+    batch_size = cfg.get("check_batch_size")
     if batch_size == None:
         batch_size = 6
     elif type(batch_size) != "int" or batch_size < 1 or batch_size > 1000:
         fail("council: args.check_batch_size must be a positive integer <= 1000")
     for key in ["target", "contract", "identity"]:
-        if not args.get(key):
+        if not cfg.get(key):
             fail("council: args needs a non-empty " + key)
-    if type(args.get("members")) != "list" or not args["members"]:
+    if type(cfg.get("members")) != "list" or not cfg["members"]:
         fail("council: args needs a non-empty members list")
     roster = []
     seen = {}
-    for m in args["members"]:
+    for m in cfg["members"]:
         if not m.get("model") or not m.get("effort") or not m.get("role"):
             fail("council: every member needs model, effort and role")
         if m["model"] in seen:
             fail("council: duplicate member model " + m["model"])
         seen[m["model"]] = True
         roster.append(with_family(m))
-    artifact_dir = args.get("artifact_dir") or ""
-    check_all_p1 = args.get("check_all_p1") == True
+    artifact_dir = cfg.get("artifact_dir") or ""
+    check_all_p1 = cfg.get("check_all_p1") == True
     plan(["review", "check?"])
     phase("review")
     thunks = []
@@ -166,7 +166,7 @@ def main():
     for m in roster:
         artifact = artifact_dir + "/" + m["model"] + ".md" if artifact_dir else ""
         artifacts.append(artifact)
-        thunks.append(review_thunk(review_prompt(m), m["model"], m["effort"], artifact))
+        thunks.append(_review_thunk(_review_prompt(cfg, m), m["model"], m["effort"], artifact))
     reviews = parallel(thunks)
     member_entries = []
     findings = []
@@ -192,10 +192,10 @@ def main():
                     continue
             elif e["severity"] != "P0" and not (e["severity"] == "P1" and (e["blocking"] or check_all_p1)):
                 continue
-            first = pick_checker(roster, queues, fams[i], None)
+            first = _pick_checker(roster, queues, fams[i], None)
             if first == None:
                 continue
-            second = pick_checker(roster, queues, fams[i], first["family"]) if e["severity"] == "P0" else None
+            second = _pick_checker(roster, queues, fams[i], first["family"]) if e["severity"] == "P0" else None
             for t in [t for t in [first, second] if t != None]:
                 queues[t["model"]] += 1
                 batches.setdefault(t["model"], []).append(e)
@@ -208,7 +208,7 @@ def main():
                 chunk = queue[start:start + batch_size]
                 cids = [e["cid"] for e in chunk]
                 label = "check:" + m["model"] + ":b" + str(bidx + 1)
-                check_thunks.append(batch_thunk(batch_prompt(chunk), m["model"], m["effort"], batch_check_schema(cids), label))
+                check_thunks.append(_batch_thunk(_batch_prompt(cfg, chunk), m["model"], m["effort"], _batch_check_schema(cids), label))
                 batch_meta.append([m["model"], chunk])
         results = parallel(check_thunks)
         by_cid = {e["cid"]: e for e in findings}
@@ -251,3 +251,6 @@ def main():
                 incomplete = True
     status = "incomplete" if incomplete else ("block" if blocking else "pass")
     return {"members": member_entries, "findings": findings, "gate": {"status": status, "blocking": blocking, "backlog": backlog, "refuted": refuted, "unchecked": unchecked}}
+
+def main():
+    return run_council(args)

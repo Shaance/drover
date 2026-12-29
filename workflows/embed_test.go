@@ -13,9 +13,47 @@ import (
 )
 
 func TestBuiltinNames(t *testing.T) {
-	want := []string{"council", "debate", "panel", "race", "ship", "swarm", "wave"}
+	want := []string{"ab_eval", "council", "debate", "panel", "race", "ship", "swarm", "wave"}
 	if got := BuiltinNames(); !reflect.DeepEqual(got, want) {
 		t.Errorf("BuiltinNames() = %v, want %v", got, want)
+	}
+	// The shared library directory must NEVER appear as a runnable workflow.
+	for _, name := range BuiltinNames() {
+		if name == "lib" {
+			t.Errorf("BuiltinNames() lists \"lib\": the shared library is loadable via @drover/lib but not runnable")
+		}
+	}
+}
+
+// TestModuleSource: @drover/lib serves the shared library, @drover/<builtin>
+// serves each built-in, and unknown names are not ok. Repo and user
+// overrides can never hijack a @drover/ specifier.
+func TestModuleSource(t *testing.T) {
+	src, id, ok := ModuleSource("lib")
+	if !ok {
+		t.Fatalf("ModuleSource(lib) not ok")
+	}
+	if id != "@drover/lib" {
+		t.Errorf("ModuleSource(lib) id = %q, want @drover/lib", id)
+	}
+	if !bytes.Contains(src, []byte("def check_path")) {
+		t.Errorf("ModuleSource(lib) source missing check_path")
+	}
+	for _, name := range BuiltinNames() {
+		src, id, ok := ModuleSource(name)
+		if !ok {
+			t.Errorf("ModuleSource(%q) not ok", name)
+			continue
+		}
+		if id != "@drover/"+name {
+			t.Errorf("ModuleSource(%q) id = %q", name, id)
+		}
+		if len(src) == 0 {
+			t.Errorf("ModuleSource(%q) empty source", name)
+		}
+	}
+	if _, _, ok := ModuleSource("nope"); ok {
+		t.Errorf("ModuleSource(nope) ok, want not ok")
 	}
 }
 
@@ -59,11 +97,12 @@ func TestBuiltinLoadParse(t *testing.T) {
 			}
 			dir := t.TempDir()
 			cfg := engine.Config{
-				RunDir:   filepath.Join(dir, "run"),
-				WorkDir:  filepath.Join(dir, "work"),
-				Exec:     &fakeExec{},
-				Routes:   fakeResolver{},
-				Progress: &bytes.Buffer{},
+				RunDir:       filepath.Join(dir, "run"),
+				WorkDir:      filepath.Join(dir, "work"),
+				Exec:         &fakeExec{},
+				Routes:       fakeResolver{},
+				Progress:     &bytes.Buffer{},
+				ModuleLookup: ModuleSource,
 			}
 			_, err := engine.Run(context.Background(), cfg, src, filename, json.RawMessage("{}"))
 			if _, statErr := os.Stat(filepath.Join(cfg.RunDir, "reports")); statErr != nil {

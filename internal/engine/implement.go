@@ -135,7 +135,7 @@ func unpackImplementArgs(args starlark.Tuple, kwargs []starlark.Tuple) (string, 
 // verified through herder verify. It returns the uniform receipt dict on
 // ok, verify_failed and failed; unresolved aborts the workflow (rule 4).
 func (h *host) implement(t *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
-	if h.loading {
+	if h.loading > 0 {
 		return nil, h.r.fail(fmt.Errorf("implement() called while the module is loading; call it from main()"))
 	}
 	if err := h.flowGuard(t, "implement"); err != nil {

@@ -15,7 +15,8 @@
 # (internal/herder/brief.go renderBrief) appends them on every agent(..., schema=...) call, so
 # REVIEW_SCHEMA and RECHECK_SCHEMA are the single source of truth. A finding blocks iff
 # severity == "P0" or (severity == "P1" and blocking == True); P2/P3 and non-blocking P1
-# findings are backlog and never trigger a fix round. RUBRIC is rendered into every review
+# findings are backlog and never trigger a fix round. REVIEW_RUBRIC (from
+# @drover/lib) is rendered into every review
 # prompt; _consistent() rejects contradictory verdict-vs-findings replies (fail closed).
 # Every stage runs as ONE parallel() over a fixed slot per packet (a no-op thunk when the packet
 # has no call in that stage), so call-tree paths and journaled keys stay stable across resume;
@@ -23,6 +24,8 @@
 # Output: {"packets": [{"id", "status", "initial_receipt", "final_receipt", "reviews", "blocking_findings",
 # "backlog_findings", "fixed", "rechecks", "missing_members", "inconsistent_members"}],
 # "ready": [id], "blocked": [id], "overlaps": [{"packets": [a, b], "files": [...]}]}
+load("@drover/lib", "check_path", "check_name", "overlap", "REVIEW_RUBRIC")
+
 REVIEW_SCHEMA = {
     "type": "object",
     "properties": {
@@ -41,14 +44,6 @@ RECHECK_SCHEMA = {
         "unresolved": {"type": "array", "items": {"type": "string"}}, "summary": {"type": "string"}},
     "required": ["verdict", "unresolved", "summary"],
 }
-RUBRIC = """Severity and blocking rubric (set blocking on every finding):
-P0: always blocking (critical correctness, security, data loss, core break).
-P1 blocking=true: real correctness bug, security/isolation hole, data loss/corruption, race/deadlock, or broken external/persisted contract reachable from a production caller.
-P1 blocking=false: rare/defensive edge case or non-critical polish; logged to backlog, does not block moving forward.
-P2/P3: always blocking=false (backlog only). When all your findings are non-blocking, your verdict must be approve."""
-def _overlap(a, b):
-    a, b = a.rstrip("/"), b.rstrip("/")
-    return a == b or b.startswith(a + "/") or a.startswith(b + "/")
 def _blocking(f):
     return f["severity"] == "P0" or (f["severity"] == "P1" and f["blocking"])
 def _consistent(r):
@@ -60,23 +55,6 @@ def _consistent(r):
 def _ctx(title, r, wt_label):
     return "\n".join([title, wt_label + ": " + r["worktree"], "Base SHA: " + r["base_sha"],
         "Changed files: " + ", ".join(r["changed_files"]), "Checks: " + str(r["checks"])])
-# _check_path mirrors the engine's checkRelPath exactly so an invalid packet fails here, before
-# any launch (same rule as wave.star).
-def _check_path(pid, p):
-    if not p:
-        fail("ship: packet " + pid + " has an empty path")
-    if p.startswith("/"):
-        fail("ship: packet " + pid + " path " + p + " is absolute")
-    q = p[:-1] if p.endswith("/") else p
-    for seg in q.split("/"):
-        if seg == "" or seg == "." or seg == "..":
-            fail("ship: packet " + pid + " path " + p + " has a bad segment " + seg)
-# _check_name keeps ids and labels out of artifact paths: filepath.Join cleans "/", "\\", ".."
-# and NUL away, so distinct raw names could otherwise normalize to the same destination file.
-def _check_name(kind, name):
-    for bad in ["/", "\\", "..", "\x00"]:
-        if bad in name:
-            fail("ship: " + kind + " " + name + " contains a forbidden path character")
 def _validate():
     packets, review = args.get("packets"), args.get("review")
     if not packets: fail("ship: args needs a non-empty packets list")
@@ -89,7 +67,7 @@ def _validate():
     for p in packets:
         pid = p.get("id")
         if not pid: fail("ship: every packet needs an id")
-        _check_name("packet id", pid)
+        check_name("ship", "packet id", pid)
         if pid in seen: fail("ship: duplicate packet id " + pid)
         seen[pid] = True
         if not p.get("prompt"): fail("ship: packet " + pid + " needs a prompt")
@@ -99,9 +77,9 @@ def _validate():
         if not paths: fail("ship: packet " + pid + " needs a non-empty paths list")
         if not checks: fail("ship: packet " + pid + " needs a non-empty checks list")
         for path in paths:
-            _check_path(pid, path)
+            check_path("ship", "packet " + pid, path)
             for rid, rpath in reserved:
-                if _overlap(path, rpath): fail("ship: packet " + pid + " path " + path + " overlaps packet " + rid + " path " + rpath)
+                if overlap(path, rpath): fail("ship: packet " + pid + " path " + path + " overlaps packet " + rid + " path " + rpath)
             reserved.append([pid, path])
         for c in checks:
             if not c: fail("ship: packet " + pid + " has an empty check")
@@ -116,7 +94,7 @@ def _validate():
         if m["model"] in models: fail("ship: duplicate review member model " + m["model"])
         models[m["model"]] = True
         label = m.get("label") or m["model"]
-        _check_name("review member label", label)
+        check_name("ship", "review member label", label)
         if label in labels: fail("ship: duplicate review member label " + label)
         labels[label] = True
         members.append({"model": m["model"], "label": label, "role": m.get("role") or "Reviewer", "effort": m.get("effort") or default_effort})
@@ -156,7 +134,7 @@ def main():
         pid = packets[i]["id"]
         prompt = _ctx("Read-only review of packet " + pid + ": edit no files.", r, "Worktree")
         if contract: prompt += "\n" + contract
-        prompt += "\n" + RUBRIC
+        prompt += "\n" + REVIEW_RUBRIC
         mins = []
         for m in members:
             artifact = artifact_dir + "/" + pid + "-" + m["label"] + ".md" if artifact_dir else ""

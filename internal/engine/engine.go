@@ -248,6 +248,19 @@ type Config struct {
 	Exec          Executor
 	Routes        Resolver
 	Progress      io.Writer
+	// Modules is the pre-resolved transitive load graph, keyed by canonical
+	// module ID ("@drover/lib" or "./helpers/a.star"), as returned by
+	// ResolveModules. Nil means the script has no load() statements; a
+	// script that does load() with Modules nil fails closed.
+	Modules map[string][]byte
+	// ModuleLookup resolves "@drover/<name>" specifiers to embedded sources.
+	// When Modules is nil but ModuleLookup is set, Run calls ResolveModules
+	// itself using ScriptRootDir (default WorkDir) as the script root.
+	ModuleLookup ModuleLookup
+	// ScriptRootDir is the filesystem root that "./relative.star" load
+	// specifiers resolve against, strictly contained via os.OpenRoot.
+	// Defaults to WorkDir when empty.
+	ScriptRootDir string
 }
 
 // Run executes the workflow script and returns main()'s return value as JSON.
@@ -287,8 +300,25 @@ func Run(ctx context.Context, cfg Config, script []byte, filename string, args j
 	if err != nil {
 		return nil, err
 	}
-	if err := staticChecks(cfg, file); err != nil {
+	if err := staticChecks(cfg, file, true); err != nil {
 		return nil, err
+	}
+	// Resolve the module load graph before anything is created in RunDir.
+	// A script with load() statements and no Modules and no ModuleLookup
+	// fails closed; a script with no loads needs neither.
+	modules := cfg.Modules
+	if prog.NumLoads() > 0 && modules == nil {
+		if cfg.ModuleLookup == nil {
+			return nil, fmt.Errorf("script loads modules but Config.Modules and Config.ModuleLookup are both nil; resolve them with ResolveModules first")
+		}
+		rootDir := cfg.ScriptRootDir
+		if rootDir == "" {
+			rootDir = cfg.WorkDir
+		}
+		modules, err = ResolveModules(script, rootDir, cfg.ModuleLookup)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := os.MkdirAll(filepath.Join(cfg.RunDir, "reports"), 0o755); err != nil {
 		return nil, fmt.Errorf("run dir: %w", err)
@@ -298,7 +328,7 @@ func Run(ctx context.Context, cfg Config, script []byte, filename string, args j
 		return nil, err
 	}
 	defer r.close()
-	return newHost(r, args).run(prog)
+	return newHost(r, args).run(prog, modules)
 }
 
 // isPredeclared reports the script surface names to the resolver.

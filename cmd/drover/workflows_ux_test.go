@@ -112,8 +112,8 @@ func TestResolveWorkflowBareName(t *testing.T) {
 
 // ---- drover workflows ----
 
-// TestCmdWorkflows: the listing shows all seven built-ins and reports override
-// sources, in text and --json form.
+// TestCmdWorkflows: the listing shows all eight built-ins and reports override
+// sources, in text and --json form. The shared library (lib/) is NOT listed.
 func TestCmdWorkflows(t *testing.T) {
 	repo := t.TempDir()
 	xdg := t.TempDir()
@@ -127,18 +127,21 @@ func TestCmdWorkflows(t *testing.T) {
 		t.Fatalf("text: exit %d, stderr %q", code, stderr.String())
 	}
 	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
-	if len(lines) != 8 { // 7 built-ins + the extra script
-		t.Fatalf("text listed %d rows, want 8:\n%s", len(lines), stdout.String())
+	if len(lines) != 9 { // 8 built-ins + the extra script
+		t.Fatalf("text listed %d rows, want 9:\n%s", len(lines), stdout.String())
 	}
 	got := map[string]string{}
 	for _, ln := range lines {
 		f := strings.Split(ln, "\t")
 		got[f[0]] = f[1]
 	}
-	for _, name := range []string{"council", "debate", "race", "ship", "swarm"} {
+	for _, name := range []string{"ab_eval", "council", "debate", "race", "ship", "swarm"} {
 		if got[name] != "builtin" {
 			t.Errorf("%s source %q, want builtin", name, got[name])
 		}
+	}
+	if got["lib"] != "" {
+		t.Errorf("lib listed as a runnable workflow: %q", got["lib"])
 	}
 	if got["panel"] != "user" || got["wave"] != "repo" || got["extra"] != "repo" {
 		t.Errorf("override sources: panel=%q wave=%q extra=%q", got["panel"], got["wave"], got["extra"])
@@ -156,10 +159,13 @@ func TestCmdWorkflows(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &rows); err != nil {
 		t.Fatalf("json output: %v\n%s", err, stdout.String())
 	}
-	if len(rows) != 8 {
-		t.Fatalf("json listed %d rows, want 8", len(rows))
+	if len(rows) != 9 {
+		t.Fatalf("json listed %d rows, want 9", len(rows))
 	}
 	for _, r := range rows {
+		if r.Name == "lib" {
+			t.Errorf("json lists lib as a runnable workflow: %+v", r)
+		}
 		if r.Name == "panel" && (r.Source != "user" || r.Path == "") {
 			t.Errorf("json panel row %+v, want user with a path", r)
 		}

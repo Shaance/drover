@@ -40,11 +40,12 @@ func newScriptRun(t *testing.T, name, argsJSON string, reports, fixes map[string
 	h := &scriptRun{t: t, code: code, name: name, args: json.RawMessage(argsJSON), progress: &bytes.Buffer{}}
 	h.fake = &fakeExec{reports: reports, fixes: fixes, statuses: statuses}
 	h.cfg = engine.Config{
-		RunDir:   filepath.Join(dir, "run"),
-		WorkDir:  filepath.Join(dir, "work"),
-		Exec:     h.fake,
-		Routes:   fakeResolver{},
-		Progress: h.progress,
+		RunDir:       filepath.Join(dir, "run"),
+		WorkDir:      filepath.Join(dir, "work"),
+		Exec:         h.fake,
+		Routes:       fakeResolver{},
+		Progress:     h.progress,
+		ModuleLookup: ModuleSource,
 	}
 	return h
 }

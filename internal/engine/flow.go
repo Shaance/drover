@@ -73,7 +73,7 @@ func (h *host) fanout(parent *starlark.Thread, base string, n int, fn func(i int
 }
 
 func (h *host) parallel(t *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
-	if h.loading {
+	if h.loading > 0 {
 		return nil, h.r.fail(fmt.Errorf("parallel() called while the module is loading; call it from main()"))
 	}
 	if len(kwargs) > 0 || len(args) != 1 {
@@ -111,7 +111,7 @@ func (h *host) parallel(t *starlark.Thread, b *starlark.Builtin, args starlark.T
 }
 
 func (h *host) pipeline(t *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
-	if h.loading {
+	if h.loading > 0 {
 		return nil, h.r.fail(fmt.Errorf("pipeline() called while the module is loading; call it from main()"))
 	}
 	if len(kwargs) > 0 || len(args) < 2 {
@@ -180,7 +180,7 @@ func (h *host) runStage(itemThread *starlark.Thread, stage starlark.Value, args 
 // journal.jsonl, which fails closed on unknown line types); the first call
 // wins, so a resume replaying the script re-emits nothing.
 func (h *host) plan(t *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
-	if h.loading {
+	if h.loading > 0 {
 		return nil, h.r.fail(fmt.Errorf("plan() called while the module is loading; call it from main()"))
 	}
 	if ts(t).inFanout {
