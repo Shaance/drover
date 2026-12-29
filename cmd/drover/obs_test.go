@@ -1372,3 +1372,277 @@ func TestCompactLongLabelTruncatesAligned(t *testing.T) {
 		t.Errorf("state column misaligned:\n%q\n%q", okRow, runRow)
 	}
 }
+
+// ---- run titles ----
+
+// TestRunTitleExplicitPersistsAndRenders: an explicit --title lands in
+// meta.json, rides along in the --json rows and snapshot, and leads the
+// human TTY views (the ls TITLE column and the compact status header), while
+// every piped and legacy surface keeps its exact byte layout.
+func TestRunTitleExplicitPersistsAndRenders(t *testing.T) {
+	t.Parallel()
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	script := e.writeScript("one.star", `def main():
+    return 1
+`)
+	_, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--title", "Fix the auth bug")
+	if code != 0 {
+		t.Fatalf("run exit %d\n%s", code, stderr)
+	}
+	runID := runIDFrom(t, stderr)
+	runDir := e.runDir()
+	if m := e.readMeta(t, runDir); m["title"] != "Fix the auth bug" {
+		t.Errorf("meta title %v, want %q", m["title"], "Fix the auth bug")
+	}
+	// Piped ls keeps the legacy table byte layout even for a titled run:
+	// no TITLE column, and the title appears nowhere in the text rows.
+	stdout, _, code := e.run("ls")
+	if code != 0 {
+		t.Fatalf("ls exit %d", code)
+	}
+	if strings.Contains(stdout, "TITLE") {
+		t.Errorf("piped ls gained a TITLE column; the machine contract must stay legacy:\n%s", stdout)
+	}
+	if line := lsRow(stdout, runID); strings.Contains(line, "Fix the auth bug") {
+		t.Errorf("piped ls row %q carries the title; piped text must stay legacy", line)
+	}
+	// The human TTY table carries the TITLE column and the title.
+	var tty, piped strings.Builder
+	rows, err := scanRuns(e.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	printLSRowsView(&tty, rows, true, true)
+	printLSRowsView(&piped, rows, true, false)
+	if !strings.Contains(tty.String(), "TITLE") || !strings.Contains(lsRow(tty.String(), runID), "Fix the auth bug") {
+		t.Errorf("TTY ls table missing the title:\n%s", tty.String())
+	}
+	if strings.Contains(piped.String(), "TITLE") || strings.Contains(piped.String(), "Fix the auth bug") {
+		t.Errorf("legacy ls table shifted for a titled run:\n%s", piped.String())
+	}
+	// --json rows expose the title additively.
+	stdout, _, code = e.run("ls", "--json")
+	if code != 0 {
+		t.Fatalf("ls --json exit %d", code)
+	}
+	var rowsJSON []map[string]any
+	if err := json.Unmarshal([]byte(stdout), &rowsJSON); err != nil {
+		t.Fatalf("ls --json unparsable: %v\n%s", err, stdout)
+	}
+	found := false
+	for _, r := range rowsJSON {
+		if r["run_id"] == runID {
+			found = true
+			if r["title"] != "Fix the auth bug" {
+				t.Errorf("ls --json row title %v", r["title"])
+			}
+		}
+	}
+	if !found {
+		t.Errorf("ls --json missing row for %s\n%s", runID, stdout)
+	}
+	// The status --json snapshot carries it too.
+	stdout, _, code = e.run("status", runID, "--json")
+	if code != 0 {
+		t.Fatalf("status --json exit %d", code)
+	}
+	var snap map[string]any
+	if err := json.Unmarshal([]byte(stdout), &snap); err != nil {
+		t.Fatalf("status --json unparsable: %v\n%s", err, stdout)
+	}
+	if snap["title"] != "Fix the auth bug" {
+		t.Errorf("status --json title %v", snap["title"])
+	}
+	// Compact TTY header: <title> · <workflow> · <status> · <elapsed>, the
+	// run ID yielding to the title. Legacy non-compact stays byte-compatible.
+	s, err := buildSnapshot(runDir, runID, time.Now(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	header := strings.SplitN(renderText(s, renderOpts{Compact: true}, now), "\n", 2)[0]
+	if !strings.Contains(header, "Fix the auth bug · one · ok") {
+		t.Errorf("compact header %q, want <title> · <workflow> · <status>", header)
+	}
+	if strings.Contains(header, runID) {
+		t.Errorf("compact header %q still shows the run ID next to the title", header)
+	}
+	legacyHeader := strings.SplitN(renderText(s, renderOpts{}, now), "\n", 2)[0]
+	if !strings.Contains(legacyHeader, "drover "+runID) || !strings.Contains(legacyHeader, "one.star") {
+		t.Errorf("legacy header %q changed", legacyHeader)
+	}
+	if strings.Contains(legacyHeader, "Fix the auth bug") {
+		t.Errorf("legacy header %q gained the title; piped output must stay backward compatible", legacyHeader)
+	}
+	// The real piped status path renders the legacy header too.
+	stdout, _, code = e.run("status", runID)
+	if code != 0 {
+		t.Fatalf("status exit %d", code)
+	}
+	first := strings.SplitN(stdout, "\n", 2)[0]
+	if !strings.Contains(first, "drover "+runID) || strings.Contains(first, "Fix the auth bug") {
+		t.Errorf("piped status header %q not backward compatible", first)
+	}
+}
+
+// TestRunTitleStripsTerminalControls: a repository-supplied title cannot
+// inject terminal escape sequences — controls are stripped at derivation
+// (meta.json stays clean) and again at the display boundary (a hand-edited
+// meta.json cannot smuggle them into the TTY views either).
+func TestRunTitleStripsTerminalControls(t *testing.T) {
+	t.Parallel()
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	script := e.writeScript("one.star", `def main():
+    return 1
+`)
+	evil := "Fix\x1b[31m the \x1b]0;owned\x07auth\x1b[0m bug"
+	_, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--title", evil)
+	if code != 0 {
+		t.Fatalf("run exit %d\n%s", code, stderr)
+	}
+	runID := runIDFrom(t, stderr)
+	runDir := e.runDir()
+	m := e.readMeta(t, runDir)
+	title, _ := m["title"].(string)
+	if strings.IndexFunc(title, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		t.Errorf("meta title %q still carries control characters", title)
+	}
+	// A hand-edited meta.json with raw escapes is neutralized at display.
+	m["title"] = evil
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, "meta.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := buildSnapshot(runDir, runID, time.Now(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := strings.SplitN(renderText(s, renderOpts{Compact: true}, time.Now()), "\n", 2)[0]
+	if strings.ContainsRune(header, '\x1b') || strings.ContainsRune(header, '\x07') {
+		t.Errorf("compact header %q carries terminal control characters", header)
+	}
+	rows, err := scanRuns(e.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tty strings.Builder
+	printLSRowsView(&tty, rows, true, true)
+	if strings.ContainsRune(tty.String(), '\x1b') || strings.ContainsRune(tty.String(), '\x07') {
+		t.Errorf("TTY ls table carries terminal control characters:\n%q", tty.String())
+	}
+}
+
+// TestDeriveRunTitle: the auto-title precedence chain — explicit --title,
+// args.title, args.target's first clause, args.packets' ids, else empty.
+func TestDeriveRunTitle(t *testing.T) {
+	t.Parallel()
+	long := strings.Repeat("x", 100)
+	capped := func(s string, n int) string { r := []rune(s); return string(r[:n-1]) + "…" }
+	for _, tc := range []struct {
+		name, flag, script, args, want string
+	}{
+		{"empty everything", "", "ship.star", `{}`, ""},
+		{"malformed args yield no title", "", "ship.star", `{not json`, ""},
+		{"explicit flag trimmed", "  My Title  ", "ship.star", `{}`, "My Title"},
+		{"explicit flag flattened to one line", "line one\nline two", "ship.star", `{}`, "line one line two"},
+		{"explicit flag capped at 80 runes", long, "ship.star", `{}`, capped(long, 80)},
+		{"whitespace flag falls through", "   ", "ship.star", `{"title":"T"}`, "T"},
+		{"flag beats args title", "Flag", "ship.star", `{"title":"Args"}`, "Flag"},
+		{"args title", "", "ship.star", `{"title":"From args"}`, "From args"},
+		{"args title empty falls through", "", "ship.star", `{"title":""}`, ""},
+		{"args title beats target", "", "ship.star", `{"title":"T","target":"X"}`, "T"},
+		{"target clause before paren", "", "ship.star", `{"target":"Fix the auth bug (P1): details"}`, "Fix the auth bug"},
+		{"target clause before colon", "", "ship.star", `{"target":"Add feature: implement X"}`, "Add feature"},
+		{"target first line only", "", "ship.star", "{\"target\":\"First line\\nsecond line\"}", "First line"},
+		{"target capped at 72 runes", "", "ship.star", `{"target":"` + long + `"}`, capped(long, 72)},
+		{"target beats packets", "", "ship.star", `{"target":"T","packets":[{"id":"p1"}]}`, "T"},
+		{"target empty falls to packets", "", "ship.star", `{"target":"","packets":[{"id":"p1"}]}`, "ship: p1"},
+		{"packets object ids", "", "ship.star", `{"packets":[{"id":"p1"},{"id":"p2"}]}`, "ship: p1, p2"},
+		{"packets string elements", "", "ship.star", `{"packets":["a","b"]}`, "ship: a, b"},
+		{"packets strips the .star suffix", "", "wave.star", `{"packets":[{"id":"p1"}]}`, "wave: p1"},
+		{"packets capped at 72 runes", "", "ship.star", `{"packets":[{"id":"` + long + `"}]}`, capped("ship: "+long, 72)},
+		{"packets empty list", "", "ship.star", `{"packets":[]}`, ""},
+		{"packets without usable ids", "", "ship.star", `{"packets":[{"noid":1}]}`, ""},
+		{"flag strips terminal escapes", "\x1b[31mRed\x1b[0m", "ship.star", `{}`, "[31mRed[0m"},
+		{"args title strips controls", "", "ship.star", `{"title":"a\tb\u0007c"}`, "a bc"},
+		{"target strips controls", "", "ship.star", "{\"target\":\"x\\u001b[2Jy\"}", "x[2Jy"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := deriveRunTitle(tc.flag, tc.script, []byte(tc.args))
+			if got != tc.want {
+				t.Errorf("deriveRunTitle(%q, %q, %s) = %q, want %q", tc.flag, tc.script, tc.args, got, tc.want)
+			}
+			if strings.IndexFunc(got, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+				t.Errorf("deriveRunTitle(%q, %q, %s) = %q carries control characters", tc.flag, tc.script, tc.args, got)
+			}
+		})
+	}
+}
+
+// TestRunAutoTitleFromArgs: with --title omitted, the title derives from
+// args.target and args.packets end to end and persists in meta.json.
+func TestRunAutoTitleFromArgs(t *testing.T) {
+	t.Parallel()
+	t.Run("target", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+		script := e.writeScript("one.star", `def main():
+    return 1
+`)
+		_, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1",
+			"--arg", "target=Fix the auth bug (P1): details here")
+		if code != 0 {
+			t.Fatalf("run exit %d\n%s", code, stderr)
+		}
+		if m := e.readMeta(t, e.runDir()); m["title"] != "Fix the auth bug" {
+			t.Errorf("meta title %v, want %q", m["title"], "Fix the auth bug")
+		}
+	})
+	t.Run("packets", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+		script := e.writeScript("ship.star", `def main():
+    return 1
+`)
+		_, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1",
+			"--arg-json", `packets=[{"id":"p1"},{"id":"p2"}]`)
+		if code != 0 {
+			t.Fatalf("run exit %d\n%s", code, stderr)
+		}
+		runID := runIDFrom(t, stderr)
+		if m := e.readMeta(t, e.runDir()); m["title"] != "ship: p1, p2" {
+			t.Errorf("meta title %v, want %q", m["title"], "ship: p1, p2")
+		}
+		// The derived title rides in the --json row and the TTY table.
+		stdout, _, code := e.run("ls", "--json")
+		if code != 0 {
+			t.Fatalf("ls --json exit %d", code)
+		}
+		if !strings.Contains(stdout, `"title":"ship: p1, p2"`) {
+			t.Errorf("ls --json missing the derived title:\n%s", stdout)
+		}
+		rows, err := scanRuns(e.stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var tty strings.Builder
+		printLSRowsView(&tty, rows, true, true)
+		if line := lsRow(tty.String(), runID); !strings.Contains(line, "ship: p1, p2") {
+			t.Errorf("TTY ls row %q missing the derived title\n%s", line, tty.String())
+		}
+	})
+	// A run with no title-ish args records no title key at all (omitempty).
+	t.Run("no args means no title key", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+		script := e.writeScript("one.star", `def main():
+    return 1
+`)
+		if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1"); code != 0 {
+			t.Fatalf("run exit %d\n%s", code, stderr)
+		}
+		if m := e.readMeta(t, e.runDir()); m["title"] != nil {
+			t.Errorf("meta carries title %v for an untitled run", m["title"])
+		}
+	})
+}

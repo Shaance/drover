@@ -39,6 +39,7 @@ func validateRunDir(runsDir, id string) error {
 type runRow struct {
 	RunID    string   `json:"run_id"`
 	Script   string   `json:"script"`
+	Title    string   `json:"title,omitempty"`
 	Repo     string   `json:"repo"`
 	Status   string   `json:"status"`
 	Live     bool     `json:"live"`
@@ -73,6 +74,7 @@ func scanRuns(stateDir string) ([]runRow, error) {
 		row := runRow{RunID: id, Status: "corrupt"}
 		if m, merr := readMeta(filepath.Join(dir, id)); merr == nil {
 			row.Script, row.Repo, row.Started, row.Status = m.ScriptName, m.Repo, m.Started, m.Status
+			row.Title = m.Title
 			row.started, _ = time.Parse(time.RFC3339Nano, m.Started)
 			if m.Status == "running" {
 				held, _, perr := proc.Probe(lockPath(filepath.Join(dir, id)))
@@ -237,14 +239,28 @@ func projectLiveCounts(stateDir string, row *runRow, now time.Time) {
 	}
 }
 
-// printLSRows renders the text table: RUN_ID WORKFLOW STATUS CALLS ELAPSED
-// REPO. CALLS is done/seen with !N when failed > 0, "-" when unavailable.
-// When stripStar is set the WORKFLOW column drops the .star suffix for human
-// readability (the drover ls table); the legacy status fallback passes false
-// so piped and --verbose status output keeps the exact script filename.
-// --json always keeps the exact script filename.
+// printLSRows renders the text table on the writer's own TTY detection: a
+// human terminal gets the TITLE column, anything else (piped, redirected,
+// verbose fallback) keeps the legacy table byte-identical so the stable
+// machine contract never shifts.
 func printLSRows(w io.Writer, rows []runRow, stripStar bool) {
-	fmt.Fprintf(w, "%-22s %-18s %-12s %-10s %-8s %s\n", "RUN_ID", "WORKFLOW", "STATUS", "CALLS", "ELAPSED", "REPO")
+	printLSRowsView(w, rows, stripStar, isTTY(w))
+}
+
+// printLSRowsView renders the text table: RUN_ID WORKFLOW STATUS CALLS
+// ELAPSED REPO, plus a TITLE column after RUN_ID when human is set (the TTY
+// human view). CALLS is done/seen with !N when failed > 0, "-" when
+// unavailable. When stripStar is set the WORKFLOW column drops the .star
+// suffix for human readability (the drover ls table); the legacy status
+// fallback passes false so piped and --verbose status output keeps the exact
+// script filename. --json always keeps the exact script filename and carries
+// the title as an additive omitempty field either way.
+func printLSRowsView(w io.Writer, rows []runRow, stripStar, human bool) {
+	if human {
+		fmt.Fprintf(w, "%-22s %-32s %-18s %-12s %-10s %-8s %s\n", "RUN_ID", "TITLE", "WORKFLOW", "STATUS", "CALLS", "ELAPSED", "REPO")
+	} else {
+		fmt.Fprintf(w, "%-22s %-18s %-12s %-10s %-8s %s\n", "RUN_ID", "WORKFLOW", "STATUS", "CALLS", "ELAPSED", "REPO")
+	}
 	for _, r := range rows {
 		calls, elapsed := "-", "-"
 		if r.Done != nil && r.Seen != nil {
@@ -260,8 +276,13 @@ func printLSRows(w io.Writer, rows []runRow, stripStar bool) {
 		if stripStar {
 			script = workflowDisplayName(script)
 		}
-		fmt.Fprintf(w, "%-22s %-18s %-12s %-10s %-8s %s\n",
-			r.RunID, oneLine(script, 18), oneLine(r.Status, 12), calls, elapsed, filepath.Base(r.Repo))
+		if human {
+			fmt.Fprintf(w, "%-22s %-32s %-18s %-12s %-10s %-8s %s\n",
+				r.RunID, titleLine(r.Title, 32), oneLine(script, 18), oneLine(r.Status, 12), calls, elapsed, filepath.Base(r.Repo))
+		} else {
+			fmt.Fprintf(w, "%-22s %-18s %-12s %-10s %-8s %s\n",
+				r.RunID, oneLine(script, 18), oneLine(r.Status, 12), calls, elapsed, filepath.Base(r.Repo))
+		}
 	}
 }
 

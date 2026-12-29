@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Shaance/drover/internal/checkout"
+	"github.com/Shaance/drover/internal/engine"
 	"github.com/Shaance/drover/internal/herdertest"
 )
 
@@ -24,12 +25,26 @@ func writeFile(t *testing.T, path, content string) {
 // fakePacket is one fabricated direct call: a setup that mutates its
 // worktree, the check commands its receipt claims passed, and its herder run
 // ref. noTreeOID omits the content binding, simulating a pre-TreeOID receipt.
+// phase stamps the dispatch line's phase ("" keeps the legacy unphased
+// line); status overrides the settle status ("" settles ok), simulating a
+// fix pass whose verify failed.
 type fakePacket struct {
 	id        string
+	phase     string
+	status    string
 	setup     func(t *testing.T, wt string)
 	checks    []string
 	runRef    string
 	noTreeOID bool
+}
+
+// fakeAgentCall is one fabricated non-direct call — a ship review or
+// recheck. Its label, dispatch phase and settle status are exactly what the
+// land clearance evidence reads; "" status settles ok.
+type fakeAgentCall struct {
+	label  string
+	phase  string
+	status string
 }
 
 // fabricateLandRun writes a run directory with meta.json and a journal of
@@ -38,6 +53,13 @@ type fakePacket struct {
 // snapshot TreeOID binding the verified content, unless the packet opts out.
 // It returns the run dir, the base SHA and each packet's worktree path.
 func fabricateLandRun(t *testing.T, e *cliEnv, runID string, packets []fakePacket) (runDir, base string, wts map[string]string) {
+	t.Helper()
+	return fabricateRun(t, e, runID, packets, nil)
+}
+
+// fabricateRun is fabricateLandRun plus optional phased packets and
+// fabricated non-direct agent calls, for ship-shaped journals.
+func fabricateRun(t *testing.T, e *cliEnv, runID string, packets []fakePacket, agents []fakeAgentCall) (runDir, base string, wts map[string]string) {
 	t.Helper()
 	base = strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
 	runDir = runDirPath(e.stateDir, runID)
@@ -61,7 +83,11 @@ func fabricateLandRun(t *testing.T, e *cliEnv, runID string, packets []fakePacke
 		if err != nil {
 			t.Fatal(err)
 		}
-		verify := map[string]any{"verdict": "pass", "scope_ok": true, "changed_files": files}
+		verdict := "pass"
+		if p.status == "verify_failed" {
+			verdict = "fail"
+		}
+		verify := map[string]any{"verdict": verdict, "scope_ok": true, "changed_files": files}
 		if !p.noTreeOID && len(files) > 0 {
 			tree, _, err := checkout.Snapshot(context.Background(), checkout.LandPacket{ID: p.id, Worktree: wt, BaseSHA: base, ChangedFiles: files})
 			if err != nil {
@@ -74,20 +100,42 @@ func fabricateLandRun(t *testing.T, e *cliEnv, runID string, packets []fakePacke
 		if runRef == "" {
 			runRef = "herder-" + p.id
 		}
-		fmt.Fprintf(&journal, `{"type":"dispatch","time":%q,"key":%q,"path":%q,"attempt":1,"label":%q,"kind":"direct"}`+"\n", now, key, path, p.id)
+		phaseJSON := ""
+		if p.phase != "" {
+			phaseJSON = fmt.Sprintf(`,"phase":%q`, p.phase)
+		}
+		fmt.Fprintf(&journal, `{"type":"dispatch","time":%q,"key":%q,"path":%q,"attempt":1,"label":%q,"kind":"direct"`+phaseJSON+"}\n", now, key, path, p.id)
 		var checks []map[string]any
 		for _, c := range p.checks {
 			checks = append(checks, map[string]any{"cmd": c, "exit_code": 0, "passed": true})
 		}
 		verify["checks"] = checks
+		status := p.status
+		if status == "" {
+			status = "ok"
+		}
 		settle := map[string]any{"type": "settle", "time": now, "key": key, "path": path, "attempt": 1,
-			"status": "ok", "run_ref": runRef, "worktree": wt, "verify": verify}
+			"status": status, "run_ref": runRef, "worktree": wt, "verify": verify}
 		data, err := json.Marshal(settle)
 		if err != nil {
 			t.Fatal(err)
 		}
 		journal.Write(data)
 		journal.WriteByte('\n')
+	}
+	for j, a := range agents {
+		key, path := fmt.Sprintf("ka%d", j), "main/agent-"+a.label
+		status := a.status
+		if status == "" {
+			status = "ok"
+		}
+		phaseJSON := ""
+		if a.phase != "" {
+			phaseJSON = fmt.Sprintf(`,"phase":%q`, a.phase)
+		}
+		fmt.Fprintf(&journal, `{"type":"dispatch","time":%q,"key":%q,"path":%q,"attempt":1,"label":%q`+phaseJSON+"}\n", now, key, path, a.label)
+		fmt.Fprintf(&journal, `{"type":"settle","time":%q,"key":%q,"path":%q,"attempt":1,"status":%q,"run_ref":%q,"value":null}`+"\n",
+			now, key, path, status, "herder-"+a.label)
 	}
 	if err := os.WriteFile(filepath.Join(runDir, "journal.jsonl"), []byte(journal.String()), 0o644); err != nil {
 		t.Fatal(err)
@@ -935,5 +983,391 @@ func TestLandSymlinkLock(t *testing.T) {
 	_, stderr, code := e.run("land", "land-symlink-lock")
 	if code != 2 || !strings.Contains(stderr, "symlink") {
 		t.Fatalf("exit %d stderr %q, want exit 2 naming the symlink", code, stderr)
+	}
+}
+
+// ---- ship fix supersession ----
+
+// shipFixPair builds the ship-shaped journal pair for one packet id: the
+// original implement-phase call and its fix-phase replacement, both touching
+// file.txt, plus the review and recheck agent calls that carry the clearance
+// evidence. recheckStatus overrides the recheck settle status ("" = ok,
+// "none" = no recheck call at all, as after a failed fix).
+func shipFixPair(id, recheckStatus string) ([]fakePacket, []fakeAgentCall) {
+	packets := []fakePacket{
+		{id: id, phase: "implement", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+			writeFile(t, filepath.Join(wt, "file.txt"), id+"\n")
+		}},
+		{id: "fix-" + id, phase: "fix", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+			writeFile(t, filepath.Join(wt, "file.txt"), "fixed-"+id+"\n")
+		}},
+	}
+	agents := []fakeAgentCall{
+		{label: "review-" + id + "-astra", phase: "review"},
+		{label: "review-" + id + "-neon", phase: "review"},
+	}
+	if recheckStatus != "none" {
+		agents = append(agents,
+			fakeAgentCall{label: "recheck-" + id + "-astra", phase: "recheck", status: recheckStatus},
+			fakeAgentCall{label: "recheck-" + id + "-neon", phase: "recheck", status: recheckStatus})
+	}
+	return packets, agents
+}
+
+// TestLandAutoPrefersFixPacket: on a ship-shaped run where a review triggered
+// a fix pass, both <id> and fix-<id> passed and touch the same file. With no
+// --packet filter and the recheck clearance on record, land selects ONLY
+// fix-<id> instead of dying on the file overlap. Every fail-closed path is
+// pinned: a re-land never resurrects the superseded original, a failed fix
+// blocks it, a missing or failed recheck keeps the overlap refusal, name
+// twins without the ship phase structure keep the normal rules, and explicit
+// --packet selection is untouched.
+// writeShipResult writes an authoritative ship.star result.json binding the
+// initial and final herder run IDs from the fabricated journal.
+func writeShipResult(t *testing.T, runDir, id, status string) {
+	t.Helper()
+	if m, err := readMeta(runDir); err == nil {
+		m.Status = "ok"
+		if err := writeMeta(runDir, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	states, err := engine.ReadState(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var initID, finalID string
+	for _, cs := range states {
+		if cs.Label == id && cs.Phase == "implement" {
+			initID = cs.RunRef
+		}
+		if cs.Label == "fix-"+id && cs.Phase == "fix" {
+			finalID = cs.RunRef
+		}
+	}
+	ready, blocked := []string{}, []string{}
+	if status == "ready" {
+		ready = append(ready, id)
+	} else {
+		blocked = append(blocked, id)
+	}
+	payload := map[string]any{
+		"ready": ready, "blocked": blocked, "overlaps": []any{},
+		"packets": []map[string]any{{
+			"id": id, "status": status, "fixed": true,
+			"initial_receipt": map[string]any{"run_id": initID},
+			"final_receipt":   map[string]any{"run_id": finalID},
+		}},
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(runDir, "result.json"), string(data))
+}
+
+func TestLandAutoPrefersFixPacket(t *testing.T) {
+	t.Parallel()
+	t.Run("auto-select lands only the fix", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		packets, agents := shipFixPair("p1", "")
+		runDir, base, _ := fabricateRun(t, e, "land-fix-pref", packets, agents)
+		writeShipResult(t, runDir, "p1", "ready")
+		stdout, stderr, code := e.run("land", "land-fix-pref")
+		if code != 0 {
+			t.Fatalf("land exit %d\n%s\n%s", code, stdout, stderr)
+		}
+		if data, _ := os.ReadFile(filepath.Join(e.repo, "file.txt")); string(data) != "fixed-p1\n" {
+			t.Errorf("file.txt = %q, want the fix content", data)
+		}
+		recs := readLandedFile(t, e, "land-fix-pref")
+		if len(recs) != 1 || recs[0].PacketID != "fix-p1" || recs[0].Status != "landed" {
+			t.Errorf("landed.json = %+v, want exactly one landed fix-p1 record", recs)
+		}
+		if got := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD")); got != base {
+			t.Errorf("HEAD moved in uncommitted mode: %s", got)
+		}
+		if status := git(t, e.repo, "status", "--porcelain"); status != "M  file.txt\n" {
+			t.Errorf("status = %q, want only the fix's file.txt modification", status)
+		}
+	})
+	t.Run("re-land never resurrects the superseded original", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		packets, agents := shipFixPair("p1", "")
+		runDir, base, _ := fabricateRun(t, e, "land-fix-reland", packets, agents)
+		writeShipResult(t, runDir, "p1", "ready")
+		if _, stderr, code := e.run("land", "land-fix-reland"); code != 0 {
+			t.Fatalf("first land exit %d\n%s", code, stderr)
+		}
+		// fix-p1 is now landed; a second automatic land must not fall back
+		// to the superseded p1 on top of the fix.
+		_, stderr, code := e.run("land", "land-fix-reland")
+		if code != 1 || !strings.Contains(stderr, "superseded") {
+			t.Fatalf("re-land exit %d stderr %q, want the supersession refusal", code, stderr)
+		}
+		if data, _ := os.ReadFile(filepath.Join(e.repo, "file.txt")); string(data) != "fixed-p1\n" {
+			t.Errorf("file.txt = %q after re-land, want the fix content untouched", data)
+		}
+		if got := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD")); got != base {
+			t.Errorf("HEAD moved on refused re-land: %s", got)
+		}
+		if recs := readLandedFile(t, e, "land-fix-reland"); len(recs) != 1 {
+			t.Errorf("landed.json = %+v after re-land, want the single fix record", recs)
+		}
+	})
+	t.Run("blocked ship fix refuses auto-landing both original and fix", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		packets, agents := shipFixPair("p1", "")
+		runDir, base, _ := fabricateRun(t, e, "land-fix-blocked", packets, agents)
+		writeShipResult(t, runDir, "p1", "blocked")
+		_, stderr, code := e.run("land", "land-fix-blocked")
+		if code != 1 || !strings.Contains(stderr, "blocked by ship review") {
+			t.Fatalf("exit %d stderr %q, want the blocked-by-ship refusal", code, stderr)
+		}
+		if got := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD")); got != base {
+			t.Errorf("HEAD moved on refused landing: %s", got)
+		}
+		if got := git(t, e.repo, "status", "--porcelain"); got != "" {
+			t.Errorf("checkout dirty after refused landing: %q", got)
+		}
+	})
+	t.Run("failed fix blocks the unfixed original", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		packets, agents := shipFixPair("p1", "none")
+		packets[1].status = "verify_failed"
+		runDir, base, _ := fabricateRun(t, e, "land-fix-failed", packets, agents)
+		writeShipResult(t, runDir, "p1", "blocked")
+		_, stderr, code := e.run("land", "land-fix-failed")
+		if code != 1 || !strings.Contains(stderr, "blocked by ship review") {
+			t.Fatalf("exit %d stderr %q, want the failed-fix refusal", code, stderr)
+		}
+		if got := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD")); got != base {
+			t.Errorf("HEAD moved on refused landing: %s", got)
+		}
+		if got := git(t, e.repo, "status", "--porcelain"); got != "" {
+			t.Errorf("checkout dirty after refused landing: %q", got)
+		}
+	})
+	t.Run("failed recheck keeps the overlap refusal", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		packets, agents := shipFixPair("p1", "failed")
+		_, base, _ := fabricateRun(t, e, "land-fix-recheck-failed", packets, agents)
+		_, stderr, code := e.run("land", "land-fix-recheck-failed")
+		if code != 1 || !strings.Contains(stderr, "both change") {
+			t.Fatalf("exit %d stderr %q, want the overlap refusal", code, stderr)
+		}
+		if got := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD")); got != base {
+			t.Errorf("HEAD moved on refused overlap: %s", got)
+		}
+	})
+	t.Run("missing recheck keeps the overlap refusal", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		packets, agents := shipFixPair("p1", "none")
+		_, base, _ := fabricateRun(t, e, "land-fix-no-recheck", packets, agents)
+		_, stderr, code := e.run("land", "land-fix-no-recheck")
+		if code != 1 || !strings.Contains(stderr, "both change") {
+			t.Fatalf("exit %d stderr %q, want the overlap refusal", code, stderr)
+		}
+		if got := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD")); got != base {
+			t.Errorf("HEAD moved on refused overlap: %s", got)
+		}
+	})
+	t.Run("name twins without the ship phases keep the normal rules", func(t *testing.T) {
+		// Two independent packets named p1 and fix-p1 in an unphased
+		// (non-ship) journal: name inference alone must never suppress one.
+		t.Run("disjoint both land", func(t *testing.T) {
+			e := newCLIEnv(t, herdertest.Scenario{})
+			packets := []fakePacket{
+				{id: "p1", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+					writeFile(t, filepath.Join(wt, "file.txt"), "p1\n")
+				}},
+				{id: "fix-p1", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+					writeFile(t, filepath.Join(wt, "other.txt"), "fix\n")
+				}},
+			}
+			fabricateLandRun(t, e, "land-fix-twins-disjoint", packets)
+			if _, stderr, code := e.run("land", "land-fix-twins-disjoint"); code != 0 {
+				t.Fatalf("land exit %d\n%s", code, stderr)
+			}
+			if recs := readLandedFile(t, e, "land-fix-twins-disjoint"); len(recs) != 2 {
+				t.Errorf("landed.json = %+v, want both independent packets landed", recs)
+			}
+		})
+		t.Run("overlapping still refused", func(t *testing.T) {
+			e := newCLIEnv(t, herdertest.Scenario{})
+			packets, _ := shipFixPair("p1", "none")
+			for i := range packets {
+				packets[i].phase = ""
+			}
+			_, base, _ := fabricateLandRun(t, e, "land-fix-twins-overlap", packets)
+			_, stderr, code := e.run("land", "land-fix-twins-overlap")
+			if code != 1 || !strings.Contains(stderr, "both change") {
+				t.Fatalf("exit %d stderr %q, want the overlap refusal", code, stderr)
+			}
+			if got := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD")); got != base {
+				t.Errorf("HEAD moved on refused overlap: %s", got)
+			}
+		})
+	})
+	t.Run("fix-prefixed packet id pairs with its fix-fix replacement", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		packets, agents := shipFixPair("fix-auth", "")
+		runDir, _, _ := fabricateRun(t, e, "land-fix-prefixed", packets, agents)
+		writeShipResult(t, runDir, "fix-auth", "ready")
+		if _, stderr, code := e.run("land", "land-fix-prefixed"); code != 0 {
+			t.Fatalf("land exit %d\n%s", code, stderr)
+		}
+		recs := readLandedFile(t, e, "land-fix-prefixed")
+		if len(recs) != 1 || recs[0].PacketID != "fix-fix-auth" {
+			t.Errorf("landed.json = %+v, want exactly the fix-fix-auth record", recs)
+		}
+		if data, _ := os.ReadFile(filepath.Join(e.repo, "file.txt")); string(data) != "fixed-fix-auth\n" {
+			t.Errorf("file.txt = %q, want the fix content", data)
+		}
+	})
+	t.Run("explicit --packet selection is untouched", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		packets, agents := shipFixPair("p1", "")
+		runDir, base, _ := fabricateRun(t, e, "land-fix-explicit", packets, agents)
+		writeShipResult(t, runDir, "p1", "ready")
+		// Naming both explicitly still refuses on the overlap.
+		_, stderr, code := e.run("land", "land-fix-explicit", "--packet", "p1", "--packet", "fix-p1")
+		if code != 1 || !strings.Contains(stderr, "both change") {
+			t.Fatalf("explicit both: exit %d stderr %q, want the overlap refusal", code, stderr)
+		}
+		// The original alone still lands when picked explicitly, even though
+		// the automatic path would have superseded it.
+		_, stderr, code = e.run("land", "land-fix-explicit", "--packet", "p1")
+		if code != 0 {
+			t.Fatalf("explicit p1: exit %d\n%s", code, stderr)
+		}
+		if data, _ := os.ReadFile(filepath.Join(e.repo, "file.txt")); string(data) != "p1\n" {
+			t.Errorf("file.txt = %q, want the original content", data)
+		}
+		if got := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD")); got != base {
+			t.Errorf("HEAD moved in uncommitted mode: %s", got)
+		}
+	})
+	t.Run("unrelated overlapping packets still fail closed", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		packets := []fakePacket{
+			{id: "p1", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+				writeFile(t, filepath.Join(wt, "file.txt"), "p1\n")
+			}},
+			{id: "p2", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+				writeFile(t, filepath.Join(wt, "file.txt"), "p2\n")
+			}},
+		}
+		_, base, _ := fabricateLandRun(t, e, "land-fix-unrelated", packets)
+		_, stderr, code := e.run("land", "land-fix-unrelated")
+		if code != 1 || !strings.Contains(stderr, "both change") {
+			t.Fatalf("exit %d stderr %q, want the overlap refusal", code, stderr)
+		}
+		if got := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD")); got != base {
+			t.Errorf("HEAD moved on refused overlap: %s", got)
+		}
+		if got := git(t, e.repo, "status", "--porcelain"); got != "" {
+			t.Errorf("checkout dirty after refused landing: %q", got)
+		}
+	})
+}
+
+// TestLandShipFixEndToEnd drives a REAL ship.star run through the stub
+// herder — implement, blocking review, fix pass, approving recheck — and
+// then lands it. The engine's own journal must carry the phase and label
+// structure the supersession reads, and drover land must select ONLY fix-p1.
+// This pins the feature against the engine's actual journal shape, not a
+// fabricated one.
+func TestLandShipFixEndToEnd(t *testing.T) {
+	t.Parallel()
+	reviewReport := "Review done.\n\n```json\n" +
+		`{"verdict":"changes_requested","findings":[{"id":"F1","severity":"P1","blocking":true,"location":"file.txt:1","summary":"Bug in file"}]}` +
+		"\n```\n"
+	recheckReport := "Recheck done.\n\n```json\n" +
+		`{"verdict":"approve","unresolved":[],"summary":"closed"}` +
+		"\n```\n"
+	changed := []string{"file.txt"}
+	sc := herdertest.Scenario{Rules: []herdertest.Rule{
+		// The packet implement (model pm -> vibe) and its fix (fix_model fm
+		// -> codex) each edit file.txt in their managed worktree.
+		{Cmd: "dispatch", Match: map[string]string{"executor": "vibe"}, CreateRun: true, SetState: "finished",
+			WorktreeEdits: []herdertest.FileEdit{{Path: "file.txt", Content: "p1\n"}}},
+		{Cmd: "dispatch", Match: map[string]string{"executor": "codex"}, CreateRun: true, SetState: "finished",
+			WorktreeEdits: []herdertest.FileEdit{{Path: "file.txt", Content: "fixed\n"}}},
+		// Both reviewers sit on claude: the first two dispatches are the
+		// review stage (blocking finding), the next two the recheck stage
+		// (approval). Stage order in ship.star guarantees the sequence.
+		{Cmd: "dispatch", Match: map[string]string{"executor": "claude"}, Limit: 2, CreateRun: true, SetState: "finished", SetReport: reviewReport},
+		{Cmd: "dispatch", Match: map[string]string{"executor": "claude"}, CreateRun: true, SetState: "finished", SetReport: recheckReport},
+		// Authoritative changed_files on every verify reply so the receipts
+		// mint their TreeOID and land trusts them without a combined verify.
+		{Cmd: "verify", ChangedFiles: &changed},
+	}}
+	e := newCLIEnv(t, sc)
+	argsPath := filepath.Join(t.TempDir(), "args.json")
+	writeFile(t, argsPath, `{
+		"packets": [{"id": "p1", "prompt": "Edit file.txt.", "model": "pm", "paths": ["file.txt"], "checks": ["true"]}],
+		"fix_model": "fm",
+		"review": {"members": [{"model": "ra"}, {"model": "rb"}]}
+	}`)
+	_, stderr, code := e.run("run", "ship", "--repo", e.repo, "--args", argsPath,
+		"--route", "pm=vibe:v1", "--route", "fm=codex:c1", "--route", "ra=claude:a1", "--route", "rb=claude:b1")
+	if code != 0 {
+		t.Fatalf("ship run exit %d\nstderr: %s", code, stderr)
+	}
+	runID := runIDFrom(t, stderr)
+	runDir := e.runDir()
+	// The run derived its title from args.packets and finished ready.
+	if m := e.readMeta(t, runDir); m["title"] != "ship: p1" {
+		t.Errorf("meta title %v, want %q", m["title"], "ship: p1")
+	}
+	var result struct {
+		Ready   []string `json:"ready"`
+		Blocked []string `json:"blocked"`
+	}
+	if data, err := os.ReadFile(filepath.Join(runDir, "result.json")); err != nil {
+		t.Fatal(err)
+	} else if err := json.Unmarshal(data, &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Ready) != 1 || result.Ready[0] != "p1" || len(result.Blocked) != 0 {
+		t.Fatalf("result ready %v blocked %v, want ready [p1]", result.Ready, result.Blocked)
+	}
+	// The real journal carries the ship phase/label structure the
+	// supersession reads: p1 in "implement", fix-p1 in "fix", the review
+	// and recheck agent calls in their phases.
+	journal, err := os.ReadFile(filepath.Join(runDir, "journal.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`"label":"p1","phase":"implement","kind":"direct"`,
+		`"label":"fix-p1","phase":"fix","kind":"direct"`,
+		`"label":"review-p1-`, `"phase":"review"`,
+		`"label":"recheck-p1-`, `"phase":"recheck"`,
+	} {
+		if !strings.Contains(string(journal), want) {
+			t.Errorf("journal missing %s\n%s", want, journal)
+		}
+	}
+	// Land with no --packet: ONLY fix-p1 lands, carrying the fix content.
+	_, stderr, code = e.run("land", runID)
+	if code != 0 {
+		t.Fatalf("land exit %d\n%s", code, stderr)
+	}
+	if data, _ := os.ReadFile(filepath.Join(e.repo, "file.txt")); string(data) != "fixed\n" {
+		t.Errorf("file.txt = %q, want the fix content", data)
+	}
+	recs := readLandedFile(t, e, runID)
+	if len(recs) != 1 || recs[0].PacketID != "fix-p1" || recs[0].Status != "landed" {
+		t.Errorf("landed.json = %+v, want exactly one landed fix-p1 record", recs)
+	}
+	// A re-land must not resurrect the superseded p1 on top of the fix.
+	_, stderr, code = e.run("land", runID)
+	if code != 1 || !strings.Contains(stderr, "superseded") {
+		t.Errorf("re-land exit %d stderr %q, want the supersession refusal", code, stderr)
+	}
+	if data, _ := os.ReadFile(filepath.Join(e.repo, "file.txt")); string(data) != "fixed\n" {
+		t.Errorf("file.txt = %q after re-land, want the fix content untouched", data)
 	}
 }

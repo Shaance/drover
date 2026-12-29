@@ -59,6 +59,10 @@ type meta struct {
 	CallsDone   *int   `json:"calls_done,omitempty"`
 	CallsSeen   *int   `json:"calls_seen,omitempty"`
 	CallsFailed *int   `json:"calls_failed,omitempty"`
+	// Title is the human run title shown by ls and the compact status
+	// header. Additive display field (omitempty): it changes no replay,
+	// budget or module-loading semantics, so metaVersion does not bump.
+	Title string `json:"title,omitempty"`
 }
 
 func metaPath(runDir string) string { return filepath.Join(runDir, "meta.json") }

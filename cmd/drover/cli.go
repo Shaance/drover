@@ -31,6 +31,7 @@ type runCLI struct {
 	Args           string   `name:"args" help:"JSON/TOML args file, or - for stdin."`
 	Arg            []string `name:"arg" sep:"none" help:"Literal string argument k=v (repeatable)."`
 	ArgJSON        []string `name:"arg-json" sep:"none" help:"JSON argument k=<json> (repeatable)."`
+	Title          string   `name:"title" help:"Human run title (default: derived from the args)."`
 	Repo           string   `name:"repo" help:"Repository directory."`
 	Route          []string `name:"route" sep:"none" help:"Route model=executor:model (repeatable)."`
 	MaxCalls       string   `name:"max-calls" help:"Maximum dispatches across resumes (default 200; 0 means unlimited)."`

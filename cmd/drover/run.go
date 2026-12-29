@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/Shaance/drover/internal/atomicfile"
 	"github.com/Shaance/drover/internal/checkout"
@@ -236,6 +238,7 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		Version: metaVersionFor(maxTokens, maxUSD),
 		RunID:   runID, Repo: repo, Pin: pin,
 		ScriptName: scriptName, ScriptSHA256: hex.EncodeToString(sum[:]),
+		Title:     deriveRunTitle(cli.Title, scriptName, argsJSON),
 		HerderBin: bin, HerderStateDir: herderDir,
 		Routes: table.Snapshot(), RouteFlags: cli.Route, MaxCalls: maxCalls, Cap: capN,
 		MaxTokens: maxTokens, MaxUSD: maxUSD,
@@ -627,4 +630,84 @@ func runArgsVals(cli runCLI) map[string][]string {
 		vals["arg-json"] = cli.ArgJSON
 	}
 	return vals
+}
+
+// stripControls removes nonprinting control characters (C0, DEL, C1) from s.
+// Titles derive from repository-controlled args, so this boundary keeps a
+// supplied ESC or BEL from reaching a terminal as an escape sequence in
+// status and run history; JSON output escapes controls anyway.
+func stripControls(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// titleLine sanitizes one raw title candidate for storage and terminal
+// display: whitespace flattens to single spaces first (a newline becomes a
+// space, not a deletion), then the remaining nonprinting controls are
+// stripped so no terminal escape sequence survives, then the result is
+// capped at max runes with an ellipsis.
+func titleLine(s string, max int) string {
+	return oneLine(stripControls(strings.Join(strings.Fields(s), " ")), max)
+}
+
+// deriveRunTitle picks the run's human title, first match wins:
+//  1. the explicit --title (trimmed, single-line, capped at 80 runes)
+//  2. args["title"], a non-empty string (same treatment as --title)
+//  3. args["target"]: its first line, cut to the clause before any "(" or ":",
+//     capped at 72 runes
+//  4. args["packets"]: the workflow display name plus the comma-joined packet
+//     ids, capped at 72 runes
+//  5. "" — the UI then shows the bare workflow name
+//
+// The title is additive display metadata: it never gates execution, so a
+// malformed args document simply yields no derived title.
+func deriveRunTitle(flag, scriptName string, argsJSON []byte) string {
+	if t := titleLine(flag, 80); t != "" {
+		return t
+	}
+	var args map[string]any
+	if err := json.Unmarshal(argsJSON, &args); err != nil {
+		return ""
+	}
+	if s, ok := args["title"].(string); ok {
+		if t := titleLine(s, 80); t != "" {
+			return t
+		}
+	}
+	if s, ok := args["target"].(string); ok && s != "" {
+		line := s
+		if i := strings.IndexByte(line, '\n'); i >= 0 {
+			line = line[:i]
+		}
+		cut := len(line)
+		for _, c := range []byte{'(', ':'} {
+			if i := strings.IndexByte(line, c); i >= 0 && i < cut {
+				cut = i
+			}
+		}
+		if t := titleLine(line[:cut], 72); t != "" {
+			return t
+		}
+	}
+	if list, ok := args["packets"].([]any); ok && len(list) > 0 {
+		var ids []string
+		for _, el := range list {
+			switch v := el.(type) {
+			case string:
+				ids = append(ids, v)
+			case map[string]any:
+				if id, ok := v["id"].(string); ok && id != "" {
+					ids = append(ids, id)
+				}
+			}
+		}
+		if len(ids) > 0 {
+			return titleLine(workflowDisplayName(scriptName)+": "+strings.Join(ids, ", "), 72)
+		}
+	}
+	return ""
 }

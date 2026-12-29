@@ -93,7 +93,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		if watch {
 			return watchWaitForRun(stateDir, cli.Repo, interval, all, verbose, stdout, stderr)
 		}
-		return showRecentRuns(stateDir, cli.Repo, stdout, stderr)
+		return showRecentRuns(stateDir, cli.Repo, verbose, stdout, stderr)
 	case 1:
 		row := live[0]
 		dir := runDirPath(stateDir, row.RunID)
@@ -166,7 +166,7 @@ func renderMultiRun(stateDir string, live []runRow, all, verbose bool, stdout, s
 // no run is live anywhere (the matrix's zero-live case). A non-empty
 // repoFilter restricts the history to that one canonical repo BEFORE the
 // table is capped at 10 rows, so --repo never shows another repo's runs.
-func showRecentRuns(stateDir, repoFilter string, stdout, stderr io.Writer) int {
+func showRecentRuns(stateDir, repoFilter string, verbose bool, stdout, stderr io.Writer) int {
 	rows, err := scanRuns(stateDir)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
@@ -189,7 +189,7 @@ func showRecentRuns(stateDir, repoFilter string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	fmt.Fprintln(stdout, "no live runs; most recent:")
-	printLSRows(stdout, rows[:min(len(rows), 10)], false)
+	printLSRowsView(stdout, rows[:min(len(rows), 10)], false, isTTY(stdout) && !verbose)
 	return 0
 }
 

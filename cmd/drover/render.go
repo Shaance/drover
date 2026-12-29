@@ -57,9 +57,11 @@ func renderText(s *snapshot, o renderOpts, now time.Time) string {
 
 // headerLine is the one-line run summary; showing meta.status here is what
 // fixes PD7 (status was recorded but never printed). In compact mode the
-// header drops the "drover " prefix, strips .star from the workflow name, and
-// shows slots only while the run is running; the legacy format is preserved
-// byte-identically for non-TTY and -v output.
+// header drops the "drover " prefix and strips .star from the workflow name;
+// a run with a human title leads with it instead of the run ID:
+// "<title> · <workflow> · <status> · <elapsed>". Slots show only while the
+// run is running; the legacy format is preserved byte-identically for
+// non-TTY and -v output.
 func headerLine(s *snapshot, compact bool) string {
 	if !s.hasMeta {
 		if compact {
@@ -69,7 +71,11 @@ func headerLine(s *snapshot, compact bool) string {
 	}
 	var parts []string
 	if compact {
-		parts = []string{workflowDisplayName(s.Script), s.RunID, s.Status, ageString(secs(s.ElapsedS))}
+		if title := titleLine(s.Title, 80); title != "" {
+			parts = []string{title, workflowDisplayName(s.Script), s.Status, ageString(secs(s.ElapsedS))}
+		} else {
+			parts = []string{workflowDisplayName(s.Script), s.RunID, s.Status, ageString(secs(s.ElapsedS))}
+		}
 		if s.Status == "running" && s.Counts.Queued > 0 {
 			parts = append(parts, fmt.Sprintf("%d running (%d queued)", s.Counts.Running+s.Counts.Correcting, s.Counts.Queued))
 		}

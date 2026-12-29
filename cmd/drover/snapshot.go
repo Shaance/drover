@@ -184,6 +184,7 @@ type countsView struct {
 type snapshot struct {
 	RunID             string       `json:"run_id"`
 	Script            string       `json:"script"`
+	Title             string       `json:"title,omitempty"`
 	Status            string       `json:"status"`
 	Alive             bool         `json:"alive"`
 	PID               int          `json:"pid"`
@@ -239,6 +240,7 @@ func buildSnapshot(runDir, runID string, now time.Time, inProcess bool) (*snapsh
 	s.hasMeta = err == nil
 	if s.hasMeta {
 		s.Script = m.ScriptName
+		s.Title = m.Title
 		if m.Status != "" {
 			s.Status = m.Status
 		}

@@ -118,10 +118,11 @@ func landableErr(cs engine.CallState) error {
 
 // selectPackets chooses the packets to land, refusing unknown, unlandable,
 // already-landed or duplicate ids, ambiguous duplicate labels, and — on the
-// final selection however chosen — overlapping file sets. Call-path and
-// legacy-label identities live in separate maps so a label can never collide
-// with a path across namespaces.
-func selectPackets(states []engine.CallState, landed []landedRecord, want []string) ([]landPacket, error) {
+// final selection however chosen — overlapping file sets. Without explicit
+// --packet filters, a cleared ship fix recorded in result.json supersedes its
+// original (shipResultSupersession). Call-path and legacy-label identities live
+// in separate maps so a label can never collide with a path across namespaces.
+func selectPackets(runDir, metaStatus string, states []engine.CallState, landed []landedRecord, want []string) ([]landPacket, error) {
 	doneCallPaths := map[string]bool{}
 	doneLegacyLabels := map[string]bool{}
 	for _, r := range landed {
@@ -164,13 +165,35 @@ func selectPackets(states []engine.CallState, landed []landedRecord, want []stri
 			chosen = append(chosen, cs)
 		}
 	} else {
+		// A ship-style fix pass re-implements a reviewed packet under the
+		// label "fix-<id>" in the "fix" phase while the original "<id>" sits
+		// in the "implement" phase, and the two touch the same files. The
+		// replacement relationship is determined from ALL direct heads and
+		// the landed records BEFORE the unlanded/passing filter below, so a
+		// re-land never resurrects a superseded original on top of its
+		// landed fix and a failed fix never falls back to landing the
+		// unfixed original. The relationship is structural, never name
+		// inference alone: unrelated packets that merely share a "fix-"
+		// prefix keep the pairwise overlap refusal below.
+		superseded, err := shipResultSupersession(runDir, metaStatus, heads, doneCallPaths, doneLegacyLabels)
+		if err != nil {
+			return nil, err
+		}
+		var skipped []string
 		for _, cs := range heads {
 			if doneCallPaths[cs.Path] || doneLegacyLabels[packetID(cs)] || landableErr(cs) != nil {
+				continue
+			}
+			if superseded[cs.Path] {
+				skipped = append(skipped, packetID(cs))
 				continue
 			}
 			chosen = append(chosen, cs)
 		}
 		if len(chosen) == 0 {
+			if len(skipped) > 0 {
+				return nil, fmt.Errorf("no unlanded passing direct packets in this run (superseded by already-landed fixes: %s)", strings.Join(skipped, ", "))
+			}
 			return nil, fmt.Errorf("no unlanded passing direct packets in this run")
 		}
 	}
@@ -204,6 +227,69 @@ func selectPackets(states []engine.CallState, landed []landedRecord, want []stri
 			callPath: cs.Path, files: files, checks: checks, verify: cs.Verify})
 	}
 	return out, nil
+}
+
+// shipResultSupersession reads the run's authoritative ship.star result.json
+// (only when metaStatus == "ok") to determine which initial receipts were
+// superseded by a cleared fix (status == "ready" && fixed == true). Any
+// blocked ship packet with a fix refuses automatic landing of BOTH the
+// unfixed initial packet and the blocked fix packet. Non-ship runs or runs
+// without a matching result.json return an empty map so normal pairwise
+// overlap rules apply unchanged. Explicit --packet selection never calls this.
+func shipResultSupersession(runDir, metaStatus string, heads []engine.CallState, doneCallPaths, doneLegacyLabels map[string]bool) (map[string]bool, error) {
+	superseded := map[string]bool{}
+	if runDir == "" || metaStatus != "ok" {
+		return superseded, nil
+	}
+	data, err := os.ReadFile(filepath.Join(runDir, "result.json"))
+	if err != nil {
+		return superseded, nil
+	}
+	var res struct {
+		Ready   []string `json:"ready"`
+		Blocked []string `json:"blocked"`
+		Packets []struct {
+			ID             string `json:"id"`
+			Status         string `json:"status"`
+			Fixed          bool   `json:"fixed"`
+			InitialReceipt struct {
+				RunID string `json:"run_id"`
+			} `json:"initial_receipt"`
+			FinalReceipt struct {
+				RunID string `json:"run_id"`
+			} `json:"final_receipt"`
+		} `json:"packets"`
+	}
+	if json.Unmarshal(data, &res) != nil || (res.Ready == nil && res.Blocked == nil) || len(res.Packets) == 0 {
+		return superseded, nil
+	}
+	byRun := make(map[string]engine.CallState, len(heads))
+	for _, cs := range heads {
+		if cs.RunRef != "" {
+			byRun[cs.RunRef] = cs
+		}
+	}
+	for _, p := range res.Packets {
+		initID, finalID := p.InitialReceipt.RunID, p.FinalReceipt.RunID
+		if !p.Fixed || initID == "" || finalID == "" || initID == finalID {
+			continue
+		}
+		orig, hasOrig := byRun[initID]
+		fix, hasFix := byRun[finalID]
+		if !hasOrig || !hasFix {
+			continue
+		}
+		if p.Status == "ready" {
+			superseded[orig.Path] = true
+			continue
+		}
+		origUnlanded := !doneCallPaths[orig.Path] && !doneLegacyLabels[packetID(orig)]
+		fixUnlanded := !doneCallPaths[fix.Path] && !doneLegacyLabels[packetID(fix)]
+		if origUnlanded || fixUnlanded {
+			return nil, fmt.Errorf("packet %s is blocked by ship review (status %q); fix it or pass --packet explicitly", p.ID, p.Status)
+		}
+	}
+	return superseded, nil
 }
 
 // landPlan is the immutable composition result.

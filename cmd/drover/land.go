@@ -105,7 +105,7 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	if landed, err = reconcilePending(ctx, m, runDir, landed, o.dryRun, stderr); err != nil {
 		return fail(stderr, 1, "%v", err)
 	}
-	sel, err := selectPackets(states, landed, o.packets)
+	sel, err := selectPackets(runDir, m.Status, states, landed, o.packets)
 	if err != nil {
 		return fail(stderr, 1, "land: %v", err)
 	}
