@@ -1,0 +1,9 @@
+Third-party vendored browser libraries embedded in `drover web`:
+
+1. highlight.js v11.11.1 (highlight.min.js)
+   Source: https://github.com/highlightjs/highlight.js
+   License: BSD-3-Clause
+
+2. jsdiff v7.0.0 (diff.min.js)
+   Source: https://github.com/kpdecker/jsdiff
+   License: BSD-3-Clause
