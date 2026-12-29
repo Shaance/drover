@@ -209,13 +209,17 @@ func (t *Table) loadRoutes(path string) error {
 // touches t.byModel. The [gateway] table is the opt-in switch: base_url may
 // be omitted (falling back to $LITELLM_BASE_URL at use time), but an absent
 // table means gateway discovery stays off whatever the ambient environment
-// says.
+// says, so t.gateway is left zero-valued (nil Executors) rather than taking
+// the defaults that would make every vibe route look gateway-routed.
 func (t *Table) loadGatewayAndLimits(routesPath string, doc tomlDoc, gatewaySet bool) error {
-	gw, err := gatewayFromTOML(routesPath, doc.Gateway)
-	if err != nil {
-		return err
+	t.gatewaySet = gatewaySet
+	if gatewaySet {
+		gw, err := gatewayFromTOML(routesPath, doc.Gateway)
+		if err != nil {
+			return err
+		}
+		t.gateway = gw
 	}
-	t.gateway, t.gatewaySet = gw, gatewaySet
 	// Sorted names keep the reported error deterministic.
 	for _, name := range slices.Sorted(maps.Keys(doc.Limits)) {
 		l := doc.Limits[name]

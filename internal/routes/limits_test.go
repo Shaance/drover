@@ -442,8 +442,9 @@ func TestGatewayDiscoveryLiteLLMParamsAndDefaults(t *testing.T) {
 	// ResolveLimit applies the cached models only to the executors the
 	// table's [gateway].executors names, skipping zero-RPM suffix matches.
 	tbl := &Table{
-		byModel: map[string]entry{"alpha": {executor: "vibe", model: "alpha"}},
-		gateway: GatewayConfig{Executors: []string{"vibe"}},
+		byModel:    map[string]entry{"alpha": {executor: "vibe", model: "alpha"}},
+		gateway:    GatewayConfig{Executors: []string{"vibe"}},
+		gatewaySet: true,
 	}
 	eff := tbl.ResolveLimit("alpha", engine.Route{Executor: "vibe", Model: "alpha"}, gw)
 	if eff.RPMLimit != 60 || eff.MaxConcurrent != 6 || eff.Source != "gateway" {
@@ -454,6 +455,54 @@ func TestGatewayDiscoveryLiteLLMParamsAndDefaults(t *testing.T) {
 	bare := &Table{byModel: map[string]entry{"alpha": {executor: "vibe", model: "alpha"}}}
 	if got := bare.ResolveLimit("alpha", engine.Route{Executor: "vibe", Model: "alpha"}, gw); got.Source != "unlimited" || got.RPMLimit != 0 {
 		t.Errorf("ResolveLimit without [gateway] = %+v, want unlimited (nil executors is authoritative)", got)
+	}
+}
+
+// TestGatewayOptOutWhenTableAbsent: a routes.toml without [gateway] has opted
+// out of the gateway, so gateway limits never apply through the real loader
+// path — not even with a non-empty GatewayLimitsCache handed to ResolveLimit
+// and an ambient $LITELLM_BASE_URL. That holds whether or not the model also
+// carries an explicit [limits] entry, which can only inherit a gateway RPM.
+func TestGatewayOptOutWhenTableAbsent(t *testing.T) {
+	t.Setenv("LITELLM_BASE_URL", "https://gateway.example.test")
+
+	table := loadTOML(t, `
+[models.alpha-model]
+executor = "vibe"
+model = "alpha-model"
+
+[models.beta-model]
+executor = "vibe"
+model = "beta-model"
+
+[limits.beta-model]
+max_concurrent = 2
+`)
+	gw := GatewayLimitsCache{Models: map[string]GatewayModelInfo{
+		"alpha-model": {RPMLimit: 600},
+		"beta-model":  {RPMLimit: 600},
+	}}
+	if !table.HasScheduling() || table.GatewayConfigured() {
+		t.Fatalf("HasScheduling=%v GatewayConfigured=%v, want true/false", table.HasScheduling(), table.GatewayConfigured())
+	}
+	if g := table.Gateway(); g.Executors != nil {
+		t.Errorf("gateway without a [gateway] table = %+v, want zero-valued (nil executors)", g)
+	}
+
+	// No [limits] entry: the cached gateway RPM must not be applied.
+	eff := table.ResolveLimit("alpha-model", engine.Route{Executor: "vibe", Model: "alpha-model"}, gw)
+	if eff.Source != "unlimited" || eff.RPMLimit != 0 || eff.MaxConcurrent != 0 || eff.LaunchIntervalMs != 0 {
+		t.Errorf("ResolveLimit without [gateway] = %+v, want unlimited", eff)
+	}
+
+	// Explicit [limits] entry: only its own numbers apply, no inherited RPM.
+	eff = table.ResolveLimit("beta-model", engine.Route{Executor: "vibe", Model: "beta-model"}, gw)
+	if eff.Source != "routes" || eff.RPMLimit != 0 || eff.MaxConcurrent != 2 || eff.LaunchIntervalMs != 0 {
+		t.Errorf("explicit limit without [gateway] = %+v, want routes-only max_concurrent 2 and no gateway rpm", eff)
+	}
+	// The SlotKey still names the route, not a gateway model.
+	if !strings.HasPrefix(eff.SlotKey, "vibe-beta-model-") {
+		t.Errorf("SlotKey = %q, want the route-derived key", eff.SlotKey)
 	}
 }
 

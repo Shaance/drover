@@ -94,15 +94,29 @@ func paceJSONPath(dir string) string    { return filepath.Join(dir, "pace.json")
 
 // TryAcquire is the non-blocking slot admission for one model. Under one
 // pace.lock hold it checks the 429 cooldown and the launch stagger, then
-// tries LOCK_EX|LOCK_NB on slot-0..slot-(maxConcurrent-1) (maxConcurrent <= 0
-// means one implicit slot); the launch time is stamped only when a slot is
-// actually acquired. It never sleeps while holding pace.lock and never
-// returns holding anything but the acquired slot. On failure it returns the
-// wait hint and the reason ("cooldown", "pace" or "slots"). The returned
-// release unlocks the slot exactly once; slot and pace files are never
-// unlinked or renamed over.
+// tries LOCK_EX|LOCK_NB on slot-0..slot-(maxConcurrent-1); maxConcurrent <= 0
+// means unlimited concurrency, so no slot is locked at all and only the
+// cooldown and the optional launch stagger bound admission. The launch time
+// is stamped only when admission succeeds. It never sleeps while holding
+// pace.lock and never returns holding anything but the acquired slot. On
+// failure it returns the wait hint and the reason ("cooldown", "pace" or
+// "slots"). The returned release unlocks the slot exactly once; slot and pace
+// files are never unlinked or renamed over.
+//
+// With no concurrency cap and no stagger there is nothing to enforce but a
+// live cooldown, so the model directory is only read, never created: an
+// unlimited model that has not been rate limited leaves no slot directory
+// behind.
 func (p *SlotPool) TryAcquire(modelKey string, maxConcurrent, launchIntervalMs int) (release func(), wait time.Duration, reason string, ok bool, err error) {
 	dir := p.modelDir(modelKey)
+	if maxConcurrent <= 0 && launchIntervalMs <= 0 {
+		if rem := p.readPace(dir).CooldownUntilUnixMs - p.now().UnixMilli(); rem > 0 {
+			// Clamp on read so clock skew or tampering cannot freeze runs: at
+			// most the 60s ceiling remains.
+			return nil, time.Duration(min(rem, slotCooldownMax.Milliseconds())) * time.Millisecond, "cooldown", false, nil
+		}
+		return func() {}, 0, "", true, nil
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, 0, "", false, err
 	}
@@ -131,11 +145,14 @@ func (p *SlotPool) TryAcquire(modelKey string, maxConcurrent, launchIntervalMs i
 			return nil, time.Duration(rem) * time.Millisecond, "pace", false, nil
 		}
 	}
-	n := maxConcurrent
-	if n <= 0 {
-		n = 1
+	if maxConcurrent <= 0 {
+		// Unlimited concurrency: the cooldown and stagger above are the whole
+		// admission rule, so the launch is stamped and no slot file is opened.
+		st.LastLaunchUnixMs = now
+		p.writePace(dir, st)
+		return func() {}, 0, "", true, nil
 	}
-	for i := 0; i < n; i++ {
+	for i := 0; i < maxConcurrent; i++ {
 		f, err := os.OpenFile(slotPath(dir, i), os.O_CREATE|os.O_RDWR, 0o600)
 		if err != nil {
 			return nil, 0, "", false, err

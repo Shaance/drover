@@ -185,33 +185,29 @@ func expandPromptFiles(doc map[string]any, baseDir, label string) error {
 }
 
 // pinPromptFileItems expands <field>_file on each object of a list field.
-// Both list shapes the two args decoders produce are walked: JSON's []any and
-// TOML's []map[string]any, so a [[tasks]] table pins exactly like a JSON
-// array of objects.
+// Both list shapes the two args decoders produce are switched over directly —
+// JSON's []any and TOML's []map[string]any — so a [[tasks]] table pins exactly
+// like a JSON array of objects. The index in the reported location is the
+// element's own index in that list, so it stays right when the list also
+// holds non-object elements.
 func pinPromptFileItems(raw any, field, list, baseDir, label string) error {
-	for i, it := range promptFileObjects(raw) {
-		if err := pinPromptFile(it, field, baseDir, fmt.Sprintf("%s: %s[%d]", label, list, i)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// promptFileObjects returns the object elements of a decoded list, in order,
-// skipping non-objects and handling both []any (JSON) and []map[string]any
-// (TOML array of tables).
-func promptFileObjects(raw any) []map[string]any {
 	switch items := raw.(type) {
 	case []any:
-		out := make([]map[string]any, 0, len(items))
-		for _, it := range items {
-			if obj, ok := it.(map[string]any); ok {
-				out = append(out, obj)
+		for i, it := range items {
+			obj, ok := it.(map[string]any)
+			if !ok {
+				continue
+			}
+			if err := pinPromptFile(obj, field, baseDir, fmt.Sprintf("%s: %s[%d]", label, list, i)); err != nil {
+				return err
 			}
 		}
-		return out
 	case []map[string]any:
-		return items
+		for i, obj := range items {
+			if err := pinPromptFile(obj, field, baseDir, fmt.Sprintf("%s: %s[%d]", label, list, i)); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

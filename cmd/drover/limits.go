@@ -226,15 +226,15 @@ func newLimitsFor(table *routes.Table, stateDirPath string, disabled bool) *limi
 }
 
 // TryAcquire resolves the alias's canonical slot key and effective limit and
-// asks the pool for one slot. alias is the script's requested model name and
-// route its resolved executor/model: a limit may be keyed by either. An
-// unlimited route (no [limits] entry and no gateway match) acquires nothing:
-// it honours only the run-level cap.
+// asks the pool for one slot; alias is the script's requested model name and
+// route its resolved executor/model, so a limit may be keyed by either. An
+// unlimited route (max_concurrent 0, no rpm and no stagger) still goes through
+// the pool, which enforces the 429 cooldown and otherwise admits at once
+// without creating any slot directory: a 429 recorded against an unlimited
+// model still cools it down, and the run-level cap remains the only other
+// bound.
 func (c *limitsContext) TryAcquire(alias string, route engine.Route) (func(), time.Duration, string, bool, error) {
 	eff := c.table.ResolveLimit(alias, route, c.gw)
-	if eff.MaxConcurrent == 0 && eff.RPMLimit == 0 && eff.LaunchIntervalMs == 0 {
-		return func() {}, 0, "", true, nil
-	}
 	return c.pool.TryAcquire(eff.SlotKey, eff.MaxConcurrent, eff.LaunchIntervalMs)
 }
 

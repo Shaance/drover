@@ -137,6 +137,119 @@ func TestSlotPoolPaceStagger(t *testing.T) {
 	r2()
 }
 
+// TestSlotPoolUnlimitedConcurrencyStaggerOnly: maxConcurrent <= 0 is unlimited
+// concurrency, so a stagger-only model (max_concurrent 0, launch_interval_ms
+// > 0) admits a new launch on every launch tick even while earlier holders are
+// still running, never blocking on slot-0.lock and never creating a slot file.
+func TestSlotPoolUnlimitedConcurrencyStaggerOnly(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	pool := NewSlotPool(stateDir)
+	now := time.Unix(1_700_000_000, 0)
+	withClock(pool, &now)
+
+	rel1, _, _, ok, err := pool.TryAcquire("alpha-model", 0, 1000)
+	if err != nil || !ok {
+		t.Fatalf("first unlimited acquire: ok=%v err=%v", ok, err)
+	}
+	// Still inside the stagger: refused on pace while holder 1 is live.
+	_, wait, reason, ok, err := pool.TryAcquire("alpha-model", 0, 1000)
+	if err != nil || ok || reason != "pace" {
+		t.Fatalf("acquire inside the stagger: ok=%v reason=%q err=%v, want a pace refusal", ok, reason, err)
+	}
+	if wait <= 0 || wait > time.Second {
+		t.Errorf("pace wait = %v, want in (0, 1s]", wait)
+	}
+
+	// One stagger later holder 1 is still held; a second launch must be
+	// admitted anyway, so concurrency is not capped at one hidden slot.
+	now = now.Add(time.Second)
+	rel2, wait2, reason2, ok, err := pool.TryAcquire("alpha-model", 0, 1000)
+	if err != nil || !ok {
+		t.Fatalf("second unlimited acquire while the first is held: ok=%v reason=%q wait=%v err=%v, want success", ok, reason2, wait2, err)
+	}
+	if snap := pool.Inspect("alpha-model", 0); snap.ActiveSlots != 0 {
+		t.Errorf("active_slots for an unlimited model = %d, want 0 (no slot file is locked)", snap.ActiveSlots)
+	}
+	if _, err := os.Stat(slotFile(t, stateDir, "alpha-model", 0)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("slot-0.lock stat err = %v, want the file never created", err)
+	}
+	// The stagger keeps running from the newest launch.
+	if _, _, reason, ok, _ := pool.TryAcquire("alpha-model", 0, 1000); ok || reason != "pace" {
+		t.Errorf("third acquire immediately after the second: ok=%v reason=%q, want pace", ok, reason)
+	}
+	now = now.Add(time.Second)
+	rel3, _, _, ok, err := pool.TryAcquire("alpha-model", 0, 1000)
+	if err != nil || !ok {
+		t.Fatalf("third unlimited acquire after the stagger: ok=%v err=%v", ok, err)
+	}
+	// Every release is a safe no-op, twice over.
+	rel1()
+	rel1()
+	rel2()
+	rel3()
+}
+
+// TestSlotPoolUnlimitedCooldownAndNoDirectory: with no cap and no stagger an
+// unlimited model still refuses while a 429 cooldown is live, and an idle
+// unlimited model leaves no slot directory at all: TryAcquire reads pace.json
+// without creating the directory or pace.lock.
+func TestSlotPoolUnlimitedCooldownAndNoDirectory(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	pool := NewSlotPool(stateDir)
+	now := time.Unix(1_700_000_000, 0)
+	withClock(pool, &now)
+
+	// Idle unlimited model: admitted at once, nothing created on disk.
+	rel, wait, reason, ok, err := pool.TryAcquire("alpha-model", 0, 0)
+	if err != nil || !ok || wait != 0 || reason != "" {
+		t.Fatalf("idle unlimited acquire: ok=%v wait=%v reason=%q err=%v", ok, wait, reason, err)
+	}
+	rel()
+	rel() // releasing twice must be a no-op
+	if entries, err := os.ReadDir(filepath.Join(stateDir, "slots")); err == nil && len(entries) != 0 {
+		t.Errorf("unlimited acquire created %v, want no slot directory", entries)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "slots", "alpha-model")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("model dir stat err = %v, want it never created", err)
+	}
+
+	// A recorded 429 cools the unlimited model too.
+	pool.RecordRateLimit("alpha-model", 0)
+	_, wait, reason, ok, err = pool.TryAcquire("alpha-model", 0, 0)
+	if err != nil || ok || reason != "cooldown" {
+		t.Fatalf("unlimited acquire during cooldown: ok=%v reason=%q err=%v, want a cooldown refusal", ok, reason, err)
+	}
+	if wait < 29*time.Second || wait > 30*time.Second {
+		t.Errorf("cooldown wait = %v, want the clamped ~30s", wait)
+	}
+	// A tampered cooldown far in the future is still clamped on read.
+	dir := pool.modelDir("beta-model")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(paceState{CooldownUntilUnixMs: time.Now().Add(10 * time.Hour).UnixMilli()})
+	if err := atomicfile.Write(paceJSONPath(dir), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, wait, reason, ok, err := pool.TryAcquire("beta-model", 0, 0); err != nil || ok || reason != "cooldown" {
+		t.Errorf("tampered cooldown acquire: ok=%v reason=%q err=%v, want cooldown", ok, reason, err)
+	} else if wait != slotCooldownMax {
+		t.Errorf("tampered cooldown wait = %v, want the %v ceiling", wait, slotCooldownMax)
+	}
+
+	// The cooldown expires: the unlimited model is admitted again.
+	now = now.Add(31 * time.Second)
+	rel2, _, _, ok, err := pool.TryAcquire("alpha-model", 0, 0)
+	if err != nil || !ok {
+		t.Fatalf("unlimited acquire after the cooldown expired: ok=%v err=%v", ok, err)
+	}
+	rel2()
+}
+
 // TestRecordRateLimitCooldownAndWindow: a recorded 429 cools the model for
 // clamp(retryAfter, 15s, 60s) (30s default), counts inside the 5m sliding
 // window, caps at 64 entries and clamps a tampered cooldown on read.

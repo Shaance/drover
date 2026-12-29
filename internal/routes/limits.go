@@ -136,16 +136,17 @@ func (t *Table) ResolveLimit(alias string, route engine.Route, gw GatewayLimitsC
 		lim, explicit = t.limits[route.Model]
 	}
 	gwName := lim.GatewayModel
-	// The configured [gateway].executors list is authoritative: gateway limits
-	// never apply to an executor the table did not list, and a table with no
-	// [gateway] (nil Executors) has opted out of the gateway entirely.
-	gwExecutors := t.gateway.Executors
+	// The [gateway] table is the opt-in switch and its executors list is
+	// authoritative: a table with no [gateway] (gatewaySet false, nil
+	// Executors) has opted out of the gateway entirely, and gateway limits
+	// never apply to an executor the table did not list.
+	gwApplies := t.gatewaySet && slices.Contains(t.gateway.Executors, route.Executor)
 	if explicit {
 		eff.Source = "routes"
 		eff.MaxConcurrent, eff.RPMLimit, eff.LaunchIntervalMs = lim.MaxConcurrent, lim.RPMLimit, lim.LaunchIntervalMs
 		// An explicit entry that names no rpm_limit still inherits the
 		// gateway's advertised RPM for its upstream model.
-		if eff.RPMLimit == 0 && slices.Contains(gwExecutors, route.Executor) {
+		if eff.RPMLimit == 0 && gwApplies {
 			if name, info, _, ok := matchGateway(gw.Models, lim.GatewayModel, route.Model, alias); ok {
 				eff.RPMLimit = info.RPMLimit
 				if gwName == "" {
@@ -153,7 +154,7 @@ func (t *Table) ResolveLimit(alias string, route engine.Route, gw GatewayLimitsC
 				}
 			}
 		}
-	} else if slices.Contains(gwExecutors, route.Executor) {
+	} else if gwApplies {
 		if name, info, conservative, ok := matchGateway(gw.Models, "", route.Model, alias); ok && info.RPMLimit > 0 {
 			eff.Source, gwName = "gateway", name
 			if conservative {
