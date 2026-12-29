@@ -21,11 +21,20 @@ const (
 	landTermGrace = 2 * time.Second
 )
 
+// landTimeouts are the outer bounds on the slow monorepo steps: removing the
+// ephemeral verification worktree (which can check out a large tree) and the
+// per-packet clean (which wraps a `git diff --name-only -z` and `herder
+// clean`). Both are package variables so tests can inject short timeouts.
+var (
+	landRemoveWorktreeTimeout = 2 * time.Minute
+	landCleanTimeout          = 2 * time.Minute
+)
+
 // combinedVerify re-runs the deduplicated union of the selected packets'
 // checks in an ephemeral detached worktree of the composed commit. All checks
 // share ONE overall deadline; the worktree is removed under a fresh
 // uncancelled context so a cancelled verify still unregisters it.
-func combinedVerify(ctx context.Context, m *meta, commit string, sel []landPacket) error {
+func combinedVerify(ctx context.Context, m *meta, commit string, sel []landPacket, o landOpts) error {
 	deadline, err := positiveDuration(m.VerifyDeadline, "verify_deadline", 10*time.Minute, true)
 	if err != nil {
 		return err
@@ -38,16 +47,18 @@ func combinedVerify(ctx context.Context, m *meta, commit string, sel []landPacke
 	}
 	defer os.RemoveAll(tmp)
 	wt := filepath.Join(tmp, "wt")
+	o.progressf("creating verification worktree...")
 	if err := checkout.AddDetached(ctx, m.Repo, wt, commit); err != nil {
 		return err
 	}
 	defer func() {
-		rctx, rcancel := context.WithTimeout(context.Background(), 15*time.Second)
+		rctx, rcancel := context.WithTimeout(context.Background(), landRemoveWorktreeTimeout)
 		defer rcancel()
 		if err := checkout.RemoveWorktree(rctx, m.Repo, wt); err != nil {
 			fmt.Fprintf(os.Stderr, "drover: removing verify worktree %s: %v\n", wt, err)
 		}
 	}()
+	o.progressf("running combined checks (%d check(s))...", landCheckCount(sel))
 	seen := map[string]bool{}
 	for _, p := range sel {
 		for _, c := range p.checks {
@@ -61,6 +72,18 @@ func combinedVerify(ctx context.Context, m *meta, commit string, sel []landPacke
 		}
 	}
 	return nil
+}
+
+// landCheckCount is the deduplicated union size of the packets' checks, the
+// number combinedVerify actually runs.
+func landCheckCount(sel []landPacket) int {
+	seen := map[string]bool{}
+	for _, p := range sel {
+		for _, c := range p.checks {
+			seen[c] = true
+		}
+	}
+	return len(seen)
 }
 
 // runLandCheck runs one check via sh -c in dir, bounded by the caller's
@@ -162,10 +185,11 @@ func herderClean(ctx context.Context, m *meta, runRef string) error {
 // re-verifying each packet worktree still matches the landed state: HEAD is
 // the run base, the changed-file set is exactly the verified set, and the
 // content snapshot hashes to the landed tree. Any mismatch skips the clean.
-func cleanLanded(ctx context.Context, m *meta, base string, sel []landPacket, stderr io.Writer) []string {
+func cleanLanded(ctx context.Context, m *meta, base string, sel []landPacket, o landOpts) []string {
+	stderr := o.stderr
 	cleaned := []string{}
 	for _, p := range sel {
-		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		cctx, cancel := context.WithTimeout(ctx, landCleanTimeout)
 		skip := func(format string, args ...any) {
 			fmt.Fprintf(stderr, "drover: skipping clean for %s: "+format+"\n", append([]any{p.runRef}, args...)...)
 			cancel()
@@ -199,6 +223,7 @@ func cleanLanded(ctx context.Context, m *meta, base string, sel []landPacket, st
 				continue
 			}
 		}
+		o.progressf("cleaning worktree %s...", p.runRef)
 		err = herderClean(cctx, m, p.runRef)
 		cancel()
 		if err != nil {

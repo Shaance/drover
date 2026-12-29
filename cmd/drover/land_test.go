@@ -1371,3 +1371,93 @@ func TestLandShipFixEndToEnd(t *testing.T) {
 		t.Errorf("file.txt = %q after re-land, want the fix content untouched", data)
 	}
 }
+
+// TestLandProgressLines: normal mode emits one single-line progress message
+// per slow stage on stderr, so a monorepo run never sits silent; --json
+// leaves both streams spotless.
+func TestLandProgressLines(t *testing.T) {
+	e, _, _ := landTwoPacketEnv(t, "land-progress")
+	_, stderr, code := e.run("land", "land-progress", "--clean")
+	if code != 0 {
+		t.Fatalf("land exit %d\n%s", code, stderr)
+	}
+	for _, want := range []string{
+		"drover land: planning 2 packet(s) onto",
+		"drover land: composing tree (alpha)...",
+		"drover land: composing tree (beta)...",
+		"drover land: creating verification worktree...",
+		"drover land: running combined checks (4 check(s))...",
+		"drover land: updating ",
+		"drover land: cleaning worktree herder-alpha...",
+		"drover land: cleaning worktree herder-beta...",
+	} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr missing progress %q\n%s", want, stderr)
+		}
+	}
+	e2, _, _ := landTwoPacketEnv(t, "land-progress-json")
+	stdout, jstderr, code := e2.run("land", "land-progress-json", "--clean", "--json")
+	var out map[string]any
+	if code != 0 || json.Unmarshal([]byte(strings.TrimSpace(stdout)), &out) != nil || jstderr != "" {
+		t.Errorf("--json: exit %d, stderr %q, stdout %q; want exit 0, silent stderr, pure JSON", code, jstderr, stdout)
+	}
+}
+
+// TestLandMonorepoTimeouts: the temp verification worktree removal and the
+// per-packet clean are bounded by 2 minutes, not the old 15s and 30s.
+func TestLandMonorepoTimeouts(t *testing.T) {
+	t.Parallel()
+	if landRemoveWorktreeTimeout != 2*time.Minute || landCleanTimeout != 2*time.Minute {
+		t.Errorf("land timeouts = %v / %v, want 2m each", landRemoveWorktreeTimeout, landCleanTimeout)
+	}
+}
+
+// TestLandMessageUsageAndCommit: -m is refused (exit 2) without
+// --commit/--squash, when blank, and with --commit on a multi-packet landing;
+// it sets the squash and single-packet commit subject; and an args.json
+// per-packet commit_message is honored when no --message is given.
+func TestLandMessageUsageAndCommit(t *testing.T) {
+	e, _, _ := landTwoPacketEnv(t, "land-message-usage")
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"land", "land-message-usage", "-m", "custom"}, "--message requires --commit or --squash"},
+		{[]string{"land", "land-message-usage", "--commit", "-m", "   "}, "--message must not be blank"},
+		{[]string{"land", "land-message-usage", "--commit", "-m", "custom"}, "ambiguous"},
+	} {
+		if _, stderr, code := e.run(tc.args...); code != 2 || !strings.Contains(stderr, tc.want) {
+			t.Errorf("%v: exit %d stderr %q, want exit 2 naming %q", tc.args, code, stderr, tc.want)
+		}
+	}
+
+	es, _, _ := landTwoPacketEnv(t, "land-msg-squash")
+	if _, stderr, code := es.run("land", "land-msg-squash", "--squash", "-m", "custom squash subject"); code != 0 {
+		t.Fatalf("squash exit %d\n%s", code, stderr)
+	}
+	if got := strings.TrimSpace(git(t, es.repo, "log", "--format=%s", "-1")); got != "custom squash subject" {
+		t.Errorf("squash commit subject = %q", got)
+	}
+
+	ec := newCLIEnv(t, herdertest.Scenario{})
+	fabricateLandRun(t, ec, "land-msg-commit", []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+		writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
+	}}})
+	if _, stderr, code := ec.run("land", "land-msg-commit", "--commit", "-m", "single packet subject"); code != 0 {
+		t.Fatalf("commit exit %d\n%s", code, stderr)
+	}
+	if got := strings.TrimSpace(git(t, ec.repo, "log", "--format=%s", "-1")); got != "single packet subject" {
+		t.Errorf("commit subject = %q", got)
+	}
+
+	ea, _, _ := landTwoPacketEnv(t, "land-msg-args")
+	mustWrite(t, filepath.Join(runDirPath(ea.stateDir, "land-msg-args"), "args.json"),
+		[]byte(`{"packets":[{"id":"alpha","commit_message":"alpha from args"},{"id":"beta","commit_message":"beta from args"}]}`))
+	if _, stderr, code := ea.run("land", "land-msg-args", "--commit"); code != 0 {
+		t.Fatalf("args commit exit %d\n%s", code, stderr)
+	}
+	log := git(t, ea.repo, "log", "--format=%s", "-3")
+	if !strings.Contains(log, "alpha from args") || !strings.Contains(log, "beta from args") {
+		t.Errorf("args.json commit_message not honored:\n%s", log)
+	}
+}

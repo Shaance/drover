@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -1645,4 +1646,73 @@ func TestRunAutoTitleFromArgs(t *testing.T) {
 			t.Errorf("meta carries title %v for an untitled run", m["title"])
 		}
 	})
+}
+
+// TestRunQuietAndPlain: --quiet drops every progress line on stderr while
+// stdout still carries the result JSON and errors still print; --plain keeps
+// line-oriented stderr progress with no ANSI escapes. Neither flag changes
+// the result or the exit code.
+func TestRunQuietAndPlain(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	script := e.writeScript("talk.star", `def main():
+    log("progress note")
+    print("print line")
+    return agent("review", model="m")
+`)
+	stdout, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--quiet")
+	if code != 0 || stderr != "" || strings.TrimSpace(stdout) == "" {
+		t.Fatalf("--quiet: exit %d, stderr %q, stdout %q; want exit 0, silent stderr, JSON stdout", code, stderr, stdout)
+	}
+	if _, err := os.Stat(filepath.Join(e.runDir(), "result.json")); err != nil {
+		t.Errorf("result.json missing under --quiet: %v", err)
+	}
+	stdout2, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--plain")
+	if code != 0 || stdout2 != stdout {
+		t.Fatalf("--plain: exit %d, stdout %q; want exit 0 and the same result %q", code, stdout2, stdout)
+	}
+	if strings.ContainsRune(stderr, '\x1b') || !strings.Contains(stderr, "drover: run ") {
+		t.Errorf("--plain stderr = %q, want the run line and no ANSI escapes", stderr)
+	}
+
+	// Errors still print under --quiet.
+	bad := e.writeScript("bad.star", `def main():
+    fail("boom")
+`)
+	if _, stderr, code := e.run("run", bad, "--repo", e.repo, "--quiet"); code != 1 || !strings.Contains(stderr, "boom") {
+		t.Errorf("--quiet failing workflow: exit %d stderr %q, want exit 1 naming boom", code, stderr)
+	}
+}
+
+// TestLiveViewPlainQuietModes: --plain turns a terminal into the non-ANSI
+// line view, TERM=dumb does the same without a flag, and a quiet view drops
+// progress while handing error output the underlying writer.
+func TestLiveViewPlainQuietModes(t *testing.T) {
+	devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer devNull.Close()
+	t.Setenv("TERM", "xterm-256color")
+	if !liveTTY(devNull, false) || liveTTY(devNull, true) {
+		t.Errorf("liveTTY(char device) = %v/%v, want true for the default view and false under --plain", liveTTY(devNull, false), liveTTY(devNull, true))
+	}
+	t.Setenv("TERM", "dumb")
+	if liveTTY(devNull, false) {
+		t.Errorf("liveTTY(char device) = true under TERM=dumb, want the plain line view")
+	}
+
+	var buf bytes.Buffer
+	v := newLiveView(&buf, t.TempDir(), "r1", nil, liveOpts{Quiet: true})
+	if n, err := v.Write([]byte("script line\n")); n != len("script line\n") || err != nil {
+		t.Errorf("quiet Write = %d, %v; want the full count and nil", n, err)
+	}
+	v.Close()
+	if buf.Len() != 0 {
+		t.Errorf("quiet view emitted %q, want nothing", buf.String())
+	}
+	if w, ok := v.errWriter().(*bytes.Buffer); !ok || w != &buf {
+		t.Errorf("quiet errWriter = %T, want the underlying writer so errors print", v.errWriter())
+	}
 }

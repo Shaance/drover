@@ -686,3 +686,68 @@ def main():
 		t.Errorf("stdout %q, want 21 (helper resolved from the real target's directory)", stdout)
 	}
 }
+
+// TestCmdWorkflowsDescribe: `drover workflows <name>` resolves the workflow
+// the way drover run does (repo override wins) and prints its leading header
+// contract in text and --json. Every built-in carries one, so all eight print
+// real args docs; an unknown name exits 2 and the no-arg listing stays intact.
+func TestCmdWorkflowsDescribe(t *testing.T) {
+	repo := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	for _, name := range []string{"ab_eval", "council", "debate", "panel", "race", "ship", "swarm", "wave"} {
+		var stdout, stderr bytes.Buffer
+		if code := cmdWorkflows([]string{name, "--repo", repo}, &stdout, &stderr); code != 0 {
+			t.Fatalf("%s describe exit %d, stderr %q", name, code, stderr.String())
+		}
+		desc := stdout.String()
+		if strings.Contains(desc, "#") || !strings.Contains(desc, "args:") {
+			t.Errorf("%s description leaked comment markers or misses the args contract:\n%s", name, desc)
+		}
+		stdout.Reset()
+		if code := cmdWorkflows([]string{name, "--repo", repo, "--json"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("%s describe --json exit %d, stderr %q", name, code, stderr.String())
+		}
+		var got struct {
+			Name        string `json:"name"`
+			Source      string `json:"source"`
+			Description string `json:"description"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+			t.Fatalf("%s describe --json not JSON: %v\n%s", name, err, stdout.String())
+		}
+		if got.Name != name || got.Source != "builtin" || got.Description != strings.TrimSuffix(desc, "\n") {
+			t.Errorf("%s json describe = %+v, want name/source=builtin and the same description", name, got)
+		}
+	}
+
+	writeDeep(t, filepath.Join(repo, ".drover", "workflows", "panel.star"), "# Repo panel: overridden\n#\n# args: prompt\n")
+	var stdout, stderr bytes.Buffer
+	if code := cmdWorkflows([]string{"panel", "--repo", repo}, &stdout, &stderr); code != 0 {
+		t.Fatalf("override describe exit %d, stderr %q", code, stderr.String())
+	}
+	if stdout.String() != "Repo panel: overridden\n\nargs: prompt\n" {
+		t.Errorf("override description = %q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "using workflow override") {
+		t.Errorf("override notice missing from stderr: %q", stderr.String())
+	}
+	stderr.Reset()
+	if code := cmdWorkflows([]string{"nope", "--repo", repo}, &stdout, &stderr); code != 2 || !strings.Contains(stderr.String(), "unknown workflow") {
+		t.Errorf("unknown workflow: exit %d stderr %q, want exit 2 naming it", code, stderr.String())
+	}
+}
+
+// TestHeaderCommentStripsMarkers: the header extraction takes only the
+// leading contiguous comment block, strips one leading '# ' or bare '#', and
+// stops at the first non-comment line.
+func TestHeaderCommentStripsMarkers(t *testing.T) {
+	t.Parallel()
+
+	src := "# Title line\n#\n# args: x, y\nload(\"@drover/lib\")\n# tail comment is not part of the header\n"
+	if got, want := headerComment([]byte(src)), "Title line\n\nargs: x, y"; got != want {
+		t.Errorf("headerComment = %q, want %q", got, want)
+	}
+	if got := headerComment([]byte("def main():\n    return 1\n")); got != "" {
+		t.Errorf("headerComment without a header = %q, want empty", got)
+	}
+}

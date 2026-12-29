@@ -174,7 +174,8 @@ func buildArgs(vals map[string][]string, stdin io.Reader, repo string) (json.Raw
 	return json.RawMessage(out), nil
 }
 
-// cmdWorkflows lists every workflow name with its active source.
+// cmdWorkflows lists every workflow name with its active source, or describes
+// one named workflow's header contract when a name is given.
 func cmdWorkflows(args []string, stdout, stderr io.Writer) int {
 	var cli workflowsCLI
 	if code := parseCommandArgs("workflows", args, &cli, stdout, stderr); code >= 0 {
@@ -186,6 +187,9 @@ func cmdWorkflows(args []string, stdout, stderr io.Writer) int {
 		if repo, err = os.Getwd(); err != nil {
 			return fail(stderr, 2, "cwd: %v", err)
 		}
+	}
+	if cli.Name != nil && *cli.Name != "" {
+		return describeWorkflow(repo, *cli.Name, cli.JSON, stdout, stderr)
 	}
 	type row struct {
 		Name   string `json:"name"`
@@ -220,4 +224,48 @@ func cmdWorkflows(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "%s\t%s\t%s\n", r.Name, r.Source, r.Path)
 	}
 	return 0
+}
+
+// describeWorkflow resolves one workflow by name (repo override, then user
+// override, then built-in — the exact lookup drover run uses) and prints its
+// leading header contract comment. An unknown name exits 2.
+func describeWorkflow(repo, name string, jsonOut bool, stdout, stderr io.Writer) int {
+	src, scriptName, sourceLabel, err := resolveWorkflow(repo, name, stderr)
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
+	desc := headerComment(src)
+	if jsonOut {
+		out := struct {
+			Name        string `json:"name"`
+			Source      string `json:"source"`
+			Description string `json:"description"`
+		}{workflowDisplayName(scriptName), sourceLabel, desc}
+		data, err := json.Marshal(out)
+		if err != nil {
+			return fail(stderr, 1, "%v", err)
+		}
+		fmt.Fprintln(stdout, string(data))
+		return 0
+	}
+	if desc == "" {
+		fmt.Fprintf(stdout, "%s: no header description (%s)\n", workflowDisplayName(scriptName), sourceLabel)
+		return 0
+	}
+	fmt.Fprintln(stdout, desc)
+	return 0
+}
+
+// headerComment extracts the leading contiguous '#' comment block at the top
+// of a .star script, with each line's leading '# ' (or bare '#') stripped.
+func headerComment(src []byte) string {
+	var lines []string
+	for _, raw := range strings.Split(string(src), "\n") {
+		line := strings.TrimRight(raw, "\r")
+		if !strings.HasPrefix(line, "#") {
+			break
+		}
+		lines = append(lines, strings.TrimPrefix(strings.TrimPrefix(line, "#"), " "))
+	}
+	return strings.TrimRight(strings.Join(lines, "\n"), "\n")
 }

@@ -307,6 +307,7 @@ func composeLand(ctx context.Context, m *meta, base string, target *checkout.Tar
 	perPacket := make([]string, len(todo))
 	for i := range todo {
 		p := &todo[i]
+		o.progressf("composing tree (%s)...", p.id)
 		tree, snap, err := checkout.Snapshot(ctx, checkout.LandPacket{ID: p.id, Worktree: p.worktree, BaseSHA: base, ChangedFiles: p.files})
 		if err != nil {
 			return nil, err
@@ -327,7 +328,7 @@ func composeLand(ctx context.Context, m *meta, base string, target *checkout.Tar
 		finalTree = merged
 		msg := "drover: land tmp " + p.id
 		if target.CommitMode && !o.squash {
-			msg = landCommitMsg(p.id, runID)
+			msg = o.packetCommitMsg(p.id, runID)
 		}
 		if cur, err = checkout.CommitTree(ctx, m.Repo, merged, []string{cur}, msg); err != nil {
 			return nil, err
@@ -336,7 +337,11 @@ func composeLand(ctx context.Context, m *meta, base string, target *checkout.Tar
 	}
 	plan := &landPlan{finalTree: finalTree, finalCommit: cur, perPacket: perPacket}
 	if o.squash {
-		fc, err := checkout.CommitTree(ctx, m.Repo, finalTree, []string{target.Head}, landCommitMsg(fmt.Sprintf("squash of %d packets", len(todo)), runID))
+		msg := landCommitMsg(fmt.Sprintf("squash of %d packets", len(todo)), runID)
+		if o.message != "" {
+			msg = o.message
+		}
+		fc, err := checkout.CommitTree(ctx, m.Repo, finalTree, []string{target.Head}, msg)
 		if err != nil {
 			return nil, err
 		}
@@ -350,6 +355,46 @@ func composeLand(ctx context.Context, m *meta, base string, target *checkout.Tar
 		}
 	}
 	return plan, nil
+}
+
+// readPacketCommitMessages reads the optional per-packet commit_message values
+// from the run's args.json (packets[].commit_message, matched by packet id).
+// Like shipResultSupersession, an absent or unreadable args.json yields an
+// empty map: the message is display-only and never gates the landing.
+func readPacketCommitMessages(runDir string) map[string]string {
+	out := map[string]string{}
+	data, err := os.ReadFile(filepath.Join(runDir, "args.json"))
+	if err != nil {
+		return out
+	}
+	var args struct {
+		Packets []struct {
+			ID            string `json:"id"`
+			CommitMessage string `json:"commit_message"`
+		} `json:"packets"`
+	}
+	if json.Unmarshal(data, &args) != nil {
+		return out
+	}
+	for _, p := range args.Packets {
+		if p.ID != "" && strings.TrimSpace(p.CommitMessage) != "" {
+			out[p.ID] = p.CommitMessage
+		}
+	}
+	return out
+}
+
+// packetCommitMsg resolves the commit message for one --commit packet:
+// the explicit --message (single-packet landing only, enforced by cmdLand),
+// else the packet's own commit_message from args.json, else the default.
+func (o landOpts) packetCommitMsg(packetID, runID string) string {
+	if o.message != "" {
+		return o.message
+	}
+	if msg := o.packetMsg[packetID]; msg != "" {
+		return msg
+	}
+	return landCommitMsg(packetID, runID)
 }
 
 // validRunID reports whether runID is a single clean path segment.

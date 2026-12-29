@@ -25,6 +25,18 @@ type landOpts struct {
 	verify, noVerify          bool
 	clean, dryRun, allowDrift bool
 	jsonOut                   bool
+	message                   string
+	packetMsg                 map[string]string // args.json per-packet commit_message overrides
+	stderr                    io.Writer
+}
+
+// progressf emits one single-line progress message to stderr unless --json was
+// requested, so machine output stays spotless on both streams.
+func (o landOpts) progressf(format string, args ...any) {
+	if o.jsonOut {
+		return
+	}
+	fmt.Fprintf(o.stderr, "drover land: "+format+"\n", args...)
 }
 
 func cmdLand(args []string, stdout, stderr io.Writer) int {
@@ -37,7 +49,8 @@ func cmdLand(args []string, stdout, stderr io.Writer) int {
 	}
 	o := landOpts{packets: cli.Packet, into: cli.Into, commit: cli.Commit, squash: cli.Squash,
 		createBranch: cli.CreateBranch, verify: cli.Verify, noVerify: cli.NoVerify, clean: cli.Clean,
-		dryRun: cli.DryRun, allowDrift: cli.AllowDrift, jsonOut: cli.JSON}
+		dryRun: cli.DryRun, allowDrift: cli.AllowDrift, jsonOut: cli.JSON, message: cli.Message,
+		stderr: stderr}
 	if o.commit && o.squash {
 		return fail(stderr, 2, "land: --commit and --squash are mutually exclusive")
 	}
@@ -46,6 +59,14 @@ func cmdLand(args []string, stdout, stderr io.Writer) int {
 	}
 	if o.createBranch && o.into == "" {
 		return fail(stderr, 2, "land: --create-branch requires --into <branch>")
+	}
+	if o.message != "" {
+		if strings.TrimSpace(o.message) == "" {
+			return fail(stderr, 2, "land: --message must not be blank")
+		}
+		if !o.commit && !o.squash {
+			return fail(stderr, 2, "land: --message requires --commit or --squash")
+		}
 	}
 	seen := map[string]bool{}
 	for _, p := range o.packets {
@@ -120,6 +141,10 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	if len(todo) == 0 {
 		return fail(stderr, 1, "land: no packets with changes to land")
 	}
+	if o.message != "" && o.commit && len(todo) > 1 {
+		return fail(stderr, 2, "land: --message with --commit is ambiguous for %d packets; use --squash or a per-packet commit_message in args.json", len(todo))
+	}
+	o.packetMsg = readPacketCommitMessages(runDir)
 	for _, p := range todo {
 		if err := checkout.PreflightWorktree(ctx, p.id, p.worktree, base, p.files); err != nil {
 			return fail(stderr, 1, "land: %v", err)
@@ -132,6 +157,7 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	if target.Drift == "fast-forward" {
 		fmt.Fprintf(stderr, "drover: target advanced from base %s; composing 3-way\n", shortSHA(base))
 	}
+	o.progressf("planning %d packet(s) onto %s...", len(todo), target.Ref)
 	plan, err := composeLand(ctx, m, base, target, todo, o, runID)
 	if err != nil {
 		return fail(stderr, 1, "land: %v", err)
@@ -153,7 +179,7 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 		return printLandResult(stdout, runID, target.Ref, target.Head, base, target.Drift, mode, runVerify, true, todo, plan.perPacket, nil, o.jsonOut)
 	}
 	if runVerify {
-		if err := combinedVerify(ctx, m, plan.finalCommit, todo); err != nil {
+		if err := combinedVerify(ctx, m, plan.finalCommit, todo, o); err != nil {
 			return fail(stderr, 1, "land: combined verify: %v", err)
 		}
 	}
@@ -170,6 +196,7 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	if err := writeLanded(runDir, append(landed, pending)); err != nil {
 		return fail(stderr, 1, "land: writing landed.json: %v", err)
 	}
+	o.progressf("updating %s...", target.Ref)
 	switch {
 	case !target.CommitMode:
 		err = checkout.MaterializeUncommitted(ctx, m.Repo, target.Head, plan.finalTree)
@@ -196,7 +223,7 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	}
 	var cleaned []string
 	if o.clean {
-		cleaned = cleanLanded(ctx, m, base, todo, stderr)
+		cleaned = cleanLanded(ctx, m, base, todo, o)
 	}
 	return printLandResult(stdout, runID, target.Ref, target.Head, base, target.Drift, mode, runVerify, false, todo, plan.perPacket, cleaned, o.jsonOut)
 }

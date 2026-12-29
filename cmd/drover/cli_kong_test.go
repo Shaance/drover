@@ -390,3 +390,37 @@ func TestStatusFallbackKeepsExactScriptName(t *testing.T) {
 		t.Errorf("ls text table keeps .star: %q", line)
 	}
 }
+
+// TestKongNewErgonomicFlags: the new grammar bits are documented in --help
+// (land -m/--message, run --plain/-q/--quiet, workflows [<name>]) and a
+// repeated short/long alias stays the exit-2 duplicate-flag error.
+func TestKongNewErgonomicFlags(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	script := e.writeScript("one.star", `def main():
+    return 1
+`)
+	for _, tc := range []struct{ cmd, want string }{
+		{"land", "-m, --message"},
+		{"run", "-q, --quiet"},
+		{"run", "--plain"},
+		{"workflows", "[<name>]"},
+	} {
+		stdout, _, code := e.run(tc.cmd, "--help")
+		if code != 0 || !strings.Contains(stdout, tc.want) {
+			t.Errorf("%s --help: exit %d missing %q\n%s", tc.cmd, code, tc.want, stdout)
+		}
+	}
+	for _, args := range [][]string{
+		{"run", script, "--repo", e.repo, "-q", "--quiet"},
+		{"land", "r1", "--message", "a", "--message", "b"},
+	} {
+		if _, stderr, code := e.run(args...); code != 2 || !strings.Contains(stderr, "given more than once") {
+			t.Errorf("%v: exit %d stderr %q, want the duplicate-flag usage error", args, code, stderr)
+		}
+	}
+	if _, _, code := e.run("workflows", "nope", "--repo", e.repo); code != 2 {
+		t.Errorf("workflows nope: exit %d, want 2", code)
+	}
+}

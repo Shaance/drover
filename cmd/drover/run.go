@@ -204,7 +204,12 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	// The script resolves after the repo so a bare name can find the repo's
 	// .drover/workflows override; all usage validation above stays I/O-free.
-	script, scriptName, sourceLabel, err := resolveWorkflow(repo, cli.Script, stderr)
+	// An override notice is progress, so --quiet drops it.
+	notice := stderr
+	if cli.Quiet {
+		notice = io.Discard
+	}
+	script, scriptName, sourceLabel, err := resolveWorkflow(repo, cli.Script, notice)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
@@ -340,9 +345,12 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return fail(stderr, 1, "writing meta.json: %v", err)
 	}
 	// The run ID is durable: print it before the script runs so an operator
-	// can resume after a crash without scanning the state directory.
-	fmt.Fprintf(stderr, "drover: run %s\n", runID)
-	return startAndExecute(m, runDir, table, deadline, verifyDeadline, script, argsJSON, modules, scriptRootDir, stdout, stderr)
+	// can resume after a crash without scanning the state directory. It is
+	// progress, not a result, so --quiet drops it.
+	if !cli.Quiet {
+		fmt.Fprintf(stderr, "drover: run %s\n", runID)
+	}
+	return startAndExecute(m, runDir, table, deadline, verifyDeadline, script, argsJSON, modules, scriptRootDir, stdout, stderr, liveOpts{Plain: cli.Plain, Quiet: cli.Quiet})
 }
 
 func cmdResume(args []string, stdout, stderr io.Writer) int {
@@ -545,7 +553,7 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if err := writeMeta(runDir, m); err != nil {
 		return fail(stderr, 1, "writing meta.json: %v", err)
 	}
-	return startAndExecute(m, runDir, table, deadline, verifyDeadline, script, argsJSON, modules, "", stdout, stderr)
+	return startAndExecute(m, runDir, table, deadline, verifyDeadline, script, argsJSON, modules, "", stdout, stderr, liveOpts{})
 }
 
 // engineFor builds the herder backend and the engine config. startAndExecute
@@ -590,9 +598,9 @@ func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDead
 // The backend comes first so its InFlight callback is installed before the
 // view's goroutine starts; the deferred Close is a no-op safety net because
 // execute closes the view itself before any final output.
-func startAndExecute(m *meta, runDir string, table *routes.Table, deadline, verifyDeadline time.Duration, script, argsJSON []byte, modules map[string][]byte, scriptRootDir string, stdout, stderr io.Writer) int {
+func startAndExecute(m *meta, runDir string, table *routes.Table, deadline, verifyDeadline time.Duration, script, argsJSON []byte, modules map[string][]byte, scriptRootDir string, stdout, stderr io.Writer, lv liveOpts) int {
 	backend, engCfg := engineFor(m, runDir, table, deadline, verifyDeadline, modules, scriptRootDir)
-	view := newLiveView(stderr, runDir, m.RunID, backend.InFlight)
+	view := newLiveView(stderr, runDir, m.RunID, backend.InFlight, lv)
 	defer view.Close()
 	engCfg.Progress = view
 	return execute(runDir, m, backend, engCfg, script, argsJSON, stdout, view)
@@ -606,8 +614,10 @@ func startAndExecute(m *meta, runDir string, table *routes.Table, deadline, veri
 // deferred lift would otherwise erase the result printed below the block,
 // and in plain mode the flushed transitions must precede the drover: exit
 // summary. A closed view passes writes through to the underlying writer.
+// Every write here is an error or exit summary, so it goes through the
+// view's error writer and prints even under --quiet.
 func execute(runDir string, m *meta, backend *herder.Backend, engCfg engine.Config, script, argsJSON []byte, stdout io.Writer, view *liveView) int {
-	stderr := io.Writer(view)
+	stderr := view.errWriter()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sig := make(chan os.Signal, 2)

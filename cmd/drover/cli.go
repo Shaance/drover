@@ -41,11 +41,14 @@ type runCLI struct {
 	Deadline       string   `name:"deadline" help:"Bounds each call (default 30m)."`
 	VerifyCap      string   `name:"verify-cap" help:"Concurrent verify cap (default 1)."`
 	VerifyDeadline string   `name:"verify-deadline" help:"Bounds each herder verify (default 10m)."`
+	Plain          bool     `name:"plain" help:"Disable ANSI TUI redraws and emit plain line-oriented progress."`
+	Quiet          bool     `name:"quiet" short:"q" help:"Suppress progress output on stderr (errors still print)."`
 }
 
 type workflowsCLI struct {
-	Repo string `name:"repo" help:"Repository directory."`
-	JSON bool   `name:"json" help:"JSON output."`
+	Name *string `arg:"" optional:"" help:"Workflow name to describe (prints its header contract)."`
+	Repo string  `name:"repo" help:"Repository directory."`
+	JSON bool    `name:"json" help:"JSON output."`
 }
 
 type lsCLI struct {
@@ -98,6 +101,7 @@ type landCLI struct {
 	Into         string   `name:"into" help:"Target branch."`
 	Commit       bool     `name:"commit" help:"Land one commit per packet."`
 	Squash       bool     `name:"squash" help:"Land one combined commit."`
+	Message      string   `name:"message" short:"m" help:"Custom commit message for --squash or single-packet --commit."`
 	CreateBranch bool     `name:"create-branch" help:"Create the target branch."`
 	Verify       bool     `name:"verify" help:"Force combined verification."`
 	NoVerify     bool     `name:"no-verify" help:"Skip combined verification."`

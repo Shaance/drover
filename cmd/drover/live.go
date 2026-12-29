@@ -21,6 +21,7 @@ type liveView struct {
 	runDir   string
 	runID    string
 	tty      bool
+	quiet    bool
 	lines    int // block lines currently on screen
 	closed   bool
 	stop     chan struct{}
@@ -32,12 +33,23 @@ type liveView struct {
 	lastBeat  time.Time
 }
 
+// liveOpts selects the non-default stderr progress modes of drover run.
+type liveOpts struct {
+	Plain bool // force the non-ANSI line view even on a TTY (--plain)
+	Quiet bool // suppress all progress while the run executes (--quiet)
+}
+
+// liveTTY reports whether the view draws ANSI frames in place. --plain forces
+// the line-oriented mode on a TTY; a dumb terminal (TERM=dumb) already reads
+// as non-TTY through isTTY, so both routes never emit cursor-movement codes.
+func liveTTY(w io.Writer, plain bool) bool { return !plain && isTTY(w) }
+
 // newLiveView starts the view's ticker goroutine. inFlight is installed
 // before the goroutine starts: assigning it afterwards would race with the
 // tick's read under v.mu.
-func newLiveView(w io.Writer, runDir, runID string, inFlight func() []string) *liveView {
+func newLiveView(w io.Writer, runDir, runID string, inFlight func() []string, opts liveOpts) *liveView {
 	v := &liveView{
-		w: w, runDir: runDir, runID: runID, tty: isTTY(w), inFlight: inFlight,
+		w: w, runDir: runDir, runID: runID, tty: liveTTY(w, opts.Plain), quiet: opts.Quiet, inFlight: inFlight,
 		stop: make(chan struct{}), done: make(chan struct{}),
 		seen: map[string]callState{},
 	}
@@ -46,10 +58,14 @@ func newLiveView(w io.Writer, runDir, runID string, inFlight func() []string) *l
 }
 
 // Write lets script lines and drover's own messages through; on a TTY they
-// land above the block instead of tearing it.
+// land above the block instead of tearing it. A quiet view drops progress:
+// error and exit lines reach stderr through errWriter, never through Write.
 func (v *liveView) Write(p []byte) (int, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if v.quiet {
+		return len(p), nil
+	}
 	if v.closed || !v.tty {
 		return v.w.Write(p)
 	}
@@ -59,8 +75,21 @@ func (v *liveView) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// errWriter is the stderr writer for error and exit-summary lines. They must
+// always print, so a quiet view hands back the underlying writer directly;
+// otherwise they ride the view so a TTY lifts its block before printing.
+func (v *liveView) errWriter() io.Writer {
+	if v.quiet {
+		return v.w
+	}
+	return v
+}
+
 func (v *liveView) loop() {
 	defer close(v.done)
+	if v.quiet {
+		return // nothing is ever drawn or emitted
+	}
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for {
@@ -97,6 +126,9 @@ func (v *liveView) Close() {
 	<-v.done
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if v.quiet {
+		return
+	}
 	now := time.Now()
 	if v.tty {
 		if v.lines > 0 {
