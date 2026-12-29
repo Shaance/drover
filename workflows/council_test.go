@@ -1192,3 +1192,167 @@ func TestCouncilCheckMode(t *testing.T) {
 		}
 	})
 }
+
+// councilIncompleteArgs is a three-family panel with check=true: one member
+// per family so every P1/P0 finding has an eligible cross-family checker.
+func councilIncompleteArgs() string {
+	return argsJSON("src/a.go", `, "check": true`,
+		memberJSON("opus", "max", "Reviewer", "anthropic"),
+		memberJSON("astra", "high", "Reviewer", "openai"),
+		memberJSON("neon", "medium", "Reviewer", "google"))
+}
+
+// councilIncompleteReports answers all three members and every check batch
+// the recovered run can dispatch (labels derived by hand from the roster and
+// the smallest-queue picker).
+func councilIncompleteReports() map[string]string {
+	return map[string]string{
+		"opus":  reviewReport("changes_requested", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:1", "Blocking P1", true)),
+		"astra": reviewReport("block", 1, 0, 0, findingJSON("F1", "P0", "src/a.go:2", "Critical P0", true)),
+		"neon":  reviewReport("changes_requested", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:3", "Blocking P1", true)),
+		// C1 (opus P1) -> astra; C2 (astra P0) -> opus + neon; C3 (neon P1) -> opus.
+		"check:opus:b1":  checkReport(checkResultJSON("C2", "upheld", true, "evC2"), checkResultJSON("C3", "upheld", true, "evC3")),
+		"check:astra:b1": checkReport(checkResultJSON("C1", "upheld", true, "evC1")),
+		"check:neon:b1":  checkReport(checkResultJSON("C2", "upheld", true, "evC2")),
+	}
+}
+
+// TestCouncilIncompleteReviewSkipsCheck (Friction #5): when one of three
+// reviewers returns None, the check phase is skipped entirely — zero checker
+// calls against a half-finished roster — and the gate stays incomplete.
+func TestCouncilIncompleteReviewSkipsCheck(t *testing.T) {
+	statuses := map[string]engine.Status{"neon": engine.StatusFailed}
+	h := newHarness(t, councilIncompleteArgs(), councilIncompleteReports(), nil, statuses)
+	res := decodeResult(t, h.run())
+
+	if n := h.checkCallCount(); n != 0 {
+		t.Fatalf("incomplete review dispatched %d checker calls, want 0", n)
+	}
+	if strings.Contains(h.progress.String(), "phase: check") {
+		t.Errorf("check phase ran although a reviewer returned None: %q", h.progress.String())
+	}
+	if res.Gate.Status != "incomplete" {
+		t.Errorf("gate status %q, want incomplete", res.Gate.Status)
+	}
+	for i, m := range res.Members {
+		if m.Model == "neon" {
+			if m.Status != "review_incomplete" || m.Verdict != "" {
+				t.Errorf("member %d = %+v, want review_incomplete without verdict", i, m)
+			}
+		} else if m.Status != "ok" {
+			t.Errorf("member %d = %+v, want ok", i, m)
+		}
+	}
+	// The two answers that did arrive keep their findings blocking/unchecked;
+	// the failed member contributed nothing to check.
+	if len(res.Findings) != 2 {
+		t.Fatalf("findings = %+v, want the 2 from the answered members", res.Findings)
+	}
+	for _, f := range res.Findings {
+		if len(f.Checks) != 0 || f.Gate != "block" {
+			t.Errorf("finding %+v, want unchecked and blocking", f)
+		}
+	}
+}
+
+// TestCouncilResumeAfterReviewerRecovers (Friction #5): resuming once the
+// failed reviewer recovers enters phase("check") before the review finished,
+// runs all three reviews' checks in the same fixed slots a fresh run uses
+// (zero replay-key shift), and reaches the same gate verdict.
+func TestCouncilResumeAfterReviewerRecovers(t *testing.T) {
+	// Baseline: every reviewer answers on the first run, so the check phase
+	// runs from a clean start and defines the canonical slot paths.
+	baseline := newHarness(t, councilIncompleteArgs(), councilIncompleteReports(), nil, nil)
+	baselineRes := decodeResult(t, baseline.run())
+	wantCheckPaths := map[string]string{}
+	for _, c := range baseline.fake.calls {
+		if strings.HasPrefix(c.Options.Label, "check:") {
+			wantCheckPaths[c.Options.Label] = c.Path
+		}
+	}
+	if len(wantCheckPaths) != 3 {
+		t.Fatalf("baseline check calls = %v, want 3 batches", wantCheckPaths)
+	}
+
+	// Run 1: neon fails; the check phase never runs.
+	statuses := map[string]engine.Status{"neon": engine.StatusFailed}
+	h := newHarness(t, councilIncompleteArgs(), councilIncompleteReports(), nil, statuses)
+	res1 := decodeResult(t, h.run())
+	if n := h.checkCallCount(); n != 0 {
+		t.Fatalf("run 1 dispatched %d checker calls, want 0", n)
+	}
+	if res1.Gate.Status != "incomplete" {
+		t.Fatalf("run 1 gate status %q, want incomplete", res1.Gate.Status)
+	}
+
+	// neon recovers: check calls now clear the journal-less check slots.
+	delete(h.fake.statuses, "neon")
+	reviewCallsBefore := len(h.fake.calls)
+	res2 := decodeResult(t, h.resume())
+	if n := h.checkCallCount(); n != 3 {
+		t.Fatalf("resume dispatched %d checker calls, want 3 (one batch per family)", n)
+	}
+	var resumeReview, resumeCheck []engine.Call
+	for _, c := range h.fake.calls {
+		if c.Options.Label == "neon" {
+			resumeReview = append(resumeReview, c)
+		}
+		if strings.HasPrefix(c.Options.Label, "check:") {
+			resumeCheck = append(resumeCheck, c)
+		}
+	}
+	if len(resumeReview) != 1 {
+		t.Fatalf("resume re-dispatched %d review calls (%v), want only neon's retry", len(resumeReview), h.fake.calls[reviewCallsBefore:])
+	}
+	// The recovered reviewer fills its own fixed review slot, not a shifted one.
+	if resumeReview[0].Path != "main/parallel0[2]/agent0" {
+		t.Errorf("recovered review path %q, want its fixed slot main/parallel0[2]/agent0", resumeReview[0].Path)
+	}
+	// Every check batch lands on the same call-tree slot as the fresh run.
+	for _, c := range resumeCheck {
+		if want, ok := wantCheckPaths[c.Options.Label]; !ok || c.Path != want {
+			t.Errorf("resume check %s path %q, want %q (zero replay-key shift)", c.Options.Label, c.Path, want)
+		}
+	}
+	if !strings.Contains(h.progress.String(), "phase: check\n") {
+		t.Errorf("progress %q never entered the check phase", h.progress.String())
+	}
+	// The recovered run reaches the same gate verdict as the clean baseline.
+	if res2.Gate.Status != baselineRes.Gate.Status || !slices.Equal(res2.Gate.Blocking, baselineRes.Gate.Blocking) {
+		t.Errorf("resume gate %+v, want baseline gate %+v", res2.Gate, baselineRes.Gate)
+	}
+	if len(res2.Findings) != 3 || res2.Gate.Status != "block" {
+		t.Errorf("resume result = %+v, want 3 checked findings and gate=block", res2)
+	}
+	for _, f := range res2.Findings {
+		if len(f.Checks) == 0 || f.Gate != "block" {
+			t.Errorf("resume finding %+v, want checked and blocking", f)
+		}
+	}
+}
+
+// TestCouncilTerminalIncompleteKeepsCheck: a member that answered but
+// settled review_incomplete is terminal, not a None, so the check phase still
+// runs on the answers that arrived and the gate still stays incomplete.
+func TestCouncilTerminalIncompleteKeepsCheck(t *testing.T) {
+	reports := map[string]string{
+		"opus":           reviewReport("changes_requested", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:1", "Blocking P1", true)),
+		"astra":          reviewReport("review_incomplete", 0, 0, 0),
+		"neon":           reviewReport("approve", 0, 0, 0),
+		"check:astra:b1": checkReport(checkResultJSON("C1", "upheld", true, "evC1")),
+	}
+	h := newHarness(t, councilIncompleteArgs(), reports, nil, nil)
+	res := decodeResult(t, h.run())
+	if n := h.checkCallCount(); n != 1 {
+		t.Fatalf("terminal review_incomplete dispatched %d checker calls, want 1", n)
+	}
+	if !strings.Contains(h.progress.String(), "phase: check\n") {
+		t.Errorf("check phase did not run for an answered-but-incomplete member")
+	}
+	if res.Gate.Status != "incomplete" {
+		t.Errorf("gate status %q, want incomplete", res.Gate.Status)
+	}
+	if len(res.Findings) != 1 || res.Findings[0].Gate != "block" || len(res.Findings[0].Checks) != 1 {
+		t.Errorf("findings = %+v, want one checked blocking finding", res.Findings)
+	}
+}

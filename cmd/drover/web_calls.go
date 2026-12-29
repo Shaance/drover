@@ -10,18 +10,38 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Shaance/drover/internal/checkout"
 )
 
-// tailResponse is GET .../tail and the SSE "tail" event payload.
+// tailResponse is GET .../tail and the SSE "tail" event payload. Events is the
+// drawer's parsed Activity timeline (herder's additive tail.events, or lines
+// parsed here for an older herder binary); Lines stays for the Raw JSONL
+// escape hatch, and HooksHidden counts the hook lines/events left out of the
+// default Activity filter.
 type tailResponse struct {
-	CallPath    string   `json:"call_path"`
-	HerderRunID string   `json:"herder_run_id"`
-	State       string   `json:"state"`
-	NoStream    bool     `json:"no_stream"`
-	Lines       []string `json:"lines"`
-	Message     string   `json:"message,omitempty"`
+	CallPath    string      `json:"call_path"`
+	HerderRunID string      `json:"herder_run_id"`
+	State       string      `json:"state"`
+	NoStream    bool        `json:"no_stream"`
+	Lines       []string    `json:"lines"`
+	Events      []tailEvent `json:"events"`
+	HooksHidden int         `json:"hooks_hidden,omitempty"`
+	Message     string      `json:"message,omitempty"`
+}
+
+// tailEvent is one parsed step in the drawer's Activity timeline. Kind is one
+// of tool, think, message, todo, error, hook or lifecycle; Status is running,
+// ok or error when the producer reported one.
+type tailEvent struct {
+	TS         string `json:"ts,omitempty"`
+	Kind       string `json:"kind"` // tool|think|message|todo|error|hook|lifecycle
+	Name       string `json:"name"`
+	Summary    string `json:"summary"`
+	Detail     string `json:"detail,omitempty"`
+	Status     string `json:"status,omitempty"` // running|ok|error
+	DurationMs *int64 `json:"duration_ms,omitempty"`
 }
 
 // reportResponse is GET .../report.
@@ -71,9 +91,14 @@ func (s *webServer) handleTail(w http.ResponseWriter, r *http.Request) {
 }
 
 // buildTail answers one call's bounded live tail through the run's recorded
-// herder; a queued call or empty stream is a clean no_stream.
+// herder; a queued call or empty stream is a clean no_stream. Herder's
+// structured tail.events pass straight through; an older herder that emits
+// only lines gets them parsed here, so the Activity drawer always works.
 func (s *webServer) buildTail(wr *webRun, c *callView, lines int) tailResponse {
-	resp := tailResponse{CallPath: c.Path, HerderRunID: c.HerderRunID, State: string(c.State), Lines: []string{}}
+	resp := tailResponse{
+		CallPath: c.Path, HerderRunID: c.HerderRunID, State: string(c.State),
+		Lines: []string{}, Events: []tailEvent{},
+	}
 	if c.HerderRunID == "" {
 		resp.NoStream, resp.Message = true, "no worker stream yet"
 		return resp
@@ -84,14 +109,399 @@ func (s *webServer) buildTail(wr *webRun, c *callView, lines int) tailResponse {
 		return resp
 	}
 	var d struct {
-		Tail *struct{ Lines []string }
+		Tail *struct {
+			Lines       []string
+			Events      []tailEvent
+			HooksHidden int `json:"hooks_hidden"`
+		}
 	}
-	if json.Unmarshal(data, &d) != nil || d.Tail == nil || len(d.Tail.Lines) == 0 {
+	if json.Unmarshal(data, &d) != nil || d.Tail == nil || (len(d.Tail.Lines) == 0 && len(d.Tail.Events) == 0) {
 		resp.NoStream, resp.Message = true, "no output recorded yet"
 		return resp
 	}
-	resp.Lines = d.Tail.Lines
+	resp.Lines = append(resp.Lines, d.Tail.Lines...)
+	resp.Events = append(resp.Events, d.Tail.Events...)
+	resp.HooksHidden = d.Tail.HooksHidden
+	if len(d.Tail.Events) == 0 {
+		resp.Events, resp.HooksHidden = parseTailLines(d.Tail.Lines)
+	}
 	return resp
+}
+
+// parseTailLines is the backward-compatible Activity fallback for an older
+// herder binary: it turns raw event-stream lines into timeline steps. Lines
+// are herder-capped (at 500 characters, cut mid-JSON), so a full line is
+// decoded as JSON and a truncated one falls back to safe quoted-field
+// extraction. Hook plumbing (checkpoint:hook_run, notice) becomes kind "hook"
+// and is counted in hooks_hidden so the default Activity filter hides it.
+func parseTailLines(lines []string) (events []tailEvent, hooksHidden int) {
+	events = make([]tailEvent, 0, len(lines))
+	for _, ln := range lines {
+		ev := parseTailLine(ln)
+		if ev.Kind == "hook" {
+			hooksHidden++
+		}
+		events = append(events, ev)
+	}
+	return events, hooksHidden
+}
+
+// rawTailEvent is the union of the event-stream shapes herder records (Vibe's
+// message/reasoning/effect/checkpoint/notice and Codex's item.*), kept local
+// to the tail fallback. Unknown fields are ignored on purpose.
+type rawTailEvent struct {
+	Type      string  `json:"type"`
+	Title     string  `json:"title"`
+	Text      string  `json:"text"`
+	Kind      string  `json:"kind"`
+	Message   string  `json:"message"`
+	Summary   string  `json:"summary"`
+	Status    string  `json:"status"`
+	Time      string  `json:"time"`
+	GenStatus string  `json:"generationStatus"`
+	CreatedAt float64 `json:"createdAt"`
+	Content   []struct {
+		Text string `json:"text"`
+	} `json:"content"`
+	Detail *struct {
+		Input *struct {
+			Command string `json:"command"`
+			Todos   []struct {
+				Content string `json:"content"`
+				Status  string `json:"status"`
+			} `json:"todos"`
+		} `json:"input"`
+		Display *struct {
+			Summary string  `json:"summary"`
+			Message string  `json:"message"`
+			Content *string `json:"content"`
+		} `json:"display"`
+	} `json:"detail"`
+	Item *struct {
+		Type     string `json:"type"`
+		Tool     string `json:"tool"`
+		Command  string `json:"command"`
+		Text     string `json:"text"`
+		ExitCode *int   `json:"exit_code"`
+	} `json:"item"`
+	State *struct {
+		Status     string  `json:"status"`
+		OutputText string  `json:"outputText"`
+		DurationMs float64 `json:"durationMs"`
+	} `json:"state"`
+}
+
+// parseTailLine decodes one raw event-stream line: full JSON decoding first,
+// then (for a line herder truncated mid-object) quoted-field extraction.
+func parseTailLine(ln string) tailEvent {
+	var raw rawTailEvent
+	if json.Unmarshal([]byte(ln), &raw) == nil && (raw.Type != "" || raw.Title != "" || raw.Summary != "") {
+		ev := raw.event()
+		// The detail key is an object on real producer lines; on an
+		// already-normalized line it can be a plain string, which the object
+		// decode above would reject.
+		if ev.Detail == "" {
+			var scalar struct {
+				Detail string `json:"detail"`
+			}
+			if json.Unmarshal([]byte(ln), &scalar) == nil {
+				ev.Detail = scalar.Detail
+			}
+		}
+		return ev
+	}
+	return parseTruncatedTailLine(ln)
+}
+
+// tailKindWord reports whether a type word is already a timeline kind, so an
+// already-normalized line passes through untouched.
+func tailKindWord(typ string) (string, bool) {
+	switch typ {
+	case "tool", "think", "message", "todo", "error", "hook", "lifecycle":
+		return typ, true
+	}
+	return "", false
+}
+
+// event maps a decoded event-stream record onto a timeline step. A record
+// whose type is already a timeline kind word (an already-normalized producer
+// or a test fixture) keeps that kind and its summary.
+func (raw *rawTailEvent) event() tailEvent {
+	ev := tailEvent{TS: raw.timestamp(), Name: raw.Title, Status: raw.status(), DurationMs: raw.durationMs()}
+	summary, detail := first(raw.displayText(), raw.Summary), ""
+	if kind, known := tailKindWord(raw.Type); known {
+		ev.Kind, ev.Summary = kind, summary
+		if ev.Name == "" {
+			ev.Name = first(raw.Title, kind)
+		}
+		return ev
+	}
+	switch raw.Type {
+	case "effect":
+		ev.Kind, summary, detail = "tool", raw.displayText(), raw.outputText()
+		if raw.Title == "vibe.todo" {
+			ev.Kind, detail = "todo", raw.todoChecklist()
+		}
+		if ev.Status == "error" {
+			ev.Kind = "error"
+		}
+	case "reasoning":
+		ev.Kind, summary, detail = "think", raw.Text, raw.Text
+	case "message":
+		ev.Kind, summary, detail = "message", raw.contentText(), raw.contentText()
+	case "checkpoint":
+		if raw.Kind == "hook_run" {
+			ev.Kind, ev.Name, summary, ev.Status = "hook", "checkpoint", raw.Message, ""
+		}
+	case "notice":
+		ev.Kind, summary, ev.Status = "hook", raw.Message, ""
+	case "item.started", "item.completed":
+		if it := raw.Item; it != nil {
+			ev.Kind, ev.Name = "tool", first(it.Tool, it.Type)
+			summary = first(it.Command, it.Text)
+			if it.Type == "agent_message" {
+				ev.Kind = "message"
+			}
+			if raw.Type == "item.started" {
+				ev.Status = "running"
+			} else if it.ExitCode != nil && *it.ExitCode != 0 {
+				ev.Status, ev.Kind = "error", "error"
+			}
+		}
+	}
+	if ev.Kind == "" {
+		ev.Kind, summary = "lifecycle", first(summary, raw.Type)
+	}
+	if ev.Name == "" {
+		ev.Name = ev.Kind
+	}
+	ev.Summary, ev.Detail = summary, detail
+	return ev
+}
+
+// first returns the first non-empty string.
+func first(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// timestamp renders the recorded event time (an epoch-ms createdAt, else a
+// clock or RFC3339 string) as HH:MM:SS.
+func (raw *rawTailEvent) timestamp() string {
+	if raw.CreatedAt > 0 {
+		return time.UnixMilli(int64(raw.CreatedAt)).Format("15:04:05")
+	}
+	if raw.Time == "" {
+		return ""
+	}
+	for _, layout := range []string{time.RFC3339Nano, "15:04:05"} {
+		if t, err := time.Parse(layout, raw.Time); err == nil {
+			return t.Format("15:04:05")
+		}
+	}
+	return raw.Time
+}
+
+// displayText is the event's one-line summary from the producer's display
+// block, else the record's own text or notice message.
+func (raw *rawTailEvent) displayText() string {
+	if d := raw.Detail; d != nil && d.Display != nil {
+		if s := first(d.Display.Summary, d.Display.Message); s != "" {
+			return s
+		}
+	}
+	return first(raw.Message, raw.Text)
+}
+
+// outputText is the expandable panel text: an effect's recorded output, else
+// the content block, the command it ran, or the record's text.
+func (raw *rawTailEvent) outputText() string {
+	out := ""
+	if raw.State != nil {
+		out = raw.State.OutputText
+	}
+	if out == "" && raw.Detail != nil && raw.Detail.Display != nil && raw.Detail.Display.Content != nil {
+		out = *raw.Detail.Display.Content
+	}
+	if out == "" && raw.Detail != nil && raw.Detail.Input != nil {
+		out = raw.Detail.Input.Command
+	}
+	return first(out, raw.Text)
+}
+
+// todoChecklist renders vibe.todo's checklist as one "status content" line per
+// item, which the drawer's Agent plan card parses back.
+func (raw *rawTailEvent) todoChecklist() string {
+	var lines []string
+	if raw.Detail != nil && raw.Detail.Input != nil {
+		for _, t := range raw.Detail.Input.Todos {
+			lines = append(lines, t.Status+" "+t.Content)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// contentText extracts a message event's text: Vibe's content parts, else the
+// record's plain text.
+func (raw *rawTailEvent) contentText() string {
+	for _, p := range raw.Content {
+		if p.Text != "" {
+			return p.Text
+		}
+	}
+	return raw.Text
+}
+
+// status normalizes the producer's in-flight/completed/failed markers onto the
+// drawer's running|ok|error vocabulary.
+func (raw *rawTailEvent) status() string {
+	if raw.State != nil {
+		if s := normalizeTailStatus(raw.State.Status); s != "" {
+			return s
+		}
+	}
+	return normalizeTailStatus(first(raw.Status, raw.GenStatus))
+}
+
+// normalizeTailStatus maps one producer status word onto running|ok|error.
+func normalizeTailStatus(s string) string {
+	switch s {
+	case "in_progress", "running", "pending":
+		return "running"
+	case "completed", "complete", "ok", "success":
+		return "ok"
+	case "failed", "error", "errored", "cancelled":
+		return "error"
+	}
+	return ""
+}
+
+// durationMs reads the producer's duration in milliseconds, rounded.
+func (raw *rawTailEvent) durationMs() *int64 {
+	if raw.State == nil || raw.State.DurationMs <= 0 {
+		return nil
+	}
+	n := int64(raw.State.DurationMs + 0.5)
+	return &n
+}
+
+// parseTruncatedTailLine recovers a timeline step from a line herder cut
+// mid-JSON (its 500-character tail cap), using only quoted-field extraction so
+// a broken object still yields its type, title, summary and status.
+func parseTruncatedTailLine(ln string) tailEvent {
+	ev := tailEvent{Kind: "lifecycle", Name: quotedField(ln, "title"), Status: truncatedStatus(ln)}
+	switch typ := quotedField(ln, "type"); typ {
+	case "effect":
+		ev.Kind, ev.Summary = "tool", quotedField(ln, "summary")
+		if ev.Name == "vibe.todo" {
+			ev.Kind = "todo"
+		}
+	case "reasoning":
+		ev.Kind, ev.Summary = "think", quotedField(ln, "text")
+	case "message":
+		ev.Kind, ev.Summary = "message", quotedField(ln, "text")
+	case "checkpoint":
+		if quotedField(ln, "kind") == "hook_run" {
+			ev.Kind, ev.Summary = "hook", quotedField(ln, "message")
+		}
+	case "notice":
+		ev.Kind, ev.Summary = "hook", quotedField(ln, "message")
+	case "item.started", "item.completed":
+		ev.Kind, ev.Name = "tool", first(quotedField(ln, "tool"), "item")
+		ev.Summary = quotedField(ln, "command")
+		if typ == "item.started" {
+			ev.Status = "running"
+		} else if code := quotedField(ln, "exit_code"); code != "" && code != "0" {
+			ev.Status, ev.Kind = "error", "error"
+		}
+	}
+	ev.Summary = first(ev.Summary, quotedField(ln, "summary"))
+	ev.Name = first(ev.Name, ev.Kind)
+	return ev
+}
+
+// truncatedStatus reads a status marker out of a truncated line.
+func truncatedStatus(ln string) string {
+	return normalizeTailStatus(first(quotedField(ln, "status"), quotedField(ln, "generationStatus")))
+}
+
+// quotedField extracts the string value of "key" in raw JSON text, reporting
+// "" when the key is absent, its value is not a string, or the line was cut
+// before the closing quote. It stays lenient on purpose: it is the fallback
+// for lines whose JSON is truncated mid-object, so it never errors and never
+// panics on malformed input.
+//
+// A truncated line can hold the key name as a *value* earlier in the object
+// (`"type":"text"` before `"text":"..."`), so every occurrence is tried until
+// one is followed by a colon and a string literal.
+func quotedField(ln, key string) string {
+	needle := `"` + key + `"`
+	for from := 0; ; {
+		i := strings.Index(ln[from:], needle)
+		if i < 0 {
+			return ""
+		}
+		i += from
+		from = i + len(needle)
+		rest := strings.TrimLeft(ln[from:], " \t")
+		if !strings.HasPrefix(rest, ":") {
+			continue
+		}
+		rest = strings.TrimLeft(rest[1:], " \t")
+		if !strings.HasPrefix(rest, `"`) {
+			continue
+		}
+		if v, ok := quotedValue(rest[1:]); ok {
+			return v
+		}
+	}
+}
+
+// quotedValue decodes a JSON string body (after the opening quote) from a
+// possibly truncated line. ok is false when the value's closing quote was cut
+// off before any text, so the caller keeps looking for a later field.
+func quotedValue(rest string) (string, bool) {
+	var b strings.Builder
+	for j := 0; j < len(rest); j++ {
+		switch c := rest[j]; c {
+		case '\\':
+			if j+1 >= len(rest) {
+				return "", false
+			}
+			j++
+			switch rest[j] {
+			case 'n':
+				b.WriteByte('\n')
+			case 't':
+				b.WriteByte('\t')
+			case 'r':
+				b.WriteByte('\r')
+			case 'u':
+				// \uXXXX needs four hex digits the tail cap may have cut, so a
+				// short escape ends the value rather than yielding garbage.
+				if j+4 >= len(rest) {
+					return b.String(), true
+				}
+				var r rune
+				if _, err := fmt.Sscanf(rest[j+1:j+5], "%04x", &r); err != nil {
+					return b.String(), true
+				}
+				b.WriteRune(r)
+				j += 4
+			default:
+				b.WriteByte(rest[j])
+			}
+		case '"':
+			return b.String(), true
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String(), b.Len() > 0
 }
 
 func (s *webServer) handleReport(w http.ResponseWriter, r *http.Request) {

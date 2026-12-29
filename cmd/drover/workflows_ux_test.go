@@ -976,6 +976,29 @@ func TestCmdWorkflowsDescribe(t *testing.T) {
 	}
 }
 
+// TestWorkflowsDescribeFlatOneLiner: `drover workflows <name>` documents the
+// flat single-task / single-packet one-liner on every workflow that accepts
+// one, so a user can discover the shorthand from the CLI.
+func TestWorkflowsDescribeFlatOneLiner(t *testing.T) {
+	repo := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	for _, tc := range []struct{ name, want string }{
+		{"swarm", "Flat one-liner"},
+		{"wave", "Flat single-packet one-liner"},
+		{"ship", "flat single-packet one-liner"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if code := cmdWorkflows([]string{tc.name, "--repo", repo}, &stdout, &stderr); code != 0 {
+				t.Fatalf("%s describe exit %d, stderr %q", tc.name, code, stderr.String())
+			}
+			if desc := stdout.String(); !strings.Contains(desc, tc.want) {
+				t.Errorf("%s description does not document the flat one-liner (%q):\n%s", tc.name, tc.want, desc)
+			}
+		})
+	}
+}
+
 // TestHeaderCommentStripsMarkers: the header extraction takes only the
 // leading contiguous comment block, strips one leading '# ' or bare '#', and
 // stops at the first non-comment line.

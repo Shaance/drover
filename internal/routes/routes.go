@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/BurntSushi/toml"
 	"github.com/Shaance/drover/internal/engine"
@@ -45,12 +46,13 @@ func (e *FileError) Unwrap() error { return e.Err }
 
 // entry is one model's effective route plus the effort rule of its layer.
 type entry struct {
-	source    string // "presets", "routes" or "flag"
-	executor  string
-	model     string
-	profile   string
-	efforts   []string          // presets: the allowed efforts
-	effortMap map[string]string // routes.toml: requested -> executor effort; nil passes through
+	source         string // "presets", "routes" or "flag"
+	executor       string
+	model          string
+	profile        string
+	efforts        []string          // presets: the allowed efforts
+	effortMap      map[string]string // routes.toml: requested -> executor effort; nil passes through
+	effortOverride string            // --route m=exec:model@effort: pins the effort for this model
 }
 
 // validate checks a routes.toml or --route entry; flag entries never carry a
@@ -272,19 +274,45 @@ func resolveProfile(routesPath, profile string) (string, error) {
 	return joined, nil
 }
 
-// applyFlag applies layer 3: <model>=<executor>:<executor model>; the
-// requested effort passes through unchanged, no profile, later flag wins.
+// applyFlag applies layer 3: <model>=<executor>:<executor model>[@<effort>].
+// Without @effort the requested effort passes through unchanged; with it the
+// effort is pinned for that model and overrides the requested one. No
+// profile; a later flag wins.
 func (t *Table) applyFlag(flag string) error {
 	model, rest, ok1 := strings.Cut(flag, "=")
 	executor, exModel, ok2 := strings.Cut(rest, ":")
 	if !ok1 || !ok2 || model == "" || exModel == "" {
-		return &FlagError{Flag: flag, Err: errors.New("want <model>=<executor>:<executor model>")}
+		return &FlagError{Flag: flag, Err: errors.New("want <model>=<executor>:<executor model>[@<effort>]")}
 	}
-	e := entry{source: "flag", executor: executor, model: exModel}
+	effortOverride := ""
+	if i := strings.LastIndexByte(exModel, '@'); i >= 0 {
+		exModel, effortOverride = exModel[:i], exModel[i+1:]
+		if exModel == "" {
+			return &FlagError{Flag: flag, Err: errors.New("@<effort> needs a model before it")}
+		}
+		if err := checkEffort(effortOverride); err != nil {
+			return &FlagError{Flag: flag, Err: err}
+		}
+	}
+	e := entry{source: "flag", executor: executor, model: exModel, effortOverride: effortOverride}
 	if err := e.validate(); err != nil {
 		return &FlagError{Flag: flag, Err: err}
 	}
 	t.byModel[model] = e
+	return nil
+}
+
+// checkEffort accepts a non-empty @<effort> suffix with no whitespace or
+// control characters, the same shape herder's ArmSpec::parse takes.
+func checkEffort(effort string) error {
+	if effort == "" {
+		return errors.New("missing effort after '@'")
+	}
+	for _, r := range effort {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return fmt.Errorf("effort %q contains whitespace or control characters", effort)
+		}
+	}
 	return nil
 }
 
@@ -295,6 +323,12 @@ func (t *Table) Resolve(model, effort string) (engine.Route, error) {
 		return engine.Route{}, fmt.Errorf("no route for model %s; add it to routes.toml or pass --route", model)
 	}
 	r := engine.Route{Executor: e.executor, Model: e.model, Profile: e.profile}
+	// A --route @effort override wins over any requested effort, empty or
+	// not: it is a per-run reroute, not a default.
+	if e.effortOverride != "" {
+		r.Effort = e.effortOverride
+		return r, nil
+	}
 	// An empty requested effort resolves with an empty Effort in every
 	// layer; a non-empty effort follows the layer's rule.
 	switch e.source {
@@ -323,13 +357,15 @@ func (t *Table) Resolve(model, effort string) (engine.Route, error) {
 
 // SnapshotEntry is one model's route as recorded in a snapshot: the layer
 // that set it, the executor and executor-side model, and the layer's effort
-// rule (profile, efforts as raw JSON per layer shape).
+// rule (profile, efforts as raw JSON per layer shape, and the @effort a
+// --route flag pinned).
 type SnapshotEntry struct {
 	Source   string          `json:"source"`
 	Executor string          `json:"executor"`
 	Model    string          `json:"model"`
 	Profile  string          `json:"profile,omitempty"`
 	Efforts  json.RawMessage `json:"efforts,omitempty"`
+	Effort   string          `json:"effort,omitempty"`
 }
 
 // ReadSnapshot decodes the bytes Snapshot writes. It stays lenient — unknown
@@ -350,7 +386,7 @@ func ReadSnapshot(data []byte) (map[string]SnapshotEntry, error) {
 func (t *Table) Snapshot() json.RawMessage {
 	models := make(map[string]SnapshotEntry, len(t.byModel))
 	for name, e := range t.byModel {
-		s := SnapshotEntry{Source: e.source, Executor: e.executor, Model: e.model, Profile: e.profile}
+		s := SnapshotEntry{Source: e.source, Executor: e.executor, Model: e.model, Profile: e.profile, Effort: e.effortOverride}
 		switch e.source {
 		case "presets":
 			s.Efforts, _ = json.Marshal(e.efforts)

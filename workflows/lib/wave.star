@@ -9,12 +9,50 @@
 # their own plan().
 #
 # cfg shape: packets, default_model, default_effort, default_checks,
-# default_ignore_globs, phase, review: see workflows/wave.star.
+# default_ignore_globs, phase, review: see workflows/wave.star. The flat
+# single-packet one-liner is accepted here too: prompt and paths
+# (required), plus optional checks, ignore_globs, model, effort,
+# commit_message and id (default "packet"), normalized into a 1-element
+# packets list at the top of _validate before any implement() dispatch. Flat
+# keys never mix with packets.
 #
 load("@drover/lib", "check_path", "overlap")
 
+FLAT_KEYS = ["prompt", "paths", "checks", "id", "model", "effort", "commit_message"]
+
+# _flat_packets resolves `run_wave`'s flat single-packet one-liner (Friction
+# #2) into the 1-element packets list the manifest form takes, so every
+# validation and dispatch path is shared. prompt and paths are required;
+# id defaults to "packet" and the rest fall through to the top-level
+# defaults exactly as a packets entry's omitted fields do.
+def _flat_packets(cfg):
+    prompt = cfg.get("prompt")
+    if type(prompt) != "string" or not prompt:
+        fail("wave: args needs a non-empty packets list or a flat prompt")
+    pid = cfg.get("id")
+    if pid == None:
+        pid = "packet"
+    elif type(pid) != "string" or not pid:
+        fail("wave: args.id must be a non-empty string")
+    p = {"id": pid, "prompt": prompt, "paths": cfg.get("paths")}
+    for k in ["checks", "ignore_globs", "model", "effort", "commit_message"]:
+        if k in cfg:
+            p[k] = cfg[k]
+    return [p]
+
+def _resolve_packets(cfg):
+    flat = [k for k in FLAT_KEYS if k in cfg]
+    if "packets" in cfg:
+        if flat:
+            fail("wave: flat keys (" + ", ".join(flat) + ") cannot be mixed with packets; pass either packets or a flat prompt")
+        return cfg.get("packets")
+    return _flat_packets(cfg)
+
 def _validate(cfg):
-    packets = cfg.get("packets")
+    # The flat one-liner is normalized into a 1-element packets list here,
+    # before any implement() dispatch, so both shapes share one validation
+    # and dispatch path.
+    packets = _resolve_packets(cfg)
     review = cfg.get("review")
     default_checks = cfg.get("default_checks")
     default_globs = cfg.get("default_ignore_globs") or []
@@ -96,11 +134,11 @@ def _review_thunk(pid, prompt, member, artifact):
 def run_wave(cfg):
     p = cfg.get("phase") or "implement"
     phase(p)
-    packets = cfg.get("packets")
+    _validate(cfg)
+    packets = _resolve_packets(cfg)
     review = cfg.get("review")
     default_checks = cfg.get("default_checks")
     default_globs = cfg.get("default_ignore_globs") or []
-    _validate(cfg)
     default_model = cfg.get("default_model")
     default_effort = cfg.get("default_effort") or ""
     thunks = []
