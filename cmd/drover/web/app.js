@@ -1407,12 +1407,15 @@
     });
     positionIndicator(tabsEl, '.tab-indicator', '.tab-btn.active', !!opts.instantTab);
 
+    if (state.drawer.tab !== 'diff') state.drawer.diffRenderKey = null;
     if (state.drawer.tab === 'tail') renderTabTail(body, r, c);
     else if (state.drawer.tab === 'report') renderTabReport(body, r, c);
     else if (state.drawer.tab === 'diff') {
-      // An SSE tick that changes nothing about the diff must not rebuild the
-      // body: a rebuild would reset the user's manual collapse overrides.
-      const ident = `${r.meta.run_id}:${state.drawer.callKey}:${tabCacheKey(r.meta.run_id, c, 'diff')}:${state.drawer.highlightFile || ''}`;
+      // An SSE or demo tick that changes nothing about the diff must not rebuild
+      // the body: a rebuild would reset the user's manual collapse overrides.
+      const ck = tabCacheKey(r.meta.run_id, c, 'diff');
+      const loaded = DEMO_MODE ? 1 : (state.liveCache.has(ck) ? 1 : 0);
+      const ident = `${r.meta.run_id}:${state.drawer.callKey}:${ck}:${loaded}:${state.drawer.highlightFile || ''}`;
       if (opts.fromSSE && state.drawer.diffRenderKey === ident) return;
       state.drawer.diffRenderKey = ident;
       renderTabDiff(body, r, c);
@@ -2145,7 +2148,7 @@
     if (state.view === 'overview') renderOverview({ preserveSearchFocus: true });
     else if (state.view === 'run' && state.runs[state.runId]?.meta.live) {
       renderRunDetail();
-      if (state.drawer.open && state.drawer.mode === 'call') renderDrawer();
+      if (state.drawer.open && state.drawer.mode === 'call') renderDrawer({ fromSSE: true });
     }
   }
 
