@@ -1,0 +1,50 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+# Superseded pull request runs cancel; master runs are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+jobs:
+  gates:
+    name: gates (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      # internal/proc has separate proc_linux.go and proc_darwin.go files,
+      # so both runners are needed to compile and test every implementation.
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: gofmt
+        run: test -z "$(gofmt -l .)"
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go vet (stub herder)
+        run: go vet ./testdata/herder/stub
+
+      - name: go vet (GOOS=linux)
+        run: GOOS=linux go vet ./internal/proc/... ./internal/atomicfile/...
+
+      - name: go build
+        run: go build ./...
+
+      - name: go test
+        run: go test -race -shuffle=on -count=1 ./...
