@@ -373,6 +373,7 @@ func TestRaceUpfrontValidation(t *testing.T) {
 		{"arm without checks", `{"prompt": "P.", "default_model": "opus", "paths": ["x"], "arms": [{"id": "a1"}], "judge": {"model": "neon"}}`, "non-empty checks list"},
 		{"absolute path", `{"prompt": "P.", "default_model": "opus", "paths": ["/x"], "checks": ["c"], "arms": [{"id": "a1"}], "judge": {"model": "neon"}}`, "is absolute"},
 		{"dotdot path", `{"prompt": "P.", "default_model": "opus", "paths": ["x/../y"], "checks": ["c"], "arms": [{"id": "a1"}], "judge": {"model": "neon"}}`, "has a bad segment"},
+		{"glob path", `{"prompt": "P.", "default_model": "opus", "paths": ["x/[ab]"], "checks": ["c"], "arms": [{"id": "a1"}], "judge": {"model": "neon"}}`, "is a glob pattern"},
 		{"empty check", `{"prompt": "P.", "default_model": "opus", "paths": ["x"], "checks": [""], "arms": [{"id": "a1"}], "judge": {"model": "neon"}}`, "has an empty check"},
 		{"empty ignore_globs entry", `{"prompt": "P.", "default_model": "opus", "paths": ["x"], "checks": ["c"], "ignore_globs": [""], "arms": [{"id": "a1"}], "judge": {"model": "neon"}}`, "has an empty ignore_globs entry"},
 	} {

@@ -19,9 +19,12 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Shaance/drover/internal/engine"
 )
 
 // ---------- helpers ----------
@@ -809,5 +812,106 @@ func TestCallStateExhaustive(t *testing.T) {
 		s.Counts.VerifyFailed + s.Counts.Unresolved
 	if total != len(allCallStates) {
 		t.Errorf("countAndGroup counted %d calls, want %d (one per state)", total, len(allCallStates))
+	}
+}
+
+// TestCallViewProjectsKindAndVerify: the snapshot call view projects the
+// direct-call settle record — kind ("direct") and the verify receipt,
+// including out_of_scope — and omits both for a review call so review
+// snapshots keep their exact bytes.
+func TestCallViewProjectsKindAndVerify(t *testing.T) {
+	now := time.Now()
+	at := now.Add(-time.Minute)
+	runDir := t.TempDir()
+	rulesMeta(t, runDir, "r1", "ok", now.Add(-2*time.Minute), "")
+	rulesJournal(t, runDir,
+		rulesDispatch("kd", "main/implement0", 1, at, "impl")[:len(rulesDispatch("kd", "main/implement0", 1, at, "impl"))-1]+`,"kind":"direct"}`,
+		rulesSettle("kd", "main/implement0", 1, at.Add(time.Second), "verify_failed", "hr1")[:len(rulesSettle("kd", "main/implement0", 1, at.Add(time.Second), "verify_failed", "hr1"))-1]+
+			`,"worktree":"/wt/a","verify":{"verdict":"fail","scope_ok":false,"checks":[{"cmd":"make","exit_code":1,"passed":false}],"changed_files":["other/x.go"],"out_of_scope":["other/x.go"]}}`,
+	)
+	s := rulesBuild(t, runDir, "r1", now, true)
+	var direct *callView
+	for _, c := range s.Calls {
+		if c.Path == "main/implement0" {
+			direct = c
+		}
+	}
+	if direct == nil {
+		t.Fatalf("no call for main/implement0 in %+v", s.Calls)
+	}
+	if direct.Kind != engine.CallKindDirect {
+		t.Errorf("kind = %q, want direct", direct.Kind)
+	}
+	if direct.Verify == nil || direct.Verify.ScopeOK || !slices.Equal(direct.Verify.OutOfScope, []string{"other/x.go"}) {
+		t.Errorf("verify = %+v, want the receipt with out_of_scope", direct.Verify)
+	}
+	// The JSON render carries the additive keys.
+	raw, err := json.Marshal(direct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"kind":"direct"`, `"verify":`, `"out_of_scope":["other/x.go"]`} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("callView JSON %s missing %s", raw, want)
+		}
+	}
+
+	// A review call omits both keys (additive, omitempty).
+	reviewDir := t.TempDir()
+	rulesMeta(t, reviewDir, "r2", "ok", now.Add(-2*time.Minute), "")
+	rulesJournal(t, reviewDir,
+		rulesDispatch("kr", "main/agent0", 1, at, "Review"),
+		rulesSettle("kr", "main/agent0", 1, at.Add(time.Second), "ok", "hr2"),
+	)
+	s2 := rulesBuild(t, reviewDir, "r2", now, true)
+	if len(s2.Calls) != 1 {
+		t.Fatalf("review calls = %+v, want 1", s2.Calls)
+	}
+	raw2, err := json.Marshal(s2.Calls[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{`"kind"`, `"verify"`} {
+		if strings.Contains(string(raw2), forbidden) {
+			t.Errorf("review callView JSON %s carries %s, want it omitted", raw2, forbidden)
+		}
+	}
+}
+
+// TestRollupPhaseCountsUnresolvedAsFailed: an unresolved call inside a phase
+// counts in that phase's Failed column (and a dynaically-counted phase is
+// incomplete), matching the plan stage rule that unresolved is a failure.
+func TestRollupPhaseCountsUnresolvedAsFailed(t *testing.T) {
+	now := time.Now()
+	runDir := t.TempDir()
+	rulesMeta(t, runDir, "r1", "ok", now.Add(-2*time.Minute), "")
+	at := now.Add(-time.Minute)
+	rulesJournal(t, runDir,
+		rulesDispatch("k1", "main/agent0", 1, at, "Review"),
+		rulesSettle("k1", "main/agent0", 1, at.Add(time.Second), "unresolved", ""),
+	)
+	s := rulesBuild(t, runDir, "r1", now, true)
+	if len(s.Phases) != 1 {
+		t.Fatalf("phases = %+v, want 1", s.Phases)
+	}
+	p := s.Phases[0]
+	if p.Name != "Review" || p.Seen != 1 || p.Failed != 1 || p.Done != 0 || p.Complete {
+		t.Errorf("phase = %+v, want Review seen=1 failed=1 done=0 incomplete (unresolved counts as failed)", p)
+	}
+}
+
+// TestRenderCorrectingDirectVsReview: the correcting row names a direct
+// call's repair ("repairing verification") and a review call's schema fix.
+func TestRenderCorrectingDirectVsReview(t *testing.T) {
+	now := time.Now()
+	base := callView{Path: "main/implement0", Key: "k", Attempt: 1, State: stCorrecting, startedAt: now.Add(-time.Second), reqID: "req-1"}
+	direct := base
+	direct.Kind = engine.CallKindDirect
+	if got := renderCall(&snapshot{}, &direct, now); !strings.Contains(got, "correcting (repairing verification)") {
+		t.Errorf("direct correcting row = %q, want the repair phrasing", got)
+	}
+	review := base
+	if got := renderCall(&snapshot{}, &review, now); !strings.Contains(got, "correcting (schema fix)") {
+		t.Errorf("review correcting row = %q, want the schema-fix phrasing", got)
 	}
 }

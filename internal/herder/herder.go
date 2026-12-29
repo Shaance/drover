@@ -49,6 +49,7 @@ type Backend struct {
 
 var _ engine.Executor = (*Backend)(nil)
 var _ engine.DirectExecutor = (*Backend)(nil)
+var _ engine.DirectCorrector = (*Backend)(nil)
 
 func New(cfg Config, checkPin func(context.Context) error) *Backend {
 	verifyCap := cfg.VerifyCap
@@ -287,6 +288,13 @@ func dispatchLaunch(id string, fresh bool) launchKind {
 
 func directDispatchLaunch(id string, fresh bool) launchKind {
 	return launchKind{op: opDispatch, requestID: id, fresh: fresh, direct: true}
+}
+
+// directResumeLaunch is a direct call's verify-repair resume: a permanent
+// rejection (exit 2, data null) fast-fails like a direct dispatch instead of
+// retrying three times under the same request ID.
+func directResumeLaunch(id string) launchKind {
+	return launchKind{op: opResume, requestID: id, direct: true}
 }
 
 func resumeLaunch(id string) launchKind {

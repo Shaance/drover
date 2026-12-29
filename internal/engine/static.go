@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"go.starlark.net/resolve"
+	"go.starlark.net/starlark"
 	"go.starlark.net/syntax"
 )
 
@@ -47,6 +48,51 @@ func staticChecks(cfg Config, f *syntax.File, requireMain bool) error {
 		return true
 	})
 	return errors.Join(errs...)
+}
+
+// ScriptUsesImplement reports whether the root script or any resolved module
+// calls the implement() builtin, so a caller can gate the v4 direct-repair
+// semantics on the script's actual call surface. An unresolvable binding (a
+// local named implement, a parse failure) counts as no implement(): the
+// static checks report those errors on their own before anything runs.
+func ScriptUsesImplement(script []byte, modules map[string][]byte) bool {
+	if fileUsesImplement(script, "script", isPredeclared) {
+		return true
+	}
+	for canonID, src := range modules {
+		if fileUsesImplement(src, canonID, isModulePredeclared) {
+			return true
+		}
+	}
+	return false
+}
+
+// fileUsesImplement compiles one file with its resolver surface and walks the
+// resolved AST for an implement() call.
+func fileUsesImplement(src []byte, filename string, predeclared func(string) bool) bool {
+	file, _, err := starlark.SourceProgramOptions(&syntax.FileOptions{}, filename, src, predeclared)
+	if err != nil {
+		return false
+	}
+	return astUsesImplement(file)
+}
+
+// astUsesImplement walks the resolved file for any call whose callee resolves
+// to the predeclared implement builtin.
+func astUsesImplement(f *syntax.File) bool {
+	found := false
+	syntax.Walk(f, func(n syntax.Node) bool {
+		call, ok := n.(*syntax.CallExpr)
+		if !ok {
+			return true
+		}
+		if ident, ok := unparen(call.Fn).(*syntax.Ident); ok && flowBuiltin(ident) == "implement" {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 // unparen unwraps transparent parentheses around an expression.

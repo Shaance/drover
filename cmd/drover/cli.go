@@ -59,6 +59,7 @@ type lsCLI struct {
 type resumeCLI struct {
 	Run       string   `arg:"" help:"Run ID."`
 	Route     []string `name:"route" sep:"none" help:"Route override (repeatable)."`
+	Cap       string   `name:"cap" help:"Concurrent call cap override (1..32)."`
 	MaxCalls  string   `name:"max-calls" help:"Maximum dispatches across resumes."`
 	MaxTokens string   `name:"max-tokens" help:"Maximum tokens across resumes."`
 	MaxUSD    string   `name:"max-usd" help:"Maximum USD spend across resumes."`

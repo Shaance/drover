@@ -455,7 +455,7 @@ func TestRunDirectVerifyTimeout(t *testing.T) {
 		deadline := time.Now().Add(10 * time.Second)
 		for time.Now().Before(deadline) {
 			if logHasCommand(stateDir, "verify") {
-				data, err := os.ReadFile(filepath.Join(VerifyPGIDDir(runDir), key16(testKey)+"-1.json"))
+				data, err := os.ReadFile(filepath.Join(VerifyPGIDDir(runDir), key16(testKey)+"-1-t1.json"))
 				if err == nil {
 					var rec pgidRecord
 					if json.Unmarshal(data, &rec) == nil {

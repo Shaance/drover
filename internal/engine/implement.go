@@ -53,16 +53,20 @@ func stringList(v starlark.Value, what string) ([]string, error) {
 }
 
 // checkRelPath validates one implement() path with herder's path rules:
-// relative, no leading slash, and no empty, "." or ".." segment, so a
-// writer can never escape its worktree or address an ambiguous path. A
-// single trailing "/" on a directory path is allowed and normalized away by
-// normRelPath; a doubled one still leaves an empty segment and is refused.
+// relative, no leading slash, no glob metacharacter, and no empty, "." or
+// ".." segment, so a writer can never escape its worktree or address an
+// ambiguous path. A single trailing "/" on a directory path is allowed and
+// normalized away by normRelPath; a doubled one still leaves an empty
+// segment and is refused.
 func checkRelPath(p string) error {
 	if p == "" {
 		return fmt.Errorf("empty path")
 	}
 	if strings.HasPrefix(p, "/") {
 		return fmt.Errorf("path %q is absolute", p)
+	}
+	if strings.ContainsAny(p, "*?[") {
+		return fmt.Errorf("path %q is a glob pattern: paths accepts literal file or directory prefixes (e.g. cmd/drover/), not glob patterns", p)
 	}
 	for _, seg := range strings.Split(normRelPath(p), "/") {
 		switch seg {

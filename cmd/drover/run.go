@@ -267,6 +267,10 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if _, err := engine.ValidateScript(engine.Config{Routes: table}, scriptName, script, modules); err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
+	// A script that calls implement() gets the one-turn verify-repair
+	// lifecycle, which older drovers would silently skip on resume: those
+	// runs are metaVersion 4.
+	hasDirectRepair := engine.ScriptUsesImplement(script, modules)
 	bin, err := resolveHerder()
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
@@ -293,7 +297,7 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	defer lock.Close()
 	sum := sha256.Sum256(script)
 	m := &meta{
-		Version: metaVersionFor(maxTokens, maxUSD, len(modules) > 0),
+		Version: metaVersionFor(maxTokens, maxUSD, len(modules) > 0, hasDirectRepair),
 		RunID:   runID, Repo: repo, Pin: pin,
 		ScriptName: scriptName, ScriptSHA256: hex.EncodeToString(sum[:]),
 		Title:     deriveRunTitle(cli.Title, scriptName, argsJSON),
@@ -378,6 +382,11 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	}
 	if m.VerifyCap < 0 {
 		return fail(stderr, 1, "meta.json: bad verify_cap %d: must be at least 1", m.VerifyCap)
+	}
+	// The stored cap is validated with the verify settings: 0 is a legacy
+	// run that takes the engine default, anything outside 1..32 is corrupt.
+	if m.Cap < 0 || m.Cap > 32 {
+		return fail(stderr, 1, "meta.json: bad cap %d: must be in 1..32", m.Cap)
 	}
 	// Stored budgets are validated before anything else touches the run; an
 	// absent max_tokens / max_usd is a v0 run and decodes as 0: unlimited.
@@ -479,6 +488,19 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
+	// The concurrency cap override rides like the budget overrides: absent
+	// keeps the stored value (0 means the engine default), a passed flag
+	// replaces it and persists on the meta write. cap is not part of any
+	// replay key, so changing it cannot shift a journaled call.
+	capN := m.Cap
+	if cli.Cap != "" {
+		if capN, err = intFlag(cli.Cap, "cap", 8); err != nil {
+			return fail(stderr, 2, "%v", err)
+		}
+		if capN < 1 || capN > 32 {
+			return fail(stderr, 2, "cap %d out of range 1..32", capN)
+		}
+	}
 	// Orphan handling (statechart rule 4): wait for the killed drover's
 	// herder mutators before replaying, then end its stale observers, then
 	// reap any verify process groups it left recorded (rule 5), so no
@@ -496,9 +518,13 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	m.MaxCalls = maxCalls
 	m.MaxTokens = maxTokens
 	m.MaxUSD = maxUSD
-	// The version reflects the run's current semantics: 3 when modules are
-	// pinned, 2 when budgets are set, 1 otherwise. It never decreases.
-	if v := metaVersionFor(maxTokens, maxUSD, len(m.ModuleHashes) > 0); v > m.Version {
+	m.Cap = capN
+	// The version reflects the run's current semantics: 4 when the run is
+	// repair-capable (written by a v4 drover for an implement() script), 3
+	// when modules are pinned, 2 when budgets are set, 1 otherwise. It never
+	// decreases, so a legacy v1/v2/v3 resume never upgrades into the repair
+	// lifecycle.
+	if v := metaVersionFor(maxTokens, maxUSD, len(m.ModuleHashes) > 0, m.Version >= metaVersion); v > m.Version {
 		m.Version = v
 	}
 	m.RouteFlags = flags
@@ -514,6 +540,7 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	m.CallsDone = nil
 	m.CallsSeen = nil
 	m.CallsFailed = nil
+	m.Phases = nil
 	m.Status = "running"
 	if err := writeMeta(runDir, m); err != nil {
 		return fail(stderr, 1, "writing meta.json: %v", err)
@@ -543,6 +570,10 @@ func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDead
 		CleanTracks: func(ctx context.Context) error { return checkout.RequireCleanTracked(ctx, m.Repo) },
 		Exec:        backend, Routes: table,
 		Modules: modules,
+		// DirectRepair is the v4 lifecycle: only a v4 run (one whose script
+		// calls implement()) may repair a failed verification, so a legacy
+		// v1/v2/v3 resume keeps settling verify_failed the way it always did.
+		DirectRepair: m.Version >= metaVersion,
 	}
 	if modules != nil {
 		// Module-bearing runs resolve @drover/ specifiers through the
@@ -675,6 +706,63 @@ func stampTerminalSummary(runDir string, m *meta) {
 	}
 	done, seen, failed := rollupCalls(states)
 	m.CallsDone, m.CallsSeen, m.CallsFailed = &done, &seen, &failed
+	m.Phases = rollupPhases(states)
+}
+
+// rollupPhases projects the per-phase terminal rollup from the per-key
+// states: one headline attempt per path, grouped by phase name ("" renders as
+// "(default)"), ordered by each phase's earliest dispatch so the list follows
+// the run the way a reader saw it. Complete means every headline call in the
+// phase settled ok or schema_null: at least one call, none failed, none open.
+func rollupPhases(states []engine.CallState) []metaPhase {
+	headline := map[string]engine.CallState{}
+	for _, cs := range states {
+		if h, ok := headline[cs.Path]; !ok || laterAttempt(cs, h) {
+			headline[cs.Path] = cs
+		}
+	}
+	// Walk the headline states in dispatch order (path as the tie-break) so
+	// phases appear in earliest-dispatch order and equal timestamps order
+	// deterministically.
+	heads := make([]engine.CallState, 0, len(headline))
+	for _, cs := range headline {
+		heads = append(heads, cs)
+	}
+	slices.SortFunc(heads, func(a, b engine.CallState) int {
+		if c := a.Dispatched.Compare(b.Dispatched); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.Path, b.Path); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Key, b.Key)
+	})
+	byName := map[string]int{}
+	var out []metaPhase
+	for _, cs := range heads {
+		name := cs.Phase
+		if name == "" {
+			name = "(default)"
+		}
+		i, ok := byName[name]
+		if !ok {
+			out = append(out, metaPhase{Name: name})
+			i = len(out) - 1
+			byName[name] = i
+		}
+		p := &out[i]
+		p.Seen++
+		switch cs.Status {
+		case engine.StatusOK, engine.StatusSchemaNull:
+			p.Done++
+		case engine.StatusFailed, engine.StatusVerifyFailed, engine.StatusUnresolved:
+			p.Failed++
+		}
+	}
+	for i := range out {
+		out[i].Complete = out[i].Seen > 0 && out[i].Done == out[i].Seen && out[i].Failed == 0
+	}
+	return out
 }
 
 // rollupCalls projects the CALLS summary from the per-key states: one headline

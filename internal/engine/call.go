@@ -218,7 +218,7 @@ func (r *runner) validated(h *attemptHeader, call Call, out Outcome, sch *jsonsc
 		}
 	} else {
 		var err error
-		h.reserved, err = r.admitCorrection(call.Key, call.Path, call.Attempt, out.Usage, h.reserved)
+		h.reserved, err = r.admitCorrection("agent", call.Key, call.Path, call.Attempt, out.Usage, h.reserved)
 		if err != nil {
 			// A refused correction is a workflow stop, never a call failure;
 			// the attempt stays open and its first-turn spend is already durable.
@@ -227,7 +227,7 @@ func (r *runner) validated(h *attemptHeader, call Call, out Outcome, sch *jsonsc
 	}
 	// Telemetry: the attempt enters its corrective turn, so a viewer shows
 	// it as correcting until the settle line lands.
-	r.telemetry.emitCorrecting(call.Key, call.Attempt, out.RunRef)
+	r.telemetry.emitCorrecting(call.Key, call.Path, call.Options.Label, call.Options.Phase, call.Route, call.Attempt, out.RunRef)
 	call.OnLaunched = func(runRef string) {
 		r.telemetry.emitLaunched(call.Key, call.Attempt, runRef)
 	}

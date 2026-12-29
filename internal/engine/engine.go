@@ -151,6 +151,11 @@ type VerifyReceipt struct {
 	// set. Empty on receipts written before this field existed; land treats
 	// those as unverified content and requires combined verification.
 	TreeOID string `json:"tree_oid,omitempty"`
+	// OutOfScope lists the changed files matching none of the call's allowed
+	// path prefixes. It is computed only when a fresh authoritative herder
+	// data.changed_files proves the scope row failed, so historical or legacy
+	// receipts leave it nil.
+	OutOfScope []string `json:"out_of_scope,omitempty"`
 }
 
 type Call struct {
@@ -224,6 +229,16 @@ type DirectExecutor interface {
 	RunDirect(ctx context.Context, call DirectCall) (DirectOutcome, error)
 }
 
+// DirectCorrector is the optional upgrade of DirectExecutor: a backend that
+// can run one verify-repair turn on the failed call's existing worktree.
+// Keeping it optional leaves simple DirectExecutor stand-ins settling
+// verify_failed immediately. CorrectDirect must be idempotent per
+// (Key, Attempt) — the engine re-issues it after a crash — and a Go error
+// leaves the attempt open.
+type DirectCorrector interface {
+	CorrectDirect(ctx context.Context, call DirectCall, prev DirectOutcome, problem string) (DirectOutcome, error)
+}
+
 type Config struct {
 	RunDir, WorkDir string
 	Cap             int
@@ -248,6 +263,12 @@ type Config struct {
 	Exec          Executor
 	Routes        Resolver
 	Progress      io.Writer
+	// DirectRepair enables the one-turn verify-repair of a failed direct
+	// call: a verify_failed outcome whose scope row passed on a runnable
+	// worktree gets one corrective turn through the executor's
+	// DirectCorrector. It is set only for runs whose metaVersion is 4 (a
+	// script calling implement()), so legacy resumes keep their semantics.
+	DirectRepair bool
 	// Modules is the pre-resolved transitive load graph, keyed by canonical
 	// module ID ("@drover/lib" or "./helpers/a.star"), as returned by
 	// ResolveModules. Nil means the script has no load() statements; a

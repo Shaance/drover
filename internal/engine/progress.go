@@ -130,9 +130,15 @@ func (p *progressLog) emitLaunched(key string, attempt int, runRef string) {
 	p.emitLine(progressLine{Type: string(ProgressLaunched), Time: now(), Key: key, Attempt: attempt, RunRef: runRef})
 }
 
-// emitCorrecting records an attempt entering its corrective turn.
-func (p *progressLog) emitCorrecting(key string, attempt int, runRef string) {
-	p.emitLine(progressLine{Type: string(ProgressCorrecting), Time: now(), Key: key, Attempt: attempt, RunRef: runRef})
+// emitCorrecting records an attempt entering its corrective turn: a schema
+// correction for a review call, a verification repair for a direct call.
+// path, label, phase and route ride along so a viewer can place the attempt
+// without the dispatch line; runRef is the backend run the correction rides
+// on.
+func (p *progressLog) emitCorrecting(key, path, label, phase string, route Route, attempt int, runRef string) {
+	rj := routeOf(route)
+	p.emitLine(progressLine{Type: string(ProgressCorrecting), Time: now(), Key: key, Path: path,
+		Label: label, Phase: phase, Route: &rj, Attempt: attempt, RunRef: runRef})
 }
 
 // emitPlan records the upfront pipeline tree declared by plan([...]). It goes

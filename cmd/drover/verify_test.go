@@ -36,7 +36,7 @@ func TestMetaVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A newer version refuses resume and status before anything else.
-	newer := bytes.Replace(data, []byte(`"version": 1`), []byte(`"version": 4`), 1)
+	newer := bytes.Replace(data, []byte(`"version": 1`), []byte(`"version": 5`), 1)
 	if bytes.Equal(newer, data) {
 		t.Fatal(`"version": 1 not found in meta.json`)
 	}
@@ -45,8 +45,8 @@ func TestMetaVersion(t *testing.T) {
 	}
 	for _, args := range [][]string{{"resume", e.runs()[0]}, {"status", e.runs()[0]}} {
 		_, stderr, code := e.run(args...)
-		if code != 1 || !strings.Contains(stderr, "version 4") {
-			t.Errorf("%v: exit %d stderr %q, want exit 1 naming version 4", args, code, stderr)
+		if code != 1 || !strings.Contains(stderr, "version 5") {
+			t.Errorf("%v: exit %d stderr %q, want exit 1 naming version 5", args, code, stderr)
 		}
 	}
 	// A v0 meta without the version field stays resumable.
@@ -419,4 +419,182 @@ func TestCLIImplementE2E(t *testing.T) {
 	if got := e.logCount("dispatch"); got != dispatchesBefore {
 		t.Errorf("resume dispatched %d times, want 0 new dispatches (total %d)", got-dispatchesBefore, dispatchesBefore)
 	}
+}
+
+// TestCLIImplementMetaVersion4: a script calling implement() writes
+// meta.json version 4 (a v3 drover would skip the repair turn), while
+// review-only scripts keep their pre-v4 versions, and a legacy v3 run resumes
+// with DirectRepair off.
+func TestCLIImplementMetaVersion4(t *testing.T) {
+	t.Parallel()
+
+	// An implement() script gets version 4 even without budgets or modules.
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "dispatch", WorktreeEdits: []herdertest.FileEdit{{Path: "a/one.txt", Content: "ok\n"}}},
+		{Cmd: "wait", SetState: "finished"},
+		{Cmd: "verify"},
+	}})
+	script := e.writeScript("impl.star", `def main():
+    return implement("edit a", model="m", paths=["a"], checks=["true"], label="p1")
+`)
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:v1"); code != 0 {
+		t.Fatalf("run exit %d\n%s", code, stderr)
+	}
+	if got := e.readMeta(t, e.runDir())["version"]; got != float64(4) {
+		t.Errorf("implement() meta.json version = %v, want 4", got)
+	}
+	// A review-only script keeps version 1 (no budgets, no modules).
+	e2 := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	script2 := e2.writeScript("rev.star", oneAgentScript)
+	if _, stderr, code := e2.run("run", script2, "--repo", e2.repo, "--route", "m=vibe:m1"); code != 0 {
+		t.Fatalf("review run exit %d\n%s", code, stderr)
+	}
+	if got := e2.readMeta(t, e2.runDir())["version"]; got != float64(1) {
+		t.Errorf("review-only meta.json version = %v, want 1 (no repair lifecycle)", got)
+	}
+	// metaVersionFor keeps the pre-v4 versions for review-only runs.
+	if got := metaVersionFor(0, 0, true, false); got != 3 {
+		t.Errorf("metaVersionFor(modules, no repair) = %d, want 3", got)
+	}
+	if got := metaVersionFor(100, 1, true, true); got != 4 {
+		t.Errorf("metaVersionFor(modules + repair) = %d, want 4", got)
+	}
+}
+
+// TestCLIResumeLegacyVersionKeepsNoRepair: resuming a stored v3 run never
+// upgrades it into the v4 repair lifecycle; the run's DirectRepair stays off.
+func TestCLIResumeLegacyVersionKeepsNoRepair(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	script := e.writeScript("one.star", oneAgentScript)
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1"); code != 0 {
+		t.Fatalf("run exit %d\n%s", code, stderr)
+	}
+	runDir := e.runDir()
+	// Pin the stored meta to a legacy v3 (no repair lifecycle) and resume.
+	mp := metaPath(runDir)
+	data, err := os.ReadFile(mp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := bytes.Replace(data, []byte(`"version": 1`), []byte(`"version": 3`), 1)
+	if bytes.Equal(legacy, data) {
+		t.Fatal(`"version": 1 not found in meta.json`)
+	}
+	if err := os.WriteFile(mp, legacy, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := e.run("resume", e.runs()[0]); code != 0 {
+		t.Fatalf("legacy resume exit %d\n%s", code, stderr)
+	}
+	// A v3 run with no modules and no budget stays at version 3 (never 4).
+	if got := e.readMeta(t, runDir)["version"]; got != float64(3) {
+		t.Errorf("legacy v3 resume meta version = %v, want 3 (never silently upgraded to 4)", got)
+	}
+}
+
+// TestCLIResumeCapOverride: --cap on resume overrides the stored cap (1..32),
+// persists it, and rejects out-of-range or non-integer values with exit 2.
+func TestCLIResumeCapOverride(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	script := e.writeScript("one.star", oneAgentScript)
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--cap", "4"); code != 0 {
+		t.Fatalf("run exit %d\n%s", code, stderr)
+	}
+	runID := e.runs()[0]
+	if got := e.readMeta(t, e.runDir())["cap"]; got != float64(4) {
+		t.Fatalf("stored cap = %v, want 4", got)
+	}
+	for _, bad := range []string{"0", "33", "many"} {
+		if _, _, code := e.run("resume", runID, "--cap", bad); code != 2 {
+			t.Errorf("resume --cap %s exit %d, want 2", bad, code)
+		}
+	}
+	// A valid override persists and becomes the run's cap.
+	if _, stderr, code := e.run("resume", runID, "--cap", "12"); code != 0 {
+		t.Fatalf("resume --cap 12 exit %d\n%s", code, stderr)
+	}
+	if got := e.readMeta(t, e.runDir())["cap"]; got != float64(12) {
+		t.Errorf("resumed cap = %v, want 12 (persisted)", got)
+	}
+	// Resume without --cap keeps the stored cap.
+	if _, stderr, code := e.run("resume", runID); code != 0 {
+		t.Fatalf("resume exit %d\n%s", code, stderr)
+	}
+	if got := e.readMeta(t, e.runDir())["cap"]; got != float64(12) {
+		t.Errorf("resume without --cap changed cap to %v, want 12", got)
+	}
+	// resume --help advertises the flag.
+	stdout, _, code := e.run("resume", "--help")
+	if code != 0 || !strings.Contains(stdout, "--cap") {
+		t.Errorf("resume --help misses --cap: exit %d\n%s", code, stdout)
+	}
+}
+
+// TestMetaPhasesStampedAndCleared: the terminal meta.json carries the
+// per-phase rollup in earliest-dispatch order with the (default) fallback,
+// counts unresolved as failed, and a resume clears the rollup.
+func TestMetaPhasesStampedAndCleared(t *testing.T) {
+	t.Parallel()
+
+	states := []engine.CallState{
+		{Key: "k2", Path: "p2", Phase: "Review", Attempt: 1, Status: engine.StatusOK,
+			Dispatched: time.Now().Add(time.Minute), Settled: time.Now().Add(2 * time.Minute)},
+		{Key: "k1", Path: "p1", Phase: "", Attempt: 1, Status: engine.StatusOK,
+			Dispatched: time.Now(), Settled: time.Now().Add(time.Minute)},
+		{Key: "k3", Path: "p3", Phase: "Review", Attempt: 1, Status: engine.StatusVerifyFailed,
+			Dispatched: time.Now().Add(2 * time.Minute), Settled: time.Now().Add(3 * time.Minute)},
+		{Key: "k4", Path: "p4", Phase: "Fix", Attempt: 1, Status: engine.StatusUnresolved,
+			Dispatched: time.Now().Add(3 * time.Minute), Settled: time.Now().Add(3 * time.Minute)},
+	}
+	got := rollupPhases(states)
+	if len(got) != 3 {
+		t.Fatalf("phases = %+v, want 3 (default, Review, Fix)", got)
+	}
+	if got[0].Name != "(default)" || got[0].Done != 1 || got[0].Seen != 1 || got[0].Failed != 0 || !got[0].Complete {
+		t.Errorf("phase 0 = %+v, want the (default) phase complete with the earliest dispatch", got[0])
+	}
+	if got[1].Name != "Review" || got[1].Done != 1 || got[1].Seen != 2 || got[1].Failed != 1 || got[1].Complete {
+		t.Errorf("phase 1 = %+v, want Review 1 done, 2 seen, 1 failed, incomplete", got[1])
+	}
+	// unresolved counts in Failed, so the Fix phase is incomplete.
+	if got[2].Name != "Fix" || got[2].Failed != 1 || got[2].Complete {
+		t.Errorf("phase 2 = %+v, want the unresolved call counted in Failed", got[2])
+	}
+
+	// End to end: the finished run's meta.json carries phases; resume clears them.
+	fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "wait", SetState: "finished", SetReport: stubReport, Limit: 1},
+		{Cmd: "wait", Fifo: fifo},
+	}})
+	script := e.writeScript("one.star", `def main():
+    phase("Review")
+    return agent("review", model="m")
+`)
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1"); code != 0 {
+		t.Fatalf("run exit %d\n%s", code, stderr)
+	}
+	runID := e.runs()[0]
+	runDir := e.runDir()
+	raw := e.readMeta(t, runDir)["phases"]
+	phases, ok := raw.([]any)
+	if !ok || len(phases) != 1 {
+		t.Fatalf("meta phases = %v, want one phase", raw)
+	}
+	p0, _ := phases[0].(map[string]any)
+	if p0["name"] != "Review" || p0["done"] != float64(1) || p0["seen"] != float64(1) ||
+		p0["failed"] != float64(0) || p0["complete"] != true {
+		t.Errorf("meta phase = %v, want Review done=1 seen=1 failed=0 complete=true", p0)
+	}
+	// A resume clears the rollup while it marks the run running.
+	c := e.startChild("resume", runID, "--route", "m=vibe:m2")
+	e.waitLogAtLeast("wait", 2)
+	if v, ok := e.readMeta(t, runDir)["phases"]; ok {
+		t.Errorf("mid-resume meta still carries phases=%v", v)
+	}
+	c.kill(t)
 }

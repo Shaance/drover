@@ -594,6 +594,90 @@ func TestDirectSpecMutationCannotBypassOverlap(t *testing.T) {
 	}
 }
 
+// TestCheckRelPathRejectsGlobs: implement() paths are literal file or
+// directory prefixes; a glob metacharacter is rejected upfront with an error
+// naming the literal-prefix rule, so no call ever dispatches a pattern herder
+// would interpret differently.
+func TestCheckRelPathRejectsGlobs(t *testing.T) {
+	t.Parallel()
+
+	for _, p := range []string{"src/*.go", "src/**", "a?b", "a?b", "pkg/[ab]/x.go", "*.tmp"} {
+		t.Run(p, func(t *testing.T) {
+			err := checkRelPath(p)
+			if err == nil {
+				t.Fatalf("checkRelPath(%q) = nil, want a glob rejection", p)
+			}
+			for _, want := range []string{"glob pattern", "literal file or directory prefixes"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error = %q, want it to explain %q", err, want)
+				}
+			}
+		})
+	}
+	// Ordinary literal prefixes, trailing slash included, still pass.
+	for _, p := range []string{"src", "cmd/drover/", "pkg/slug"} {
+		if err := checkRelPath(p); err != nil {
+			t.Errorf("checkRelPath(%q) = %v, want nil", p, err)
+		}
+	}
+	// NewDirectSpec rejects a glob path too (before any journal write).
+	if _, err := NewDirectSpec(strings.Repeat("1", 40), []string{"cmd/*"}, []string{"make"}, nil, false); err == nil ||
+		!strings.Contains(err.Error(), "glob pattern") {
+		t.Errorf("NewDirectSpec glob path error = %v, want the glob rejection", err)
+	}
+}
+
+// TestImplementPathGlobRejectedUpfront: the glob rejection lands before any
+// dispatch, so an implement() call with a glob path launches nothing.
+func TestImplementPathGlobRejectedUpfront(t *testing.T) {
+	t.Parallel()
+
+	script := `def main():
+    return implement("p", model="m", paths=["cmd/*"], checks=["c"], label="a")
+`
+	fake := &fakeDirect{}
+	cfg := directConfig(t, fake, fakeResolver{})
+	_, err := runScript(t, cfg, script, "")
+	if err == nil || !strings.Contains(err.Error(), "glob pattern") {
+		t.Fatalf("err = %v, want the upfront glob rejection", err)
+	}
+	if n := fake.numDirects(); n != 0 {
+		t.Errorf("direct calls = %d, want 0 (rejected before dispatch)", n)
+	}
+}
+
+// TestScriptUsesImplement: the static AST check detects implement() in the
+// root script and in any resolved module, and reports false for review-only
+// scripts and for a local named implement.
+func TestScriptUsesImplement(t *testing.T) {
+	t.Parallel()
+
+	reviewOnly := []byte("def main():\n    return agent(\"p\", model=\"m\")\n")
+	direct := []byte("def main():\n    return implement(\"p\", model=\"m\", paths=[\"a\"], checks=[\"c\"])\n")
+	local := []byte("def implement(x):\n    return x\ndef main():\n    return implement(1)\n")
+	helper := []byte("def run(m):\n    return implement(\"p\", model=m, paths=[\"a\"], checks=[\"c\"])\n")
+	rootLoading := []byte("load(\"@drover/helper\", \"run\")\ndef main():\n    return run(\"m\")\n")
+
+	for _, tc := range []struct {
+		name    string
+		script  []byte
+		modules map[string][]byte
+		want    bool
+	}{
+		{"review only", reviewOnly, nil, false},
+		{"root implement", direct, nil, true},
+		{"local named implement", local, nil, false},
+		{"module implement", rootLoading, map[string][]byte{"@drover/helper": helper}, true},
+		{"module without implement", rootLoading, map[string][]byte{"@drover/helper": reviewOnly}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ScriptUsesImplement(tc.script, tc.modules); got != tc.want {
+				t.Errorf("ScriptUsesImplement = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestImplementNestedParallelOverlap: an implement() inside a nested
 // parallel() frame cannot bypass the enclosing frame's path reservations.
 func TestImplementNestedParallelOverlap(t *testing.T) {

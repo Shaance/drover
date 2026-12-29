@@ -3,6 +3,7 @@ package engine
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 // receipt is the uniform Starlark-visible result of an implement() call. It
@@ -110,9 +111,15 @@ func (r *runner) dispatchDirect(h *attemptHeader, prompt string, spec DirectSpec
 
 // finishDirect persists a settled direct outcome through the shared settle
 // pipeline: the settle line carries the worktree and verify receipt and the
-// uniform receipt dict as its value. Direct calls never run the schema check
-// or a correction.
+// uniform receipt dict as its value. A verify failure the one-turn repair may
+// act on runs its corrective turn first (repairDirect); an error from that
+// turn leaves the attempt open.
 func (r *runner) finishDirect(h *attemptHeader, call DirectCall, out DirectOutcome) (json.RawMessage, bool, error) {
+	repaired, err := r.repairDirect(h, call, out)
+	if err != nil {
+		return nil, false, r.fail(err)
+	}
+	out = repaired
 	value, err := r.persistSettle(h, settleOutcome{status: out.status, text: out.Text, runRef: out.RunRef, errText: out.Error, usage: out.Usage}, func(s *settleLine) error {
 		v, err := json.Marshal(receiptOf(call, out, s.Report))
 		if err != nil {
@@ -125,4 +132,148 @@ func (r *runner) finishDirect(h *attemptHeader, call DirectCall, out DirectOutco
 		return nil, false, err
 	}
 	return value, false, nil
+}
+
+// directRepairEligible reports whether a verify failure is one the one-turn
+// repair may act on: the scope row passed (a scope violation is never
+// repaired), the verify did not time out, the attempt has a runnable run and
+// worktree, and at least one user check failed. Every condition is required;
+// any other verify_failed settles terminal immediately.
+func directRepairEligible(out DirectOutcome) bool {
+	if out.Status() != StatusVerifyFailed {
+		return false
+	}
+	v := out.Verify()
+	if v == nil || !v.ScopeOK || v.Verdict == "timeout" || out.RunRef == "" || out.Worktree == "" {
+		return false
+	}
+	return failingChecks(v) > 0
+}
+
+// failingChecks counts the user checks that did not pass.
+func failingChecks(v *VerifyReceipt) int {
+	n := 0
+	for _, c := range v.Checks {
+		if !c.Passed {
+			n++
+		}
+	}
+	return n
+}
+
+// repairDirect runs the attempt's one verify-repair turn when the strict
+// trigger holds, returning the merged outcome. Without a triggered repair it
+// returns out unchanged. Any error leaves the attempt open (no settle line):
+// a cancelled context, a failed turn-1 spend append, a refused budget
+// admission, or a Go error from the executor.
+func (r *runner) repairDirect(h *attemptHeader, call DirectCall, out DirectOutcome) (DirectOutcome, error) {
+	if !r.cfg.DirectRepair || !directRepairEligible(out) {
+		return out, nil
+	}
+	dc, ok := r.cfg.Exec.(DirectCorrector)
+	if !ok {
+		return out, nil
+	}
+	if ctxErr := r.ctx.Err(); ctxErr != nil {
+		return out, ctxErr
+	}
+	if out.AlreadyCorrecting {
+		// Collection of a repair turn already launched before an
+		// interruption: never budget-gated, the turn-2 spend is already
+		// incurred. The first turn's spend is made durable while it
+		// collects; the settle line later replaces the placeholder with
+		// the merged total.
+		if out.Usage != nil || r.cfg.MaxTokens > 0 || r.cfg.MaxUSD > 0 {
+			if err := r.appendTurnUsage(h.Key, h.Path, h.Attempt, out.Usage); err != nil {
+				return out, fmt.Errorf("implement %s: journaling turn usage: %w", h.Path, err)
+			}
+		}
+	} else {
+		var err error
+		h.reserved, err = r.admitCorrection("implement", h.Key, h.Path, h.Attempt, out.Usage, h.reserved)
+		if err != nil {
+			// A refused repair is a workflow stop, never a call failure; the
+			// attempt stays open and its turn-1 spend is already durable.
+			return out, err
+		}
+	}
+	// Telemetry: the attempt enters its repair turn, so a viewer shows it as
+	// correcting until the settle line lands.
+	r.telemetry.emitCorrecting(h.Key, h.Path, h.Label, h.Phase, h.Route, h.Attempt, out.RunRef)
+	corr, err := dc.CorrectDirect(r.ctx, call, out, directRepairProblem(out))
+	if ctxErr := r.ctx.Err(); ctxErr != nil {
+		return out, ctxErr
+	}
+	if err != nil {
+		return out, fmt.Errorf("implement %s: repair: %w", h.Path, err)
+	}
+	if corr.Status() == "" {
+		return out, fmt.Errorf("implement %s: repair returned unknown status %q", h.Path, corr.Status())
+	}
+	return mergeDirectOutcome(out, corr), nil
+}
+
+// directRepairProblem builds the problem text the repair turn receives: the
+// failing user checks with their exit status. The backend composes it with
+// the bounded failure output it captured (RepairOutput) into the repair
+// delta brief.
+func directRepairProblem(out DirectOutcome) string {
+	v := out.Verify()
+	var sb strings.Builder
+	sb.WriteString("herder verify failed:")
+	for _, c := range v.Checks {
+		if c.Passed {
+			continue
+		}
+		sb.WriteString("\n- ")
+		sb.WriteString(c.Cmd)
+		sb.WriteString(" (")
+		sb.WriteString(checkExitText(c.ExitCode))
+		sb.WriteString(")")
+	}
+	return sb.String()
+}
+
+// checkExitText renders one check's exit status: "exit N" or "killed" when
+// the command died without an exit code.
+func checkExitText(code *int) string {
+	if code == nil {
+		return "killed"
+	}
+	return fmt.Sprintf("exit %d", *code)
+}
+
+// mergeDirectOutcome applies a repair turn's outcome over the verify_failed
+// outcome it repaired: the reply text is appended (a blank line between),
+// spend merges fail-closed on unknown, and the settled status is the repair
+// turn's own. A turn-2 verify failure settles terminal verify_failed with
+// turn-2's receipt (no third turn); a failed repair writer settles failed and
+// NEVER reuses the turn-1 receipt, because the worktree may hold mutated
+// content; unresolved keeps rule 4.
+func mergeDirectOutcome(prev, corr DirectOutcome) DirectOutcome {
+	merged := DirectOutcome{status: corr.status, Text: prev.Text, RunRef: corr.RunRef, Error: corr.Error}
+	if corr.Text != "" {
+		if merged.Text == "" {
+			merged.Text = corr.Text
+		} else {
+			merged.Text = merged.Text + "\n\n" + corr.Text
+		}
+	}
+	if merged.RunRef == "" {
+		merged.RunRef = prev.RunRef
+	}
+	merged.Usage = MergeUsage(prev.Usage, corr.Usage)
+	switch corr.status {
+	case StatusOK, StatusVerifyFailed:
+		// Verified variants carry their own receipt; turn 2's worktree and
+		// receipt replace turn 1's outright.
+		merged.Worktree = corr.Worktree
+		merged.verify = corr.verify
+	case StatusFailed:
+		merged.Worktree = corr.Worktree
+		if merged.Worktree == "" {
+			merged.Worktree = prev.Worktree
+		}
+	}
+	return merged
 }

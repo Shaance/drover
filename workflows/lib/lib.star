@@ -8,16 +8,19 @@
 # at the top level. Every export is a frozen value or a pure function.
 
 # check_path mirrors the engine's checkRelPath exactly so an invalid path
-# fails before any launch: relative, no leading slash, no empty, "." or ".."
-# segment. A single trailing "/" on a directory path is allowed (the engine
-# normalizes it away); a doubled one still leaves an empty segment.
-# `source` names the calling workflow in error messages; `pid` names the
-# packet/arm/case the path belongs to.
+# fails before any launch: relative, no leading slash, no glob metacharacter,
+# and no empty, "." or ".." segment. A single trailing "/" on a directory
+# path is allowed (the engine normalizes it away); a doubled one still
+# leaves an empty segment. `source` names the calling workflow in error
+# messages; `pid` names the packet/arm/case the path belongs to.
 def check_path(source, pid, p):
     if not p:
         fail(source + ": " + pid + " has an empty path")
     if p.startswith("/"):
         fail(source + ": " + pid + " path " + p + " is absolute")
+    for glob_char in ["*", "?", "["]:
+        if glob_char in p:
+            fail(source + ": " + pid + " path " + p + " is a glob pattern: paths accepts literal file or directory prefixes (e.g. cmd/drover/), not glob patterns")
     q = p[:-1] if p.endswith("/") else p
     for seg in q.split("/"):
         if seg == "" or seg == "." or seg == "..":

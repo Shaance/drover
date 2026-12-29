@@ -21,6 +21,19 @@ type turn1Record struct {
 	Usage  *engine.Usage `json:"usage,omitempty"`
 }
 
+// directTurn1Record is the direct-mode counterpart: the verify_failed
+// outcome saved before the repair resume, so a crash (or a resume after the
+// repair was already sent) re-derives the exact same verify_failed outcome
+// without re-verifying.
+type directTurn1Record struct {
+	Text     string               `json:"text"`
+	RunRef   string               `json:"run_ref"`
+	Worktree string               `json:"worktree"`
+	Verify   engine.VerifyReceipt `json:"verify"`
+	Error    string               `json:"error,omitempty"`
+	Usage    *engine.Usage        `json:"usage,omitempty"`
+}
+
 func briefFile(runDir, key string, attempt int, suffix string) string {
 	return filepath.Join(runDir, "briefs", fmt.Sprintf("%s-%d%s", key, attempt, suffix))
 }
@@ -104,6 +117,104 @@ func (b *Backend) writeDirectBrief(call engine.DirectCall) (string, error) {
 	path := filepath.Join(b.cfg.RunDir, "briefs", fmt.Sprintf("%s-%d.md", key16(call.Key), call.Attempt))
 	if err := writeOnce(path, renderDirectBrief(call)); err != nil {
 		return "", fmt.Errorf("direct brief: %w", err)
+	}
+	return path, nil
+}
+
+// renderDirectDelta renders the repair delta brief for one failed direct
+// verification: the failing check commands and exit codes (problem), the
+// bounded failure output, then instructions to stay strictly inside the
+// Authorized paths and re-run the failing checks. Its bytes are a pure
+// function of the call, the problem text and the output, so a replay sends
+// byte-identical bytes.
+func renderDirectDelta(call engine.DirectCall, problem, output string) []byte {
+	var sb strings.Builder
+	sb.WriteString("<task>\nThe previous turn's worktree failed herder verify. Repair the failure in the existing worktree; do not start over.\n")
+	sb.WriteString(problem)
+	sb.WriteString("\n</task>\n")
+	sb.WriteString("<workstream_contract>\n")
+	sb.WriteString("Authorized paths (edit nothing outside them):\n")
+	for _, p := range call.Direct.Paths() {
+		sb.WriteString("- ")
+		sb.WriteString(p)
+		sb.WriteString("\n")
+	}
+	sb.WriteString("Rejected alternative: none, no new surface\n")
+	sb.WriteString("</workstream_contract>\n")
+	if output != "" {
+		sb.WriteString("<failure_output>\n")
+		sb.WriteString(output)
+		sb.WriteString("\n</failure_output>\n")
+	}
+	sb.WriteString("<verification_loop>\n")
+	sb.WriteString("Re-run these failing checks in the worktree until they pass:\n")
+	for _, c := range call.Direct.Checks() {
+		sb.WriteString("- ")
+		sb.WriteString(c)
+		sb.WriteString("\n")
+	}
+	sb.WriteString("</verification_loop>\n")
+	sb.WriteString("<action_safety>\nDo not commit. Do not push. Edit no files outside the worktree and the Authorized paths, and touch nothing in the main checkout.\n</action_safety>\n")
+	return []byte(sb.String())
+}
+
+// writeDirectTurn1 saves the direct turn-1 record before the repair resume;
+// saved bytes win, so a replay or crash recovery keeps the record it already
+// wrote.
+func (b *Backend) writeDirectTurn1(call engine.DirectCall, prev engine.DirectOutcome) error {
+	path := briefFile(b.cfg.RunDir, key16(call.Key), call.Attempt, "-turn1.json")
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("direct turn-1 record: %w", err)
+	}
+	rec := directTurn1Record{
+		Text: prev.Text, RunRef: prev.RunRef, Worktree: prev.Worktree,
+		Error: prev.Error, Usage: prev.Usage,
+	}
+	if v := prev.Verify(); v != nil {
+		rec.Verify = *v
+	}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	if err := writeOnce(path, data); err != nil {
+		return fmt.Errorf("direct turn-1 record: %w", err)
+	}
+	return nil
+}
+
+// readDirectTurn1 returns the saved direct turn-1 record; a record that
+// exists but cannot be read or decoded is a Go error (the attempt stays
+// open).
+func (b *Backend) readDirectTurn1(call engine.DirectCall) (directTurn1Record, bool, error) {
+	var rec directTurn1Record
+	path := briefFile(b.cfg.RunDir, key16(call.Key), call.Attempt, "-turn1.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return rec, false, nil
+		}
+		return rec, false, fmt.Errorf("direct turn-1 record: %w", err)
+	}
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return rec, false, fmt.Errorf("direct turn-1 record: unreadable: %w", err)
+	}
+	return rec, true, nil
+}
+
+// writeDirectDelta returns the repair delta's path; saved bytes win — an
+// existing delta is sent unchanged.
+func (b *Backend) writeDirectDelta(call engine.DirectCall, problem, output string) (string, error) {
+	path := briefFile(b.cfg.RunDir, key16(call.Key), call.Attempt, "-fix.md")
+	if _, err := os.ReadFile(path); err == nil {
+		return path, nil
+	} else if !os.IsNotExist(err) {
+		return "", fmt.Errorf("direct delta: %w", err)
+	}
+	if err := writeOnce(path, renderDirectDelta(call, problem, output)); err != nil {
+		return "", fmt.Errorf("direct delta: %w", err)
 	}
 	return path, nil
 }

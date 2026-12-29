@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/Shaance/drover/internal/engine"
 )
 
 type renderOpts struct {
@@ -491,7 +493,11 @@ func renderCall(s *snapshot, c *callView, now time.Time) string {
 		line := fmt.Sprintf("%s: open attempt %d (dispatched %s ago, request ID %s)",
 			c.Path, c.Attempt, ageString(now.Sub(c.startedAt)), c.reqID)
 		if c.State == stCorrecting {
-			line += " · correcting (schema fix)"
+			if c.Kind == engine.CallKindDirect {
+				line += " · correcting (repairing verification)"
+			} else {
+				line += " · correcting (schema fix)"
+			}
 		} else {
 			line += " · running"
 		}

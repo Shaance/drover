@@ -48,7 +48,7 @@ func (s *snapshot) countAndGroup() {
 		switch c.State {
 		case stOK, stSchemaNull:
 			p.Done++
-		case stFailed, stVerifyFailed:
+		case stFailed, stVerifyFailed, stUnresolved:
 			p.Failed++
 		case stQueued:
 			p.Queued++

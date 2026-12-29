@@ -121,6 +121,13 @@ type callView struct {
 	QuietS       *float64  `json:"quiet_s,omitempty"`
 	Error        string    `json:"error,omitempty"`
 	Superseded   bool      `json:"superseded"`
+	// Kind and Verify project the direct-call settle record: the call kind
+	// ("direct" for implement(), omitted for review calls) and the
+	// verification receipt (verdict, scope, checks, changed files,
+	// tree_oid, out_of_scope). Both additive and omitempty, so review-only
+	// snapshots keep their exact bytes.
+	Kind   engine.CallKind       `json:"kind,omitempty"`
+	Verify *engine.VerifyReceipt `json:"verify,omitempty"`
 	// Tokens, CostUSD, EffectiveModel and UsageUnknown project the settle
 	// line's reported spend; all omitempty, so runs without usage keep their
 	// snapshot bytes identical.

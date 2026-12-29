@@ -66,6 +66,16 @@ type DirectOutcome struct {
 	// Usage is the writer attempt's reported spend, nil when none was
 	// reported; attach it with WithUsage.
 	Usage *Usage
+	// AlreadyCorrecting reports that the executor already launched this
+	// attempt's verify-repair turn before an interruption (herder's saved
+	// direct turn-1 record). The engine then collects the repair turn
+	// without a fresh budget admission: the turn-2 spend is already
+	// incurred.
+	AlreadyCorrecting bool
+	// RepairOutput is the bounded failing-check output carried to the repair
+	// brief. It is display/build input for the delta, never persisted in
+	// journal.jsonl.
+	RepairOutput string
 }
 
 // Status is the outcome's settle status; "" on the zero DirectOutcome.

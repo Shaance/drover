@@ -20,18 +20,24 @@ import (
 // F1 budgets, so a pre-F1 drover (version 1) refuses to resume them instead
 // of silently stripping the limits. Version 3 marks runs carrying load()
 // module snapshots, so a pre-module drover refuses to resume them instead of
-// silently running without the pinned modules.
-const metaVersion = 3
+// silently running without the pinned modules. Version 4 marks runs whose
+// script calls implement(), carrying the one-turn verify-repair lifecycle: a
+// v3 drover resuming one would settle the repaired attempt on its stale
+// turn-1 verification and skip the repair, so it refuses them instead.
+const metaVersion = 4
 
-// metaVersionFor returns the version a run writes: 3 when the script loads
-// modules (snapshotted under <runDir>/modules/ with ModuleHashes pinning
-// them), 2 when F1 budgets are set, 1 — byte-identical to pre-F1 — when
-// neither applies.
-func metaVersionFor(maxTokens int64, maxUSD float64, hasModules bool) int {
-	if hasModules {
+// metaVersionFor returns the version a run writes: 4 when the script calls
+// implement() (one-turn verify repair), 3 when it loads modules (snapshotted
+// under <runDir>/modules/ with ModuleHashes pinning them), 2 when F1 budgets
+// are set, 1 — byte-identical to pre-F1 — when none applies. Non-implement()
+// runs keep their exact pre-v4 versions.
+func metaVersionFor(maxTokens int64, maxUSD float64, hasModules, hasDirectRepair bool) int {
+	switch {
+	case hasDirectRepair:
 		return metaVersion
-	}
-	if maxTokens > 0 || maxUSD > 0 {
+	case hasModules:
+		return 3
+	case maxTokens > 0 || maxUSD > 0:
 		return 2
 	}
 	return 1
@@ -77,6 +83,21 @@ type meta struct {
 	// header. Additive display field (omitempty): it changes no replay,
 	// budget or module-loading semantics, so metaVersion does not bump.
 	Title string `json:"title,omitempty"`
+	// Phases is the terminal per-phase rollup (done/seen/failed per phase
+	// name), stamped at the final status write and cleared on resume. It is
+	// additive display metadata for tier-1 readers (ls, the web overview),
+	// so metaVersion does not bump.
+	Phases []metaPhase `json:"phases,omitempty"`
+}
+
+// metaPhase is one phase's terminal rollup on meta.json: the phase's
+// headline call counts, in earliest-dispatch order.
+type metaPhase struct {
+	Name     string `json:"name"`
+	Done     int    `json:"done"`
+	Seen     int    `json:"seen"`
+	Failed   int    `json:"failed"`
+	Complete bool   `json:"complete"`
 }
 
 func metaPath(runDir string) string { return filepath.Join(runDir, "meta.json") }

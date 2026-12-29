@@ -440,11 +440,18 @@ func (s *stub) publishDispatchRun(id string) {
 	s.writeJSON(filepath.Join("runs", id), "meta.json", m)
 	s.writeFile(filepath.Join("runs", id), "state", []byte("running"))
 	if m.Mode == "direct" && s.rule != nil {
-		for _, e := range s.rule.WorktreeEdits {
-			path := filepath.Join(m.Repo, e.Path)
-			if err := os.MkdirAll(filepath.Dir(path), 0o755); err == nil {
-				_ = os.WriteFile(path, []byte(e.Content), 0o644)
-			}
+		s.applyEdits(m.Repo, s.rule.WorktreeEdits)
+	}
+}
+
+// applyEdits writes the rule's worktree edits into dir. A direct dispatch
+// applies them at publish; a resume applies them to the repair turn's
+// worktree so turn 2 sees the mutation.
+func (s *stub) applyEdits(dir string, edits []FileEdit) {
+	for _, e := range edits {
+		path := filepath.Join(dir, e.Path)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err == nil {
+			_ = os.WriteFile(path, []byte(e.Content), 0o644)
 		}
 	}
 }
@@ -605,8 +612,13 @@ func (s *stub) defaultResume(runID string, haveRun bool) int {
 		}
 	}
 	// A new resume finishes atomically in the stub: next attempt, finished,
-	// current report advanced by a rule's SetReport when one fired.
+	// current report advanced by a rule's SetReport when one fired. A direct
+	// run's resume carries the repair turn's worktree edits when the rule
+	// sets them, so turn 2 verifies the mutated worktree.
 	m := s.readMeta(runID)
+	if m.Mode == "direct" && s.rule != nil && m.Repo != "" {
+		s.applyEdits(m.Repo, s.rule.WorktreeEdits)
+	}
 	m.Attempt++
 	if rid != "" {
 		if m.RequestAttempts == nil {

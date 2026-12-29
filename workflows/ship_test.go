@@ -453,6 +453,7 @@ func TestShipUpfrontValidation(t *testing.T) {
 		{"review label with backslash", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}], "review": {"members": [{"model": "astra", "label": "a\\b"}]}}`, "forbidden path character"},
 		{"absolute path element", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["/a"], "checks": ["ca"]}], "review": {"members": [{"model": "astra"}]}}`, "is absolute"},
 		{"dotdot path element", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["a/../b"], "checks": ["ca"]}], "review": {"members": [{"model": "astra"}]}}`, "has a bad segment"},
+		{"glob path element", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["cmd/*"], "checks": ["ca"]}], "review": {"members": [{"model": "astra"}]}}`, "is a glob pattern"},
 		{"empty path element", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": [""], "checks": ["ca"]}], "review": {"members": [{"model": "astra"}]}}`, "has an empty path"},
 		{"empty check entry", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": [""]}], "review": {"members": [{"model": "astra"}]}}`, "has an empty check"},
 		{"empty ignore_globs entry", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"], "ignore_globs": [""]}], "review": {"members": [{"model": "astra"}]}}`, "has an empty ignore_globs entry"},

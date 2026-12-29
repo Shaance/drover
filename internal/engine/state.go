@@ -206,8 +206,10 @@ func (r *runner) reserveCheck(t usageTally, inFlight int) error {
 // instead of double-counting it; an unslotted attempt acquires its slot
 // atomically here when admitted. It returns whether the attempt holds a slot
 // after the call. A run without budgets and without reported usage writes
-// nothing, keeping its journal byte-identical.
-func (r *runner) admitCorrection(key, path string, attempt int, u *Usage, alreadyReserved bool) (bool, error) {
+// nothing, keeping its journal byte-identical. kind names the call surface
+// ("agent" for a review schema correction, "implement" for a direct
+// verify repair) so error text names the right call.
+func (r *runner) admitCorrection(kind, key, path string, attempt int, u *Usage, alreadyReserved bool) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	nowReserved := alreadyReserved
@@ -215,28 +217,28 @@ func (r *runner) admitCorrection(key, path string, attempt int, u *Usage, alread
 	if u != nil || budgeted {
 		if err := r.j.appendTurnUsage(&turnUsageLine{Type: "turn_usage", Time: now(), Key: key, Path: path, Attempt: attempt, Usage: u}); err != nil {
 			r.stopped = true
-			return nowReserved, fmt.Errorf("agent %s: journaling turn usage: %w", path, err)
+			return nowReserved, fmt.Errorf("%s %s: journaling turn usage: %w", kind, path, err)
 		}
 	}
 	if r.stopped {
 		if r.primary != nil {
-			return nowReserved, stoppedError{fmt.Sprintf("agent %s: workflow already stopping: %s", path, errText(r.primary))}
+			return nowReserved, stoppedError{fmt.Sprintf("%s %s: workflow already stopping: %s", kind, path, errText(r.primary))}
 		}
-		return nowReserved, stoppedError{fmt.Sprintf("agent %s: workflow already stopping (unresolved call)", path)}
+		return nowReserved, stoppedError{fmt.Sprintf("%s %s: workflow already stopping (unresolved call)", kind, path)}
 	}
 	if !budgeted {
 		return nowReserved, nil
 	}
 	t, _ := r.j.admissionTally(attemptID{key, attempt})
 	if err := t.check(r.cfg.MaxTokens, r.cfg.MaxUSD); err != nil {
-		return nowReserved, fmt.Errorf("agent %s: %s: refusing the corrective turn", path, err)
+		return nowReserved, fmt.Errorf("%s %s: %s: refusing the corrective turn", kind, path, err)
 	}
 	otherInFlight := r.inFlight
 	if alreadyReserved {
 		otherInFlight--
 	}
 	if err := r.reserveCheck(t, otherInFlight); err != nil {
-		return nowReserved, fmt.Errorf("agent %s: %s: refusing the corrective turn", path, err)
+		return nowReserved, fmt.Errorf("%s %s: %s: refusing the corrective turn", kind, path, err)
 	}
 	if !alreadyReserved {
 		r.inFlight++

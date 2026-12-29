@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/Shaance/drover/internal/checkout"
 	"github.com/Shaance/drover/internal/engine"
@@ -106,6 +108,125 @@ func receiptOf(v verification) engine.VerifyReceipt {
 	return r
 }
 
+// withinPaths reports whether f sits under one of the allowed path prefixes
+// under literal component-boundary matching: "src" covers "src" and
+// "src/a.go", never "src2/a.go". Globs are never applied here — the paths
+// were already validated as literal prefixes.
+func withinPaths(f string, paths []string) bool {
+	for _, p := range paths {
+		if f == p || strings.HasPrefix(f, p+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// outOfScopeFiles returns the changed files matching no allowed path prefix,
+// sorted. It is the explicit diagnostic behind a failed scope row, computed
+// only from a fresh authoritative herder changed_files list; ignore_globs are
+// deliberately NOT applied, because herder already filtered untracked
+// ignored artifacts and intentionally keeps tracked scope violations.
+func outOfScopeFiles(changed, paths []string) []string {
+	var out []string
+	for _, f := range changed {
+		if !withinPaths(f, paths) {
+			out = append(out, f)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// outOfScopeCap is how many out-of-scope paths the verify_failed error names
+// before collapsing the rest into "+N more".
+const outOfScopeCap = 5
+
+// verifyFailedError renders the verify_failed error with the actionable cause
+// first, so a 60-char compact status row shows the real reason before the
+// run reference.
+func verifyFailedError(runID string, receipt engine.VerifyReceipt, authoritative bool) string {
+	return fmt.Sprintf("%s (herder verify %s)", verifyFailedCause(receipt, authoritative), runID)
+}
+
+// verifyFailedCause names why verification failed: the out-of-scope files,
+// the empty-diff refusal, the failing check commands, or the verdict.
+func verifyFailedCause(receipt engine.VerifyReceipt, authoritative bool) string {
+	if len(receipt.OutOfScope) > 0 {
+		files := receipt.OutOfScope
+		capped := strings.Join(files[:min(len(files), outOfScopeCap)], ", ")
+		if len(files) > outOfScopeCap {
+			capped += fmt.Sprintf(" (+%d more)", len(files)-outOfScopeCap)
+		}
+		return "out of scope: " + capped
+	}
+	if authoritative && !receipt.ScopeOK && len(receipt.ChangedFiles) == 0 {
+		return "no changes under allowed paths"
+	}
+	var failing []string
+	for _, c := range receipt.Checks {
+		if !c.Passed {
+			failing = append(failing, fmt.Sprintf("%s (%s)", c.Cmd, exitStatusText(c.ExitCode)))
+		}
+	}
+	if len(failing) > 0 {
+		return "check failed: " + strings.Join(failing, ", ")
+	}
+	if !receipt.ScopeOK {
+		return "scope check failed"
+	}
+	return fmt.Sprintf("verdict %q (scope ok: %v)", receipt.Verdict, receipt.ScopeOK)
+}
+
+// exitStatusText renders one check's exit status: "exit N" or "killed" when
+// the command died without an exit code.
+func exitStatusText(code *int) string {
+	if code == nil {
+		return "killed"
+	}
+	return fmt.Sprintf("exit %d", *code)
+}
+
+// repairOutputCap bounds one failing check's output carried to the repair
+// brief, in bytes.
+const repairOutputCap = 4096
+
+// boundRepairOutput caps one check's output at repairOutputCap bytes without
+// cutting a UTF-8 rune, marking a cut output so the writer knows more was
+// elided.
+func boundRepairOutput(s string) string {
+	if len(s) <= repairOutputCap {
+		return s
+	}
+	const marker = "\n[output truncated]\n"
+	cut := repairOutputCap - len(marker)
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + marker
+}
+
+// directRepairOutput renders the failing user checks' command, exit status
+// and bounded output for the repair delta brief. Empty when no user check
+// failed.
+func directRepairOutput(v verification) string {
+	var sb strings.Builder
+	for _, c := range userChecks(v) {
+		if c.ExitCode != nil && *c.ExitCode == 0 {
+			continue
+		}
+		if sb.Len() > 0 {
+			sb.WriteString("\n")
+		}
+		sb.WriteString("$ ")
+		sb.WriteString(c.Command)
+		sb.WriteString("\n")
+		sb.WriteString(exitStatusText(c.ExitCode))
+		sb.WriteString("\n")
+		sb.WriteString(boundRepairOutput(c.Output))
+	}
+	return sb.String()
+}
+
 // verifyDirect runs the verify stage of a direct call whose writer finished:
 // the pre-verify status read and reuse check, the gated herder verify, and
 // the settlement. text is the writer's report text, kept on the outcome;
@@ -166,7 +287,7 @@ func (b *Backend) verifyDirect(ctx context.Context, call engine.DirectCall, laun
 	// (verified against the installed binary and a fresh build of a6322dc) —
 	// --repo would silently scope the lookup, so the reply validation is the
 	// real guard.
-	recordPath := filepath.Join(VerifyPGIDDir(b.cfg.RunDir), fmt.Sprintf("%s-%d.json", key16(call.Key), call.Attempt))
+	recordPath := filepath.Join(VerifyPGIDDir(b.cfg.RunDir), fmt.Sprintf("%s-%d-t%d.json", key16(call.Key), call.Attempt, turn))
 	out, verr := b.runVerifyProcess(ctx, recordPath, runID, verifyArgs...)
 	if errors.Is(verr, errVerifyTimeout) {
 		// Deadline expiry with the parent alive: the pin is verified, then
@@ -248,6 +369,12 @@ func (b *Backend) settleVerified(ctx context.Context, call engine.DirectCall, ru
 	receipt := receiptOf(v)
 	if changed != nil {
 		receipt.ChangedFiles = *changed
+		// The explicit out_of_scope list exists only when a fresh
+		// authoritative herder changed_files proves the scope row failed:
+		// a historical or 0.14.0 receipt leaves it nil.
+		if !receipt.ScopeOK {
+			receipt.OutOfScope = outOfScopeFiles(receipt.ChangedFiles, call.Direct.Paths())
+		}
 	} else {
 		local, err := checkout.ChangedFiles(ctx, worktree, call.Direct.BaseSHA())
 		if err != nil {
@@ -273,8 +400,12 @@ func (b *Backend) settleVerified(ctx context.Context, call engine.DirectCall, ru
 	if v.Verdict == "pass" && receipt.ScopeOK {
 		return engine.DirectOK(text, runID, worktree, receipt).WithUsage(usage), nil
 	}
-	return engine.DirectVerifyFailed(text, runID, worktree, receipt,
-		fmt.Sprintf("herder verify %s settled verdict %q (scope ok: %v)", runID, v.Verdict, receipt.ScopeOK)).WithUsage(usage), nil
+	out := engine.DirectVerifyFailed(text, runID, worktree, receipt,
+		verifyFailedError(runID, receipt, changed != nil)).WithUsage(usage)
+	// The failing checks' bounded output rides on the outcome for the repair
+	// delta brief only; it is never persisted in journal.jsonl.
+	out.RepairOutput = directRepairOutput(v)
+	return out, nil
 }
 
 // checkSourceRepo fails closed unless the source repo herder recorded is the

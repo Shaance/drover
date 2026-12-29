@@ -220,6 +220,15 @@ func TestWaveUpfrontValidation(t *testing.T) {
 		{"doubled trailing slash", `{"default_model": "opus", "packets": [
 			{"id": "p1", "prompt": "A.", "paths": ["a//"], "checks": ["c"]}
 		]}`, "has a bad segment"},
+		{"star glob path", `{"default_model": "opus", "packets": [
+			{"id": "p1", "prompt": "A.", "paths": ["cmd/*.go"], "checks": ["c"]}
+		]}`, "is a glob pattern"},
+		{"question glob path", `{"default_model": "opus", "packets": [
+			{"id": "p1", "prompt": "A.", "paths": ["pkg/a?b"], "checks": ["c"]}
+		]}`, "is a glob pattern"},
+		{"bracket glob path", `{"default_model": "opus", "packets": [
+			{"id": "p1", "prompt": "A.", "paths": ["pkg/[ab]/x.go"], "checks": ["c"]}
+		]}`, "is a glob pattern"},
 		{"empty ignore_globs entry", `{"default_model": "opus", "packets": [
 			{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["c"], "ignore_globs": [""]}
 		]}`, "has an empty ignore_globs entry"},
