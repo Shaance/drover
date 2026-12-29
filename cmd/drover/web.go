@@ -1,0 +1,256 @@
+package main
+
+import (
+	"context"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/Shaance/drover/internal/proc"
+)
+
+//go:embed web/*
+var webFS embed.FS
+
+// Sentinels mapping run-resolution failures to HTTP statuses.
+var (
+	errBadRunID  = errors.New("invalid run ID")
+	errNoSuchRun = errors.New("no such run")
+)
+
+// webServer is the read-only localhost dashboard over the run store; nothing
+// here writes to the store.
+type webServer struct{ stateDir string }
+
+func newWebHandler(stateDir string) http.Handler {
+	s := &webServer{stateDir: stateDir}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/{$}", s.handleAsset("web/index.html", "text/html; charset=utf-8"))
+	mux.HandleFunc("/style.css", s.handleAsset("web/style.css", "text/css; charset=utf-8"))
+	mux.HandleFunc("/app.js", s.handleAsset("web/app.js", "text/javascript; charset=utf-8"))
+	mux.HandleFunc("/runs/{id}", s.handleAsset("web/index.html", "text/html; charset=utf-8"))
+	mux.HandleFunc("/api/runs", s.handleRuns)
+	mux.HandleFunc("/api/runs/{id}", s.handleRunDetail)
+	mux.HandleFunc("/api/runs/{id}/result", s.handleResult)
+	mux.HandleFunc("/api/runs/{id}/calls/{call}/tail", s.handleTail)
+	mux.HandleFunc("/api/runs/{id}/calls/{call}/report", s.handleReport)
+	mux.HandleFunc("/api/runs/{id}/calls/{call}/diff", s.handleDiff)
+	mux.HandleFunc("/api/events", s.handleEvents)
+	return s.wrap(mux)
+}
+
+// wrap enforces the security boundaries on every route, asset and stream: the
+// security headers, loopback-only Host (DNS rebinding), GET/HEAD only, and no
+// ".." in the decoded path (ServeMux would redirect a traversal, not refuse it).
+func (s *webServer) wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", "default-src 'self'")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		if !loopbackHost(r.Host) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if strings.Contains(r.URL.Path, "..") {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// loopbackHost accepts 127.0.0.1, localhost or [::1], with or without a port.
+func loopbackHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	switch strings.ToLower(host) {
+	case "127.0.0.1", "localhost", "::1", "[::1]":
+		return true
+	}
+	return false
+}
+
+// handleAsset serves one embedded static file.
+func (s *webServer) handleAsset(name, contentType string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		data, err := webFS.ReadFile(name)
+		if err != nil {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Write(data)
+	}
+}
+
+// cmdWeb serves the dashboard on 127.0.0.1 until SIGINT/SIGTERM, then shuts
+// down gracefully.
+func cmdWeb(args []string, stdout, stderr io.Writer) int {
+	var cli webCLI
+	if code := parseCommandArgs("web", args, &cli, stdout, stderr); code >= 0 {
+		return code
+	}
+	port := 0
+	if cli.Port != "" {
+		n, err := strconv.Atoi(cli.Port)
+		if err != nil || n < 0 || n > 65535 {
+			return fail(stderr, 2, "bad --port %q: want 0..65535 (0 picks a free port)", cli.Port)
+		}
+		port = n
+	}
+	stateDir, err := stateDir()
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return fail(stderr, 1, "drover web: listen 127.0.0.1:%d: %v", port, err)
+	}
+	url := fmt.Sprintf("http://127.0.0.1:%d", ln.Addr().(*net.TCPAddr).Port)
+	fmt.Fprintf(stdout, "drover web: %s\n", url)
+	if !cli.NoOpen {
+		openBrowser(url, stderr)
+	}
+	srv := &http.Server{Handler: newWebHandler(stateDir)}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		shut, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		srv.Shutdown(shut)
+	}()
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return fail(stderr, 1, "drover web: %v", err)
+	}
+	return 0
+}
+
+// openBrowser opens the dashboard URL once; the printed URL is the fallback.
+func openBrowser(url string, stderr io.Writer) {
+	if runtime.GOOS != "darwin" {
+		return
+	}
+	if err := exec.Command("open", url).Start(); err != nil {
+		fmt.Fprintf(stderr, "drover web: open browser: %v\n", err)
+	}
+}
+
+// handleResult serves a finished ok run's result.json verbatim; a live or
+// non-ok run gets 409 (never a stale result.json), a missing file 404.
+func (s *webServer) handleResult(w http.ResponseWriter, r *http.Request) {
+	m, dir, err := s.loadMeta(r.PathValue("id"))
+	if err != nil {
+		writeRunErr(w, err)
+		return
+	}
+	held, _, _ := proc.Probe(lockPath(dir))
+	if held || m.Status != "ok" {
+		respondErr(w, http.StatusConflict, fmt.Sprintf("run %s is %s; result.json is served for finished ok runs only", m.RunID, m.Status))
+		return
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "result.json"))
+	if err != nil {
+		code := http.StatusInternalServerError
+		if os.IsNotExist(err) {
+			code = http.StatusNotFound
+		}
+		respondErr(w, code, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(data)
+}
+
+// webRunTitle derives the human run title: meta.json's "title" when a newer
+// drover stamped one, else args.json's title, target or packet ids, else the
+// same "<workflow> on <repo>" fallback the client uses.
+func webRunTitle(m *meta, runDir string) string {
+	var raw struct {
+		Title string `json:"title"`
+	}
+	if data, err := os.ReadFile(metaPath(runDir)); err == nil && json.Unmarshal(data, &raw) == nil && raw.Title != "" {
+		return raw.Title
+	}
+	var args struct {
+		Title   string `json:"title"`
+		Target  string `json:"target"`
+		Packets []struct {
+			ID string `json:"id"`
+		} `json:"packets"`
+	}
+	if data, err := os.ReadFile(filepath.Join(runDir, "args.json")); err == nil && json.Unmarshal(data, &args) == nil {
+		if args.Title != "" {
+			return args.Title
+		}
+		if args.Target != "" {
+			return args.Target
+		}
+		var ids []string
+		for _, p := range args.Packets {
+			if p.ID != "" {
+				ids = append(ids, p.ID)
+			}
+		}
+		if len(ids) > 0 {
+			return strings.Join(ids, ", ")
+		}
+	}
+	wf := workflowDisplayName(m.ScriptName)
+	if repo := repoBase(m.Repo); repo != "" {
+		return wf + " on " + repo
+	}
+	return wf
+}
+
+func repoBase(repo string) string {
+	if repo == "" {
+		return ""
+	}
+	return filepath.Base(repo)
+}
+
+func (s *webServer) runsPayload(now time.Time) runsPayload {
+	rows, _ := scanRuns(s.stateDir) // an unreadable store lists no runs
+	runs := make([]runSummary, 0, len(rows))
+	for _, row := range rows {
+		runs = append(runs, s.summarize(row, now))
+	}
+	return runsPayload{GeneratedAt: now.UTC().Format(time.RFC3339Nano), Runs: runs}
+}
+
+func hasResultFile(dir string) bool {
+	fi, err := os.Stat(filepath.Join(dir, "result.json"))
+	return err == nil && fi.Mode().IsRegular()
+}
+
+func respondJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(v)
+}
+
+func respondErr(w http.ResponseWriter, code int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}

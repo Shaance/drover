@@ -45,6 +45,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdLogs(args[1:], stdout, stderr)
 	case "land":
 		return cmdLand(args[1:], stdout, stderr)
+	case "web":
+		return cmdWeb(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "drover: unknown command %q\n", args[0])
 		printRootHelp(stderr)

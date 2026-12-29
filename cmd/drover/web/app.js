@@ -1,0 +1,1639 @@
+(() => {
+  'use strict';
+
+  const params = new URLSearchParams(location.search);
+  const DEMO_MODE = location.protocol === 'file:' || params.get('demo') === '1';
+
+  const STATE_RANK = {
+    unresolved: 0, failed: 1, verify_failed: 1, correcting: 2,
+    running: 3, queued: 4, ok: 5, schema_null: 6
+  };
+  const STATE_GLYPH = {
+    running: '●', correcting: '◐', ok: '✓', schema_null: '◌',
+    failed: '✗', verify_failed: '✗', unresolved: '!', queued: '…'
+  };
+  const CHECK_SVG = '<svg class="check-svg" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.2 6.3 4.8 8.9 9.8 3.4"/></svg>';
+
+  // ── Plain-English Actor & Activity Translation ───────────────────────────
+  function shortActor(call) {
+    const m = call?.route?.model || '';
+    if (m.includes('astra')) return 'astra';
+    if (m.includes('opus')) return 'opus';
+    if (m.includes('flash')) return 'flash';
+    if (m.includes('sonnet')) return 'sonnet';
+    if (m.includes('codex')) return 'codex';
+    return call?.label || 'worker';
+  }
+
+  function humanActivity(call) {
+    if (!call) return '';
+    if (call.state === 'correcting') return 'fixing output format';
+    if (call.state === 'queued') return 'waiting for open slot';
+    const raw = String(call.last_activity || '').trim();
+    const target = call.activity_target || '';
+    if (!raw) return 'working';
+    const lower = raw.toLowerCase();
+    if (lower.includes('read_file') || lower === 'read') return target ? `reading ${target}` : 'reading files';
+    if (lower.includes('edit') || lower.includes('write_file')) return target ? `editing ${target}` : 'editing files';
+    if (lower.includes('bash') || lower.includes('shell')) return target ? `running ${target}` : 'running checks';
+    if (lower.includes('grep') || lower.includes('search')) return target ? `searching ${target}` : 'searching code';
+    if (lower.includes('schema.repair')) return 'fixing output format';
+    if (lower === 'reasoning' || lower === 'thinking') return target ? `reviewing ${target}` : 'reasoning through changes';
+    return target ? `${raw} ${target}` : raw;
+  }
+
+  // ── Demo Dataset (Strict Slot Invariant: 8/8 Full While Queued > 0) ──────
+  function makeEvalCalls() {
+    // 32 total: 20 ok, 7 running, 1 correcting, 4 queued => 8/8 slots full
+    const calls = [];
+    for (let i = 0; i < 32; i++) {
+      const lbl = `H${String(Math.floor(i / 2) + 1).padStart(2, '0')}-${i % 2 ? 'treatment' : 'control'}`;
+      const st = i < 20 ? 'ok' : i < 27 ? 'running' : i === 27 ? 'correcting' : 'queued';
+      const picks = [
+        ['file_system.bash', `eval_case.py --case ${lbl}`],
+        ['file_system.read_file', `fixtures/${lbl.toLowerCase()}.md`],
+        ['file_system.bash', 'pytest tests/test_principles.py'],
+        ['reasoning', 'scoring rubric invariants']
+      ];
+      const pick = picks[i % picks.length];
+      calls.push({
+        path: `main/parallel0[${i}]/agent0`,
+        key: `ev${String(i).padStart(2, '0')}a4`,
+        label: lbl,
+        phase: 'solve',
+        route: { executor: 'vibe', model: 'mistral-5-0-flash', effort: 'max' },
+        attempt: 1,
+        state: st,
+        state_label: st,
+        elapsed_s: st === 'queued' ? 14 : st === 'running' ? +(28 + (i - 20) * 5.2).toFixed(1) : st === 'correcting' ? 49 : +(21.5 + ((i * 7.1) % 34)).toFixed(1),
+        herder_run_id: st === 'queued' ? '' : `20261228-2344${String(10 + i).padStart(2, '0')}-${(1000 + i * 137).toString(16).slice(0, 4)}`,
+        request_id: (st === 'running' || st === 'correcting') ? `req-dc7f-${i}-a1` : '',
+        last_activity: st === 'running' ? pick[0] : st === 'correcting' ? 'schema.repair' : '',
+        activity_target: st === 'running' ? pick[1] : '',
+        quiet_s: st === 'running' ? +(2 + (i % 5) * 2).toFixed(1) : st === 'correcting' ? 9 : null,
+        superseded: false,
+        tokens: st === 'ok' ? 18400 + ((i * 1913) % 11800) : null,
+        cost_usd: st === 'ok' ? 0 : null,
+        _tail: st === 'running' ? [
+          { ts: '23:49:10', kind: 'reasoning', text: `Checking benchmark invariant on ${lbl} against frozen fixture.` },
+          { ts: '23:49:14', kind: 'tool', text: `file_system.read_file  fixtures/${lbl.toLowerCase()}.md` },
+          { ts: '23:49:19', kind: 'tool', text: `file_system.bash  python3 eval_case.py --case ${lbl}` },
+          { ts: '23:49:25', kind: 'message', text: 'Fixture passed 6/6 assertions; formatting verdict payload…' }
+        ] : st === 'correcting' ? [
+          { ts: '23:49:02', kind: 'message', text: 'Initial output omitted required field `score_delta`.' },
+          { ts: '23:49:15', kind: 'reasoning', text: 'Re-emitting JSON conforming to schema v2 without rerunning tools.' }
+        ] : st === 'ok' ? [
+          { ts: '23:46:01', kind: 'tool', text: `file_system.bash  python3 eval_case.py --case ${lbl}` },
+          { ts: '23:46:02', kind: 'message', text: 'Settled ok: score=0.94, latency_ms=812.' }
+        ] : [],
+        _report: st === 'ok' ? `## Case ${lbl}\n\n- **Outcome:** pass (\`0.94\`)\n- **Assertions:** 6/6 passed` : '',
+        _value: st === 'ok' ? { case: lbl, passed: true, score: 0.94, assertions: 6 } : null
+      });
+    }
+    return calls;
+  }
+
+  function buildSampleRuns() {
+    const ago = (mins) => new Date(Date.now() - mins * 60000).toISOString();
+    return {
+      '20261228-234851-60c0': {
+        meta: {
+          run_id: '20261228-234851-60c0',
+          title: 'Shipping pipeline tree & multi-run status',
+          repo: '/Users/dev/projects/drover',
+          repo_name: 'drover',
+          script_name: 'ship.star',
+          workflow: 'ship',
+          status: 'running',
+          live: true,
+          cap: 8,
+          started: ago(9.6),
+          pin: { Head: '96ea0b9e3cd5db7aaf87c9c4186c9d0d1d7fc7fd' }
+        },
+        plan: [
+          { name: 'implement', optional: false },
+          { name: 'review', optional: false },
+          { name: 'fix', optional: true },
+          { name: 'recheck', optional: true }
+        ],
+        snapshot: {
+          run_id: '20261228-234851-60c0', script: 'ship.star', status: 'running', alive: true, pid: 41209,
+          elapsed_s: 575, slots_used: 2, slots_cap: 8, stalled: false,
+          counts: { queued: 0, running: 2, correcting: 0, ok: 1, schema_null: 0, failed: 0, verify_failed: 0, unresolved: 0 },
+          recommended_action: 'wait (2 calls running)',
+          phases: [
+            { name: 'implement', done: 1, seen: 1, failed: 0, queued: 0, complete: true, wall_s: 318 },
+            { name: 'review', done: 0, seen: 2, failed: 0, queued: 0, complete: false, wall_s: 257 }
+          ],
+          calls: [
+            {
+              path: 'main/parallel0[0]/implement0', key: 'a0192b83', label: 'plan-tree-and-cap8', phase: 'implement',
+              route: { executor: 'vibe', model: 'mistral-5-0-flash', effort: 'max' }, attempt: 1,
+              state: 'ok', state_label: 'ok', elapsed_s: 318,
+              herder_run_id: '20261228-234851-91f0', worktree: '/tmp/wt/91f0',
+              superseded: false, tokens: 14220400, cost_usd: 0,
+              _tail: [
+                { ts: '23:54:04', kind: 'tool', text: 'file_system.bash  go test -race -count=1 ./cmd/drover ./internal/engine' },
+                { ts: '23:54:08', kind: 'message', text: 'ok  github.com/Shaance/drover/cmd/drover  3.412s' }
+              ],
+              _report: '## Implementation Summary\n\nAdded upfront `plan([...])` journal event, raised default `--cap` to 8, and aligned phase columns.',
+              _verify: { verdict: 'pass', scope_ok: true, checks: [{ cmd: 'go vet ./...', exit_code: 0, passed: true }, { cmd: 'go test -race -count=1 ./cmd/drover ./internal/engine', exit_code: 0, passed: true }] },
+              _value: { status: 'ok', changed_files: ['cmd/drover/render.go', 'cmd/drover/snapshot.go', 'internal/engine/plan.go'] },
+              _diff: {
+                worktree_source: 'recorded at settle', base_head: '96ea0b9e3cd5db7aaf87c9c4186c9d0d1d7fc7fd',
+                files: [{
+                  path: 'cmd/drover/snapshot.go', additions: 7, deletions: 0,
+                  hunks: [
+                    '@@ -148,6 +148,13 @@ type snapshot struct {',
+                    ' \tRoutes []string `json:"routes"`',
+                    '+\tPlan   []planStage `json:"plan,omitempty"`',
+                    ' \tPhases []*phaseView `json:"phases"`',
+                    '+type planStage struct {',
+                    '+\tName     string `json:"name"`',
+                    '+\tOptional bool   `json:"optional,omitempty"`',
+                    '+}',
+                    ' }'
+                  ]
+                }],
+                untracked: [{
+                  path: 'internal/engine/plan.go', kind: 'text', size: 420, truncated: false,
+                  content: 'package engine\n\n// PlanStage records one declared pipeline stage.\ntype PlanStage struct {\n\tName     string `json:"name"`\n\tOptional bool   `json:"optional,omitempty"`\n}\n'
+                }]
+              }
+            },
+            {
+              path: 'main/parallel1[0]/parallel0[0]/agent0', key: 'b8234a10', label: 'review-astra', phase: 'review',
+              route: { executor: 'vibe', model: 'gpt-6.3-astra', effort: 'high' }, attempt: 1,
+              state: 'running', state_label: 'running', elapsed_s: 257,
+              herder_run_id: '20261228-235409-3ac2', last_activity: 'file_system.read_file', activity_target: 'cmd/drover/render.go', quiet_s: 2,
+              superseded: false, _linkedWorktreeCall: '20261228-234851-91f0',
+              _tail: [
+                { ts: '23:55:49', kind: 'tool', text: 'file_system.read_file  cmd/drover/render.go:180-260' },
+                { ts: '23:55:56', kind: 'reasoning', text: 'Verifying display-cell padding on multibyte labels.' },
+                { ts: '23:56:01', kind: 'tool', text: 'file_system.bash  go test -run TestRenderAlign ./cmd/drover' }
+              ]
+            },
+            {
+              path: 'main/parallel1[0]/parallel0[1]/agent0', key: 'c1093d81', label: 'review-opus', phase: 'review',
+              route: { executor: 'vibe', model: 'claude-opus-5-5-custom', effort: 'high' }, attempt: 1,
+              state: 'running', state_label: 'running', elapsed_s: 257,
+              herder_run_id: '20261228-235409-77d1', last_activity: 'reasoning', activity_target: 'internal/engine/journal.go', quiet_s: 24,
+              superseded: false, _linkedWorktreeCall: '20261228-234851-91f0',
+              _tail: [
+                { ts: '23:52:55', kind: 'tool', text: 'file_system.read_file  internal/engine/journal.go:150-220' },
+                { ts: '23:52:58', kind: 'reasoning', text: 'Cross-checking resume compatibility with type=plan events.' }
+              ]
+            }
+          ],
+          total_tokens: 14220400, total_cost_usd: 1.84, tokens_partial: true, cost_partial: true
+        },
+        landed: [], has_result: false, result_json: null
+      },
+
+      '20261228-234434-dc7f': {
+        meta: {
+          run_id: '20261228-234434-dc7f',
+          title: 'Calibrating Herder AGENTS.md principles',
+          repo: '/Users/dev/projects/herder',
+          repo_name: 'herder',
+          script_name: 'ab_eval.star',
+          workflow: 'ab_eval',
+          status: 'running',
+          live: true,
+          cap: 8,
+          started: ago(5.2),
+          pin: { Head: '8a41b2c9917e0d41a82e003491c4e9b2f7e0a112' }
+        },
+        plan: [
+          { name: 'solve', optional: false },
+          { name: 'score', optional: false },
+          { name: 'summarize', optional: true }
+        ],
+        snapshot: {
+          run_id: '20261228-234434-dc7f', script: 'ab_eval.star', status: 'running', alive: true, pid: 98900,
+          elapsed_s: 312, slots_used: 8, slots_cap: 8, stalled: false,
+          counts: { queued: 4, running: 7, correcting: 1, ok: 20, schema_null: 0, failed: 0, verify_failed: 0, unresolved: 0 },
+          recommended_action: 'wait (7 running, 1 correcting, 4 queued)',
+          phases: [{ name: 'solve', done: 20, seen: 32, failed: 0, queued: 4, complete: false, wall_s: 312 }],
+          calls: makeEvalCalls(), total_tokens: 492100, total_cost_usd: 0, tokens_partial: true, cost_partial: false
+        },
+        landed: [], has_result: false, result_json: null
+      },
+
+      '20261228-231729-680d': {
+        meta: {
+          run_id: '20261228-231729-680d',
+          title: 'Migrating CLI to Kong + human UX',
+          repo: '/Users/dev/projects/drover',
+          repo_name: 'drover',
+          script_name: 'ship.star',
+          workflow: 'ship',
+          status: 'ok',
+          live: false,
+          cap: 4,
+          started: ago(18),
+          finished: ago(12),
+          pin: { Head: '060933261d94fbb0c97ad7e63293839b957ea51f' }
+        },
+        plan: [
+          { name: 'implement', optional: false },
+          { name: 'review', optional: false },
+          { name: 'fix', optional: true },
+          { name: 'recheck', optional: true }
+        ],
+        snapshot: {
+          run_id: '20261228-231729-680d', script: 'ship.star', status: 'ok', alive: false, pid: 0,
+          elapsed_s: 418, slots_used: 0, slots_cap: 4, stalled: false,
+          counts: { queued: 0, running: 0, correcting: 0, ok: 5, schema_null: 0, failed: 0, verify_failed: 0, unresolved: 0 },
+          phases: [
+            { name: 'implement', done: 1, seen: 1, failed: 0, queued: 0, complete: true, wall_s: 194 },
+            { name: 'review', done: 2, seen: 2, failed: 0, queued: 0, complete: true, wall_s: 92 },
+            { name: 'fix', done: 1, seen: 1, failed: 0, queued: 0, complete: true, wall_s: 88 },
+            { name: 'recheck', done: 1, seen: 1, failed: 0, queued: 0, complete: true, wall_s: 44 }
+          ],
+          calls: [
+            {
+              path: 'main/parallel0[0]/implement0', key: '5e7aaafe', label: 'kong-cli-and-human-ux', phase: 'implement',
+              route: { executor: 'vibe', model: 'mistral-5-0-flash', effort: 'max' }, attempt: 1,
+              state: 'ok', state_label: 'ok', elapsed_s: 194,
+              herder_run_id: '20261228-231729-15ba', worktree: '/tmp/wt/15ba', superseded: false, tokens: 29345040, cost_usd: 0,
+              _tail: [
+                { ts: '23:33:04', kind: 'tool', text: 'file_system.bash  go test -race -count=1 ./cmd/drover' },
+                { ts: '23:33:10', kind: 'message', text: 'Migrated CLI parsing to Kong v1.17.0 and added compact TTY status.' }
+              ],
+              _report: '## Summary\n\nMigrated `cmd/drover` CLI parsing to Kong v1.17.0 and introduced compact TTY frames.',
+              _verify: { verdict: 'pass', scope_ok: true, checks: [{ cmd: 'go vet ./cmd/drover', exit_code: 0, passed: true }, { cmd: 'go test -race -count=1 ./cmd/drover', exit_code: 0, passed: true }] },
+              _value: { status: 'ok', scope_ok: true, changed_files: ['cmd/drover/cli.go', 'cmd/drover/ls.go', 'cmd/drover/cli_kong_test.go'] },
+              _diff: {
+                worktree_source: 'recorded at settle', base_head: '060933261d94fbb0c97ad7e63293839b957ea51f',
+                files: [
+                  {
+                    path: 'cmd/drover/cli.go', additions: 4, deletions: 1,
+                    hunks: [
+                      '@@ -196,9 +196,12 @@ func preProcessArgs(cmd string, args []string) ([]string, error) {',
+                      ' \tseen := map[string]bool{}',
+                      ' \tfor _, arg := range args {',
+                      '+\t\tif arg == "--" { break }',
+                      '-\t\tif !strings.HasPrefix(arg, "--") { continue }',
+                      '+\t\tname, ok := canonicalFlagName(cmd, arg)',
+                      '+\t\tif !ok { continue }',
+                      ' \t\tif seen[name] && !repeatable[name] { return nil, fmt.Errorf("duplicate flag %s", name) }',
+                      ' \t\tseen[name] = true',
+                      ' \t}',
+                      ' \treturn args, nil',
+                      ' }'
+                    ]
+                  },
+                  {
+                    path: 'cmd/drover/ls.go', additions: 3, deletions: 1,
+                    hunks: [
+                      '@@ -218,6 +218,8 @@ func printLSRows(w io.Writer, rows []runRow, stripStar bool) {',
+                      '-\t\tscript := workflowDisplayName(r.Script)',
+                      '+\t\tscript := r.Script',
+                      '+\t\tif stripStar { script = workflowDisplayName(script) }',
+                      ' \t\tfmt.Fprintf(w, "%-22s %-18s\\n", r.RunID, oneLine(script, 18))'
+                    ]
+                  }
+                ],
+                untracked: [{
+                  path: 'cmd/drover/workflows_ux_test.go', kind: 'text', size: 1315, truncated: false,
+                  content: 'package main\n\nimport "testing"\n\nfunc TestVerboseRestoresFullDiagnostics(t *testing.T) {\n\t// Exercises -v and --verbose via cmdStatus.\n}\n'
+                }]
+              }
+            },
+            {
+              path: 'main/parallel1[0]/parallel0[0]/agent0', key: 'ea5600c2', label: 'review-astra', phase: 'review',
+              route: { executor: 'vibe', model: 'gpt-6.3-astra', effort: 'high' }, attempt: 1,
+              state: 'ok', state_label: 'ok', elapsed_s: 92, herder_run_id: '20261228-233310-d7c3',
+              superseded: false, tokens: 2468344, cost_usd: 2.17, _linkedWorktreeCall: '20261228-231729-15ba',
+              _tail: [{ ts: '23:38:08', kind: 'message', text: 'Verdict: changes_requested (2 P1 blocking, 2 backlog).' }],
+              _findings: [
+                { id: 'F1', severity: 'P1', blocking: true, location: 'cmd/drover/cli.go:199-217', summary: 'Short aliases (-w, -v) bypass duplicate-flag rejection in preProcessArgs.' },
+                { id: 'F2', severity: 'P1', blocking: true, location: 'cmd/drover/ls.go:224-225', summary: 'printLSRows unconditionally strips .star in non-TTY fallback output.' },
+                { id: 'F3', severity: 'P2', blocking: false, location: 'cmd/drover/cli_kong_test.go:75-84', summary: 'Unknown-short-flag test should assert stderr names -z.' },
+                { id: 'F4', severity: 'P3', blocking: false, location: 'cmd/drover/render.go:216-236', summary: 'Long labels at 80 cols clip trailing active gloss.' }
+              ],
+              _report: '## Verdict: changes requested\n\nTwo P1 compatibility regressions need fixes before landing.\n\n| Check | Result |\n| --- | --- |\n| USD validation | Exact-literal validator intact |\n| Help & exit codes | Operational exit 1 and failed-call exit 3 unchanged |',
+              _value: { verdict: 'changes_requested', findings_count: 4, blocking: 2 }
+            },
+            {
+              path: 'main/parallel1[0]/parallel0[1]/agent0', key: 'e9c88a71', label: 'review-opus', phase: 'review',
+              route: { executor: 'vibe', model: 'claude-opus-5-5-custom', effort: 'high' }, attempt: 1,
+              state: 'ok', state_label: 'ok', elapsed_s: 81, herder_run_id: '20261228-233310-181f',
+              superseded: false, tokens: 1560749, cost_usd: 6.52, _linkedWorktreeCall: '20261228-231729-15ba',
+              _tail: [{ ts: '23:37:04', kind: 'message', text: 'Verdict: approve_with_notes (1 P2 backlog).' }],
+              _findings: [{ id: 'F1', severity: 'P2', blocking: false, location: 'cmd/drover/cli.go:127-143', summary: 'Subcommand --help repeats root description.' }],
+              _report: '## Verdict: approve with notes\n\nNo blocking regressions found.',
+              _value: { verdict: 'approve', findings_count: 1, blocking: 0 }
+            },
+            {
+              path: 'main/parallel2[0]/implement0', key: '431a5b78', label: 'fix-kong-cli', phase: 'fix',
+              route: { executor: 'vibe', model: 'mistral-5-0-flash', effort: 'max' }, attempt: 1,
+              state: 'ok', state_label: 'ok', elapsed_s: 88, herder_run_id: '20261228-233810-b43f',
+              worktree: '/tmp/wt/b43f', superseded: false, tokens: 2712881, cost_usd: 0,
+              _tail: [{ ts: '23:44:07', kind: 'message', text: 'Fixed F1 and F2; race suite green.' }],
+              _report: '## Fix Summary\n\nNormalized short aliases and added `stripStar` parameter.',
+              _verify: { verdict: 'pass', scope_ok: true, checks: [{ cmd: 'go test -race -count=1 ./cmd/drover', exit_code: 0, passed: true }] },
+              _value: { status: 'ok', addressed: ['F1', 'F2'] },
+              _diff: {
+                worktree_source: 'recorded at settle', base_head: '060933261d94fbb0c97ad7e63293839b957ea51f',
+                files: [{
+                  path: 'cmd/drover/cli.go', additions: 4, deletions: 1,
+                  hunks: [
+                    '@@ -196,6 +196,9 @@ func preProcessArgs(cmd string, args []string) ([]string, error) {',
+                    '-\t\tif !strings.HasPrefix(arg, "--") { continue }',
+                    '+\t\tcanon := canonicalShortOrLong(cmd, arg)',
+                    '+\t\tif canon == "" { continue }',
+                    '+\t\tseen[canon] = true'
+                  ]
+                }],
+                untracked: []
+              }
+            },
+            {
+              path: 'main/parallel3[0]/parallel0[0]/agent0', key: '23bb11ca', label: 'recheck-astra', phase: 'recheck',
+              route: { executor: 'vibe', model: 'gpt-6.3-astra', effort: 'high' }, attempt: 1,
+              state: 'ok', state_label: 'ok', elapsed_s: 44, herder_run_id: '20261228-234407-45c3',
+              superseded: false, tokens: 762888, cost_usd: 0.73, _linkedWorktreeCall: '20261228-233810-b43f',
+              _tail: [{ ts: '23:46:14', kind: 'message', text: 'Verdict: approve — F1 and F2 verified resolved.' }],
+              _findings: [],
+              _report: '## Recheck Verdict: approve\n\nBoth P1 blocking findings resolved.',
+              _value: { verdict: 'approve', findings: [] }
+            }
+          ],
+          total_tokens: 36849902, total_cost_usd: 9.42, tokens_partial: false, cost_partial: false
+        },
+        landed: [{ packet_id: 'fix-kong-cli', commit: '96ea0b9e3cd5db7aaf87c9c4186c9d0d1d7fc7fd', target_ref: 'refs/heads/master', landed_at: ago(12), status: 'landed' }],
+        has_result: true,
+        result_json: { ready: ['kong-cli-and-human-ux'], blocked: [], packets: [{ id: 'kong-cli-and-human-ux', verdict: 'ready', backlog_findings: 5 }] }
+      },
+
+      '20261228-232116-1ba8': {
+        meta: {
+          run_id: '20261228-232116-1ba8',
+          title: 'Reviewing composable Starlark spec',
+          repo: '/Users/dev/projects/drover',
+          repo_name: 'drover',
+          script_name: 'council.star',
+          workflow: 'council',
+          status: 'ok',
+          live: false,
+          cap: 4,
+          started: ago(42),
+          finished: ago(35),
+          pin: { Head: '060933261d94fbb0c97ad7e63293839b957ea51f' }
+        },
+        plan: [{ name: 'review', optional: false }, { name: 'challenge', optional: true }],
+        snapshot: {
+          run_id: '20261228-232116-1ba8', script: 'council.star', status: 'ok', alive: false, pid: 0,
+          elapsed_s: 418, slots_used: 0, slots_cap: 4, stalled: false,
+          counts: { queued: 0, running: 0, correcting: 0, ok: 2, schema_null: 0, failed: 0, verify_failed: 0, unresolved: 0 },
+          phases: [{ name: 'review', done: 2, seen: 2, failed: 0, queued: 0, complete: true, wall_s: 418 }],
+          calls: [
+            {
+              path: 'main/parallel0[0]/agent0', key: '28aa6d31', label: 'gpt-6.3-astra', phase: 'review',
+              route: { executor: 'vibe', model: 'gpt-6.3-astra', effort: 'high' }, attempt: 1,
+              state: 'ok', state_label: 'ok', elapsed_s: 418, herder_run_id: '20261228-232116-150c',
+              superseded: false, tokens: 3260552, cost_usd: 2.99,
+              _tail: [{ ts: '23:28:14', kind: 'message', text: 'Emitted 3 structured findings (2 P1 blocking, 1 P2 backlog).' }],
+              _findings: [
+                { id: 'F1', severity: 'P1', blocking: true, location: 'SPEC.md:10,42', summary: 'Version-gate journals using new persisted plan features before resume mutates metadata.' },
+                { id: 'F2', severity: 'P1', blocking: true, location: 'SPEC.md:37-42', summary: 'Pin complete module graph by canonical origin-qualified identities.' },
+                { id: 'F3', severity: 'P2', blocking: false, location: 'SPEC.md:19-31', summary: 'Use display-cell widths instead of rune counts for TTY padding.' }
+              ],
+              _report: '## Design Review: Composable Starlark\n\nIdentified blocking invariants around journal compatibility and module freezing.',
+              _value: { verdict: 'changes_requested', findings_count: 3 }
+            },
+            {
+              path: 'main/parallel0[1]/agent0', key: '99661d57', label: 'claude-opus-5-5-custom', phase: 'review',
+              route: { executor: 'vibe', model: 'claude-opus-5-5-custom', effort: 'high' }, attempt: 1,
+              state: 'ok', state_label: 'ok', elapsed_s: 260, herder_run_id: '20261228-232116-0a56',
+              superseded: false, tokens: 2397499, cost_usd: 9.85,
+              _tail: [{ ts: '23:25:37', kind: 'message', text: 'Found 1 P0 concurrency hazard in unfrozen Starlark globals.' }],
+              _findings: [{ id: 'F1', severity: 'P0', blocking: true, location: 'internal/engine/host.go:129-146', summary: 'Unfrozen shared Starlark globals race under parallel goroutines.' }],
+              _report: '## Design Review: Concurrency Boundaries\n\nFreeze module globals before sharing across goroutines.',
+              _value: { verdict: 'changes_requested', findings_count: 1 }
+            }
+          ],
+          total_tokens: 5658051, total_cost_usd: 12.84, tokens_partial: false, cost_partial: false
+        },
+        landed: [], has_result: true,
+        result_json: { gate: 'block', members: ['gpt-6.3-astra', 'claude-opus-5-5-custom'], blocking_count: 3 }
+      },
+
+      '20261228-221438-a10a': {
+        meta: {
+          run_id: '20261228-221438-a10a',
+          title: 'Adding partial token ledger accounting',
+          repo: '/Users/dev/projects/drover',
+          repo_name: 'drover',
+          script_name: 'ship.star',
+          workflow: 'ship',
+          status: 'error',
+          live: false,
+          cap: 4,
+          started: ago(110),
+          finished: ago(106),
+          pin: { Head: '41c8810aa9e10023c84a2f7e904d211b9081ff12' }
+        },
+        plan: [
+          { name: 'implement', optional: false },
+          { name: 'review', optional: false },
+          { name: 'fix', optional: true },
+          { name: 'recheck', optional: true }
+        ],
+        snapshot: {
+          run_id: '20261228-221438-a10a', script: 'ship.star', status: 'error', alive: false, pid: 0,
+          elapsed_s: 204, slots_used: 0, slots_cap: 4, stalled: false,
+          counts: { queued: 0, running: 0, correcting: 0, ok: 0, schema_null: 0, failed: 0, verify_failed: 1, unresolved: 0 },
+          recommended_action: 'inspect failed verification worktree: drover status 20261228-221438-a10a',
+          phases: [{ name: 'implement', done: 0, seen: 1, failed: 1, queued: 0, complete: false, wall_s: 204 }],
+          calls: [{
+            path: 'main/parallel0[0]/implement0', key: 'vf01', label: 'usage-ledger-v2', phase: 'implement',
+            route: { executor: 'vibe', model: 'mistral-5-0-flash', effort: 'max' }, attempt: 1,
+            state: 'verify_failed', state_label: 'verify failed', elapsed_s: 204,
+            herder_run_id: '20261228-221438-f901', worktree: '/tmp/wt/f901',
+            error: 'check failed (exit 1): go test -race -count=1 ./internal/engine — TestUsagePartialTotals',
+            superseded: false, tokens: 8140200, cost_usd: 0,
+            _verify: { verdict: 'fail', scope_ok: true, checks: [{ cmd: 'go vet ./...', exit_code: 0, passed: true }, { cmd: 'go test -race -count=1 ./internal/engine', exit_code: 1, passed: false }] },
+            _tail: [{ ts: '22:18:02', kind: 'message', text: 'FAIL: TestUsagePartialTotals — expected TokensPartial=true' }],
+            _report: '## Verification Failure\n\n`TestUsagePartialTotals` failed under `-race`; worktree preserved.'
+          }],
+          total_tokens: 8140200, total_cost_usd: 0, tokens_partial: false, cost_partial: false
+        },
+        landed: [], has_result: false, result_json: null
+      },
+
+      '20261228-234252-418d': {
+        meta: {
+          run_id: '20261228-234252-418d',
+          title: 'Running sandbox benchmark baseline',
+          repo: '/Users/dev/projects/sandbox',
+          repo_name: 'sandbox',
+          script_name: 'ab_eval.star',
+          workflow: 'ab_eval',
+          status: 'orphaned',
+          live: false,
+          cap: 8,
+          started: ago(165),
+          pin: { Head: '8a41b2c9917e0d41a82e003491c4e9b2f7e0a112' }
+        },
+        plan: [{ name: 'solve', optional: false }, { name: 'score', optional: false }],
+        snapshot: {
+          run_id: '20261228-234252-418d', script: 'ab_eval.star', status: 'orphaned', alive: false, pid: 0,
+          elapsed_s: 91, slots_used: 0, slots_cap: 8, stalled: false,
+          counts: { queued: 0, running: 0, correcting: 0, ok: 6, schema_null: 0, failed: 0, verify_failed: 0, unresolved: 1 },
+          recommended_action: 'herder status req-418d-04-a1 (1 call interrupted mid-launch)',
+          phases: [{ name: 'solve', done: 6, seen: 7, failed: 1, queued: 0, complete: false, wall_s: 88 }],
+          calls: [
+            { path: 'main/parallel0[4]/agent0', key: 'orph4', label: 'H03-control', phase: 'solve', route: { executor: 'vibe', model: 'mistral-5-0-flash', effort: 'max' }, attempt: 1, state: 'unresolved', state_label: 'interrupted', elapsed_s: 12, request_id: 'req-418d-04-a1', superseded: false, error: 'drover exited mid-launch before herder returned run_ref' },
+            { path: 'main/parallel0[0]/agent0', key: 'orph0', label: 'H01-control', phase: 'solve', route: { executor: 'vibe', model: 'mistral-5-0-flash', effort: 'max' }, attempt: 1, state: 'ok', state_label: 'ok', elapsed_s: 31.4, herder_run_id: '20261228-234253-aa10', superseded: false, tokens: 21400, cost_usd: 0 }
+          ],
+          total_tokens: 85100, total_cost_usd: 0, tokens_partial: false, cost_partial: false
+        },
+        landed: [], has_result: false, result_json: null
+      }
+    };
+  }
+
+  // ── Application State & Formatters ───────────────────────────────────────
+  const state = {
+    view: 'overview', runId: null, runs: DEMO_MODE ? buildSampleRuns() : {},
+    phaseFilter: null, swarmMode: 'table', swarmFilter: 'all',
+    filters: { q: '', status: 'all' },
+    simRunning: DEMO_MODE, conn: DEMO_MODE ? 'live' : 'connecting',
+    prevStageStatus: new Map(), prevHeartbeat: new Map(),
+    justDoneStages: new Set(), swappedHeartbeats: new Set(),
+    liveCache: new Map(), sse: null,
+    drawer: { open: false, mode: 'call', callKey: null, tab: 'tail', tailRaw: false, findingFilter: 'all', highlightFile: null }
+  };
+
+  const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const fmtTok = (n, p) => n == null ? '—' : (n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n)) + (p ? '+' : '') + ' tok';
+  const fmtUSD = (v, p) => v == null ? '—' : '$' + v.toFixed(2) + (p ? '+' : '');
+
+  function fmtDur(s) {
+    if (s == null || isNaN(s)) return '—';
+    s = Math.max(0, Math.round(s));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60), r = s % 60;
+    return m < 60 ? (r ? `${m}m${String(r).padStart(2, '0')}s` : `${m}m`) : `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}m`;
+  }
+
+  function fmtRel(iso) {
+    if (!iso) return '—';
+    const d = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+    if (d < 60) return 'just now';
+    if (d < 3600) return `${Math.floor(d / 60)}m ago`;
+    if (d < 86400) return `${Math.floor(d / 3600)}h ago`;
+    return `${Math.floor(d / 86400)}d ago`;
+  }
+
+  function badgeClass(st) {
+    if (st === 'running' || st === 'live') return 'b-live';
+    if (st === 'ok' || st === 'landed') return 'b-ok';
+    if (st === 'correcting' || st === 'orphaned' || st === 'interrupted') return 'b-warn';
+    if (st === 'failed' || st === 'verify_failed' || st === 'unresolved' || st === 'error') return 'b-fail';
+    return 'b-muted';
+  }
+
+  function runTitle(run) {
+    const m = run?.meta || {};
+    if (m.title) return m.title;
+    const wf = m.workflow || (m.script_name || 'run').replace(/\.star$/, '');
+    const repo = m.repo_name || (m.repo ? m.repo.split('/').pop() : '');
+    return repo ? `${wf} on ${repo}` : wf;
+  }
+
+  function toast(msg) {
+    const el = document.getElementById('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => el.classList.remove('show'), 1800);
+  }
+
+  function copyText(text, label) {
+    if (navigator.clipboard) navigator.clipboard.writeText(text).catch(() => {});
+    toast(`Copied ${label || text}`);
+  }
+
+  function computeStages(run) {
+    const phases = run?.snapshot?.phases || run?.summary?.phases || [];
+    const byName = Object.fromEntries(phases.map((p) => [p.name, p]));
+    const plan = run?.plan?.length ? run.plan : phases.map((p) => ({ name: p.name, optional: false }));
+    let lastIdx = -1;
+    plan.forEach((st, i) => { if (byName[st.name]) lastIdx = i; });
+    return plan.map((st, i) => {
+      const p = byName[st.name];
+      let status = 'pending';
+      if (p) status = p.failed > 0 ? 'failed' : p.complete ? 'done' : 'active';
+      else if (st.optional && (i < lastIdx || (!run.meta.live && run.meta.status === 'ok'))) status = 'skipped';
+      return { name: st.name, optional: !!st.optional, status, done: p ? p.done : 0, seen: p ? p.seen : 0, failed: p ? p.failed : 0, queued: p ? p.queued : 0, wall_s: p ? p.wall_s : null };
+    });
+  }
+
+  function detectMotionTransitions() {
+    state.justDoneStages.clear();
+    state.swappedHeartbeats.clear();
+    Object.values(state.runs).forEach((run) => {
+      const id = run.meta.run_id;
+      computeStages(run).forEach((st) => {
+        const key = `${id}:${st.name}`;
+        const prev = state.prevStageStatus.get(key);
+        if (prev && prev !== 'done' && st.status === 'done') state.justDoneStages.add(key);
+        state.prevStageStatus.set(key, st.status);
+      });
+      if (run.meta.live) {
+        const hb = buildHeartbeatText(run).key;
+        const prev = state.prevHeartbeat.get(id);
+        if (prev && prev !== hb) state.swappedHeartbeats.add(id);
+        state.prevHeartbeat.set(id, hb);
+      }
+    });
+  }
+
+  function positionIndicator(container, indSel, actSel, instant = false) {
+    if (!container) return;
+    const ind = container.querySelector(indSel);
+    const active = container.querySelector(actSel);
+    if (!ind || !active) return;
+    if (instant) ind.classList.add('no-anim');
+    ind.style.width = `${active.offsetWidth}px`;
+    ind.style.transform = `translateX(${active.offsetLeft}px)`;
+    if (instant) {
+      ind.getBoundingClientRect();
+      ind.classList.remove('no-anim');
+    }
+  }
+
+  // ── Live Localhost HTTP API + SSE ────────────────────────────────────────
+  function normalizeRunSummary(row) {
+    const prev = state.runs[row.run_id];
+    const meta = {
+      run_id: row.run_id, title: row.title || prev?.meta?.title || '',
+      repo: row.repo || prev?.meta?.repo || '',
+      repo_name: row.repo_name || (row.repo ? row.repo.split('/').pop() : ''),
+      script_name: row.script || prev?.meta?.script_name || '',
+      workflow: row.workflow || (row.script || '').replace(/\.star$/, ''),
+      status: row.status, live: !!row.live, started: row.started, finished: row.finished,
+      pin: prev?.meta?.pin || { Head: '' }
+    };
+    const phases = row.phases || prev?.snapshot?.phases || [];
+    const snapshot = prev?.snapshot?.calls?.length
+      ? { ...prev.snapshot, status: row.status, alive: !!row.live, elapsed_s: row.elapsed_s ?? prev.snapshot.elapsed_s, phases: phases.length ? phases : prev.snapshot.phases }
+      : {
+          run_id: row.run_id, script: row.script, status: row.status, alive: !!row.live,
+          elapsed_s: row.elapsed_s ?? 0, slots_used: row.slots_used ?? 0, slots_cap: row.slots_cap ?? 0,
+          counts: { queued: row.queued ?? 0, running: row.running ?? 0, correcting: row.correcting ?? 0, ok: row.done ?? 0, failed: row.failed ?? 0, verify_failed: 0, unresolved: 0, schema_null: 0 },
+          stalled: !!row.stalled, phases, calls: prev?.snapshot?.calls || [],
+          total_tokens: row.total_tokens ?? null, total_cost_usd: row.total_cost_usd ?? null
+        };
+    return {
+      meta, plan: row.plan || prev?.plan || [], snapshot,
+      landed: row.landed || prev?.landed || [],
+      has_result: row.has_result ?? prev?.has_result ?? (row.status === 'ok' && !row.live),
+      result_json: prev?.result_json || null, summary: row
+    };
+  }
+
+  async function apiGet(url) {
+    const res = await fetch(url, { headers: { Accept: 'application/json' } });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  }
+
+  async function loadRunsFromAPI() {
+    const data = await apiGet('/api/runs');
+    const next = {};
+    (data.runs || []).forEach((row) => { next[row.run_id] = normalizeRunSummary(row); });
+    state.runs = next;
+    detectMotionTransitions();
+    renderTopbar();
+    if (state.view === 'overview') renderOverview();
+  }
+
+  async function loadRunDetailFromAPI(id) {
+    const payload = await apiGet(`/api/runs/${encodeURIComponent(id)}`);
+    if (!payload.meta.repo_name && payload.meta.repo) payload.meta.repo_name = payload.meta.repo.split('/').pop();
+    state.runs[id] = payload;
+    detectMotionTransitions();
+    renderTopbar();
+    if (state.view === 'run' && state.runId === id) renderRunDetail();
+  }
+
+  async function loadCallTabFromAPI(run, call, tab) {
+    const sel = encodeURIComponent(call.herder_run_id || call.path);
+    const base = `/api/runs/${encodeURIComponent(run.meta.run_id)}/calls/${sel}`;
+    const cacheKey = `${run.meta.run_id}:${call.key}:${tab}`;
+    if (tab !== 'tail' && state.liveCache.has(cacheKey)) return state.liveCache.get(cacheKey);
+    try {
+      const url = tab === 'tail' ? `${base}/tail?lines=120` : tab === 'diff' ? `${base}/diff` : `${base}/report`;
+      const data = await apiGet(url);
+      state.liveCache.set(cacheKey, data);
+      return data;
+    } catch (err) {
+      return { error: err.message };
+    }
+  }
+
+  function connectSSE() {
+    if (DEMO_MODE) return;
+    if (state.sse) { state.sse.close(); state.sse = null; }
+    const q = new URLSearchParams();
+    if (state.view === 'run' && state.runId) q.set('run', state.runId);
+    if (state.drawer.open && state.drawer.mode === 'call' && state.drawer.callKey) {
+      const c = state.runs[state.runId]?.snapshot?.calls?.find((x) => x.key === state.drawer.callKey);
+      if (c) q.set('call', c.herder_run_id || c.path);
+    }
+    const es = new EventSource(`/api/events${q.toString() ? '?' + q.toString() : ''}`);
+    state.sse = es;
+    es.onopen = () => { state.conn = 'live'; renderTopbar(); };
+    es.onerror = () => { state.conn = 'reconnecting'; renderTopbar(); };
+    es.addEventListener('runs', (e) => {
+      try {
+        const p = JSON.parse(e.data), next = {};
+        (Array.isArray(p) ? p : p.runs || []).forEach((row) => { next[row.run_id] = normalizeRunSummary(row); });
+        state.runs = next;
+        detectMotionTransitions();
+        renderTopbar();
+        if (state.view === 'overview') renderOverview({ preserveSearchFocus: true });
+      } catch {}
+    });
+    es.addEventListener('snapshot', (e) => {
+      try {
+        const p = JSON.parse(e.data), id = p?.meta?.run_id || state.runId;
+        if (!id) return;
+        state.runs[id] = p;
+        detectMotionTransitions();
+        renderTopbar();
+        if (state.view === 'run' && state.runId === id) {
+          renderRunDetail();
+          if (state.drawer.open && state.drawer.mode === 'call') renderDrawer();
+        }
+      } catch {}
+    });
+    es.addEventListener('tail', (e) => {
+      try {
+        if (state.drawer.open && state.drawer.tab === 'tail' && state.drawer.callKey) {
+          state.liveCache.set(`${state.runId}:${state.drawer.callKey}:tail`, JSON.parse(e.data));
+          renderDrawer();
+        }
+      } catch {}
+    });
+  }
+
+  // ── Topbar ───────────────────────────────────────────────────────────────
+  function renderTopbar() {
+    const liveCount = Object.values(state.runs).filter((r) => r.meta.live).length;
+    const pill = document.getElementById('liveCountPill');
+    const sep = document.getElementById('crumbSep');
+    const crumb = document.getElementById('crumbTitle');
+    const simBtn = document.getElementById('simToggle');
+    const dot = document.getElementById('connDot');
+    const label = document.getElementById('connLabel');
+
+    if (state.view === 'overview') {
+      sep.hidden = true;
+      crumb.hidden = true;
+      pill.hidden = liveCount === 0;
+      if (liveCount > 0) pill.innerHTML = `<span class="dot dot-live"></span>${liveCount} live`;
+    } else {
+      pill.hidden = true;
+      sep.hidden = false;
+      crumb.hidden = false;
+      crumb.textContent = state.runs[state.runId] ? runTitle(state.runs[state.runId]) : state.runId;
+    }
+
+    simBtn.hidden = !DEMO_MODE;
+    if (DEMO_MODE) {
+      simBtn.classList.toggle('running', state.simRunning);
+      simBtn.setAttribute('aria-pressed', String(state.simRunning));
+      simBtn.textContent = state.simRunning ? '⏸ Pause' : '▶ Simulate';
+    }
+
+    if (DEMO_MODE && !state.simRunning) { dot.className = 'pulse-dot paused'; label.textContent = 'Paused'; }
+    else if (state.conn === 'reconnecting') { dot.className = 'pulse-dot reconnecting'; label.textContent = 'Reconnecting'; }
+    else { dot.className = 'pulse-dot'; label.textContent = 'Live'; }
+  }
+
+  // ── Overview ─────────────────────────────────────────────────────────────
+  function buildHeartbeatText(run) {
+    const s = run.snapshot;
+    if (s.stalled) return { tone: 'warn', key: 'stalled', html: `<span class="heartbeat-actor">Stalled</span> — no progress for ${fmtDur(s.elapsed_s)}` };
+    const lead = (s.calls || []).find((c) => c.state === 'running' || c.state === 'correcting');
+    if (!lead) {
+      const done = (s.phases || []).reduce((a, p) => a + p.done, 0);
+      const seen = (s.phases || []).reduce((a, p) => a + p.seen, 0);
+      return { tone: 'live', key: `settled-${done}-${seen}`, html: `${done}/${seen} settled` };
+    }
+    const actor = shortActor(lead), verb = humanActivity(lead);
+    const quiet = lead.quiet_s != null ? `${fmtDur(lead.quiet_s)} ago` : 'active';
+    return {
+      tone: lead.quiet_s != null && lead.quiet_s >= 180 ? 'warn' : 'live',
+      key: `${actor}:${verb}`,
+      html: `<span class="heartbeat-actor">${esc(actor)}</span> · ${esc(verb)} · <span class="heartbeat-time num">${esc(quiet)}</span>`
+    };
+  }
+
+  function renderStepper(run) {
+    return `<div class="stepper" aria-label="Pipeline stages">${computeStages(run).map((st) => {
+      const pct = st.seen > 0 ? Math.min(1, st.done / st.seen) : 0;
+      const justDone = state.justDoneStages.has(`${run.meta.run_id}:${st.name}`);
+      const nodeInner = st.status === 'done' ? CHECK_SVG : st.status === 'active' ? '<span class="dot dot-live"></span>' : st.status === 'failed' ? '×' : '';
+      const sub = st.status === 'active' && st.seen > 0 ? `${st.done}/${st.seen}`
+        : st.status === 'done' && st.wall_s ? fmtDur(st.wall_s)
+        : st.status === 'failed' ? 'failed'
+        : st.optional && st.status === 'pending' ? 'if needed' : '';
+      return `
+        <div class="step ${st.status}">
+          <div class="step-track">
+            <span class="step-node ${justDone ? 'just-done' : ''}">${nodeInner}</span>
+            <span class="step-connector"><span class="step-connector-fill" style="--pct:${(0.18 + pct * 0.72).toFixed(2)}"></span></span>
+          </div>
+          <div class="step-meta">
+            <div class="step-name">${esc(st.name)}</div>
+            ${sub ? `<div class="step-sub num">${esc(sub)}</div>` : ''}
+            ${st.status === 'active' && st.seen > 1 ? `<div class="step-prog-bar"><div class="step-prog-fill" style="transform:scaleX(${Math.max(0.06, pct).toFixed(3)})"></div></div>` : ''}
+          </div>
+        </div>`;
+    }).join('')}</div>`;
+  }
+
+  function renderStageDots(run) {
+    const stages = computeStages(run);
+    return `<div class="stage-dots" aria-label="Stages">${stages.map((st, idx) => {
+      const tip = st.seen > 0 ? `${st.name}: ${st.done}/${st.seen}` : `${st.name}: ${st.status}`;
+      const line = idx < stages.length - 1 ? `<span class="sdot-line ${st.status === 'done' ? 'done' : ''}"></span>` : '';
+      return `<span class="sdot-wrap"><span class="sdot ${st.status}" title="${esc(tip)}"></span>${line}</span>`;
+    }).join('')}</div>`;
+  }
+
+  function renderOutcome(run) {
+    const s = run.snapshot;
+    const done = (s.phases || []).reduce((a, p) => a + p.done, 0);
+    const seen = (s.phases || []).reduce((a, p) => a + p.seen, 0);
+    const failed = (s.counts?.failed || 0) + (s.counts?.verify_failed || 0) + (s.counts?.unresolved || 0);
+    if (run.landed?.length) return '<span class="outcome-cell outcome-ok">landed</span>';
+    if (failed > 0 || run.meta.status === 'error' || run.meta.status === 'orphaned') {
+      const cls = run.meta.status === 'orphaned' ? 'outcome-warn' : 'outcome-fail';
+      return `<span class="outcome-cell ${cls}">!${Math.max(1, failed)} ${run.meta.status === 'orphaned' ? 'interrupted' : 'failed'}</span>`;
+    }
+    return `<span class="outcome-cell outcome-ok num">${done}/${seen || done}</span>`;
+  }
+
+  function filterRecentRuns() {
+    const q = state.filters.q.trim().toLowerCase();
+    return Object.values(state.runs).filter((r) => {
+      if (r.meta.live) return false;
+      if (state.filters.status === 'ok' && r.meta.status !== 'ok') return false;
+      if (state.filters.status === 'failed' && !['error', 'failed', 'orphaned'].includes(r.meta.status)) return false;
+      return !q || `${runTitle(r)} ${r.meta.workflow} ${r.meta.repo_name}`.toLowerCase().includes(q);
+    });
+  }
+
+  function renderRecentRowsHTML(list) {
+    if (!list.length) return '<tr class="empty-row"><td colspan="5">No runs match this filter.</td></tr>';
+    return list.map((r) => `
+      <tr data-open-run="${esc(r.meta.run_id)}" tabindex="0">
+        <td>
+          <div class="run-row-title">${esc(runTitle(r))}</div>
+          <div class="meta-tag"><span class="wf">${esc(r.meta.workflow)}</span><span>·</span><span>${esc(r.meta.repo_name)}</span></div>
+        </td>
+        <td>${renderStageDots(r)}</td>
+        <td>${renderOutcome(r)}</td>
+        <td class="col-right muted-cell num">${fmtDur(r.snapshot.elapsed_s)}</td>
+        <td class="col-right rel-cell">${fmtRel(r.meta.finished || r.meta.started)}</td>
+      </tr>`).join('');
+  }
+
+  function wireRunOpeners(root) {
+    root.querySelectorAll('[data-open-run]').forEach((el) => {
+      el.addEventListener('click', () => openRun(el.dataset.openRun));
+      if (el.tagName === 'TR') {
+        el.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openRun(el.dataset.openRun); }
+        });
+      }
+    });
+  }
+
+  function renderOverview(opts = {}) {
+    const app = document.getElementById('app');
+    const prevFocus = opts.preserveSearchFocus && document.activeElement?.id === 'fSearch';
+    const selStart = prevFocus ? document.activeElement.selectionStart : null;
+    const live = Object.values(state.runs).filter((r) => r.meta.live);
+    const filtered = filterRecentRuns();
+
+    const liveHTML = live.length ? `
+      <section class="live-section" aria-label="Live runs">
+        <div class="section-header">
+          <div class="section-label">Active <span class="count-chip num">${live.length}</span></div>
+        </div>
+        <div class="live-grid">
+          ${live.map((r) => {
+            const s = r.snapshot, hb = buildHeartbeatText(r);
+            const swapped = state.swappedHeartbeats.has(r.meta.run_id);
+            const queued = s.counts?.queued || 0;
+            const showQueue = queued > 0 && s.slots_cap > 0 && s.slots_used >= s.slots_cap;
+            return `
+              <button class="live-card ${s.stalled ? 'stalled' : ''}" type="button" data-open-run="${esc(r.meta.run_id)}">
+                <div class="lc-head">
+                  <div class="lc-title-wrap">
+                    <h2 class="lc-title">${esc(runTitle(r))}</h2>
+                    <div class="meta-tag"><span class="wf">${esc(r.meta.workflow)}</span><span>·</span><span>${esc(r.meta.repo_name)}</span></div>
+                  </div>
+                  <span class="lc-timer num">${fmtDur(s.elapsed_s)}</span>
+                </div>
+                ${renderStepper(r)}
+                <div class="lc-foot">
+                  <span class="heartbeat-line">
+                    <span class="dot ${hb.tone === 'warn' ? 'dot-warn' : 'dot-live'}"></span>
+                    <span class="heartbeat-text ${swapped ? 'swap' : ''}">${hb.html}</span>
+                  </span>
+                  <span class="lc-foot-right">
+                    ${showQueue ? `<span class="queue-badge num">${queued} queued</span>` : ''}
+                  </span>
+                </div>
+              </button>`;
+          }).join('')}
+        </div>
+      </section>` : '';
+
+    const recentHTML = `
+      <section aria-label="Recent runs">
+        <div class="section-header">
+          <div class="section-label">Recent <span class="count-chip num">${filtered.length}</span></div>
+        </div>
+        <div class="recent-toolbar">
+          <input class="search-input" id="fSearch" type="search" placeholder="Search runs…" value="${esc(state.filters.q)}" aria-label="Search recent runs">
+          <div class="seg-pill" id="fStatus" role="tablist" aria-label="Filter by outcome">
+            <span class="seg-indicator" aria-hidden="true"></span>
+            ${[['all', 'All'], ['ok', 'OK'], ['failed', 'Failed']].map(([k, lbl]) =>
+              `<button class="seg-item ${state.filters.status === k ? 'active' : ''}" type="button" role="tab" aria-selected="${state.filters.status === k}" data-st="${k}">${lbl}</button>`
+            ).join('')}
+          </div>
+        </div>
+        <div class="recent-card">
+          <table class="recent-table">
+            <thead>
+              <tr>
+                <th>Run</th>
+                <th>Stages</th>
+                <th>Outcome</th>
+                <th class="col-right">Duration</th>
+                <th class="col-right">When</th>
+              </tr>
+            </thead>
+            <tbody>${renderRecentRowsHTML(filtered)}</tbody>
+          </table>
+        </div>
+      </section>`;
+
+    app.innerHTML = liveHTML + recentHTML;
+    wireRunOpeners(app);
+
+    const search = document.getElementById('fSearch');
+    if (search) {
+      search.addEventListener('input', (e) => { state.filters.q = e.target.value; updateRecentRowsOnly(); });
+      if (prevFocus) { search.focus(); if (selStart != null) search.setSelectionRange(selStart, selStart); }
+    }
+
+    const seg = document.getElementById('fStatus');
+    positionIndicator(seg, '.seg-indicator', '.seg-item.active', true);
+    seg?.querySelectorAll('.seg-item').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (state.filters.status === btn.dataset.st) return;
+        state.filters.status = btn.dataset.st;
+        seg.querySelectorAll('.seg-item').forEach((b) => {
+          const on = b.dataset.st === state.filters.status;
+          b.classList.toggle('active', on);
+          b.setAttribute('aria-selected', String(on));
+        });
+        positionIndicator(seg, '.seg-indicator', '.seg-item.active', false);
+        updateRecentRowsOnly();
+      });
+    });
+  }
+
+  function updateRecentRowsOnly() {
+    const filtered = filterRecentRuns();
+    const tbody = document.querySelector('.recent-table tbody');
+    const chip = document.querySelector('section[aria-label="Recent runs"] .count-chip');
+    if (chip) chip.textContent = String(filtered.length);
+    if (!tbody) return;
+    tbody.innerHTML = renderRecentRowsHTML(filtered);
+    wireRunOpeners(tbody);
+  }
+
+  // ── Run Detail ───────────────────────────────────────────────────────────
+  function renderRunDetail() {
+    const r = state.runs[state.runId];
+    if (!r) return;
+    const s = r.snapshot, stages = computeStages(r);
+    const done = (s.phases || []).reduce((a, p) => a + p.done, 0);
+    const seen = (s.phases || []).reduce((a, p) => a + p.seen, 0);
+    const showAction = ['orphaned', 'error'].includes(r.meta.status) ||
+      (s.counts?.unresolved || 0) > 0 || (s.counts?.verify_failed || 0) > 0 || s.stalled;
+    const visible = state.phaseFilter ? stages.filter((st) => st.name === state.phaseFilter) : stages;
+
+    const app = document.getElementById('app');
+    app.innerHTML = `
+      <section class="detail-header">
+        <div class="dh-top">
+          <div>
+            <div class="dh-title-line">
+              <h1 class="dh-title">${esc(runTitle(r))}</h1>
+              <span class="badge ${badgeClass(r.meta.status)}">${r.meta.live ? '<span class="dot dot-live"></span>' : ''}${esc(r.meta.status)}</span>
+            </div>
+            <div class="dh-sub">
+              <span class="meta-tag"><span class="wf">${esc(r.meta.workflow)}</span><span>·</span><span>${esc(r.meta.repo_name)}</span></span>
+              ${r.meta.pin?.Head ? `<span class="mono" style="color:var(--ink-3)">${esc(r.meta.pin.Head.slice(0, 7))}</span>` : ''}
+              <button class="copy-id-btn" id="copyRunId" type="button" title="Copy run ID for drover land / resume">${esc(r.meta.run_id)} ⧉</button>
+            </div>
+          </div>
+          <div class="dh-actions">
+            ${r.has_result ? '<button class="btn btn-primary" id="openRunResult" type="button">Result JSON</button>' : ''}
+          </div>
+        </div>
+        <div class="dh-stats num">
+          <div class="dh-stat"><span class="dh-stat-label">Elapsed</span><span class="dh-stat-val">${fmtDur(s.elapsed_s)}</span></div>
+          <div class="dh-stat"><span class="dh-stat-label">Calls</span><span class="dh-stat-val">${done} / ${seen}</span>${r.meta.live ? `<span class="dh-stat-sub">${s.counts?.running || 0} running${s.counts?.correcting ? ` · ${s.counts.correcting} correcting` : ''}${s.counts?.queued ? ` · ${s.counts.queued} queued` : ''}</span>` : ''}</div>
+          ${s.slots_cap > 0 && r.meta.live ? `<div class="dh-stat"><span class="dh-stat-label">Slots</span><span class="dh-stat-val">${s.slots_used} / ${s.slots_cap}</span></div>` : ''}
+          ${s.total_tokens != null ? `<div class="dh-stat"><span class="dh-stat-label">Tokens</span><span class="dh-stat-val">${fmtTok(s.total_tokens, s.tokens_partial)}</span></div>` : ''}
+          ${s.total_cost_usd > 0 ? `<div class="dh-stat"><span class="dh-stat-label">Spend</span><span class="dh-stat-val">${fmtUSD(s.total_cost_usd, s.cost_partial)}</span></div>` : ''}
+        </div>
+        ${r.landed?.length ? `<div class="callout ok"><span><strong>Landed</strong> on <code class="mono">${esc(r.landed[0].target_ref)}</code> at <code class="mono">${esc(r.landed[0].commit.slice(0, 7))}</code></span><button class="btn" id="copyCommit" type="button">Copy SHA</button></div>` : ''}
+        ${showAction ? `<div class="callout warn"><span class="mono" style="font-size:12px">${esc(s.recommended_action)}</span><button class="btn" id="copyRec" type="button">Copy command</button></div>` : ''}
+      </section>
+      <div class="detail-grid">
+        <aside class="plan-rail" aria-label="Pipeline stages">
+          <div class="plan-rail-head">
+            <span>Pipeline</span>
+            ${state.phaseFilter ? '<button class="link-btn" id="resetPhase" type="button">All</button>' : ''}
+          </div>
+          <div class="plan-list">
+            ${stages.map((st) => {
+              const g = st.status === 'done' ? CHECK_SVG : st.status === 'active' ? '●' : st.status === 'failed' ? '×' : '';
+              const m = st.seen > 0 ? `${st.done}/${st.seen}` : st.optional ? 'optional' : 'pending';
+              return `
+                <button class="plan-btn ${st.status} ${state.phaseFilter === st.name ? 'selected' : ''}" type="button" data-phase="${esc(st.name)}">
+                  <span class="plan-btn-left">
+                    <span class="plan-dot ${st.status}">${g}</span>
+                    <span class="plan-name">${esc(st.name)}</span>
+                  </span>
+                  <span class="plan-meta num">${esc(m)}</span>
+                </button>`;
+            }).join('')}
+          </div>
+        </aside>
+        <div class="phases-stack">${visible.map((st) => renderPhaseCard(r, st)).join('')}</div>
+      </div>`;
+
+    document.getElementById('copyRunId')?.addEventListener('click', () => copyText(r.meta.run_id, 'run ID'));
+    document.getElementById('copyCommit')?.addEventListener('click', () => copyText(r.landed[0].commit, 'commit SHA'));
+    document.getElementById('copyRec')?.addEventListener('click', () => copyText(`drover status ${r.meta.run_id}`, 'CLI command'));
+    document.getElementById('openRunResult')?.addEventListener('click', () => openRunResultDrawer(r));
+    document.getElementById('resetPhase')?.addEventListener('click', () => { state.phaseFilter = null; renderRunDetail(); });
+    app.querySelectorAll('[data-phase]').forEach((b) => b.addEventListener('click', () => { state.phaseFilter = state.phaseFilter === b.dataset.phase ? null : b.dataset.phase; renderRunDetail(); }));
+    app.querySelectorAll('[data-open-call]').forEach((el) => el.addEventListener('click', () => openCallDrawer(r, el.dataset.openCall)));
+    app.querySelectorAll('[data-swarm-filter]').forEach((b) => b.addEventListener('click', () => { state.swarmFilter = b.dataset.swarmFilter; renderRunDetail(); }));
+    app.querySelectorAll('[data-swarm-mode]').forEach((b) => b.addEventListener('click', () => { state.swarmMode = b.dataset.swarmMode; renderRunDetail(); }));
+    app.querySelectorAll('.swarm-seg').forEach((seg) => positionIndicator(seg, '.seg-indicator', '.seg-item.active', true));
+  }
+
+  function renderPhaseCard(r, st) {
+    const calls = (r.snapshot.calls || []).filter((c) => (c.phase || '(default)') === st.name && !c.superseded)
+      .sort((a, b) => ((STATE_RANK[a.state] ?? 9) - (STATE_RANK[b.state] ?? 9)) || a.path.localeCompare(b.path));
+    const tone = st.status === 'done' ? 'b-ok' : st.status === 'active' ? 'b-live' : st.status === 'failed' ? 'b-fail' : 'b-muted';
+    let body = '';
+    if (!calls.length) {
+      body = `<div class="phase-empty">${st.status === 'skipped' ? 'Optional stage skipped.' : st.optional ? 'Runs only if needed.' : 'Waiting for prior stage.'}</div>`;
+    } else if (calls.length > 8) {
+      const openN = calls.filter((c) => ['running', 'correcting', 'queued'].includes(c.state)).length;
+      const okN = calls.filter((c) => c.state === 'ok' || c.state === 'schema_null').length;
+      const shown = calls.filter((c) => state.swarmFilter === 'open' ? ['running', 'correcting', 'queued'].includes(c.state) : state.swarmFilter === 'ok' ? (c.state === 'ok' || c.state === 'schema_null') : true);
+      const bar = `
+        <div class="swarm-bar">
+          <div class="seg-pill swarm-seg">
+            <span class="seg-indicator" aria-hidden="true"></span>
+            <button class="seg-item ${state.swarmFilter === 'all' ? 'active' : ''}" type="button" data-swarm-filter="all">All (${calls.length})</button>
+            <button class="seg-item ${state.swarmFilter === 'open' ? 'active' : ''}" type="button" data-swarm-filter="open">In flight (${openN})</button>
+            <button class="seg-item ${state.swarmFilter === 'ok' ? 'active' : ''}" type="button" data-swarm-filter="ok">Done (${okN})</button>
+          </div>
+          <div class="seg-pill swarm-seg">
+            <span class="seg-indicator" aria-hidden="true"></span>
+            <button class="seg-item ${state.swarmMode === 'table' ? 'active' : ''}" type="button" data-swarm-mode="table">Table</button>
+            <button class="seg-item ${state.swarmMode === 'cards' ? 'active' : ''}" type="button" data-swarm-mode="cards">Cards</button>
+          </div>
+        </div>`;
+      body = state.swarmMode === 'table'
+        ? bar + `<table class="worker-table"><thead><tr><th>Worker</th><th>State</th><th>Activity</th><th class="col-right">Elapsed</th></tr></thead><tbody>${shown.map((c) => {
+            const sel = state.drawer.open && state.drawer.callKey === c.key;
+            const act = (c.state === 'running' || c.state === 'correcting') ? `${humanActivity(c)} · ${fmtDur(c.quiet_s)} ago` : c.state === 'queued' ? 'waiting for slot' : 'done';
+            return `<tr class="${sel ? 'selected' : ''}" data-open-call="${esc(c.key)}"><td style="font-weight:580">${esc(c.label)}</td><td><span class="badge ${badgeClass(c.state)}">${STATE_GLYPH[c.state]} ${esc(c.state_label || c.state)}</span></td><td style="color:var(--ink-2)">${esc(act)}</td><td class="col-right mono num">${fmtDur(c.elapsed_s)}</td></tr>`;
+          }).join('')}</tbody></table>`
+        : bar + `<div class="worker-grid">${shown.map(renderWorkerCard).join('')}</div>`;
+    } else {
+      body = `<div class="worker-grid">${calls.map(renderWorkerCard).join('')}</div>`;
+    }
+    return `
+      <section class="phase-card">
+        <div class="phase-head">
+          <div class="phase-head-left">
+            <span class="badge ${tone}">${esc(st.status)}</span>
+            <span class="phase-title">${esc(st.name)}</span>
+          </div>
+          <div class="phase-head-right num">
+            ${st.seen > 0 ? `<span>${st.done}/${st.seen}</span>` : ''}
+            ${st.wall_s ? `<span>${fmtDur(st.wall_s)}</span>` : ''}
+          </div>
+        </div>
+        ${body}
+      </section>`;
+  }
+
+  function renderWorkerCard(c) {
+    const sel = state.drawer.open && state.drawer.callKey === c.key;
+    const fl = c.state === 'running' || c.state === 'correcting';
+    const qw = fl && c.quiet_s != null && c.quiet_s >= 180;
+    const hb = fl
+      ? (qw ? `<span class="dot dot-warn"></span> quiet for ${fmtDur(c.quiet_s)}` : `<span class="dot dot-live"></span> ${esc(humanActivity(c))} · ${fmtDur(c.quiet_s)} ago`)
+      : c.state === 'queued' ? 'waiting for open slot'
+      : c._findings?.length ? `${c._findings.length} findings${c._findings.filter((f) => f.blocking).length ? ` · <strong style="color:var(--fail)">${c._findings.filter((f) => f.blocking).length} blocking</strong>` : ''}`
+      : c.worktree ? 'worktree diff ready' : 'settled';
+    return `
+      <button class="worker-card state-${esc(c.state)} ${sel ? 'selected' : ''}" type="button" data-open-call="${esc(c.key)}">
+        <div class="wc-top">
+          <span class="wc-label">${esc(c.label || c.path)}</span>
+          <span class="badge ${badgeClass(c.state)}">${STATE_GLYPH[c.state]} ${esc(c.state_label || c.state)}</span>
+        </div>
+        <div class="wc-mid num">
+          <span>${esc(c.route?.model || '')}${c.route?.effort ? ` · ${esc(c.route.effort)}` : ''}</span>
+          <span style="font-weight:600;color:var(--ink)">${fmtDur(c.elapsed_s)}</span>
+        </div>
+        ${c.error ? `<div class="wc-error">${esc(c.error)}</div>` : ''}
+        <div class="wc-bottom">
+          <span class="wc-hb ${qw ? 'quiet-warn' : ''}">${hb}</span>
+        </div>
+      </button>`;
+  }
+
+  // ── Slide-Over Worker Drawer ─────────────────────────────────────────────
+  function openCallDrawer(run, callKey, forceTab) {
+    const c = (run.snapshot.calls || []).find((x) => x.key === callKey);
+    if (!c) return;
+    const def = (c.state === 'running' || c.state === 'correcting') ? 'tail' : c._findings?.length ? 'report' : c._diff ? 'diff' : 'report';
+    const wasOpen = state.drawer.open;
+    state.drawer = { ...state.drawer, open: true, mode: 'call', callKey, highlightFile: null, tab: forceTab || def };
+    renderRunDetail();
+    renderDrawer({ instantTab: !wasOpen });
+    if (!DEMO_MODE) {
+      connectSSE();
+      loadCallTabFromAPI(run, c, state.drawer.tab).then(() => {
+        if (state.drawer.open && state.drawer.callKey === callKey) renderDrawer();
+      });
+    }
+  }
+
+  async function openRunResultDrawer(run) {
+    state.drawer = { ...state.drawer, open: true, mode: 'run-result', callKey: null, tab: 'json' };
+    renderDrawer({ instantTab: true });
+    if (!DEMO_MODE && !run.result_json) {
+      try {
+        run.result_json = await apiGet(`/api/runs/${encodeURIComponent(run.meta.run_id)}/result`);
+        renderDrawer();
+      } catch (err) {
+        document.getElementById('drawerBody').innerHTML = `<div class="phase-empty">Could not load result.json (${esc(err.message)}).</div>`;
+      }
+    }
+  }
+
+  function closeDrawer() {
+    if (!state.drawer.open) return;
+    state.drawer.open = false;
+    document.getElementById('drawer').classList.remove('open');
+    document.getElementById('drawerBackdrop').classList.remove('open');
+    document.getElementById('drawer').setAttribute('aria-hidden', 'true');
+    if (state.view === 'run') renderRunDetail();
+    if (!DEMO_MODE) connectSSE();
+  }
+
+  function renderDrawer(opts = {}) {
+    if (!state.drawer.open) return;
+    const drawerEl = document.getElementById('drawer');
+    drawerEl.classList.add('open');
+    document.getElementById('drawerBackdrop').classList.add('open');
+    drawerEl.setAttribute('aria-hidden', 'false');
+    const r = state.runs[state.runId];
+    if (!r) return;
+    const tabsEl = document.getElementById('drawerTabs');
+    const body = document.getElementById('drawerBody');
+
+    if (state.drawer.mode === 'run-result') {
+      document.getElementById('drawerBadges').innerHTML = '<span class="badge b-ok">result.json</span>';
+      document.getElementById('drawerTitle').textContent = runTitle(r);
+      document.getElementById('drawerMeta').innerHTML = `<span>${esc(r.meta.run_id)}</span>`;
+      tabsEl.style.display = 'none';
+      if (!r.result_json) { body.innerHTML = '<div class="phase-empty">Loading result.json…</div>'; return; }
+      body.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+          <span style="font-size:12px;color:var(--ink-2)">Persisted run output</span>
+          <button class="btn" id="copyJsonBtn" type="button">Copy JSON</button>
+        </div>
+        <div class="json-tree">${renderJsonNode('result', r.result_json, true)}</div>`;
+      document.getElementById('copyJsonBtn')?.addEventListener('click', () => copyText(JSON.stringify(r.result_json, null, 2), 'result.json'));
+      return;
+    }
+
+    tabsEl.style.display = 'flex';
+    const c = (r.snapshot.calls || []).find((x) => x.key === state.drawer.callKey);
+    if (!c) return;
+    document.getElementById('drawerBadges').innerHTML = `
+      <span class="badge ${badgeClass(c.state)}">${STATE_GLYPH[c.state]} ${esc(c.state_label || c.state)}</span>
+      <span class="badge b-muted">${esc(c.phase)}</span>`;
+    document.getElementById('drawerTitle').textContent = c.label || c.path;
+    document.getElementById('drawerMeta').innerHTML = `
+      <span>${esc(c.route?.model || '')}${c.route?.effort ? ` · ${esc(c.route.effort)}` : ''}</span>
+      <span>·</span>
+      <span class="num">${fmtDur(c.elapsed_s)}</span>
+      ${c.tokens != null ? `<span>·</span><span class="num">${fmtTok(c.tokens)}</span>` : ''}
+      ${c.cost_usd > 0 ? `<span>·</span><span class="num">${fmtUSD(c.cost_usd)}</span>` : ''}
+      ${c.herder_run_id ? `<span>·</span><button class="copy-id-btn" id="copyHerder" type="button">${esc(c.herder_run_id)} ⧉</button>` : ''}`;
+    document.getElementById('copyHerder')?.addEventListener('click', () => copyText(c.herder_run_id, 'herder run ID'));
+
+    const hasDiff = DEMO_MODE ? (!!c._diff || !!c._linkedWorktreeCall) : (!!c.worktree || c.phase === 'implement' || c.phase === 'fix');
+    tabsEl.querySelectorAll('.tab-btn').forEach((b) => {
+      const on = b.dataset.tab === state.drawer.tab;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', String(on));
+      b.disabled = b.dataset.tab === 'diff' && !hasDiff;
+    });
+    positionIndicator(tabsEl, '.tab-indicator', '.tab-btn.active', !!opts.instantTab);
+
+    if (state.drawer.tab === 'tail') renderTabTail(body, r, c);
+    else if (state.drawer.tab === 'report') renderTabReport(body, r, c);
+    else if (state.drawer.tab === 'diff') renderTabDiff(body, r, c);
+    else renderTabJson(body, r, c);
+  }
+
+  function renderTabTail(body, run, c) {
+    if (!c.herder_run_id) { body.innerHTML = '<div class="phase-empty">Queued — no worker stream yet.</div>'; return; }
+    const apiData = state.liveCache.get(`${run.meta.run_id}:${c.key}:tail`);
+    let evs = c._tail || [];
+    if (!DEMO_MODE && apiData) {
+      if (apiData.no_stream) { body.innerHTML = `<div class="phase-empty">${esc(apiData.message || 'Live stream unavailable.')}</div>`; return; }
+      evs = (apiData.lines || []).map((ln) => {
+        try { const o = JSON.parse(ln); return { ts: o.time || '', kind: o.type || 'event', text: o.summary || o.text || ln }; }
+        catch { return { ts: '', kind: 'log', text: ln }; }
+      });
+    }
+    const raw = evs.map((e, i) => JSON.stringify({ seq: i + 1, time: e.ts, type: e.kind, summary: e.text })).join('\n');
+    body.innerHTML = `
+      <div class="tail-bar">
+        <div style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--ink-2)">
+          ${c.state === 'running' || c.state === 'correcting' ? '<span class="dot dot-live"></span><span>Streaming</span>' : '<span>Settled stream</span>'}
+          <span class="mono num">(${evs.length})</span>
+        </div>
+        <div style="display:flex;gap:6px">
+          <button class="btn" id="toggleRaw" type="button">${state.drawer.tailRaw ? 'Parsed' : 'Raw JSONL'}</button>
+          <button class="btn" id="copyTail" type="button">Copy</button>
+        </div>
+      </div>
+      ${state.drawer.tailRaw ? `<pre class="tail-raw">${esc(raw)}</pre>` : `<div class="tail-stream">${evs.map((e) => `<div class="tail-ev"><span class="tail-ts num">${esc(e.ts)}</span><span class="tail-kind ${esc(e.kind)}">${esc(e.kind)}</span><span class="tail-text">${esc(e.text)}</span></div>`).join('')}</div>`}`;
+    document.getElementById('toggleRaw')?.addEventListener('click', () => { state.drawer.tailRaw = !state.drawer.tailRaw; renderDrawer(); });
+    document.getElementById('copyTail')?.addEventListener('click', () => copyText(raw, 'tail output'));
+  }
+
+  function renderTabReport(body, run, c) {
+    const apiData = state.liveCache.get(`${run.meta.run_id}:${c.key}:report`);
+    const markdown = DEMO_MODE ? c._report : (apiData?.markdown || '');
+    const findings = DEMO_MODE ? (c._findings || []) : (apiData?.value?.findings || []);
+    let fHTML = '';
+    if (findings.length) {
+      const f = state.drawer.findingFilter, blkN = findings.filter((x) => x.blocking).length;
+      const shown = findings.filter((x) => f === 'all' ? true : f === 'blocking' ? !!x.blocking : f === 'backlog' ? !x.blocking : x.severity === f);
+      fHTML = `
+        <div class="findings-strip">
+          <div class="findings-head">
+            <div style="font-size:12.5px;font-weight:620;display:flex;align-items:center;gap:6px">
+              Findings <span class="count-chip num">${findings.length}</span>
+              ${blkN ? `<span class="badge b-fail">${blkN} blocking</span>` : '<span class="badge b-ok">0 blocking</span>'}
+            </div>
+            <div class="seg-pill finding-seg">
+              <span class="seg-indicator" aria-hidden="true"></span>
+              ${[['all', 'All'], ['blocking', 'Blocking'], ['backlog', 'Backlog'], ['P0', 'P0'], ['P1', 'P1'], ['P2', 'P2'], ['P3', 'P3']].map(([k, l]) =>
+                `<button class="seg-item ${f === k ? 'active' : ''}" type="button" data-ff="${k}">${l}</button>`
+              ).join('')}
+            </div>
+          </div>
+          ${shown.length ? shown.map((fi) => `
+            <div class="finding-item">
+              <div class="finding-top">
+                <div class="finding-badges">
+                  <span class="mono" style="font-weight:700;font-size:12px">${esc(fi.id)}</span>
+                  <span class="sev sev-${esc(fi.severity)}">${esc(fi.severity)}</span>
+                  <span class="${fi.blocking ? 'gate-block' : 'gate-backlog'}">${fi.blocking ? 'blocking' : 'backlog'}</span>
+                </div>
+                ${fi.location ? `<button class="loc-jump" type="button" data-jump-loc="${esc(fi.location)}">↗ ${esc(fi.location)}</button>` : ''}
+              </div>
+              <div class="finding-summary">${esc(fi.summary)}</div>
+            </div>`).join('')
+          : '<div class="phase-empty" style="padding:10px 4px">No findings match this filter.</div>'}
+        </div>`;
+    }
+    body.innerHTML = fHTML + (markdown ? `<div class="md-body">${renderMd(markdown)}</div>` : '<div class="phase-empty">No report recorded yet.</div>');
+    positionIndicator(body.querySelector('.finding-seg'), '.seg-indicator', '.seg-item.active', true);
+    body.querySelectorAll('[data-ff]').forEach((b) => b.addEventListener('click', () => { state.drawer.findingFilter = b.dataset.ff; renderDrawer(); }));
+    body.querySelectorAll('[data-jump-loc]').forEach((b) => b.addEventListener('click', () => {
+      const file = b.dataset.jumpLoc.split(':')[0];
+      const tgt = c._diff ? c : (run.snapshot.calls || []).find((x) => x.herder_run_id === c._linkedWorktreeCall);
+      if (tgt?._diff?.files.some((df) => df.path === file)) {
+        state.drawer.highlightFile = file;
+        state.drawer.tab = 'diff';
+        renderDrawer();
+      } else {
+        copyText(b.dataset.jumpLoc, b.dataset.jumpLoc);
+      }
+    }));
+  }
+
+  function parseUnifiedDiff(diffText) {
+    if (!diffText) return [];
+    const files = [];
+    let cur = null;
+    diffText.split('\n').forEach((ln) => {
+      if (ln.startsWith('diff --git ')) {
+        const m = ln.match(/ b\/(.+)$/);
+        cur = { path: m ? m[1] : ln, additions: 0, deletions: 0, hunks: [] };
+        files.push(cur);
+      } else if (cur && (ln.startsWith('@@') || ln.startsWith('+') || ln.startsWith('-') || ln.startsWith(' '))) {
+        if (ln.startsWith('+++') || ln.startsWith('---')) return;
+        cur.hunks.push(ln);
+        if (ln.startsWith('+')) cur.additions++;
+        else if (ln.startsWith('-')) cur.deletions++;
+      }
+    });
+    return files;
+  }
+
+  function renderTabDiff(body, run, c) {
+    let diff = null, notice = '';
+    if (DEMO_MODE) {
+      diff = c._diff;
+      if (!diff && c._linkedWorktreeCall) {
+        const parent = (run.snapshot.calls || []).find((x) => x.herder_run_id === c._linkedWorktreeCall);
+        if (parent?._diff) {
+          diff = parent._diff;
+          notice = `<div class="callout" style="margin:0 0 12px"><span>Reviewed worktree from <strong class="mono">${esc(parent.label)}</strong></span></div>`;
+        }
+      }
+    } else {
+      const apiData = state.liveCache.get(`${run.meta.run_id}:${c.key}:diff`);
+      if (apiData && !apiData.error) {
+        diff = {
+          base_head: apiData.base_head || '',
+          worktree_source: apiData.worktree_source || 'worktree',
+          files: parseUnifiedDiff(apiData.tracked_diff || ''),
+          untracked: apiData.untracked || []
+        };
+      }
+    }
+    if (!diff) { body.innerHTML = '<div class="phase-empty">No worktree diff available for this worker.</div>'; return; }
+    const add = diff.files.reduce((a, f) => a + f.additions, 0);
+    const del = diff.files.reduce((a, f) => a + f.deletions, 0);
+    body.innerHTML = `
+      ${notice}
+      <div class="diff-meta-bar">
+        <span class="mono">${diff.base_head ? `base ${esc(diff.base_head.slice(0, 7))} · ` : ''}${esc(diff.worktree_source)}</span>
+        <span class="mono num"><strong>${diff.files.length}</strong> tracked (<span style="color:var(--ok)">+${add}</span> <span style="color:var(--fail)">−${del}</span>)${diff.untracked.length ? ` · <strong>${diff.untracked.length}</strong> new` : ''}</span>
+      </div>
+      <div class="diff-pills">
+        ${diff.files.map((f) => `<button class="diff-pill ${state.drawer.highlightFile === f.path ? 'highlight' : ''}" type="button" data-sf="${esc(f.path)}">${esc(f.path)}</button>`).join('')}
+        ${diff.untracked.map((u) => `<button class="diff-pill" type="button" data-sf="${esc(u.path)}">+ ${esc(u.path)}</button>`).join('')}
+      </div>
+      ${diff.files.map((f) => renderDiffFile(f, state.drawer.highlightFile === f.path)).join('')}
+      ${diff.untracked.map((u) => `
+        <div class="diff-card" data-fa="${esc(u.path)}">
+          <div class="diff-card-head">
+            <span>+ ${esc(u.path)}</span>
+            <span style="color:var(--ink-3);font-weight:450">${u.size} B · ${esc(u.kind)}</span>
+          </div>
+          <pre class="diff-code" style="padding:10px 12px">${u.kind === 'text' ? hlCode(u.content || '') : esc(u.target || `<${u.kind} file, ${u.size} bytes>`)}</pre>
+        </div>`).join('')}`;
+    body.querySelectorAll('[data-sf]').forEach((b) => b.addEventListener('click', () => {
+      const el = body.querySelector(`[data-fa="${CSS.escape(b.dataset.sf)}"]`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        el.classList.add('flash');
+        setTimeout(() => el.classList.remove('flash'), 1200);
+      }
+    }));
+    if (state.drawer.highlightFile) body.querySelector(`[data-fa="${CSS.escape(state.drawer.highlightFile)}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  function renderDiffFile(f, flash) {
+    let o = 1, n = 1;
+    const rows = f.hunks.map((ln) => {
+      if (ln.startsWith('@@')) {
+        const m = ln.match(/@@ -(\d+)(?:,\d+)? \+(\d+)/);
+        if (m) { o = +m[1]; n = +m[2]; }
+        return `<div class="diff-line hunk"><span class="diff-ln">…</span><span class="diff-ln">…</span><span class="diff-txt">${esc(ln)}</span></div>`;
+      }
+      if (ln.startsWith('+')) return `<div class="diff-line add"><span class="diff-ln"></span><span class="diff-ln">${n++}</span><span class="diff-txt">${hlCode(ln)}</span></div>`;
+      if (ln.startsWith('-')) return `<div class="diff-line del"><span class="diff-ln">${o++}</span><span class="diff-ln"></span><span class="diff-txt">${hlCode(ln)}</span></div>`;
+      return `<div class="diff-line"><span class="diff-ln">${o++}</span><span class="diff-ln">${n++}</span><span class="diff-txt">${hlCode(ln)}</span></div>`;
+    }).join('');
+    return `
+      <div class="diff-card ${flash ? 'flash' : ''}" data-fa="${esc(f.path)}">
+        <div class="diff-card-head">
+          <span>${esc(f.path)}</span>
+          <span class="num"><span style="color:var(--ok)">+${f.additions}</span> <span style="color:var(--fail)">−${f.deletions}</span></span>
+        </div>
+        <div class="diff-code">${rows}</div>
+      </div>`;
+  }
+
+  const hlCode = (t) => esc(t)
+    .replace(/(\/\/[^\n]*)/g, '<span class="tok-cmt">$1</span>')
+    .replace(/(&quot;[^&]*?&quot;)/g, '<span class="tok-str">$1</span>')
+    .replace(/\b(func|type|struct|return|if|else|for|range|package|import|var|const|continue|break|nil|true|false)\b/g, '<span class="tok-kw">$1</span>');
+
+  function renderTabJson(body, run, c) {
+    const apiData = state.liveCache.get(`${run.meta.run_id}:${c.key}:report`);
+    const verify = DEMO_MODE ? c._verify : apiData?.verify;
+    const value = DEMO_MODE ? c._value : apiData?.value;
+    const payload = {
+      call: {
+        path: c.path, label: c.label, phase: c.phase, attempt: c.attempt, state: c.state,
+        herder_run_id: c.herder_run_id || null, route: c.route, elapsed_s: c.elapsed_s,
+        tokens: c.tokens ?? null, cost_usd: c.cost_usd ?? null
+      },
+      verify: verify || null,
+      value: value || null
+    };
+    const vBox = verify ? `
+      <div class="verify-box ${verify.verdict === 'fail' ? 'fail' : ''}">
+        <div style="font-size:12px;font-weight:620;margin-bottom:6px">
+          Verification: <span class="mono">${esc(verify.verdict)}</span>${verify.scope_ok != null ? ` · scope_ok=${String(verify.scope_ok)}` : ''}
+        </div>
+        ${(verify.checks || []).map((ch) => `
+          <div class="verify-check">
+            <span>${ch.passed ? '✓' : '✗'} ${esc(ch.cmd)}</span>
+            <span class="badge ${ch.passed ? 'b-ok' : 'b-fail'}">exit ${ch.exit_code}</span>
+          </div>`).join('')}
+      </div>` : '';
+    body.innerHTML = `
+      ${vBox}
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+        <span style="font-size:12px;color:var(--ink-2)">Settled payload</span>
+        <button class="btn" id="copyCallJson" type="button">Copy JSON</button>
+      </div>
+      <div class="json-tree">${renderJsonNode('result', payload, true)}</div>`;
+    document.getElementById('copyCallJson')?.addEventListener('click', () => copyText(JSON.stringify(payload, null, 2), 'result JSON'));
+  }
+
+  function renderJsonNode(k, v, open) {
+    const kh = k != null ? `<span class="j-key">"${esc(k)}"</span>: ` : '';
+    if (v === null) return `<div>${kh}<span class="j-null">null</span></div>`;
+    if (typeof v === 'boolean') return `<div>${kh}<span class="j-bool">${v}</span></div>`;
+    if (typeof v === 'number') return `<div>${kh}<span class="j-num">${v}</span></div>`;
+    if (typeof v === 'string') return `<div>${kh}<span class="j-str">"${esc(v)}"</span></div>`;
+    if (Array.isArray(v)) return v.length ? `<details ${open ? 'open' : ''}><summary>${kh}[<span style="color:var(--ink-3)">${v.length}</span>]</summary>${v.map((x, i) => renderJsonNode(null, x, i < 2)).join('')}</details>` : `<div>${kh}[]</div>`;
+    const e = Object.entries(v);
+    return e.length ? `<details ${open ? 'open' : ''}><summary>${kh}{<span style="color:var(--ink-3)">${e.length}</span>}</summary>${e.map(([kk, vv]) => renderJsonNode(kk, vv, open && e.length <= 8)).join('')}</details>` : `<div>${kh}{}</div>`;
+  }
+
+  function renderMd(md) {
+    const inl = (s) => esc(s).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    return md.trim().split(/\n\n+/).map((b) => {
+      if (b.startsWith('```')) return `<pre><code>${esc(b.replace(/^```[^\n]*\n?/, '').replace(/\n?```$/, ''))}</code></pre>`;
+      if (b.startsWith('## ')) return `<h2>${inl(b.slice(3))}</h2>`;
+      if (b.startsWith('### ')) return `<h3>${inl(b.slice(4))}</h3>`;
+      if (b.startsWith('|')) {
+        const ls = b.split('\n').filter(Boolean), pr = (l) => l.replace(/^\||\|$/g, '').split('|').map((x) => x.trim());
+        return `<table><thead><tr>${pr(ls[0]).map((h) => `<th>${inl(h)}</th>`).join('')}</tr></thead><tbody>${ls.slice(2).map((r) => `<tr>${pr(r).map((x) => `<td>${inl(x)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+      }
+      if (b.split('\n').every((l) => l.startsWith('- '))) return `<ul>${b.split('\n').map((l) => `<li>${inl(l.slice(2))}</li>`).join('')}</ul>`;
+      return `<p>${inl(b).replace(/\n/g, '<br>')}</p>`;
+    }).join('');
+  }
+
+  // ── Navigation, Shortcuts & Simulation ───────────────────────────────────
+  function openRun(id) {
+    state.view = 'run'; state.runId = id; state.phaseFilter = null; state.swarmFilter = 'all';
+    closeDrawer(); renderTopbar(); renderRunDetail(); window.scrollTo({ top: 0 });
+    if (!DEMO_MODE) { loadRunDetailFromAPI(id).catch(() => {}); connectSSE(); }
+  }
+
+  function openHome() {
+    state.view = 'overview'; state.runId = null; closeDrawer(); renderTopbar(); renderOverview(); window.scrollTo({ top: 0 });
+    if (!DEMO_MODE) connectSSE();
+  }
+
+  function stepDrawer(dir) {
+    if (!state.drawer.open || state.drawer.mode !== 'call') return;
+    const r = state.runs[state.runId]; if (!r) return;
+    const cs = (r.snapshot.calls || []).filter((c) => !c.superseded);
+    const i = cs.findIndex((c) => c.key === state.drawer.callKey);
+    if (i >= 0) openCallDrawer(r, cs[(i + dir + cs.length) % cs.length].key, state.drawer.tab);
+  }
+
+  function selectDrawerTab(tab) {
+    const btn = document.querySelector(`#drawerTabs [data-tab="${tab}"]`);
+    if (!btn || btn.disabled) return;
+    state.drawer.tab = tab;
+    renderDrawer({ instantTab: false });
+    if (!DEMO_MODE) {
+      const r = state.runs[state.runId], c = r?.snapshot?.calls?.find((x) => x.key === state.drawer.callKey);
+      if (r && c) loadCallTabFromAPI(r, c, tab).then(() => renderDrawer());
+    }
+  }
+
+  let simTicks = 0;
+  const SHIP_HEARTBEATS = [
+    ['file_system.read_file', 'cmd/drover/render.go'],
+    ['file_system.bash', 'go test ./cmd/drover'],
+    ['file_system.read_file', 'internal/engine/plan.go'],
+    ['reasoning', 'resume compatibility']
+  ];
+
+  function tickSimulation() {
+    if (!DEMO_MODE || !state.simRunning) return;
+    simTicks++;
+
+    const ship = state.runs['20261228-234851-60c0'];
+    if (ship?.meta.live) {
+      ship.snapshot.elapsed_s += 1;
+      const revCalls = ship.snapshot.calls.filter((c) => c.phase === 'review');
+      revCalls.forEach((c) => {
+        if (c.state === 'running') {
+          c.elapsed_s += 1;
+          c.quiet_s = (c.quiet_s ?? 0) + 1;
+          if (c.key === 'b8234a10' && simTicks % 4 === 0) {
+            const pick = SHIP_HEARTBEATS[(simTicks / 4) % SHIP_HEARTBEATS.length];
+            c.last_activity = pick[0]; c.activity_target = pick[1]; c.quiet_s = 1;
+          }
+        }
+      });
+      if (simTicks === 6) {
+        const opus = revCalls.find((c) => c.key === 'c1093d81');
+        if (opus?.state === 'running') {
+          opus.state = 'ok'; opus.state_label = 'ok';
+          ship.snapshot.counts.running = 1; ship.snapshot.counts.ok = 2; ship.snapshot.slots_used = 1;
+          ship.snapshot.phases[1].done = 1;
+        }
+      } else if (simTicks === 10) {
+        const astra = revCalls.find((c) => c.key === 'b8234a10');
+        if (astra?.state === 'running') {
+          astra.state = 'ok'; astra.state_label = 'ok';
+          ship.snapshot.phases[1].done = 2; ship.snapshot.phases[1].complete = true;
+          ship.snapshot.phases.push({ name: 'fix', done: 0, seen: 1, failed: 0, queued: 0, complete: false, wall_s: 1 });
+          ship.snapshot.calls.push({
+            path: 'main/parallel2[0]/implement0', key: 'fix99', label: 'fix-plan-tree', phase: 'fix',
+            route: { executor: 'vibe', model: 'mistral-5-0-flash', effort: 'max' }, attempt: 1,
+            state: 'running', state_label: 'running', elapsed_s: 1,
+            herder_run_id: '20261228-235812-fe01', last_activity: 'file_system.edit', activity_target: 'cmd/drover/render.go', quiet_s: 1,
+            superseded: false, _tail: [{ ts: '23:58:12', kind: 'tool', text: 'file_system.edit  cmd/drover/render.go' }]
+          });
+          ship.snapshot.counts.running = 1; ship.snapshot.counts.ok = 3; ship.snapshot.slots_used = 1;
+        }
+      }
+    }
+
+    const ev = state.runs['20261228-234434-dc7f'];
+    if (ev?.meta.live) {
+      ev.snapshot.elapsed_s += 1;
+      const calls = ev.snapshot.calls;
+      calls.forEach((c) => {
+        if (c.state === 'running' || c.state === 'correcting') {
+          c.elapsed_s += 1;
+          c.quiet_s = ((c.quiet_s ?? 0) + 1) % 9;
+        }
+      });
+      if (simTicks % 5 === 0) {
+        const active = calls.find((c) => c.state === 'correcting') || calls.find((c) => c.state === 'running');
+        if (active) {
+          active.state = 'ok'; active.state_label = 'ok'; active.tokens = 21400;
+          const nextQ = calls.find((c) => c.state === 'queued');
+          if (nextQ) {
+            nextQ.state = 'running'; nextQ.state_label = 'running';
+            nextQ.herder_run_id = `20261228-2358${String(simTicks).padStart(2, '0')}-ab12`;
+            nextQ.last_activity = 'file_system.bash';
+            nextQ.activity_target = `eval_case.py --case ${nextQ.label}`;
+            nextQ.quiet_s = 1;
+          }
+          const runN = calls.filter((c) => c.state === 'running').length;
+          const corN = calls.filter((c) => c.state === 'correcting').length;
+          const qN = calls.filter((c) => c.state === 'queued').length;
+          const okN = calls.filter((c) => c.state === 'ok').length;
+          ev.snapshot.counts = { queued: qN, running: runN, correcting: corN, ok: okN, schema_null: 0, failed: 0, verify_failed: 0, unresolved: 0 };
+          ev.snapshot.slots_used = runN + corN;
+          ev.snapshot.phases[0].done = okN;
+          ev.snapshot.phases[0].queued = qN;
+          if (okN === calls.length) ev.snapshot.phases[0].complete = true;
+        }
+      }
+    }
+
+    detectMotionTransitions();
+    renderTopbar();
+    if (state.view === 'overview') renderOverview({ preserveSearchFocus: true });
+    else if (state.view === 'run' && state.runs[state.runId]?.meta.live) {
+      renderRunDetail();
+      if (state.drawer.open && state.drawer.mode === 'call') renderDrawer();
+    }
+  }
+
+  document.getElementById('navHome').addEventListener('click', openHome);
+  document.getElementById('drawerClose').addEventListener('click', closeDrawer);
+  document.getElementById('drawerBackdrop').addEventListener('click', closeDrawer);
+  document.getElementById('drawerPrev').addEventListener('click', () => stepDrawer(-1));
+  document.getElementById('drawerNext').addEventListener('click', () => stepDrawer(1));
+  document.getElementById('simToggle').addEventListener('click', () => { state.simRunning = !state.simRunning; renderTopbar(); });
+  document.querySelectorAll('#drawerTabs .tab-btn').forEach((b) => b.addEventListener('click', () => selectDrawerTab(b.dataset.tab)));
+
+  document.addEventListener('keydown', (e) => {
+    if (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) return;
+    if (e.key === 'Escape' && state.drawer.open) { closeDrawer(); return; }
+    if (state.drawer.open && state.drawer.mode === 'call') {
+      if (e.key === '1') selectDrawerTab('tail');
+      else if (e.key === '2') selectDrawerTab('report');
+      else if (e.key === '3') selectDrawerTab('diff');
+      else if (e.key === '4') selectDrawerTab('json');
+      else if (e.key === 'j') stepDrawer(1);
+      else if (e.key === 'k') stepDrawer(-1);
+    }
+  });
+
+  window.addEventListener('resize', () => {
+    positionIndicator(document.getElementById('fStatus'), '.seg-indicator', '.seg-item.active', true);
+    if (state.drawer.open) positionIndicator(document.getElementById('drawerTabs'), '.tab-indicator', '.tab-btn.active', true);
+  });
+
+  detectMotionTransitions();
+  renderTopbar();
+  const initRun = params.get('run');
+  const initCall = params.get('call');
+  const initTab = params.get('tab');
+  if (DEMO_MODE) {
+    if (initRun && state.runs[initRun]) {
+      openRun(initRun);
+      if (initCall) openCallDrawer(state.runs[initRun], initCall, initTab || undefined);
+    } else {
+      renderOverview();
+    }
+    setInterval(tickSimulation, 1000);
+  } else {
+    loadRunsFromAPI().then(() => {
+      if (initRun && state.runs[initRun]) openRun(initRun);
+    }).catch(() => {
+      state.runs = buildSampleRuns();
+      detectMotionTransitions();
+      renderTopbar();
+      if (initRun && state.runs[initRun]) openRun(initRun);
+      else renderOverview();
+    });
+    connectSSE();
+  }
+})();

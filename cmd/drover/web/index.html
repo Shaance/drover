@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>drover</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <button class="brand" id="navHome" type="button" aria-label="Drover runs overview">
+        <span class="brand-mark" aria-hidden="true">d</span>
+        <span class="brand-word">drover</span>
+      </button>
+      <span class="live-pill" id="liveCountPill" hidden></span>
+      <span class="crumb-sep" id="crumbSep" hidden>/</span>
+      <span class="crumb-title" id="crumbTitle" hidden></span>
+    </div>
+    <div class="topbar-right">
+      <button class="sim-btn" id="simToggle" type="button" hidden aria-pressed="true"></button>
+      <span class="status-dot-pill" id="connStatus">
+        <span class="pulse-dot" id="connDot" aria-hidden="true"></span>
+        <span id="connLabel">Live</span>
+      </span>
+    </div>
+  </header>
+
+  <main class="page" id="app"></main>
+
+  <div class="drawer-backdrop" id="drawerBackdrop" aria-hidden="true"></div>
+  <aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="drawerTitle">
+    <div class="drawer-head">
+      <div class="drawer-head-row">
+        <div class="drawer-head-text">
+          <div class="drawer-badges" id="drawerBadges"></div>
+          <h2 class="drawer-title" id="drawerTitle"></h2>
+        </div>
+        <div class="drawer-nav">
+          <button class="icon-btn" id="drawerPrev" type="button" title="Previous worker (k)" aria-label="Previous worker">↑</button>
+          <button class="icon-btn" id="drawerNext" type="button" title="Next worker (j)" aria-label="Next worker">↓</button>
+          <button class="icon-btn" id="drawerClose" type="button" title="Close (Esc)" aria-label="Close drawer">✕</button>
+        </div>
+      </div>
+      <div class="drawer-meta" id="drawerMeta"></div>
+    </div>
+
+    <nav class="drawer-tabs" id="drawerTabs" role="tablist" aria-label="Worker details">
+      <span class="tab-indicator" id="drawerTabIndicator" aria-hidden="true"></span>
+      <button class="tab-btn" type="button" role="tab" data-tab="tail">Live Tail <kbd>1</kbd></button>
+      <button class="tab-btn" type="button" role="tab" data-tab="report">Report <kbd>2</kbd></button>
+      <button class="tab-btn" type="button" role="tab" data-tab="diff">Diff <kbd>3</kbd></button>
+      <button class="tab-btn" type="button" role="tab" data-tab="json">Result <kbd>4</kbd></button>
+    </nav>
+
+    <div class="drawer-body" id="drawerBody"></div>
+  </aside>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="app.js" defer></script>
+</body>
+</html>

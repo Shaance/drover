@@ -86,6 +86,11 @@ type logsCLI struct {
 	Diff   bool    `name:"diff" help:"Show the worktree diff."`
 }
 
+type webCLI struct {
+	Port   string `name:"port" help:"Loopback port to bind (default 0: pick a free port)."`
+	NoOpen bool   `name:"no-open" help:"Do not open the dashboard in a browser."`
+}
+
 type landCLI struct {
 	Run          string   `arg:"" help:"Run ID."`
 	Packet       []string `name:"packet" sep:"none" help:"Packet ID (repeatable)."`
@@ -114,6 +119,7 @@ type cliRoot struct {
 	Result    resultCLI    `cmd:"" name:"result" help:"Print a finished run's result."`
 	Logs      logsCLI      `cmd:"" name:"logs" help:"Show a call's output."`
 	Land      landCLI      `cmd:"" name:"land" help:"Land verified packets."`
+	Web       webCLI       `cmd:"" name:"web" help:"Serve the read-only localhost dashboard."`
 }
 
 // --- Kong parser construction ---

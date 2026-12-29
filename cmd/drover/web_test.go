@@ -1,0 +1,779 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Shaance/drover/internal/checkout"
+	"github.com/Shaance/drover/internal/herdertest"
+	"github.com/Shaance/drover/internal/proc"
+)
+
+// webTestServer starts the dashboard handler on a loopback httptest server.
+func webTestServer(t *testing.T, e *cliEnv) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(newWebHandler(e.stateDir))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// webGet issues one GET and returns status, headers and body.
+func webGet(t *testing.T, srv *httptest.Server, path string) (int, http.Header, []byte) {
+	t.Helper()
+	resp, err := srv.Client().Get(srv.URL + path)
+	if err != nil {
+		t.Fatalf("GET %s: %v", path, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("GET %s body: %v", path, err)
+	}
+	return resp.StatusCode, resp.Header, body
+}
+
+// webCraftRun writes a run directory directly under the test state dir.
+func webCraftRun(t *testing.T, e *cliEnv, id string, m *meta, journal ...string) string {
+	t.Helper()
+	return craftRun(t, e, id, m, journal...)
+}
+
+// ---- security boundaries ----
+
+// TestWebReadOnlyMethodGuard: anything but GET/HEAD gets 405 with Allow.
+func TestWebReadOnlyMethodGuard(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	srv := webTestServer(t, e)
+	for _, method := range []string{"POST", "PUT", "DELETE", "PATCH"} {
+		req, err := http.NewRequest(method, srv.URL+"/api/runs", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", method, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusMethodNotAllowed {
+			t.Errorf("%s /api/runs: status %d, want 405", method, resp.StatusCode)
+		}
+		if allow := resp.Header.Get("Allow"); allow != "GET, HEAD" {
+			t.Errorf("%s /api/runs: Allow %q, want %q", method, allow, "GET, HEAD")
+		}
+	}
+	// GET and HEAD still work.
+	if code, _, _ := webGet(t, srv, "/api/runs"); code != 200 {
+		t.Errorf("GET /api/runs: status %d, want 200", code)
+	}
+	req, _ := http.NewRequest(http.MethodHead, srv.URL+"/", nil)
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Errorf("HEAD /: status %d, want 200", resp.StatusCode)
+	}
+}
+
+// TestWebRejectsForeignHost: a non-loopback Host (DNS rebinding) gets 403
+// before any route, API or stream, is served.
+func TestWebRejectsForeignHost(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	srv := webTestServer(t, e)
+	for _, host := range []string{"evil.example.com", "evil.example.com:8080", "192.168.1.10", "127.0.0.1.evil.example.com"} {
+		for _, path := range []string{"/", "/api/runs", "/api/events"} {
+			req, err := http.NewRequest(http.MethodGet, srv.URL+path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Host = host
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatalf("Host %s %s: %v", host, path, err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusForbidden {
+				t.Errorf("Host %q %s: status %d, want 403", host, path, resp.StatusCode)
+			}
+		}
+	}
+	// Loopback spellings pass.
+	for _, host := range []string{"127.0.0.1", "localhost", "localhost:1234", "[::1]", "[::1]:99"} {
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/runs", nil)
+		req.Host = host
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("Host %s: %v", host, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Errorf("Host %q: status %d, want 200", host, resp.StatusCode)
+		}
+	}
+}
+
+// TestWebSecurityHeaders: every response carries the CSP, nosniff and
+// referrer headers, on success and error alike.
+func TestWebSecurityHeaders(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	srv := webTestServer(t, e)
+	for _, path := range []string{"/", "/style.css", "/app.js", "/api/runs", "/api/runs/nope", "/nope"} {
+		code, hdr, _ := webGet(t, srv, path)
+		if hdr.Get("Content-Security-Policy") != "default-src 'self'" {
+			t.Errorf("%s (status %d): CSP %q", path, code, hdr.Get("Content-Security-Policy"))
+		}
+		if hdr.Get("X-Content-Type-Options") != "nosniff" {
+			t.Errorf("%s (status %d): X-Content-Type-Options %q", path, code, hdr.Get("X-Content-Type-Options"))
+		}
+		if hdr.Get("Referrer-Policy") != "no-referrer" {
+			t.Errorf("%s (status %d): Referrer-Policy %q", path, code, hdr.Get("Referrer-Policy"))
+		}
+	}
+}
+
+// TestWebRejectsTraversalAndSymlink: run IDs that escape or alias the runs
+// directory get 400; a missing run gets 404.
+func TestWebRejectsTraversalAndSymlink(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	srv := webTestServer(t, e)
+	// Encoded traversal reaches the handler as one segment and is refused.
+	for _, path := range []string{
+		"/api/runs/..%2F..%2Fetc%2Fpasswd",
+		"/api/runs/%2E%2E%2Fescape",
+		"/api/runs/..%2Fescape/result",
+	} {
+		if code, _, _ := webGet(t, srv, path); code != http.StatusBadRequest {
+			t.Errorf("GET %s: status %d, want 400", path, code)
+		}
+	}
+	// A raw .. in the path is refused by the wrap before ServeMux could
+	// redirect it.
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/runs/../escape", nil)
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("raw .. path: status %d, want 400", resp.StatusCode)
+	}
+	// A symlinked run directory is refused even though it resolves inside.
+	real := webCraftRun(t, e, "real-run", &meta{Status: "ok", ScriptName: "w.star"})
+	link := filepath.Join(e.stateDir, "runs", "link-run")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	if code, _, _ := webGet(t, srv, "/api/runs/link-run"); code != http.StatusBadRequest {
+		t.Errorf("symlinked run: status %d, want 400", code)
+	}
+	// A missing run is 404, not 400.
+	if code, _, _ := webGet(t, srv, "/api/runs/20260101-000000-0000"); code != http.StatusNotFound {
+		t.Errorf("missing run: status %d, want 404", code)
+	}
+}
+
+// TestWebResultConflictOnNonOK: result.json is served only for a finished ok
+// run — never while running, never for a non-ok status, even when a stale
+// result.json sits in the directory.
+func TestWebResultConflictOnNonOK(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	srv := webTestServer(t, e)
+	stale := []byte(`{"ready":["p1"]}`)
+	// Error run with a leftover result.json: 409, never the stale bytes.
+	errDir := webCraftRun(t, e, "run-err", &meta{Status: "error", ScriptName: "w.star"})
+	mustWrite(t, filepath.Join(errDir, "result.json"), stale)
+	if code, _, body := webGet(t, srv, "/api/runs/run-err/result"); code != http.StatusConflict {
+		t.Errorf("error run: status %d, want 409 (body %s)", code, body)
+	}
+	// Running run with the lock held: 409.
+	runDir := webCraftRun(t, e, "run-live", &meta{Status: "running", ScriptName: "w.star"})
+	mustWrite(t, filepath.Join(runDir, "result.json"), stale)
+	lock, err := proc.TryLock(lockPath(runDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if code, _, _ := webGet(t, srv, "/api/runs/run-live/result"); code != http.StatusConflict {
+		t.Errorf("running run: status %d, want 409", code)
+	}
+	// Finished ok run: 200 with the exact stored bytes.
+	okDir := webCraftRun(t, e, "run-ok", &meta{Status: "ok", ScriptName: "w.star"})
+	mustWrite(t, filepath.Join(okDir, "result.json"), stale)
+	code, hdr, body := webGet(t, srv, "/api/runs/run-ok/result")
+	if code != 200 {
+		t.Fatalf("ok run: status %d, want 200", code)
+	}
+	if string(body) != string(stale) {
+		t.Errorf("ok run: body %q, want the exact result.json bytes %q", body, stale)
+	}
+	if ct := hdr.Get("Content-Type"); ct != "application/json" {
+		t.Errorf("ok run: Content-Type %q, want application/json", ct)
+	}
+	// Finished ok run without result.json: 404.
+	webCraftRun(t, e, "run-nores", &meta{Status: "ok", ScriptName: "w.star"})
+	if code, _, _ := webGet(t, srv, "/api/runs/run-nores/result"); code != http.StatusNotFound {
+		t.Errorf("ok run without result.json: status %d, want 404", code)
+	}
+}
+
+// ---- static assets and SPA ----
+
+func TestWebStaticAndSPA(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	srv := webTestServer(t, e)
+	for _, tc := range []struct{ path, wantCT, wantBody string }{
+		{"/", "text/html", "<!DOCTYPE html>"},
+		{"/style.css", "text/css", "--bg: #F6F4EF"},
+		{"/app.js", "text/javascript", "normalizeRunSummary"},
+		{"/runs/20261228-234851-60c0", "text/html", "<!DOCTYPE html>"},
+	} {
+		code, hdr, body := webGet(t, srv, tc.path)
+		if code != 200 {
+			t.Errorf("GET %s: status %d, want 200", tc.path, code)
+			continue
+		}
+		if ct := hdr.Get("Content-Type"); !strings.HasPrefix(ct, tc.wantCT) {
+			t.Errorf("GET %s: Content-Type %q, want prefix %q", tc.path, ct, tc.wantCT)
+		}
+		if !strings.Contains(string(body), tc.wantBody) {
+			t.Errorf("GET %s: body missing %q", tc.path, tc.wantBody)
+		}
+	}
+	if code, _, _ := webGet(t, srv, "/nope.js"); code != http.StatusNotFound {
+		t.Errorf("GET /nope.js: status %d, want 404", code)
+	}
+}
+
+// ---- runs list and detail ----
+
+// webLiveRun crafts a live run (lock held) with one settled ok call and one
+// running call, and returns its id.
+func webLiveRun(t *testing.T, e *cliEnv, id string) string {
+	t.Helper()
+	now := time.Now().UTC()
+	at := func(d time.Duration) string { return now.Add(-d).UTC().Format(time.RFC3339Nano) }
+	dir := webCraftRun(t, e, id, &meta{
+		Status: "running", ScriptName: "ship.star", Repo: e.repo, Cap: 8,
+		Pin:     checkout.Pin{Head: "0123456789abcdef0123456789abcdef01234567"},
+		Started: at(10 * time.Minute),
+	},
+		`{"type":"dispatch","time":`+fmt.Sprintf("%q", at(9*time.Minute))+`,"key":"k1","path":"main/implement0","attempt":1,"route":{"executor":"vibe","model":"m1","effort":"high","profile":""},"label":"impl","phase":"implement"}`,
+		obsSettle("k1", "main/implement0", at(8*time.Minute), 1, "ok", "h1", `,"worktree":"`+e.repo+`"`),
+		`{"type":"dispatch","time":`+fmt.Sprintf("%q", at(7*time.Minute))+`,"key":"k2","path":"main/review0","attempt":1,"route":{"executor":"vibe","model":"m2","effort":"","profile":""},"label":"rev","phase":"review"}`,
+	)
+	lock, err := proc.TryLock(lockPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { lock.Close() })
+	return id
+}
+
+// TestWebRunsAPI: /api/runs returns populated rows whose field names match
+// app.js's normalizeRunSummary verbatim.
+func TestWebRunsAPI(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	liveID := webLiveRun(t, e, "run-live1")
+	okDir := webCraftRun(t, e, "run-ok1", &meta{
+		Status: "ok", ScriptName: "ship.star", Repo: e.repo, Cap: 4,
+		Started:  time.Now().UTC().Add(-time.Hour).Format(time.RFC3339Nano),
+		Finished: time.Now().UTC().Add(-30 * time.Minute).Format(time.RFC3339Nano),
+	})
+	mustWrite(t, filepath.Join(okDir, "result.json"), []byte(`{"ready":[]}`))
+	mustWrite(t, filepath.Join(okDir, "args.json"), []byte(`{"title":"My run title"}`))
+	srv := webTestServer(t, e)
+
+	code, _, body := webGet(t, srv, "/api/runs")
+	if code != 200 {
+		t.Fatalf("GET /api/runs: status %d", code)
+	}
+	var payload struct {
+		GeneratedAt string           `json:"generated_at"`
+		Runs        []map[string]any `json:"runs"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("decode: %v\n%s", err, body)
+	}
+	if payload.GeneratedAt == "" {
+		t.Errorf("generated_at missing")
+	}
+	byID := map[string]map[string]any{}
+	for _, r := range payload.Runs {
+		byID[r["run_id"].(string)] = r
+	}
+	live, ok := byID[liveID]
+	if !ok {
+		t.Fatalf("live run missing from /api/runs: %s", body)
+	}
+	// Every field app.js reads on a summary row, verbatim.
+	for _, key := range []string{"run_id", "title", "repo", "repo_name", "script", "workflow",
+		"status", "live", "started", "elapsed_s", "slots_used", "slots_cap", "queued",
+		"running", "correcting", "done", "failed", "stalled", "phases", "has_result"} {
+		if _, present := live[key]; !present {
+			t.Errorf("live row missing key %q", key)
+		}
+	}
+	if live["live"] != true || live["status"] != "running" {
+		t.Errorf("live row: live=%v status=%v", live["live"], live["status"])
+	}
+	if live["workflow"] != "ship" || live["script"] != "ship.star" {
+		t.Errorf("live row: workflow=%v script=%v", live["workflow"], live["script"])
+	}
+	if live["repo_name"] != filepath.Base(e.repo) {
+		t.Errorf("live row: repo_name=%v", live["repo_name"])
+	}
+	if live["slots_cap"] != float64(8) {
+		t.Errorf("live row: slots_cap=%v, want 8", live["slots_cap"])
+	}
+	if live["done"] != float64(1) || live["running"] != float64(1) {
+		t.Errorf("live row: done=%v running=%v", live["done"], live["running"])
+	}
+	phases, ok := live["phases"].([]any)
+	if !ok || len(phases) != 2 {
+		t.Errorf("live row: phases=%v, want 2 entries", live["phases"])
+	} else {
+		p0 := phases[0].(map[string]any)
+		for _, key := range []string{"name", "done", "seen", "failed", "queued", "complete", "wall_s"} {
+			if _, present := p0[key]; !present {
+				t.Errorf("phase missing key %q", key)
+			}
+		}
+	}
+	if live["title"] == "" {
+		t.Errorf("live row: empty title")
+	}
+	// The finished run: title from args.json, has_result, frozen elapsed.
+	fin, ok := byID["run-ok1"]
+	if !ok {
+		t.Fatalf("finished run missing: %s", body)
+	}
+	if fin["title"] != "My run title" {
+		t.Errorf("finished row: title=%v, want args.json title", fin["title"])
+	}
+	if fin["has_result"] != true {
+		t.Errorf("finished row: has_result=%v, want true", fin["has_result"])
+	}
+	if fin["live"] != false || fin["status"] != "ok" {
+		t.Errorf("finished row: live=%v status=%v", fin["live"], fin["status"])
+	}
+	if fin["elapsed_s"] != float64(1800) {
+		t.Errorf("finished row: elapsed_s=%v, want 1800 (finished-started)", fin["elapsed_s"])
+	}
+}
+
+// TestWebRunDetailAPI: /api/runs/{id} returns the meta/snapshot/plan/landed
+// shape app.js's loadRunDetailFromAPI stores directly.
+func TestWebRunDetailAPI(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	liveID := webLiveRun(t, e, "run-live2")
+	srv := webTestServer(t, e)
+
+	code, _, body := webGet(t, srv, "/api/runs/"+liveID)
+	if code != 200 {
+		t.Fatalf("GET detail: status %d\n%s", code, body)
+	}
+	var d struct {
+		Meta struct {
+			RunID      string `json:"run_id"`
+			Title      string `json:"title"`
+			Repo       string `json:"repo"`
+			RepoName   string `json:"repo_name"`
+			ScriptName string `json:"script_name"`
+			Workflow   string `json:"workflow"`
+			Status     string `json:"status"`
+			Live       bool   `json:"live"`
+			Started    string `json:"started"`
+			Pin        struct {
+				Head string
+			}
+		} `json:"meta"`
+		Snapshot struct {
+			RunID  string `json:"run_id"`
+			Status string `json:"status"`
+			Alive  bool   `json:"alive"`
+			Calls  []struct {
+				Path        string `json:"path"`
+				Key         string `json:"key"`
+				Label       string `json:"label"`
+				Phase       string `json:"phase"`
+				State       string `json:"state"`
+				StateLabel  string `json:"state_label"`
+				HerderRunID string `json:"herder_run_id"`
+				Worktree    string `json:"worktree"`
+				Route       struct {
+					Model string `json:"model"`
+				} `json:"route"`
+			} `json:"calls"`
+			Phases []struct {
+				Name string `json:"name"`
+				Done int    `json:"done"`
+				Seen int    `json:"seen"`
+			} `json:"phases"`
+			Counts struct {
+				OK      int `json:"ok"`
+				Running int `json:"running"`
+			} `json:"counts"`
+		} `json:"snapshot"`
+		HasResult bool `json:"has_result"`
+	}
+	if err := json.Unmarshal(body, &d); err != nil {
+		t.Fatalf("decode: %v\n%s", err, body)
+	}
+	if d.Meta.RunID != liveID || d.Meta.Status != "running" || !d.Meta.Live {
+		t.Errorf("meta: run_id=%q status=%q live=%v", d.Meta.RunID, d.Meta.Status, d.Meta.Live)
+	}
+	if d.Meta.Workflow != "ship" || d.Meta.ScriptName != "ship.star" {
+		t.Errorf("meta: workflow=%q script_name=%q", d.Meta.Workflow, d.Meta.ScriptName)
+	}
+	if d.Meta.Pin.Head != "0123456789abcdef0123456789abcdef01234567" {
+		t.Errorf("meta: pin.Head=%q", d.Meta.Pin.Head)
+	}
+	if d.Meta.Title == "" {
+		t.Errorf("meta: empty title")
+	}
+	if !d.Snapshot.Alive || d.Snapshot.Status != "running" {
+		t.Errorf("snapshot: alive=%v status=%q", d.Snapshot.Alive, d.Snapshot.Status)
+	}
+	if len(d.Snapshot.Calls) != 2 {
+		t.Fatalf("snapshot: %d calls, want 2", len(d.Snapshot.Calls))
+	}
+	c0 := d.Snapshot.Calls[0]
+	if c0.Path != "main/implement0" || c0.State != "ok" || c0.HerderRunID != "h1" || c0.Worktree != e.repo {
+		t.Errorf("call0: path=%q state=%q herder=%q worktree=%q", c0.Path, c0.State, c0.HerderRunID, c0.Worktree)
+	}
+	if c0.Route.Model != "m1" || c0.Phase != "implement" || c0.StateLabel == "" {
+		t.Errorf("call0: model=%q phase=%q state_label=%q", c0.Route.Model, c0.Phase, c0.StateLabel)
+	}
+	if d.Snapshot.Counts.OK != 1 || d.Snapshot.Counts.Running != 1 {
+		t.Errorf("counts: ok=%d running=%d", d.Snapshot.Counts.OK, d.Snapshot.Counts.Running)
+	}
+	if len(d.Snapshot.Phases) != 2 {
+		t.Errorf("phases: %d, want 2", len(d.Snapshot.Phases))
+	}
+	if d.HasResult {
+		t.Errorf("has_result=true on a running run")
+	}
+	// Bad id 400, missing run 404.
+	if code, _, _ := webGet(t, srv, "/api/runs/..%2Fescape"); code != http.StatusBadRequest {
+		t.Errorf("bad id: status %d, want 400", code)
+	}
+	if code, _, _ := webGet(t, srv, "/api/runs/20260101-000000-0000"); code != http.StatusNotFound {
+		t.Errorf("missing: status %d, want 404", code)
+	}
+}
+
+// ---- per-call endpoints ----
+
+// TestWebCallDiff: tracked diff plus untracked text, binary, big and symlink
+// files; the symlink is reported as its target, never followed.
+func TestWebCallDiff(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	head := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
+	// Tracked modification plus untracked files of every kind.
+	mustWrite(t, filepath.Join(e.repo, "file.txt"), []byte("hello\nworld\n"))
+	mustWrite(t, filepath.Join(e.repo, "note.txt"), []byte("new file\n"))
+	mustWrite(t, filepath.Join(e.repo, "blob.bin"), []byte{'a', 0, 'b'})
+	mustWrite(t, filepath.Join(e.repo, "big.txt"), []byte(strings.Repeat("x", 70*1024)))
+	if err := os.Symlink("/etc/passwd", filepath.Join(e.repo, "link")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	id := webCraftRun(t, e, "run-diff", &meta{
+		Status: "ok", ScriptName: "ship.star", Repo: e.repo,
+		Pin: checkout.Pin{Head: head},
+	},
+		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k1","path":"main/implement0","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"impl","phase":"implement"}`,
+		obsSettle("k1", "main/implement0", "2026-01-01T00:01:00Z", 1, "ok", "h1", `,"worktree":"`+e.repo+`"`),
+		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k2","path":"main/review0","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"rev","phase":"review"}`,
+		obsSettle("k2", "main/review0", "2026-01-01T00:02:00Z", 1, "ok", "h2", ""),
+	)
+	srv := webTestServer(t, e)
+
+	// Selector by herder run ID.
+	code, _, body := webGet(t, srv, "/api/runs/run-diff/calls/h1/diff")
+	if code != 200 {
+		t.Fatalf("diff: status %d\n%s", code, body)
+	}
+	var d diffResponse
+	if err := json.Unmarshal(body, &d); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if d.BaseHead != head || d.Worktree != e.repo || d.WorktreeSource != "recorded at settle" {
+		t.Errorf("diff meta: base=%q wt=%q src=%q", d.BaseHead, d.Worktree, d.WorktreeSource)
+	}
+	if !strings.Contains(d.TrackedDiff, "file.txt") || !strings.Contains(d.TrackedDiff, "+world") {
+		t.Errorf("tracked_diff missing the modification:\n%s", d.TrackedDiff)
+	}
+	byPath := map[string]untrackedFile{}
+	for _, u := range d.Untracked {
+		byPath[u.Path] = u
+	}
+	if u, ok := byPath["note.txt"]; !ok || u.Kind != "text" || u.Content != "new file\n" {
+		t.Errorf("note.txt: %+v", u)
+	}
+	if u, ok := byPath["blob.bin"]; !ok || u.Kind != "binary" || u.Content != "" {
+		t.Errorf("blob.bin: %+v", u)
+	}
+	if u, ok := byPath["big.txt"]; !ok || u.Kind != "text" || !u.Truncated || len(u.Content) > 64*1024 {
+		t.Errorf("big.txt: kind=%q truncated=%v len=%d", u.Kind, u.Truncated, len(u.Content))
+	}
+	u, ok := byPath["link"]
+	if !ok || u.Kind != "symlink" || u.Target != "/etc/passwd" {
+		t.Fatalf("link: %+v, want symlink -> /etc/passwd", u)
+	}
+	if strings.Contains(u.Content, "root:") {
+		t.Errorf("symlink was followed: content leaks /etc/passwd")
+	}
+	// Selector by call path (percent-encoded slashes stay one segment).
+	esc := url.PathEscape("main/implement0")
+	if code, _, _ := webGet(t, srv, "/api/runs/run-diff/calls/"+esc+"/diff"); code != 200 {
+		t.Errorf("path selector: status %d, want 200", code)
+	}
+	// A call with no worktree: 404.
+	if code, _, _ := webGet(t, srv, "/api/runs/run-diff/calls/h2/diff"); code != http.StatusNotFound {
+		t.Errorf("no-worktree call: status %d, want 404", code)
+	}
+	// Unknown call: 404.
+	if code, _, _ := webGet(t, srv, "/api/runs/run-diff/calls/nope/diff"); code != http.StatusNotFound {
+		t.Errorf("unknown call: status %d, want 404", code)
+	}
+	_ = id
+}
+
+// TestWebCallReport: the settled report file wins, with the settle line's
+// value and verify; a call with no herder run yet reports cleanly.
+func TestWebCallReport(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	dir := webCraftRun(t, e, "run-rep", &meta{Status: "ok", ScriptName: "council.star", Repo: e.repo},
+		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k1","path":"main/a0","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"r1","phase":"review"}`,
+		`{"type":"settle","time":"2026-01-01T00:01:00Z","key":"k1","path":"main/a0","attempt":1,"status":"ok","run_ref":"h1","value":{"verdict":"changes_requested","findings":[{"id":"F1","severity":"P1","blocking":true,"location":"a.go:1","summary":"x"}]},"report":"report.md","error":"","verify":{"verdict":"pass","scope_ok":true,"checks":[{"cmd":"go test ./...","exit_code":0,"passed":true}]}}`,
+		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k2","path":"main/a1","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"r2","phase":"review"}`,
+	)
+	mustWrite(t, filepath.Join(dir, "report.md"), []byte("## Verdict\n\nChanges requested.\n"))
+	srv := webTestServer(t, e)
+
+	code, _, body := webGet(t, srv, "/api/runs/run-rep/calls/h1/report")
+	if code != 200 {
+		t.Fatalf("report: status %d\n%s", code, body)
+	}
+	var r reportResponse
+	if err := json.Unmarshal(body, &r); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if r.Source != "settled" || r.Markdown != "## Verdict\n\nChanges requested.\n" {
+		t.Errorf("report: source=%q markdown=%q", r.Source, r.Markdown)
+	}
+	var val struct {
+		Findings []struct {
+			ID       string `json:"id"`
+			Blocking bool   `json:"blocking"`
+		} `json:"findings"`
+	}
+	if err := json.Unmarshal(r.Value, &val); err != nil || len(val.Findings) != 1 || val.Findings[0].ID != "F1" || !val.Findings[0].Blocking {
+		t.Errorf("value: %s (err %v)", r.Value, err)
+	}
+	var ver struct {
+		Verdict string `json:"verdict"`
+		Checks  []struct {
+			Cmd    string `json:"cmd"`
+			Passed bool   `json:"passed"`
+		} `json:"checks"`
+	}
+	if err := json.Unmarshal(r.Verify, &ver); err != nil || ver.Verdict != "pass" || len(ver.Checks) != 1 || !ver.Checks[0].Passed {
+		t.Errorf("verify: %s (err %v)", r.Verify, err)
+	}
+	// A dispatched call with no herder run yet: clean 200, no report.
+	code, _, body = webGet(t, srv, "/api/runs/run-rep/calls/main%2Fa1/report")
+	if code != 200 {
+		t.Fatalf("queued report: status %d", code)
+	}
+	if err := json.Unmarshal(body, &r); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if r.Source != "none" || r.Markdown != "" || r.Message == "" {
+		t.Errorf("queued report: source=%q markdown=%q message=%q", r.Source, r.Markdown, r.Message)
+	}
+}
+
+// TestWebCallTail: no_stream for a call with no herder run, for an unknown
+// herder run, and real lines when the herder answers a stream; bad lines
+// values are 400.
+func TestWebCallTail(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	webCraftRun(t, e, "run-tail", &meta{Status: "running", ScriptName: "w.star", Repo: e.repo},
+		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k1","path":"main/a0","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"r1"}`,
+		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k2","path":"main/a1","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"r2"}`,
+		obsSettle("k2", "main/a1", "2026-01-01T00:01:00Z", 1, "ok", "h-unknown", ""),
+	)
+	// The stub answers status with a scripted stream for h-stream.
+	sc := herdertest.Scenario{Rules: []herdertest.Rule{{
+		Cmd:      "status",
+		Match:    map[string]string{"run": "h-stream"},
+		Envelope: json.RawMessage(`{"ok":true,"data":{"tail":{"lines":["{\"time\":\"12:00:00\",\"type\":\"tool\",\"summary\":\"bash ls\"}"]}},"error":null}`),
+	}}}
+	t.Setenv("DROVER_STUB_SCENARIO", herdertest.WriteScenario(t, t.TempDir(), sc))
+	webCraftRun(t, e, "run-tail2", &meta{Status: "running", ScriptName: "w.star", Repo: e.repo},
+		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k3","path":"main/a2","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"r3"}`,
+		obsSettle("k3", "main/a2", "2026-01-01T00:01:00Z", 1, "ok", "h-stream", ""),
+	)
+	srv := webTestServer(t, e)
+
+	// No herder run yet (dispatched, never settled): clean no_stream.
+	code, _, body := webGet(t, srv, "/api/runs/run-tail/calls/main%2Fa0/tail")
+	if code != 200 {
+		t.Fatalf("tail: status %d", code)
+	}
+	var tr tailResponse
+	if err := json.Unmarshal(body, &tr); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !tr.NoStream || tr.Message == "" || len(tr.Lines) != 0 || tr.CallPath != "main/a0" {
+		t.Errorf("no-run tail: %+v", tr)
+	}
+	// Unknown herder run: the stub's not_found becomes a clean no_stream.
+	code, _, body = webGet(t, srv, "/api/runs/run-tail/calls/h-unknown/tail")
+	if code != 200 {
+		t.Fatalf("unknown herder run tail: status %d", code)
+	}
+	if err := json.Unmarshal(body, &tr); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !tr.NoStream || tr.Message == "" {
+		t.Errorf("unknown-run tail: %+v", tr)
+	}
+	// Scripted stream: real lines come through.
+	code, _, body = webGet(t, srv, "/api/runs/run-tail2/calls/h-stream/tail?lines=120")
+	if code != 200 {
+		t.Fatalf("stream tail: status %d\n%s", code, body)
+	}
+	if err := json.Unmarshal(body, &tr); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if tr.NoStream || len(tr.Lines) != 1 || !strings.Contains(tr.Lines[0], "bash ls") {
+		t.Errorf("stream tail: %+v", tr)
+	}
+	if tr.State != "ok" || tr.HerderRunID != "h-stream" {
+		t.Errorf("stream tail meta: state=%q herder=%q", tr.State, tr.HerderRunID)
+	}
+	// Bad lines values.
+	for _, q := range []string{"?lines=0", "?lines=abc", "?lines=1001"} {
+		if code, _, _ := webGet(t, srv, "/api/runs/run-tail2/calls/h-stream/tail"+q); code != http.StatusBadRequest {
+			t.Errorf("tail%s: status %d, want 400", q, code)
+		}
+	}
+	// Unknown call: 404.
+	if code, _, _ := webGet(t, srv, "/api/runs/run-tail/calls/nope/tail"); code != http.StatusNotFound {
+		t.Errorf("unknown call: status %d, want 404", code)
+	}
+}
+
+// ---- SSE ----
+
+// TestWebEventsSSE: the stream carries event: runs (plus snapshot and tail
+// when scoped) and exits cleanly when the client disconnects.
+func TestWebEventsSSE(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	liveID := webLiveRun(t, e, "run-sse")
+	srv := webTestServer(t, e)
+
+	readEvents := func(t *testing.T, path string, want []string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
+			t.Errorf("%s: Content-Type %q", path, ct)
+		}
+		if cc := resp.Header.Get("Cache-Control"); cc != "no-cache" {
+			t.Errorf("%s: Cache-Control %q", path, cc)
+		}
+		if x := resp.Header.Get("X-Accel-Buffering"); x != "no" {
+			t.Errorf("%s: X-Accel-Buffering %q", path, x)
+		}
+		seen := map[string]bool{}
+		var runsData string
+		sc := bufio.NewScanner(resp.Body)
+		for sc.Scan() {
+			ln := sc.Text()
+			if strings.HasPrefix(ln, "event: ") {
+				seen[strings.TrimPrefix(ln, "event: ")] = true
+			}
+			if strings.HasPrefix(ln, "data: ") && strings.Contains(ln, liveID) {
+				runsData = ln
+			}
+			all := true
+			for _, w := range want {
+				if !seen[w] {
+					all = false
+				}
+			}
+			if all && runsData != "" {
+				break
+			}
+		}
+		for _, w := range want {
+			if !seen[w] {
+				t.Errorf("%s: never saw event %q (saw %v)", path, w, seen)
+			}
+		}
+		if runsData == "" {
+			t.Errorf("%s: no data line naming the live run", path)
+		}
+		// Cancelling the request context must end the handler cleanly.
+		cancel()
+		done := make(chan struct{})
+		go func() {
+			io.Copy(io.Discard, resp.Body)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Errorf("%s: stream did not end after cancel", path)
+		}
+	}
+
+	readEvents(t, "/api/events", []string{"runs"})
+	readEvents(t, "/api/events?run="+liveID, []string{"runs", "snapshot"})
+	readEvents(t, "/api/events?run="+liveID+"&call=h1", []string{"runs", "snapshot", "tail"})
+	// An invalid run scope is refused before streaming.
+	if code, _, _ := webGet(t, srv, "/api/events?run=..%2Fescape"); code != http.StatusBadRequest {
+		t.Errorf("bad run scope: status %d, want 400", code)
+	}
+}
+
+// ---- CLI ----
+
+// TestWebCLIArgs: the web subcommand validates --port before binding anything.
+// Port 0 (ephemeral) is accepted — proven live, since a valid port blocks.
+func TestWebCLIArgs(t *testing.T) {
+	for _, args := range [][]string{{"--port", "abc"}, {"--port", "65536"}, {"--port", "-1"}} {
+		var stdout, stderr strings.Builder
+		if code := cmdWeb(args, &stdout, &stderr); code != 2 {
+			t.Errorf("cmdWeb %v: exit %d, want 2 (stderr %q)", args, code, stderr.String())
+		}
+	}
+	var stdout, stderr strings.Builder
+	if code := cmdWeb([]string{"--help"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "Usage:") {
+		t.Errorf("cmdWeb --help: exit %d stdout %q", code, stdout.String())
+	}
+}
