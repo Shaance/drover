@@ -136,12 +136,16 @@ func (t *Table) ResolveLimit(alias string, route engine.Route, gw GatewayLimitsC
 		lim, explicit = t.limits[route.Model]
 	}
 	gwName := lim.GatewayModel
+	gwExecutors := t.gateway.Executors
+	if gwExecutors == nil && len(gw.Models) > 0 {
+		gwExecutors = []string{"vibe"}
+	}
 	if explicit {
 		eff.Source = "routes"
 		eff.MaxConcurrent, eff.RPMLimit, eff.LaunchIntervalMs = lim.MaxConcurrent, lim.RPMLimit, lim.LaunchIntervalMs
 		// An explicit entry that names no rpm_limit still inherits the
 		// gateway's advertised RPM for its upstream model.
-		if eff.RPMLimit == 0 && slices.Contains(t.gateway.Executors, route.Executor) {
+		if eff.RPMLimit == 0 && slices.Contains(gwExecutors, route.Executor) {
 			if name, info, _, ok := matchGateway(gw.Models, lim.GatewayModel, route.Model, alias); ok {
 				eff.RPMLimit = info.RPMLimit
 				if gwName == "" {
@@ -149,8 +153,8 @@ func (t *Table) ResolveLimit(alias string, route engine.Route, gw GatewayLimitsC
 				}
 			}
 		}
-	} else if slices.Contains(t.gateway.Executors, route.Executor) {
-		if name, info, conservative, ok := matchGateway(gw.Models, "", route.Model, alias); ok {
+	} else if slices.Contains(gwExecutors, route.Executor) {
+		if name, info, conservative, ok := matchGateway(gw.Models, "", route.Model, alias); ok && info.RPMLimit > 0 {
 			eff.Source, gwName = "gateway", name
 			if conservative {
 				eff.Source = "gateway (min)"
@@ -207,6 +211,9 @@ func matchGateway(models map[string]GatewayModelInfo, gatewayModel, routeModel, 
 				continue
 			}
 			rpm := models[gwName].RPMLimit
+			if rpm <= 0 {
+				continue
+			}
 			distinct[rpm] = true
 			if best == "" || rpm < minRPM {
 				best, minRPM = gwName, rpm
@@ -264,17 +271,66 @@ func ReadGatewayLimitsCache(stateDir string) GatewayLimitsCache {
 	return c
 }
 
-// gatewayModelInfoEntry is one data[] entry of GET <root>/model/info. The
-// advertised limits sit on the entry or, in LiteLLM's own reply, nested
-// under model_info; both shapes decode.
+// gatewayModelInfoEntry is one data[] entry of GET <root>/model/info.
+// Standard LiteLLM proxies report per-key limits under litellm_params
+// (default_api_key_rpm_limit / rpm); custom proxies may also place rpm_limit
+// at the top level or under model_info.
 type gatewayModelInfoEntry struct {
-	ModelName string `json:"model_name"`
-	RPMLimit  int    `json:"rpm_limit"`
-	TPMLimit  int    `json:"tpm_limit"`
+	ModelName     string `json:"model_name"`
+	RPMLimit      int    `json:"rpm_limit"`
+	TPMLimit      int    `json:"tpm_limit"`
+	LiteLLMParams struct {
+		DefaultAPIKeyRPM int `json:"default_api_key_rpm_limit"`
+		DefaultAPIKeyTPM int `json:"default_api_key_tpm_limit"`
+		RPM              int `json:"rpm"`
+		TPM              int `json:"tpm"`
+	} `json:"litellm_params"`
 	ModelInfo struct {
 		RPMLimit int `json:"rpm_limit"`
 		TPMLimit int `json:"tpm_limit"`
+		RPM      int `json:"rpm"`
+		TPM      int `json:"tpm"`
 	} `json:"model_info"`
+}
+
+func (e gatewayModelInfoEntry) effectiveLimits() GatewayModelInfo {
+	// Per-key limit is the caller's actual ceiling; fall back to model-level
+	// limits when no per-key limit is advertised.
+	rpm := e.LiteLLMParams.DefaultAPIKeyRPM
+	if rpm <= 0 {
+		rpm = firstPositive(e.RPMLimit, e.ModelInfo.RPMLimit, e.LiteLLMParams.RPM, e.ModelInfo.RPM)
+	}
+	tpm := e.LiteLLMParams.DefaultAPIKeyTPM
+	if tpm <= 0 {
+		tpm = firstPositive(e.TPMLimit, e.ModelInfo.TPMLimit, e.LiteLLMParams.TPM, e.ModelInfo.TPM)
+	}
+	return GatewayModelInfo{RPMLimit: rpm, TPMLimit: tpm}
+}
+
+func firstPositive(vals ...int) int {
+	for _, v := range vals {
+		if v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+func mergeGatewayInfo(prev, next GatewayModelInfo) GatewayModelInfo {
+	return GatewayModelInfo{
+		RPMLimit: minPositive(prev.RPMLimit, next.RPMLimit),
+		TPMLimit: minPositive(prev.TPMLimit, next.TPMLimit),
+	}
+}
+
+func minPositive(a, b int) int {
+	if a <= 0 {
+		return b
+	}
+	if b <= 0 {
+		return a
+	}
+	return min(a, b)
 }
 
 // DiscoverGatewayLimits returns the gateway's advertised per-model limits,
@@ -351,6 +407,9 @@ func fetchGatewayModels(ctx context.Context, root, apiKeyEnv string) (map[string
 		return nil, fmt.Errorf("gateway model/info: %v", err)
 	}
 	req.Header.Set("Accept", "application/json")
+	if apiKeyEnv == "" {
+		apiKeyEnv = "LITELLM_API_KEY"
+	}
 	if key := os.Getenv(apiKeyEnv); key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
@@ -384,10 +443,11 @@ func fetchGatewayModels(ctx context.Context, root, apiKeyEnv string) (map[string
 		if e.ModelName == "" {
 			continue
 		}
-		models[e.ModelName] = GatewayModelInfo{
-			RPMLimit: max(e.RPMLimit, e.ModelInfo.RPMLimit),
-			TPMLimit: max(e.TPMLimit, e.ModelInfo.TPMLimit),
+		info := e.effectiveLimits()
+		if prev, exists := models[e.ModelName]; exists {
+			info = mergeGatewayInfo(prev, info)
 		}
+		models[e.ModelName] = info
 	}
 	return models, nil
 }

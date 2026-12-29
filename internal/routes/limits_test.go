@@ -404,6 +404,49 @@ func TestSlotKeySanitizedAndStable(t *testing.T) {
 	}
 }
 
+// TestGatewayDiscoveryLiteLLMParamsAndDefaults verifies real LiteLLM proxy
+// /model/info payloads (litellm_params.default_api_key_rpm_limit taking
+// precedence over deployment-wide rpm, multi-replica conservative merge,
+// default LITELLM_API_KEY auth when [gateway] is omitted, and zero-RPM skip).
+func TestGatewayDiscoveryLiteLLMParamsAndDefaults(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[
+			{"model_name":"provider/alpha","litellm_params":{"rpm":1440,"default_api_key_rpm_limit":60,"tpm":20000000}},
+			{"model_name":"provider/alpha","litellm_params":{"rpm":1440}},
+			{"model_name":"provider/beta","litellm_params":{"rpm":300}},
+			{"model_name":"other/alpha","litellm_params":{}}
+		]}`))
+	}))
+	defer srv.Close()
+	t.Setenv("LITELLM_BASE_URL", srv.URL)
+	t.Setenv("LITELLM_API_KEY", "sk-default-env-token")
+	stateDir := t.TempDir()
+
+	// Zero GatewayConfig (no [gateway] table in routes.toml) still authenticates via LITELLM_API_KEY.
+	gw, errStr := DiscoverGatewayLimits(context.Background(), GatewayConfig{}, stateDir, true)
+	if errStr != "" {
+		t.Fatalf("DiscoverGatewayLimits error: %s", errStr)
+	}
+	if gotAuth != "Bearer sk-default-env-token" {
+		t.Errorf("Authorization = %q, want default LITELLM_API_KEY bearer", gotAuth)
+	}
+	if got := gw.Models["provider/alpha"].RPMLimit; got != 60 {
+		t.Errorf("provider/alpha rpm = %d, want 60 (per-key wins over deployment rpm=1440)", got)
+	}
+	if got := gw.Models["provider/beta"].RPMLimit; got != 300 {
+		t.Errorf("provider/beta rpm = %d, want 300", got)
+	}
+	// ResolveLimit without [gateway] table still resolves vibe against cached models, skipping zero-RPM suffix matches.
+	tbl := &Table{byModel: map[string]entry{"alpha": {executor: "vibe", model: "alpha"}}}
+	eff := tbl.ResolveLimit("alpha", engine.Route{Executor: "vibe", Model: "alpha"}, gw)
+	if eff.RPMLimit != 60 || eff.MaxConcurrent != 6 || eff.Source != "gateway" {
+		t.Errorf("ResolveLimit(alpha) = %+v, want rpm=60 max_concurrent=6 source=gateway", eff)
+	}
+}
+
 func itoa(n int) string {
 	if n == 0 {
 		return "0"
