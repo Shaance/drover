@@ -365,7 +365,8 @@
         },
         landed: [{ packet_id: 'fix-kong-cli', commit: '96ea0b9e3cd5db7aaf87c9c4186c9d0d1d7fc7fd', target_ref: 'refs/heads/master', landed_at: ago(12), status: 'landed' }],
         has_result: true,
-        result_json: { ready: ['kong-cli-and-human-ux'], blocked: [], packets: [{ id: 'kong-cli-and-human-ux', verdict: 'ready', backlog_findings: 5 }] }
+        result_json: { ready: ['kong-cli-and-human-ux'], blocked: [], packets: [{ id: 'kong-cli-and-human-ux', verdict: 'ready', backlog_findings: 5 }] },
+        result_loaded: true
       },
 
       '20261228-232116-1ba8': {
@@ -418,7 +419,8 @@
           total_tokens: 5658051, total_cost_usd: 12.84, tokens_partial: false, cost_partial: false
         },
         landed: [], has_result: true,
-        result_json: { gate: 'block', members: ['gpt-6.3-astra', 'claude-opus-5-5-custom'], blocking_count: 3 }
+        result_json: { gate: 'block', members: ['gpt-6.3-astra', 'claude-opus-5-5-custom'], blocking_count: 3 },
+        result_loaded: true
       },
 
       '20261228-221438-a10a': {
@@ -619,21 +621,35 @@
       status: row.status, live: !!row.live, started: row.started, finished: row.finished,
       pin: prev?.meta?.pin || { Head: '' }
     };
-    const phases = row.phases || prev?.snapshot?.phases || [];
-    const snapshot = prev?.snapshot?.calls?.length
-      ? { ...prev.snapshot, status: row.status, alive: !!row.live, elapsed_s: row.elapsed_s ?? prev.snapshot.elapsed_s, phases: phases.length ? phases : prev.snapshot.phases }
-      : {
-          run_id: row.run_id, script: row.script, status: row.status, alive: !!row.live,
+    // A finished run's row carries only tier-1 meta fields (no phases, counts,
+    // slots from a journal read). Build its snapshot cleanly from the row
+    // alone; never spread a stale live snapshot's counts/slots/activity.
+    // A live run's row carries the full tier-2 projection; merge it over any
+    // previously loaded detail snapshot's calls.
+    const snapshot = row.live
+      ? {
+          ...(prev?.snapshot || {}),
+          run_id: row.run_id, script: row.script, status: row.status, alive: true,
           elapsed_s: row.elapsed_s ?? 0, slots_used: row.slots_used ?? 0, slots_cap: row.slots_cap ?? 0,
           counts: { queued: row.queued ?? 0, running: row.running ?? 0, correcting: row.correcting ?? 0, ok: row.done ?? 0, failed: row.failed ?? 0, verify_failed: 0, unresolved: 0, schema_null: 0 },
-          stalled: !!row.stalled, phases, calls: prev?.snapshot?.calls || [],
+          stalled: !!row.stalled, phases: row.phases || [],
+          calls: prev?.snapshot?.calls || [],
           total_tokens: row.total_tokens ?? null, total_cost_usd: row.total_cost_usd ?? null
+        }
+      : {
+          run_id: row.run_id, script: row.script, status: row.status, alive: false,
+          elapsed_s: row.elapsed_s ?? 0, slots_used: 0, slots_cap: 0,
+          counts: { queued: 0, running: 0, correcting: 0, ok: row.done ?? 0, failed: row.failed ?? 0, verify_failed: 0, unresolved: 0, schema_null: 0 },
+          stalled: false, phases: [], calls: [],
+          total_tokens: null, total_cost_usd: null
         };
     return {
       meta, plan: row.plan || prev?.plan || [], snapshot,
       landed: row.landed || prev?.landed || [],
       has_result: row.has_result ?? prev?.has_result ?? (row.status === 'ok' && !row.live),
-      result_json: prev?.result_json || null, summary: row
+      result_json: prev?.result_json ?? null,
+      result_loaded: prev?.result_loaded ?? false,
+      summary: row
     };
   }
 
@@ -662,10 +678,20 @@
     if (state.view === 'run' && state.runId === id) renderRunDetail();
   }
 
+  // tabCacheKey returns the shared liveCache key for a call's report/json
+  // data. Both tabs read the same /report endpoint, so they share one key.
+  // attempt and state are part of the key so an in-flight call refreshes
+  // automatically upon settlement (state changes => new key => refetch).
+  function tabCacheKey(runId, c, tab) {
+    const sel = c.herder_run_id || c.path;
+    const effective = (tab === 'json') ? 'report' : tab;
+    return `${runId}:${sel}:${c.attempt}:${c.state}:${effective}`;
+  }
+
   async function loadCallTabFromAPI(run, call, tab) {
     const sel = encodeURIComponent(call.herder_run_id || call.path);
     const base = `/api/runs/${encodeURIComponent(run.meta.run_id)}/calls/${sel}`;
-    const cacheKey = `${run.meta.run_id}:${call.key}:${tab}`;
+    const cacheKey = tabCacheKey(run.meta.run_id, call, tab);
     if (tab !== 'tail' && state.liveCache.has(cacheKey)) return state.liveCache.get(cacheKey);
     try {
       const url = tab === 'tail' ? `${base}/tail?lines=120` : tab === 'diff' ? `${base}/diff` : `${base}/report`;
@@ -704,6 +730,11 @@
       try {
         const p = JSON.parse(e.data), id = p?.meta?.run_id || state.runId;
         if (!id) return;
+        const prev = state.runs[id];
+        if (prev && prev.result_loaded) {
+          p.result_json = prev.result_json;
+          p.result_loaded = true;
+        }
         state.runs[id] = p;
         detectMotionTransitions();
         renderTopbar();
@@ -716,7 +747,8 @@
     es.addEventListener('tail', (e) => {
       try {
         if (state.drawer.open && state.drawer.tab === 'tail' && state.drawer.callKey) {
-          state.liveCache.set(`${state.runId}:${state.drawer.callKey}:tail`, JSON.parse(e.data));
+          const c = state.runs[state.runId]?.snapshot?.calls?.find((x) => x.key === state.drawer.callKey);
+          if (c) state.liveCache.set(tabCacheKey(state.runId, c, 'tail'), JSON.parse(e.data));
           renderDrawer();
         }
       } catch {}
@@ -815,19 +847,27 @@
     const seen = (s.phases || []).reduce((a, p) => a + p.seen, 0);
     const failed = (s.counts?.failed || 0) + (s.counts?.verify_failed || 0) + (s.counts?.unresolved || 0);
     if (run.landed?.length) return '<span class="outcome-cell outcome-ok">landed</span>';
-    if (failed > 0 || run.meta.status === 'error' || run.meta.status === 'orphaned') {
-      const cls = run.meta.status === 'orphaned' ? 'outcome-warn' : 'outcome-fail';
-      return `<span class="outcome-cell ${cls}">!${Math.max(1, failed)} ${run.meta.status === 'orphaned' ? 'interrupted' : 'failed'}</span>`;
+    if (run.meta.status === 'interrupted' || run.meta.status === 'orphaned') {
+      return `<span class="outcome-cell outcome-warn">!${Math.max(1, failed)} interrupted</span>`;
+    }
+    if (failed > 0 || run.meta.status === 'error') {
+      const label = run.meta.status === 'ok' ? 'partial / failed' : 'failed';
+      return `<span class="outcome-cell outcome-fail">!${Math.max(1, failed)} ${label}</span>`;
     }
     return `<span class="outcome-cell outcome-ok num">${done}/${seen || done}</span>`;
   }
 
   function filterRecentRuns() {
     const q = state.filters.q.trim().toLowerCase();
+    const runFailed = (r) => {
+      const s = r.snapshot;
+      return (s?.counts?.failed || 0) + (s?.counts?.verify_failed || 0) + (s?.counts?.unresolved || 0);
+    };
     return Object.values(state.runs).filter((r) => {
       if (r.meta.live) return false;
-      if (state.filters.status === 'ok' && r.meta.status !== 'ok') return false;
-      if (state.filters.status === 'failed' && !['error', 'failed', 'orphaned'].includes(r.meta.status)) return false;
+      const failed = runFailed(r);
+      if (state.filters.status === 'ok' && (r.meta.status !== 'ok' || failed > 0)) return false;
+      if (state.filters.status === 'failed' && !['error', 'failed', 'orphaned', 'interrupted'].includes(r.meta.status) && !(r.meta.status === 'ok' && failed > 0)) return false;
       return !q || `${runTitle(r)} ${r.meta.workflow} ${r.meta.repo_name}`.toLowerCase().includes(q);
     });
   }
@@ -1003,7 +1043,7 @@
           ${s.total_tokens != null ? `<div class="dh-stat"><span class="dh-stat-label">Tokens</span><span class="dh-stat-val">${fmtTok(s.total_tokens, s.tokens_partial)}</span></div>` : ''}
           ${s.total_cost_usd > 0 ? `<div class="dh-stat"><span class="dh-stat-label">Spend</span><span class="dh-stat-val">${fmtUSD(s.total_cost_usd, s.cost_partial)}</span></div>` : ''}
         </div>
-        ${r.landed?.length ? `<div class="callout ok"><span><strong>Landed</strong> on <code class="mono">${esc(r.landed[0].target_ref)}</code> at <code class="mono">${esc(r.landed[0].commit.slice(0, 7))}</code></span><button class="btn" id="copyCommit" type="button">Copy SHA</button></div>` : ''}
+        ${r.landed?.length ? `<div class="callout ok"><span><strong>Landed</strong> on <code class="mono">${esc(r.landed[0].target_ref)}</code> at <code class="mono">${esc(r.landed[0].commit ? r.landed[0].commit.slice(0, 7) : 'staged')}</code></span><button class="btn" id="copyCommit" type="button">Copy SHA</button></div>` : ''}
         ${showAction ? `<div class="callout warn"><span class="mono" style="font-size:12px">${esc(s.recommended_action)}</span><button class="btn" id="copyRec" type="button">Copy command</button></div>` : ''}
       </section>
       <div class="detail-grid">
@@ -1031,7 +1071,7 @@
       </div>`;
 
     document.getElementById('copyRunId')?.addEventListener('click', () => copyText(r.meta.run_id, 'run ID'));
-    document.getElementById('copyCommit')?.addEventListener('click', () => copyText(r.landed[0].commit, 'commit SHA'));
+    document.getElementById('copyCommit')?.addEventListener('click', () => copyText(r.landed[0].commit || 'staged', 'commit SHA'));
     document.getElementById('copyRec')?.addEventListener('click', () => copyText(`drover status ${r.meta.run_id}`, 'CLI command'));
     document.getElementById('openRunResult')?.addEventListener('click', () => openRunResultDrawer(r));
     document.getElementById('resetPhase')?.addEventListener('click', () => { state.phaseFilter = null; renderRunDetail(); });
@@ -1139,9 +1179,10 @@
   async function openRunResultDrawer(run) {
     state.drawer = { ...state.drawer, open: true, mode: 'run-result', callKey: null, tab: 'json' };
     renderDrawer({ instantTab: true });
-    if (!DEMO_MODE && !run.result_json) {
+    if (!DEMO_MODE && !run.result_loaded) {
       try {
         run.result_json = await apiGet(`/api/runs/${encodeURIComponent(run.meta.run_id)}/result`);
+        run.result_loaded = true;
         renderDrawer();
       } catch (err) {
         document.getElementById('drawerBody').innerHTML = `<div class="phase-empty">Could not load result.json (${esc(err.message)}).</div>`;
@@ -1175,7 +1216,7 @@
       document.getElementById('drawerTitle').textContent = runTitle(r);
       document.getElementById('drawerMeta').innerHTML = `<span>${esc(r.meta.run_id)}</span>`;
       tabsEl.style.display = 'none';
-      if (!r.result_json) { body.innerHTML = '<div class="phase-empty">Loading result.json…</div>'; return; }
+      if (!r.result_loaded) { body.innerHTML = '<div class="phase-empty">Loading result.json…</div>'; return; }
       body.innerHTML = `
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
           <span style="font-size:12px;color:var(--ink-2)">Persisted run output</span>
@@ -1219,7 +1260,7 @@
 
   function renderTabTail(body, run, c) {
     if (!c.herder_run_id) { body.innerHTML = '<div class="phase-empty">Queued — no worker stream yet.</div>'; return; }
-    const apiData = state.liveCache.get(`${run.meta.run_id}:${c.key}:tail`);
+    const apiData = state.liveCache.get(tabCacheKey(run.meta.run_id, c, 'tail'));
     let evs = c._tail || [];
     if (!DEMO_MODE && apiData) {
       if (apiData.no_stream) { body.innerHTML = `<div class="phase-empty">${esc(apiData.message || 'Live stream unavailable.')}</div>`; return; }
@@ -1246,7 +1287,7 @@
   }
 
   function renderTabReport(body, run, c) {
-    const apiData = state.liveCache.get(`${run.meta.run_id}:${c.key}:report`);
+    const apiData = state.liveCache.get(tabCacheKey(run.meta.run_id, c, 'report'));
     const markdown = DEMO_MODE ? c._report : (apiData?.markdown || '');
     const findings = DEMO_MODE ? (c._findings || []) : (apiData?.value?.findings || []);
     let fHTML = '';
@@ -1329,7 +1370,7 @@
         }
       }
     } else {
-      const apiData = state.liveCache.get(`${run.meta.run_id}:${c.key}:diff`);
+      const apiData = state.liveCache.get(tabCacheKey(run.meta.run_id, c, 'diff'));
       if (apiData && !apiData.error) {
         diff = {
           base_head: apiData.base_head || '',
@@ -1400,7 +1441,7 @@
     .replace(/\b(func|type|struct|return|if|else|for|range|package|import|var|const|continue|break|nil|true|false)\b/g, '<span class="tok-kw">$1</span>');
 
   function renderTabJson(body, run, c) {
-    const apiData = state.liveCache.get(`${run.meta.run_id}:${c.key}:report`);
+    const apiData = state.liveCache.get(tabCacheKey(run.meta.run_id, c, 'json'));
     const verify = DEMO_MODE ? c._verify : apiData?.verify;
     const value = DEMO_MODE ? c._value : apiData?.value;
     const payload = {
@@ -1616,23 +1657,42 @@
   const initRun = params.get('run');
   const initCall = params.get('call');
   const initTab = params.get('tab');
+  // SPA deep link: /runs/<id> in the path opens that run directly.
+  let pathRun = null;
+  const pathMatch = location.pathname.match(/^\/runs\/([^/]+)$/);
+  if (pathMatch) {
+    try { pathRun = decodeURIComponent(pathMatch[1]); } catch { pathRun = null; }
+  }
+  const effectiveInitRun = initRun || pathRun;
   if (DEMO_MODE) {
-    if (initRun && state.runs[initRun]) {
-      openRun(initRun);
-      if (initCall) openCallDrawer(state.runs[initRun], initCall, initTab || undefined);
+    if (effectiveInitRun && state.runs[effectiveInitRun]) {
+      openRun(effectiveInitRun);
+      if (initCall) openCallDrawer(state.runs[effectiveInitRun], initCall, initTab || undefined);
     } else {
       renderOverview();
     }
     setInterval(tickSimulation, 1000);
   } else {
     loadRunsFromAPI().then(() => {
-      if (initRun && state.runs[initRun]) openRun(initRun);
-    }).catch(() => {
-      state.runs = buildSampleRuns();
-      detectMotionTransitions();
+      if (effectiveInitRun && state.runs[effectiveInitRun]) openRun(effectiveInitRun);
+    }).catch((err) => {
+      // Live mode: never silently substitute fake data. Show an honest
+      // error banner with a Retry button.
+      state.conn = 'reconnecting';
       renderTopbar();
-      if (initRun && state.runs[initRun]) openRun(initRun);
-      else renderOverview();
+      const app = document.getElementById('app');
+      app.innerHTML = `
+        <div class="callout warn" style="margin:24px auto;max-width:520px;display:flex;flex-direction:column;gap:12px;align-items:flex-start">
+          <strong>Could not load runs from the drover server.</strong>
+          <span style="font-size:13px;color:var(--ink-2)">${esc(err.message)}</span>
+          <button class="btn btn-primary" id="retryLoadRuns" type="button">Retry</button>
+        </div>`;
+      document.getElementById('retryLoadRuns')?.addEventListener('click', () => {
+        loadRunsFromAPI().then(() => {
+          if (effectiveInitRun && state.runs[effectiveInitRun]) openRun(effectiveInitRun);
+          else renderOverview();
+        }).catch(() => {});
+      });
     });
     connectSSE();
   }

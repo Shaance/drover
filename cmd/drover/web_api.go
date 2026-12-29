@@ -146,12 +146,38 @@ func (s *webServer) handleRuns(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, s.runsPayload(time.Now()))
 }
 
-// summarize projects one scan row into its API shape; a corrupt or vanished
-// run still lists with its tier-1 scan fields only.
+// summarize projects one scan row into its API shape. Live runs get a fresh
+// buildSnapshot (tier-2 journal read); finished runs are populated directly
+// from tier-1 meta.json with zero journal reads, so 1s SSE ticks stay fast
+// even with hundreds of historical runs. A corrupt or vanished run still
+// lists with its tier-1 scan fields only.
 func (s *webServer) summarize(row runRow, now time.Time) runSummary {
 	sum := runSummary{RunID: row.RunID, Repo: row.Repo, RepoName: repoBase(row.Repo),
 		Script: row.Script, Workflow: workflowDisplayName(row.Script), Status: row.Status,
 		Live: row.Live, Started: row.Started}
+	if !row.Live {
+		// Finished historical run: tier-1 meta.json only, zero journal reads.
+		dir := runDirPath(s.stateDir, row.RunID)
+		m, err := readMeta(dir)
+		if err != nil {
+			return sum
+		}
+		sum.Title = webRunTitle(m, dir)
+		sum.Finished = m.Finished
+		sum.Status = m.Status
+		if row.Done != nil {
+			sum.Done = *row.Done
+		}
+		if row.Failed != nil {
+			sum.Failed = *row.Failed
+		}
+		if row.ElapsedS != nil {
+			sum.ElapsedS = *row.ElapsedS
+		}
+		sum.HasResult = m.Status == "ok" && hasResultFile(dir)
+		sum.Landed, _ = readLandedForWeb(dir)
+		return sum
+	}
 	wr, err := s.loadWebRun(row.RunID, now)
 	if err != nil {
 		return sum
@@ -168,17 +194,9 @@ func (s *webServer) summarize(row runRow, now time.Time) runSummary {
 	sum.Stalled = snap.Stalled
 	sum.Phases = snap.Phases
 	sum.Plan = snap.Plan
-	sum.Landed, _ = readLanded(wr.dir)
+	sum.Landed, _ = readLandedForWeb(wr.dir)
 	for _, p := range snap.Phases {
 		sum.Done += p.Done
-	}
-	if !wr.live {
-		// A finished run's elapsed freezes at its stamped finish, as in ls.
-		fin, ferr := time.Parse(time.RFC3339Nano, m.Finished)
-		st, sterr := time.Parse(time.RFC3339Nano, m.Started)
-		if ferr == nil && sterr == nil {
-			sum.ElapsedS = round1(fin.Sub(st).Seconds())
-		}
 	}
 	return sum
 }
@@ -192,6 +210,22 @@ func (s *webServer) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, s.detailPayload(wr))
 }
 
+// readLandedForWeb returns only landed records with status == "landed",
+// never exposing "pending" crash intents as landed to the dashboard.
+func readLandedForWeb(runDir string) ([]landedRecord, error) {
+	recs, err := readLanded(runDir)
+	if err != nil {
+		return nil, err
+	}
+	out := recs[:0]
+	for _, r := range recs {
+		if r.Status == "landed" {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
 func (s *webServer) detailPayload(wr *webRun) runDetail {
 	m := wr.m
 	d := runDetail{
@@ -203,6 +237,6 @@ func (s *webServer) detailPayload(wr *webRun) runDetail {
 		Plan:      wr.snap.Plan,
 		HasResult: m.Status == "ok" && !wr.live && hasResultFile(wr.dir),
 	}
-	d.Landed, _ = readLanded(wr.dir)
+	d.Landed, _ = readLandedForWeb(wr.dir)
 	return d
 }

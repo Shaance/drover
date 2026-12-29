@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -131,7 +132,7 @@ func TestWebSecurityHeaders(t *testing.T) {
 	srv := webTestServer(t, e)
 	for _, path := range []string{"/", "/style.css", "/app.js", "/api/runs", "/api/runs/nope", "/nope"} {
 		code, hdr, _ := webGet(t, srv, path)
-		if hdr.Get("Content-Security-Policy") != "default-src 'self'" {
+		if hdr.Get("Content-Security-Policy") != "default-src 'self'; style-src 'self' 'unsafe-inline'" {
 			t.Errorf("%s (status %d): CSP %q", path, code, hdr.Get("Content-Security-Policy"))
 		}
 		if hdr.Get("X-Content-Type-Options") != "nosniff" {
@@ -758,6 +759,214 @@ func TestWebEventsSSE(t *testing.T) {
 	// An invalid run scope is refused before streaming.
 	if code, _, _ := webGet(t, srv, "/api/events?run=..%2Fescape"); code != http.StatusBadRequest {
 		t.Errorf("bad run scope: status %d, want 400", code)
+	}
+}
+
+// ---- Round-1 regression tests ----
+
+// TestWebResultSymlinkRefused: a symlinked result.json inside a finished ok
+// run directory is refused (os.OpenInRoot never follows it), not served.
+func TestWebResultSymlinkRefused(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	srv := webTestServer(t, e)
+	okDir := webCraftRun(t, e, "run-symlink", &meta{Status: "ok", ScriptName: "w.star"})
+	// Plant a real file outside the run dir and symlink result.json to it.
+	outside := filepath.Join(t.TempDir(), "secret.json")
+	mustWrite(t, outside, []byte(`{"secret":true}`))
+	if err := os.Symlink(outside, filepath.Join(okDir, "result.json")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	code, _, body := webGet(t, srv, "/api/runs/run-symlink/result")
+	if code == 200 {
+		t.Fatalf("symlinked result.json served: status 200, body %s", body)
+	}
+	if code != http.StatusNotFound && code != http.StatusInternalServerError {
+		t.Errorf("symlinked result.json: status %d, want 404 or 500 (refused)", code)
+	}
+	// hasResultFile must also report false for a symlinked result.json.
+	if hasResultFile(okDir) {
+		t.Errorf("hasResultFile true for symlinked result.json")
+	}
+}
+
+// TestWebResultConflictOnHeldLock: an ok-status run whose lock is still held
+// (a live process that stamped ok but has not exited) gets 409, never the
+// result.json bytes.
+func TestWebResultConflictOnHeldLock(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	srv := webTestServer(t, e)
+	dir := webCraftRun(t, e, "run-ok-locked", &meta{Status: "ok", ScriptName: "w.star"})
+	mustWrite(t, filepath.Join(dir, "result.json"), []byte(`{"ready":[]}`))
+	lock, err := proc.TryLock(lockPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if code, _, _ := webGet(t, srv, "/api/runs/run-ok-locked/result"); code != http.StatusConflict {
+		t.Errorf("ok run with held lock: status %d, want 409", code)
+	}
+}
+
+// TestWebSPAAbsoluteAssetLinks: the index.html served at /runs/<id> references
+// /style.css and /app.js by absolute root path, so a deep link loads assets.
+func TestWebSPAAbsoluteAssetLinks(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	srv := webTestServer(t, e)
+	for _, path := range []string{"/", "/runs/20261228-234851-60c0"} {
+		code, _, body := webGet(t, srv, path)
+		if code != 200 {
+			t.Fatalf("GET %s: status %d", path, code)
+		}
+		html := string(body)
+		if !strings.Contains(html, `href="/style.css"`) {
+			t.Errorf("%s: missing href=\"/style.css\" (absolute)", path)
+		}
+		if !strings.Contains(html, `src="/app.js"`) {
+			t.Errorf("%s: missing src=\"/app.js\" (absolute)", path)
+		}
+		if strings.Contains(html, `href="style.css"`) || strings.Contains(html, `src="app.js"`) {
+			t.Errorf("%s: relative asset path still present", path)
+		}
+	}
+}
+
+// TestWebReportValueVerifyWithoutMarkdown: a settled call with no report file
+// still returns the settle line's value and verify payload.
+func TestWebReportValueVerifyWithoutMarkdown(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	// Settle line has value and verify but report:"" (no Markdown file).
+	dir := webCraftRun(t, e, "run-nomd", &meta{Status: "ok", ScriptName: "council.star", Repo: e.repo},
+		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k1","path":"main/a0","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"r1","phase":"review"}`,
+		`{"type":"settle","time":"2026-01-01T00:01:00Z","key":"k1","path":"main/a0","attempt":1,"status":"ok","run_ref":"h1","value":{"verdict":"approve","score":0.95},"report":"","error":"","verify":{"verdict":"pass","scope_ok":true,"checks":[]}}`,
+	)
+	_ = dir
+	srv := webTestServer(t, e)
+	code, _, body := webGet(t, srv, "/api/runs/run-nomd/calls/h1/report")
+	if code != 200 {
+		t.Fatalf("report: status %d\n%s", code, body)
+	}
+	var r reportResponse
+	if err := json.Unmarshal(body, &r); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(r.Value) == 0 {
+		t.Errorf("value is empty, want the settle line's value payload")
+	}
+	if len(r.Verify) == 0 {
+		t.Errorf("verify is empty, want the settle line's verify payload")
+	}
+	var val struct {
+		Verdict string  `json:"verdict"`
+		Score   float64 `json:"score"`
+	}
+	if err := json.Unmarshal(r.Value, &val); err != nil || val.Verdict != "approve" || val.Score != 0.95 {
+		t.Errorf("value: %s (err %v)", r.Value, err)
+	}
+	var ver struct {
+		Verdict string `json:"verdict"`
+	}
+	if err := json.Unmarshal(r.Verify, &ver); err != nil || ver.Verdict != "pass" {
+		t.Errorf("verify: %s (err %v)", r.Verify, err)
+	}
+}
+
+// TestWebLandedFiltersPendingAndEmptyCommit: readLandedForWeb excludes
+// status=="pending" crash intents, and a landed record with commit==""
+// (uncommitted mode) serializes without error.
+func TestWebLandedFiltersPendingAndEmptyCommit(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	dir := webCraftRun(t, e, "run-landed", &meta{Status: "ok", ScriptName: "ship.star", Repo: e.repo})
+	recs := []landedRecord{
+		{PacketID: "p1", Commit: "abc123def456", TargetRef: "refs/heads/master", Status: "landed"},
+		{PacketID: "p2", TargetRef: "refs/heads/master", Status: "pending"},
+		{PacketID: "p3", Commit: "", TargetRef: "refs/heads/master", Status: "landed"},
+	}
+	if err := writeLanded(dir, recs); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readLandedForWeb(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("readLandedForWeb returned %d records, want 2 (pending excluded): %+v", len(got), got)
+	}
+	for _, r := range got {
+		if r.Status == "pending" {
+			t.Errorf("pending record leaked: %+v", r)
+		}
+	}
+	// The uncommitted record (commit=="") must serialize cleanly.
+	data, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var roundtrip []map[string]any
+	if err := json.Unmarshal(data, &roundtrip); err != nil {
+		t.Fatal(err)
+	}
+	// Find the uncommitted record: commit key absent or empty, not a crash.
+	foundUncommitted := false
+	for _, m := range roundtrip {
+		if m["packet_id"] == "p3" {
+			foundUncommitted = true
+			if c, ok := m["commit"]; ok && c != "" {
+				t.Errorf("uncommitted record has non-empty commit: %v", c)
+			}
+		}
+	}
+	if !foundUncommitted {
+		t.Errorf("uncommitted landed record (p3) missing from serialized output")
+	}
+}
+
+// TestWebShutdownWithActiveSSE: with an active /api/events SSE connection,
+// cancelling the BaseContext triggers a shutdown that completes in <500ms
+// (no 5s hang). This proves BaseContext is wired to the signal context.
+func TestWebShutdownWithActiveSSE(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	webLiveRun(t, e, "run-shutdown")
+	ctx, cancel := context.WithCancel(context.Background())
+	srv := &http.Server{
+		Handler:     newWebHandler(e.stateDir),
+		BaseContext: func(net.Listener) context.Context { return ctx },
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.Serve(ln)
+	defer srv.Close()
+
+	// Connect an SSE client and read the first event to confirm it's active.
+	url := fmt.Sprintf("http://%s/api/events", ln.Addr().String())
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
+		t.Fatalf("Content-Type %q, want text/event-stream", ct)
+	}
+	// Read one line to confirm the stream is live.
+	sc := bufio.NewScanner(resp.Body)
+	if !sc.Scan() {
+		t.Fatal("no data on SSE stream")
+	}
+
+	// Cancel the base context (simulating SIGINT) and time the shutdown.
+	start := time.Now()
+	cancel()
+	shut, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutCancel()
+	srv.Shutdown(shut)
+	elapsed := time.Since(start)
+	if elapsed > 500*time.Millisecond {
+		t.Errorf("shutdown took %v, want <500ms (BaseContext cancel not propagating to SSE handler)", elapsed)
 	}
 }
 

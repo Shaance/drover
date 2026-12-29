@@ -71,7 +71,7 @@ func (s *webServer) handleTail(w http.ResponseWriter, r *http.Request) {
 }
 
 // buildTail answers one call's bounded live tail through the run's recorded
-// herder; a queued call or empty stream is a clean no_stream, never an error.
+// herder; a queued call or empty stream is a clean no_stream.
 func (s *webServer) buildTail(wr *webRun, c *callView, lines int) tailResponse {
 	resp := tailResponse{CallPath: c.Path, HerderRunID: c.HerderRunID, State: string(c.State), Lines: []string{}}
 	if c.HerderRunID == "" {
@@ -104,12 +104,13 @@ func (s *webServer) handleReport(w http.ResponseWriter, r *http.Request) {
 
 // buildReport answers the settled report first (the journal's recorded file,
 // read contained inside the run dir), else the live herder report; value and
-// verify come from the call's headline settle line.
+// verify ALWAYS come from the headline settle line when one exists.
 func (s *webServer) buildReport(wr *webRun, c *callView) reportResponse {
 	resp := reportResponse{CallPath: c.Path, Source: "none"}
+	value, verify := settlePayload(wr.dir, c)
+	resp.Value, resp.Verify = value, verify
 	if data := settledReport(wr.dir, c); data != nil {
 		resp.Source, resp.Markdown = "settled", string(data)
-		resp.Value, resp.Verify = settlePayload(wr.dir, c)
 		return resp
 	}
 	if c.HerderRunID == "" {
@@ -163,8 +164,8 @@ func settlePayload(runDir string, c *callView) (value, verify json.RawMessage) {
 }
 
 // handleDiff answers the call's worktree diff against the run's pinned HEAD:
-// the tracked diff plus every untracked file, read through os.OpenRoot so
-// symlinks are never followed and reads stay inside the worktree (64 KiB cap).
+// tracked diff plus untracked files, read through os.OpenRoot so symlinks are
+// never followed and reads stay inside the worktree (64 KiB cap).
 func (s *webServer) handleDiff(w http.ResponseWriter, r *http.Request) {
 	wr, c, ok := s.resolveCallHTTP(w, r)
 	if !ok {
@@ -221,9 +222,9 @@ func (s *webServer) handleDiff(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, resp)
 }
 
-// readUntracked reads one untracked file inside root: a symlink is reported
-// as its target (never followed), a binary flagged, text capped at 64 KiB.
-// Unreadable and non-regular files are skipped.
+// readUntracked reads one untracked file inside root: symlink reported as its
+// target (never followed), binary flagged, text capped at 64 KiB. Non-regular
+// files skipped; Stat and truncation come from the fd, not a stale Lstat.
 func readUntracked(root *os.Root, path string) (untrackedFile, bool) {
 	rel := filepath.FromSlash(path)
 	info, err := root.Lstat(rel)
@@ -244,16 +245,24 @@ func readUntracked(root *os.Root, path string) (untrackedFile, bool) {
 		if err != nil {
 			return untrackedFile{}, false
 		}
-		buf, rerr := io.ReadAll(io.LimitReader(f, 64*1024))
-		f.Close()
+		defer f.Close()
+		fi, serr := f.Stat()
+		if serr != nil || !fi.Mode().IsRegular() {
+			return untrackedFile{}, false
+		}
+		uf.Size = fi.Size()
+		buf, rerr := io.ReadAll(io.LimitReader(f, 64*1024+1))
 		if rerr != nil {
 			return untrackedFile{}, false
 		}
 		if bytes.IndexByte(buf, 0) >= 0 {
 			uf.Kind = "binary"
 		} else {
-			uf.Kind, uf.Content = "text", string(buf)
-			uf.Truncated = info.Size() > 64*1024
+			uf.Kind, uf.Truncated = "text", len(buf) > 64*1024
+			if uf.Truncated {
+				buf = buf[:64*1024]
+			}
+			uf.Content = string(buf)
 		}
 	}
 	return uf, true

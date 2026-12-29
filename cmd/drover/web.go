@@ -31,8 +31,7 @@ var (
 	errNoSuchRun = errors.New("no such run")
 )
 
-// webServer is the read-only localhost dashboard over the run store; nothing
-// here writes to the store.
+// webServer is the read-only localhost dashboard over the run store.
 type webServer struct{ stateDir string }
 
 func newWebHandler(stateDir string) http.Handler {
@@ -52,12 +51,11 @@ func newWebHandler(stateDir string) http.Handler {
 	return s.wrap(mux)
 }
 
-// wrap enforces the security boundaries on every route, asset and stream: the
-// security headers, loopback-only Host (DNS rebinding), GET/HEAD only, and no
-// ".." in the decoded path (ServeMux would redirect a traversal, not refuse it).
+// wrap enforces the security boundaries on every route: security headers,
+// loopback-only Host (DNS rebinding), GET/HEAD only, no ".." in the path.
 func (s *webServer) wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Security-Policy", "default-src 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		if !loopbackHost(r.Host) {
@@ -103,8 +101,7 @@ func (s *webServer) handleAsset(name, contentType string) http.HandlerFunc {
 	}
 }
 
-// cmdWeb serves the dashboard on 127.0.0.1 until SIGINT/SIGTERM, then shuts
-// down gracefully.
+// cmdWeb serves the dashboard on 127.0.0.1 until SIGINT/SIGTERM.
 func cmdWeb(args []string, stdout, stderr io.Writer) int {
 	var cli webCLI
 	if code := parseCommandArgs("web", args, &cli, stdout, stderr); code >= 0 {
@@ -131,10 +128,15 @@ func cmdWeb(args []string, stdout, stderr io.Writer) int {
 	if !cli.NoOpen {
 		openBrowser(url, stderr)
 	}
-	srv := &http.Server{Handler: newWebHandler(stateDir)}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	srv := &http.Server{
+		Handler:     newWebHandler(stateDir),
+		BaseContext: func(net.Listener) context.Context { return ctx },
+	}
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shut, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -143,6 +145,7 @@ func cmdWeb(args []string, stdout, stderr io.Writer) int {
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fail(stderr, 1, "drover web: %v", err)
 	}
+	<-shutdownDone
 	return 0
 }
 
@@ -157,7 +160,7 @@ func openBrowser(url string, stderr io.Writer) {
 }
 
 // handleResult serves a finished ok run's result.json verbatim; a live or
-// non-ok run gets 409 (never a stale result.json), a missing file 404.
+// non-ok run gets 409, a missing or symlinked file 404 (os.OpenInRoot).
 func (s *webServer) handleResult(w http.ResponseWriter, r *http.Request) {
 	m, dir, err := s.loadMeta(r.PathValue("id"))
 	if err != nil {
@@ -169,7 +172,7 @@ func (s *webServer) handleResult(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusConflict, fmt.Sprintf("run %s is %s; result.json is served for finished ok runs only", m.RunID, m.Status))
 		return
 	}
-	data, err := os.ReadFile(filepath.Join(dir, "result.json"))
+	f, err := os.OpenInRoot(dir, "result.json")
 	if err != nil {
 		code := http.StatusInternalServerError
 		if os.IsNotExist(err) {
@@ -178,19 +181,25 @@ func (s *webServer) handleResult(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, code, err.Error())
 		return
 	}
+	defer f.Close()
+	if fi, serr := f.Stat(); serr != nil || !fi.Mode().IsRegular() {
+		respondErr(w, http.StatusNotFound, "result.json is not a regular file")
+		return
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		respondErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(data)
 }
 
-// webRunTitle derives the human run title: meta.json's "title" when a newer
-// drover stamped one, else args.json's title, target or packet ids, else the
-// same "<workflow> on <repo>" fallback the client uses.
+// webRunTitle derives the human run title: meta.json's "title" when stamped,
+// else args.json's title/target/packet ids, else "<workflow> on <repo>".
 func webRunTitle(m *meta, runDir string) string {
-	var raw struct {
-		Title string `json:"title"`
-	}
-	if data, err := os.ReadFile(metaPath(runDir)); err == nil && json.Unmarshal(data, &raw) == nil && raw.Title != "" {
-		return raw.Title
+	if m.Title != "" {
+		return m.Title
 	}
 	var args struct {
 		Title   string `json:"title"`
@@ -240,7 +249,12 @@ func (s *webServer) runsPayload(now time.Time) runsPayload {
 }
 
 func hasResultFile(dir string) bool {
-	fi, err := os.Stat(filepath.Join(dir, "result.json"))
+	f, err := os.OpenInRoot(dir, "result.json")
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
 	return err == nil && fi.Mode().IsRegular()
 }
 
