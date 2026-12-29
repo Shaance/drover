@@ -170,7 +170,7 @@ func (h *host) implement(t *starlark.Thread, b *starlark.Builtin, args starlark.
 	if err != nil {
 		return nil, h.r.fail(fmt.Errorf("implement: %w", err))
 	}
-	call := DirectCall{Key: key, Path: path, Prompt: prompt, Label: opts.Label, Phase: opts.Phase, Route: route, Direct: spec}
+	call := DirectCall{Key: key, Path: path, Prompt: prompt, Label: opts.Label, Phase: opts.Phase, Model: opts.Model, Route: route, Direct: spec}
 	value, err := h.r.answerDirect(call, ts(t).scope)
 	if err != nil {
 		return nil, h.r.fail(err)

@@ -645,3 +645,109 @@ func TestMetaPhasesStampedAndCleared(t *testing.T) {
 	}
 	c.kill(t)
 }
+
+// TestSchedulingConfigNeverBumpsMetaVersion: a run whose routes.toml carries
+// [gateway] and [limits.<model>] tables keeps metaVersion 1, keeps its
+// routes snapshot byte-identical to a run without them, and its per-model
+// slot pool files live outside the run directory.
+func TestSchedulingConfigNeverBumpsMetaVersion(t *testing.T) {
+	t.Parallel()
+
+	run := func(t *testing.T, routesTOML string) (map[string]any, string) {
+		t.Helper()
+		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+		dir := filepath.Join(e.home, ".config", "drover")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "routes.toml"), []byte(routesTOML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		script := e.writeScript("one.star", oneAgentScript)
+		stdout, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1")
+		if code != 0 {
+			t.Fatalf("run exit %d\n%s", code, stderr)
+		}
+		return e.readMeta(t, e.runDir()), stdout
+	}
+	base := "[models.\"m1\"]\nexecutor = \"vibe\"\nmodel = \"m1\"\n"
+	withScheduling := base + `
+[gateway]
+base_url = "http://127.0.0.1:1"
+cache_ttl = "1h"
+
+[limits."m1"]
+max_concurrent = 2
+rpm_limit = 60
+`
+	plainMeta, plainOut := run(t, base)
+	schedMeta, schedOut := run(t, withScheduling)
+	if got := schedMeta["version"]; got != float64(1) {
+		t.Errorf("scheduling config bumped metaVersion to %v, want 1", got)
+	}
+	plainRoutes, _ := json.Marshal(plainMeta["routes"])
+	schedRoutes, _ := json.Marshal(schedMeta["routes"])
+	if string(plainRoutes) != string(schedRoutes) {
+		t.Errorf("meta.json routes snapshot changed by [limits]/[gateway]:\n plain %s\n  sched %s", plainRoutes, schedRoutes)
+	}
+	if plainOut != schedOut {
+		t.Errorf("result output changed by scheduling config: %q vs %q", plainOut, schedOut)
+	}
+	if _, leaked := schedMeta["limits"]; leaked {
+		t.Error("meta.json carries a limits key; scheduling must stay out of the run record")
+	}
+}
+
+// TestWaitReasonProjection: a queued progress event carrying a per-model wait
+// reason projects onto callView.WaitReason, the snapshot JSON adds the
+// additive wait_reason key only when set, and the text view glosses it while
+// an empty reason keeps the legacy line byte-identical.
+func TestWaitReasonProjection(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 1, 1, 0, 2, 0, 0, time.UTC)
+	build := func(reason string) *snapshot {
+		t.Helper()
+		runDir := t.TempDir()
+		rulesMeta(t, runDir, "run-1", "running", now.Add(-1*time.Minute), "")
+		q := `{"type":"queued","time":"2026-01-01T00:01:00Z","key":"k1","path":"main/a0","label":"a1","phase":"p","route":{"executor":"vibe","model":"alpha-model","effort":"","profile":""}`
+		if reason != "" {
+			q += `,"reason":"` + reason + `"`
+		}
+		rulesProgress(t, runDir, rulesStart(now.Add(-time.Minute)), q+"}")
+		return rulesBuild(t, runDir, "run-1", now, true)
+	}
+	legacy := build("")
+	cooled := build("cooldown")
+
+	if got := legacy.Calls[0].WaitReason; got != "" {
+		t.Errorf("legacy queued WaitReason = %q, want empty", got)
+	}
+	if got := cooled.Calls[0].WaitReason; got != "cooldown" {
+		t.Fatalf("cooldown queued WaitReason = %q, want cooldown", got)
+	}
+	// Additive omitempty: the idle snapshot JSON carries no wait_reason key.
+	if strings.Contains(rulesCallsJSON(t, legacy), "wait_reason") {
+		t.Errorf("legacy call JSON carries wait_reason: %s", rulesCallsJSON(t, legacy))
+	}
+	if !strings.Contains(rulesCallsJSON(t, cooled), `"wait_reason":"cooldown"`) {
+		t.Errorf("cooled call JSON missing wait_reason: %s", rulesCallsJSON(t, cooled))
+	}
+	// Text views: the empty reason keeps the legacy line, and the reason
+	// glosses the queued row.
+	legacyText := renderText(legacy, renderOpts{}, now)
+	if !strings.Contains(legacyText, "waiting for a slot\n") {
+		t.Errorf("legacy queued line changed:\n%s", legacyText)
+	}
+	if strings.Contains(legacyText, "model 429 cooldown") {
+		t.Errorf("legacy text gained a reason gloss:\n%s", legacyText)
+	}
+	cooledText := renderText(cooled, renderOpts{}, now)
+	if !strings.Contains(cooledText, "model 429 cooldown") {
+		t.Errorf("cooled text missing the cooldown gloss:\n%s", cooledText)
+	}
+	compact := renderText(cooled, renderOpts{Compact: true}, now)
+	if !strings.Contains(compact, "model 429 cooldown") {
+		t.Errorf("compact text missing the cooldown gloss:\n%s", compact)
+	}
+}

@@ -29,6 +29,18 @@ type Resolver interface {
 	Resolve(model, effort string) (Route, error)
 }
 
+// SlotLimiter is the optional cross-run per-model concurrency pool the engine
+// arbitrates against when Config.Limiter is set. alias is the script's
+// requested model name and route its resolved executor/model: a limit may be
+// keyed by either, so both travel together. TryAcquire must be non-blocking:
+// it returns a release func and ok true only when a slot is held. wait and
+// reason describe why the attempt cannot launch yet; the engine releases the
+// run-level cap slot before sleeping, so a saturated model never starves a
+// healthy one in a mixed swarm.
+type SlotLimiter interface {
+	TryAcquire(alias string, route Route) (release func(), wait time.Duration, reason string, ok bool, err error)
+}
+
 // Options are the agent() keyword options. Label, Phase and Artifact are not
 // part of the call key.
 type Options struct {
@@ -192,8 +204,11 @@ type DirectCall struct {
 	Reattached   bool
 	Prompt       string
 	Label, Phase string
-	Route        Route
-	Direct       DirectSpec
+	// Model is the script's requested model name (implement(model=...)), the
+	// alias a per-model limit may be keyed by.
+	Model  string
+	Route  Route
+	Direct DirectSpec
 	// OnLaunched is Call's hook, wired by the engine before RunDirect.
 	OnLaunched func(runRef string)
 }
@@ -263,6 +278,10 @@ type Config struct {
 	Exec          Executor
 	Routes        Resolver
 	Progress      io.Writer
+	// Limiter is the optional cross-run per-model slot pool. Nil disables
+	// per-model slots and cooldowns entirely: the engine then only honours
+	// the run-level Cap. Re-attached attempts never wait on it.
+	Limiter SlotLimiter
 	// DirectRepair enables the one-turn verify-repair of a failed direct
 	// call: a verify_failed outcome whose scope row passed on a runnable
 	// worktree gets one corrective turn through the executor's

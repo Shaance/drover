@@ -135,6 +135,9 @@ type callView struct {
 	CostUSD        *float64 `json:"cost_usd,omitempty"`
 	EffectiveModel string   `json:"effective_model,omitempty"`
 	UsageUnknown   string   `json:"usage_unknown,omitempty"`
+	// WaitReason is the queued call's per-model slot wait ("slots",
+	// "cooldown" or "pace"), additive omitempty from progress.jsonl.
+	WaitReason string `json:"wait_reason,omitempty"`
 
 	reqID        string    // herder request ID, for open/unresolved rows
 	supersededBy int       // attempt that superseded this one

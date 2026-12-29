@@ -30,6 +30,12 @@ type Config struct {
 	VerifyTermGrace time.Duration // SIGTERM grace before SIGKILL in verify reaping (default 2s when <= 0)
 	BootID          string        // current boot ID for verify PGID persistence
 	ExtraEnv        []string      // extra KEY=VALUE entries merged onto every child process env (tests)
+	// OnRateLimit is called when a settled failed or stopped call carries
+	// Herder's structured rate-limit signal (or the strict observation
+	// evidence fallback). alias is the script's requested model name and
+	// route its resolved executor/model: drover keys the per-model slot pool's
+	// cooldown by either, so both travel together. nil means no side effect.
+	OnRateLimit func(alias string, route engine.Route, retryAfter time.Duration)
 }
 
 type Backend struct {
@@ -180,7 +186,7 @@ func (b *Backend) Run(ctx context.Context, call engine.Call) (engine.Outcome, er
 	args := dispatchArgs(call.Route, call.Options.Label, id,
 		[]string{"--mode", "review", "--repo", b.cfg.Repo, "--brief", briefPath},
 		[]string{"--expected-head", b.cfg.ExpectedHead}, nil)
-	launch, out, err := b.launchAndWait(ctx, call.OnLaunched, call.DispatchedAt, dispatchLaunch(id, !call.Reattached), args, call.Options.Schema != nil)
+	launch, out, err := b.launchAndWaitRoute(ctx, call.OnLaunched, call.DispatchedAt, dispatchLaunch(id, !call.Reattached), args, call.Options.Schema != nil, call.Options.Model, call.Route)
 	if err != nil {
 		// The attempt stays open.
 		return engine.Outcome{}, err
@@ -216,11 +222,13 @@ func dispatchArgs(route engine.Route, label, id string, core, before, after []st
 	return args
 }
 
-// launchAndWait sends one keyed dispatch, registers the run, fires
+// launchAndWaitRoute sends one keyed dispatch, registers the run, fires
 // onLaunched and waits for settlement. A refused launch returns its failed
 // outcome with launch.failed set and nothing registered; a wait error
 // returns with the possibly-live run still registered so the resume lists it.
-func (b *Backend) launchAndWait(ctx context.Context, onLaunched func(runRef string), dispatchedAt time.Time, kind launchKind, args []string, allowEmptyReport bool) (launchReply, engine.Outcome, error) {
+// alias and route ride through only so a rate-limited settlement can record
+// its cooldown against the right model.
+func (b *Backend) launchAndWaitRoute(ctx context.Context, onLaunched func(runRef string), dispatchedAt time.Time, kind launchKind, args []string, allowEmptyReport bool, alias string, route engine.Route) (launchReply, engine.Outcome, error) {
 	launch, err := b.sendLaunch(ctx, kind, args)
 	if err != nil {
 		return launchReply{}, engine.Outcome{}, err
@@ -232,7 +240,7 @@ func (b *Backend) launchAndWait(ctx context.Context, onLaunched func(runRef stri
 	if onLaunched != nil {
 		onLaunched(launch.runID)
 	}
-	out, err := b.waitSettled(ctx, launch.runID, b.remaining(dispatchedAt), launch.replayed, launch.turn, allowEmptyReport)
+	out, err := b.waitSettledRoute(ctx, launch.runID, b.remaining(dispatchedAt), launch.replayed, launch.turn, allowEmptyReport, alias, route)
 	if err != nil {
 		return launch, engine.Outcome{}, err
 	}
@@ -266,7 +274,7 @@ func (b *Backend) Correct(ctx context.Context, call engine.Call, prev engine.Out
 	if call.OnLaunched != nil {
 		call.OnLaunched(launch.runID)
 	}
-	out, err := b.waitSettled(ctx, launch.runID, 10*time.Minute, false, launch.turn, call.Options.Schema != nil)
+	out, err := b.waitSettledRoute(ctx, launch.runID, 10*time.Minute, false, launch.turn, call.Options.Schema != nil, call.Options.Model, call.Route)
 	if err != nil {
 		return engine.Outcome{}, err
 	}

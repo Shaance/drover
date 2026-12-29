@@ -534,6 +534,7 @@
     prevStageStatus: new Map(), prevHeartbeat: new Map(),
     justDoneStages: new Set(), swappedHeartbeats: new Set(),
     liveCache: new Map(), diffCounts: new Map(), sse: null,
+    limits: null, limitsLoaded: false,
     drawer: { open: false, mode: 'call', callKey: null, tab: 'tail', resultTab: 'summary', tailRaw: false, findingFilter: 'all', highlightFile: null, diffRenderKey: null }
   };
 
@@ -697,7 +698,20 @@
     return res.json();
   }
 
+  // loadLimitsFromAPI reads the read-only /api/limits projection: the cached
+  // gateway limits plus the live per-model slot pool. A failure leaves the
+  // strip empty instead of failing the page.
+  async function loadLimitsFromAPI() {
+    try {
+      state.limits = await apiGet('/api/limits');
+    } catch {
+      state.limits = null;
+    }
+    state.limitsLoaded = true;
+  }
+
   async function loadRunsFromAPI() {
+    if (!state.limitsLoaded) await loadLimitsFromAPI();
     const data = await apiGet('/api/runs');
     const next = {};
     (data.runs || []).forEach((row) => { next[row.run_id] = normalizeRunSummary(row); });
@@ -770,6 +784,7 @@
         detectMotionTransitions();
         renderTopbar();
         if (state.view === 'overview') renderOverview({ preserveSearchFocus: true });
+        refreshLimitsStrip();
       } catch {}
     });
     es.addEventListener('snapshot', (e) => {
@@ -977,6 +992,42 @@
     });
   }
 
+  // visibleLimitRows keeps only models that are actually busy: active flock
+  // slots or a live 429 cooldown. An idle pool renders nothing at all.
+  function visibleLimitRows() {
+    const rows = state.limits?.models || [];
+    return rows.filter((m) => (m.active_slots || 0) > 0 || (m.cooldown_s || 0) > 0);
+  }
+
+  // refreshLimitsStrip re-reads /api/limits after a runs tick and repaints the
+  // overview only when the strip's content actually changed, so SSE stays
+  // quiet while the slot pool is idle.
+  async function refreshLimitsStrip() {
+    if (state.view !== 'overview') return;
+    const before = renderSlotsStrip();
+    await loadLimitsFromAPI();
+    if (state.view !== 'overview') return;
+    if (renderSlotsStrip() !== before) renderOverview({ preserveSearchFocus: true });
+  }
+
+  function renderSlotsStrip() {
+    const rows = visibleLimitRows();
+    if (!rows.length) return '';
+    const items = rows.map((m) => {
+      const cap = m.max_concurrent > 0 ? m.max_concurrent : '∞';
+      const rpm = m.rpm_limit > 0 ? `${m.rpm_limit} RPM` : '';
+      const cooldown = m.cooldown_s > 0 ? `<span class="slot-flag warn">${esc(m.cooldown_s)}s cooldown</span>` : '';
+      const r429 = m.recent_429s > 0 ? `<span class="slot-flag fail">${esc(m.recent_429s)} × 429</span>` : '';
+      return `<span class="slot-chip ${m.cooldown_s > 0 ? 'cooling' : ''}">
+        <span class="slot-model">${esc(m.model)}</span>
+        <span class="slot-count num">${esc(m.active_slots)}/${esc(cap)}</span>
+        ${rpm ? `<span class="slot-rpm num">${esc(rpm)}</span>` : ''}
+        ${cooldown}${r429}
+      </span>`;
+    }).join('');
+    return `<section class="slots-strip" aria-label="Model slots">${items}</section>`;
+  }
+
   function renderOverview(opts = {}) {
     const app = document.getElementById('app');
     const prevFocus = opts.preserveSearchFocus && document.activeElement?.id === 'fSearch';
@@ -1049,7 +1100,7 @@
         </div>
       </section>`;
 
-    app.innerHTML = liveHTML + recentHTML;
+    app.innerHTML = renderSlotsStrip() + liveHTML + recentHTML;
     wireRunOpeners(app);
 
     const search = document.getElementById('fSearch');

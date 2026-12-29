@@ -350,13 +350,25 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if !cli.Quiet {
 		fmt.Fprintf(stderr, "drover: run %s\n", runID)
 	}
-	return startAndExecute(m, runDir, table, deadline, verifyDeadline, script, argsJSON, modules, scriptRootDir, stdout, stderr, liveOpts{Plain: cli.Plain, Quiet: cli.Quiet})
+	// A failed gateway limit fetch is one non-fatal warning, never a stop:
+	// the run keeps going with whatever [limits.<model>] entries apply.
+	lim := newLimitsFor(table, stateDir, cli.NoGlobalCap)
+	if lim != nil && lim.Warning() != "" && !cli.Quiet {
+		fmt.Fprintf(stderr, "drover: warning: gateway limits unavailable: %s\n", lim.Warning())
+	}
+	return startAndExecute(m, runDir, table, deadline, verifyDeadline, script, argsJSON, modules, scriptRootDir, lim, stdout, stderr, liveOpts{Plain: cli.Plain, Quiet: cli.Quiet})
 }
 
 func cmdResume(args []string, stdout, stderr io.Writer) int {
 	var cli resumeCLI
 	if code := parseCommandArgs("resume", args, &cli, stdout, stderr); code >= 0 {
 		return code
+	}
+	// An invalid --deadline is a usage error before anything touches the run:
+	// no lock, no orphan handling, no meta write.
+	overrideDeadline, err := positiveDuration(cli.Deadline, "--deadline", 30*time.Minute, false)
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
 	}
 	stateDir, err := stateDir()
 	if err != nil {
@@ -376,10 +388,16 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, 1, "%v", err)
 	}
 	// The stored deadline is validated before anything else touches the run:
-	// no orphan handling, no meta write, no checkout read.
+	// no orphan handling, no meta write, no checkout read. An explicit
+	// --deadline override replaces it for this invocation and persists on the
+	// meta write below; it never bumps metaVersion (deadline is not replay
+	// or budget semantics).
 	deadline, err := positiveDuration(m.Deadline, "deadline", 0, true)
 	if err != nil {
 		return fail(stderr, 1, "%v", err)
+	}
+	if cli.Deadline != "" {
+		deadline = overrideDeadline
 	}
 	// The stored verify settings are validated with the deadline, before
 	// anything else touches the run. An absent verify_deadline or verify_cap
@@ -527,6 +545,9 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	m.MaxTokens = maxTokens
 	m.MaxUSD = maxUSD
 	m.Cap = capN
+	if cli.Deadline != "" {
+		m.Deadline = deadline.String()
+	}
 	// The version reflects the run's current semantics: 4 when the run is
 	// repair-capable (written by a v4 drover for an implement() script), 3
 	// when modules are pinned, 2 when budgets are set, 1 otherwise. It never
@@ -553,21 +574,32 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if err := writeMeta(runDir, m); err != nil {
 		return fail(stderr, 1, "writing meta.json: %v", err)
 	}
-	return startAndExecute(m, runDir, table, deadline, verifyDeadline, script, argsJSON, modules, "", stdout, stderr, liveOpts{})
+	lim := newLimitsFor(table, stateDir, cli.NoGlobalCap)
+	if lim != nil && lim.Warning() != "" {
+		fmt.Fprintf(stderr, "drover: warning: gateway limits unavailable: %s\n", lim.Warning())
+	}
+	return startAndExecute(m, runDir, table, deadline, verifyDeadline, script, argsJSON, modules, "", lim, stdout, stderr, liveOpts{})
 }
 
 // engineFor builds the herder backend and the engine config. startAndExecute
-// installs the live view into engCfg.Progress once the view exists.
-func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDeadline time.Duration, modules map[string][]byte, scriptRootDir string) (*herder.Backend, engine.Config) {
+// installs the live view into engCfg.Progress once the view exists. lim is the
+// optional per-model slot pool (nil when scheduling is unconfigured or
+// --no-global-cap disabled it): it feeds engine.Config.Limiter and herder's
+// OnRateLimit cooldown callback.
+func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDeadline time.Duration, modules map[string][]byte, scriptRootDir string, lim *limitsContext) (*herder.Backend, engine.Config) {
 	verifyCap := m.VerifyCap
 	if verifyCap <= 0 {
 		verifyCap = 1
 	}
-	backend := herder.New(herder.Config{
+	hcfg := herder.Config{
 		Bin: m.HerderBin, Repo: m.Repo, StateDir: m.HerderStateDir, RunID: m.RunID, RunDir: runDir,
 		ExpectedHead: m.Pin.Head, Deadline: deadline,
 		VerifyDeadline: verifyDeadline, VerifyCap: verifyCap, BootID: m.BootID,
-	}, func(ctx context.Context) error { return checkout.Verify(ctx, m.Repo, m.Pin) })
+	}
+	if lim != nil {
+		hcfg.OnRateLimit = lim.RecordRateLimit
+	}
+	backend := herder.New(hcfg, func(ctx context.Context) error { return checkout.Verify(ctx, m.Repo, m.Pin) })
 	cfg := engine.Config{
 		RunDir: runDir, WorkDir: m.Repo, Cap: m.Cap, MaxCalls: m.MaxCalls,
 		MaxTokens: m.MaxTokens, MaxUSD: m.MaxUSD,
@@ -582,6 +614,9 @@ func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDead
 		// calls implement()) may repair a failed verification, so a legacy
 		// v1/v2/v3 resume keeps settling verify_failed the way it always did.
 		DirectRepair: m.Version >= metaVersion,
+	}
+	if lim != nil {
+		cfg.Limiter = lim
 	}
 	if modules != nil {
 		// Module-bearing runs resolve @drover/ specifiers through the
@@ -598,8 +633,8 @@ func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDead
 // The backend comes first so its InFlight callback is installed before the
 // view's goroutine starts; the deferred Close is a no-op safety net because
 // execute closes the view itself before any final output.
-func startAndExecute(m *meta, runDir string, table *routes.Table, deadline, verifyDeadline time.Duration, script, argsJSON []byte, modules map[string][]byte, scriptRootDir string, stdout, stderr io.Writer, lv liveOpts) int {
-	backend, engCfg := engineFor(m, runDir, table, deadline, verifyDeadline, modules, scriptRootDir)
+func startAndExecute(m *meta, runDir string, table *routes.Table, deadline, verifyDeadline time.Duration, script, argsJSON []byte, modules map[string][]byte, scriptRootDir string, lim *limitsContext, stdout, stderr io.Writer, lv liveOpts) int {
+	backend, engCfg := engineFor(m, runDir, table, deadline, verifyDeadline, modules, scriptRootDir, lim)
 	view := newLiveView(stderr, runDir, m.RunID, backend.InFlight, lv)
 	defer view.Close()
 	engCfg.Progress = view

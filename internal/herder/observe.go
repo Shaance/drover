@@ -49,13 +49,35 @@ func (b *Backend) observe(ctx context.Context, o op, runID string, v any, extra 
 	return observerData(env, runErr, o.name, runID, v)
 }
 
-// waitSettled runs the read-only wait and the stop / fresh-read state machine
-// until a terminal state, then reads the report. A stop happens only for a
-// structured blocked or unknown state or a timed-out wait, and the state is
-// re-read after any stop. Every observation must name this attempt's turn;
-// notFound settles unresolved only for a replayed dispatch. allowEmptyReport
-// decides how a finished run with no usable report settles (see settledReport).
-func (b *Backend) waitSettled(ctx context.Context, runID string, timeout time.Duration, replayed bool, turn int, allowEmptyReport bool) (engine.Outcome, error) {
+// rateLimitSignal is the structured HTTP 429 signal gathered from one
+// herder wait or status reply.
+type rateLimitSignal struct {
+	limited    bool
+	retryAfter time.Duration
+}
+
+// signalOf folds a reply's rate-limit flag and retry-after seconds into the
+// signal settledReport consumes.
+func signalOf(limited bool, retryAfterSecs int) rateLimitSignal {
+	if !limited {
+		return rateLimitSignal{}
+	}
+	var after time.Duration
+	if retryAfterSecs > 0 {
+		after = time.Duration(retryAfterSecs) * time.Second
+	}
+	return rateLimitSignal{limited: true, retryAfter: after}
+}
+
+// waitSettledRoute runs the read-only wait and the stop / fresh-read state
+// machine until a terminal state, then reads the report. A stop happens only
+// for a structured blocked or unknown state or a timed-out wait, and the
+// state is re-read after any stop. Every observation must name this attempt's
+// turn; notFound settles unresolved only for a replayed dispatch.
+// allowEmptyReport decides how a finished run with no usable report settles
+// (see settledReport). alias and route are passed through only so a
+// rate-limited settlement can record its cooldown against the right model.
+func (b *Backend) waitSettledRoute(ctx context.Context, runID string, timeout time.Duration, replayed bool, turn int, allowEmptyReport bool, alias string, route engine.Route) (engine.Outcome, error) {
 	var w waitData
 	if err := b.observe(ctx, opWait, runID, &w, "--timeout", waitSeconds(timeout)); err != nil {
 		return engine.Outcome{}, err
@@ -74,9 +96,10 @@ func (b *Backend) waitSettled(ctx context.Context, runID string, timeout time.Du
 	if entry.Attempt != turn {
 		return engine.Outcome{}, fmt.Errorf("herder wait %s observed turn %d, want this attempt's turn %d; the attempt stays open", runID, entry.Attempt, turn)
 	}
+	limited, after := w.rateLimited()
 	switch entry.State {
 	case "finished", "stopped", "failed":
-		return b.settledReport(ctx, runID, entry.State, turn, allowEmptyReport)
+		return b.settledReport(ctx, runID, entry.State, turn, allowEmptyReport, alias, route, signalOf(limited, after))
 	case "blocked", "unknown":
 		// Stop, then re-read whatever the stop did.
 	default:
@@ -88,7 +111,7 @@ func (b *Backend) waitSettled(ctx context.Context, runID string, timeout time.Du
 	if err := b.stopRun(ctx, runID); err != nil {
 		return engine.Outcome{}, err
 	}
-	return b.freshRead(ctx, runID, turn, allowEmptyReport)
+	return b.freshRead(ctx, runID, turn, allowEmptyReport, alias, route)
 }
 
 // stopRun sends herder stop; its own failure is not fatal (the fresh read
@@ -101,7 +124,7 @@ func (b *Backend) stopRun(ctx context.Context, runID string) error {
 	return nil
 }
 
-func (b *Backend) freshRead(ctx context.Context, runID string, turn int, allowEmptyReport bool) (engine.Outcome, error) {
+func (b *Backend) freshRead(ctx context.Context, runID string, turn int, allowEmptyReport bool, alias string, route engine.Route) (engine.Outcome, error) {
 	var st statusData
 	if err := b.observe(ctx, opStatus, runID, &st); err != nil {
 		return engine.Outcome{}, err
@@ -109,9 +132,10 @@ func (b *Backend) freshRead(ctx context.Context, runID string, turn int, allowEm
 	if st.Outcome == "not_found" {
 		return engine.Outcome{}, fmt.Errorf("herder status %s: not_found after stop", runID)
 	}
+	limited, after := st.rateLimited()
 	switch st.Observation.State {
 	case "finished", "stopped", "failed":
-		return b.settledReport(ctx, runID, st.Observation.State, turn, allowEmptyReport)
+		return b.settledReport(ctx, runID, st.Observation.State, turn, allowEmptyReport, alias, route, signalOf(limited, after))
 	}
 	return engine.Outcome{}, fmt.Errorf("herder run %s is still %s after stop; the attempt stays open for the next resume", runID, st.Observation.State)
 }
@@ -125,8 +149,10 @@ func (b *Backend) freshRead(ctx context.Context, runID string, turn int, allowEm
 // the run; a direct call settles ok either way and proceeds to verify,
 // because a direct writer's deliverable is its worktree diff, not a report.
 // A stopped or failed run keeps its handling: a missing report is empty
-// evidence.
-func (b *Backend) settledReport(ctx context.Context, runID, state string, turn int, allowEmptyReport bool) (engine.Outcome, error) {
+// evidence. A stopped or failed run carrying the rate-limit signal prefixes
+// the outcome error with "rate_limited (HTTP 429): " and invokes
+// Config.OnRateLimit so the slot pool can cool the model down.
+func (b *Backend) settledReport(ctx context.Context, runID, state string, turn int, allowEmptyReport bool, alias string, route engine.Route, rl rateLimitSignal) (engine.Outcome, error) {
 	if err := b.checkPin(ctx); err != nil {
 		return engine.Outcome{}, fmt.Errorf("checkout pin: %w", err)
 	}
@@ -141,7 +167,14 @@ func (b *Backend) settledReport(ctx context.Context, runID, state string, turn i
 		}
 		return engine.OK(text, runID).WithUsage(usage), nil
 	case "stopped", "failed":
-		return engine.Failed(text, runID, fmt.Sprintf("herder run %s settled %s", runID, state)).WithUsage(usage), nil
+		errText := fmt.Sprintf("herder run %s settled %s", runID, state)
+		if rl.limited {
+			errText = "rate_limited (HTTP 429): " + errText
+			if b.cfg.OnRateLimit != nil {
+				b.cfg.OnRateLimit(alias, route, rl.retryAfter)
+			}
+		}
+		return engine.Failed(text, runID, errText).WithUsage(usage), nil
 	}
 	return engine.Outcome{}, fmt.Errorf("herder run %s settled in state %q; the attempt stays open", runID, state)
 }

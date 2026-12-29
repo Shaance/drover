@@ -111,6 +111,7 @@ func newWebHandler(stateDir string) http.Handler {
 	mux.HandleFunc("/api/runs/{id}/calls/{call}/tail", s.handleTail)
 	mux.HandleFunc("/api/runs/{id}/calls/{call}/report", s.handleReport)
 	mux.HandleFunc("/api/runs/{id}/calls/{call}/diff", s.handleDiff)
+	mux.HandleFunc("/api/limits", s.handleLimits)
 	mux.HandleFunc("/api/events", s.handleEvents)
 	return s.wrap(mux)
 }

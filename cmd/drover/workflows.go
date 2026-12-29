@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
 	"github.com/Shaance/drover/internal/engine"
@@ -121,16 +122,186 @@ func readArgsSource(f string, stdin io.Reader) ([]byte, error) {
 	return os.ReadFile(f)
 }
 
+// maxPromptFileBytes bounds one pinned prompt_file, so a pinned args.json
+// stays a reviewable size instead of absorbing an arbitrary file.
+const maxPromptFileBytes = 4 << 20
+
+// refusePromptFileKeys fails closed on any prompt_file reference inside
+// repository defaults: an untrusted repository must never be able to read
+// local files into a run's arguments.
+func refusePromptFileKeys(v any) error {
+	switch t := v.(type) {
+	case map[string]any:
+		for _, k := range []string{"prompt_file", "prompt_suffix_file"} {
+			if _, ok := t[k]; ok {
+				return fmt.Errorf("defaults.toml: %s is not allowed in repository defaults", k)
+			}
+		}
+		for _, child := range t {
+			if err := refusePromptFileKeys(child); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, child := range t {
+			if err := refusePromptFileKeys(child); err != nil {
+				return err
+			}
+		}
+	case []map[string]any:
+		// TOML [[tasks]] / [[packets]] / [[cases]] / [[arms]] decode to
+		// []map[string]any, which a []any-only walk would skip entirely.
+		for _, child := range t {
+			if err := refusePromptFileKeys(child); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// expandPromptFiles pins every prompt_file / prompt_suffix_file reference in
+// one user-supplied args layer into its literal prompt / prompt_suffix value
+// and deletes the reference, so the stored args.json is self-contained: a
+// later edit of the source file cannot change what a resume replays.
+func expandPromptFiles(doc map[string]any, baseDir, label string) error {
+	if err := pinPromptFile(doc, "prompt", baseDir, label); err != nil {
+		return err
+	}
+	if err := pinPromptFile(doc, "prompt_suffix", baseDir, label); err != nil {
+		return err
+	}
+	if syn, ok := doc["synthesizer"].(map[string]any); ok {
+		if err := pinPromptFile(syn, "prompt", baseDir, label+".synthesizer"); err != nil {
+			return err
+		}
+	}
+	for _, list := range []string{"tasks", "packets", "cases"} {
+		if err := pinPromptFileItems(doc[list], "prompt", list, baseDir, label); err != nil {
+			return err
+		}
+	}
+	return pinPromptFileItems(doc["arms"], "prompt_suffix", "arms", baseDir, label)
+}
+
+// pinPromptFileItems expands <field>_file on each object of a list field.
+// Both list shapes the two args decoders produce are switched over directly —
+// JSON's []any and TOML's []map[string]any — so a [[tasks]] table pins exactly
+// like a JSON array of objects. The index in the reported location is the
+// element's own index in that list, so it stays right when the list also
+// holds non-object elements.
+func pinPromptFileItems(raw any, field, list, baseDir, label string) error {
+	switch items := raw.(type) {
+	case []any:
+		for i, it := range items {
+			obj, ok := it.(map[string]any)
+			if !ok {
+				continue
+			}
+			if err := pinPromptFile(obj, field, baseDir, fmt.Sprintf("%s: %s[%d]", label, list, i)); err != nil {
+				return err
+			}
+		}
+	case []map[string]any:
+		for i, obj := range items {
+			if err := pinPromptFile(obj, field, baseDir, fmt.Sprintf("%s: %s[%d]", label, list, i)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// pinPromptFile expands one object's <field>_file key into <field>. Both keys
+// on the same object are refused: the pinned text would silently win over an
+// explicit inline field, or the reverse.
+func pinPromptFile(obj map[string]any, field, baseDir, where string) error {
+	refKey := field + "_file"
+	raw, ok := obj[refKey]
+	if !ok {
+		return nil
+	}
+	if _, both := obj[field]; both {
+		return fmt.Errorf("%s: %s and %s are mutually exclusive", where, field, refKey)
+	}
+	ref, ok := raw.(string)
+	if !ok || strings.TrimSpace(ref) == "" {
+		return fmt.Errorf("%s: %s must be a non-empty file path", where, refKey)
+	}
+	path := ref
+	if !filepath.IsAbs(path) && baseDir != "" {
+		path = filepath.Join(baseDir, path)
+	}
+	text, err := readPromptFile(path)
+	if err != nil {
+		return fmt.Errorf("%s: %s %q: %w", where, refKey, ref, err)
+	}
+	obj[field] = text
+	delete(obj, refKey)
+	return nil
+}
+
+// readPromptFile reads one pinned prompt file: a regular file of at most
+// maxPromptFileBytes holding non-blank valid UTF-8. The path is stated before
+// it is opened so a FIFO or device is refused without blocking on it, and the
+// opened descriptor is re-checked so a swap between the two is caught.
+func readPromptFile(path string) (string, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("not a regular file")
+	}
+	if fi.Size() > maxPromptFileBytes {
+		return "", fmt.Errorf("%d bytes exceeds the %d byte limit", fi.Size(), maxPromptFileBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	ofi, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !ofi.Mode().IsRegular() {
+		return "", fmt.Errorf("not a regular file")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxPromptFileBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(data) > maxPromptFileBytes {
+		return "", fmt.Errorf("exceeds the %d byte limit", maxPromptFileBytes)
+	}
+	if !utf8.Valid(data) {
+		return "", fmt.Errorf("not valid UTF-8")
+	}
+	if strings.TrimSpace(string(data)) == "" {
+		return "", fmt.Errorf("empty prompt text")
+	}
+	return string(data), nil
+}
+
 // buildArgs merges the argument layers into the canonical args.json bytes,
 // lowest precedence first: <repo>/.drover/defaults.toml when it exists, then
 // --args (JSON or TOML file, or - for stdin), then repeatable --arg k=v
 // (literal string, never coerced) and --arg-json k=<json>. Duplicate flag
 // keys are refused, so explicit flags never lose to a default.
+//
+// prompt_file references in the user-supplied layers are pinned here: their
+// file bytes land in args.json as literal prompt text, so a resume replays
+// exactly what the run was given. Only those layers are expanded —
+// repository defaults carrying a prompt_file reference are refused outright.
 func buildArgs(vals map[string][]string, stdin io.Reader, repo string) (json.RawMessage, error) {
 	merged := map[string]any{}
 	if data, err := os.ReadFile(filepath.Join(repo, ".drover", "defaults.toml")); err == nil {
 		if err := decodeArgsInto(data, "defaults.toml", merged); err != nil {
 			return nil, fmt.Errorf("defaults.toml: %w", err)
+		}
+		if err := refusePromptFileKeys(merged); err != nil {
+			return nil, err
 		}
 	} else if !os.IsNotExist(err) {
 		return nil, fmt.Errorf("reading defaults.toml: %w", err)
@@ -141,8 +312,21 @@ func buildArgs(vals map[string][]string, stdin io.Reader, repo string) (json.Raw
 		if err != nil {
 			return nil, fmt.Errorf("reading --args: %w", err)
 		}
-		if err := decodeArgsInto(data, f, merged); err != nil {
+		layer := map[string]any{}
+		if err := decodeArgsInto(data, f, layer); err != nil {
 			return nil, fmt.Errorf("--args %s: %w", f, err)
+		}
+		// Relative prompt_file references resolve against the args file's own
+		// directory; --args - has none, so they resolve against the cwd.
+		baseDir := ""
+		if f != "-" {
+			baseDir = filepath.Dir(f)
+		}
+		if err := expandPromptFiles(layer, baseDir, "--args "+f); err != nil {
+			return nil, err
+		}
+		for k, v := range layer {
+			merged[k] = v
 		}
 	}
 	seen := map[string]bool{}
@@ -157,6 +341,25 @@ func buildArgs(vals map[string][]string, stdin io.Reader, repo string) (json.Raw
 			}
 			seen[k] = true
 			if flag == "arg" {
+				// A prompt_file / prompt_suffix_file flag is pinned like the
+				// same key in an --args file: the file's bytes land under
+				// prompt / prompt_suffix and the reference key is dropped,
+				// relative to the cwd. A collision with a prompt /
+				// prompt_suffix set by another flag is refused.
+				if k == "prompt_file" || k == "prompt_suffix_file" {
+					wrapper := map[string]any{k: v}
+					if err := expandPromptFiles(wrapper, "", "--arg "+k); err != nil {
+						return nil, err
+					}
+					for wk, wv := range wrapper {
+						if wk != k && seen[wk] {
+							return nil, fmt.Errorf("--arg %s: %s is already set by another flag", k, wk)
+						}
+						seen[wk] = true
+						merged[wk] = wv
+					}
+					continue
+				}
 				merged[k] = v
 				continue
 			}
@@ -164,7 +367,22 @@ func buildArgs(vals map[string][]string, stdin io.Reader, repo string) (json.Raw
 			if err := json.Unmarshal([]byte(v), &j); err != nil {
 				return nil, fmt.Errorf("--arg-json %s: %w", k, err)
 			}
-			merged[k] = j
+			// The value is expanded in a wrapper doc under its own key, so a
+			// --arg-json prompt_file, synthesizer, tasks[] or arms[] reference
+			// resolves exactly as the same shape in an --args file would. A
+			// prompt_file flag lands under prompt, which must not silently
+			// overwrite an explicit prompt flag.
+			wrapper := map[string]any{k: j}
+			if err := expandPromptFiles(wrapper, "", "--arg-json "+k); err != nil {
+				return nil, err
+			}
+			for wk, wv := range wrapper {
+				if wk != k && seen[wk] {
+					return nil, fmt.Errorf("--arg-json %s: %s is already set by another flag", k, wk)
+				}
+				seen[wk] = true
+				merged[wk] = wv
+			}
 		}
 	}
 	out, err := json.Marshal(merged)

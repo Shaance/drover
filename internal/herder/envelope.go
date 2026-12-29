@@ -3,6 +3,7 @@ package herder
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/Shaance/drover/internal/engine"
 )
@@ -70,20 +71,30 @@ func (d launchData) runIDOf() string {
 }
 
 type waitData struct {
-	Outcome  string `json:"outcome"`
-	TimedOut bool   `json:"timed_out"`
-	Runs     []struct {
-		State   string `json:"state"`
-		Attempt int    `json:"attempt"`
+	Outcome        string `json:"outcome"`
+	TimedOut       bool   `json:"timed_out"`
+	RateLimited    bool   `json:"rate_limited,omitempty"`
+	RetryAfterSecs int    `json:"retry_after_seconds,omitempty"`
+	Runs           []struct {
+		State          string `json:"state"`
+		Attempt        int    `json:"attempt"`
+		RateLimited    bool   `json:"rate_limited,omitempty"`
+		RetryAfterSecs int    `json:"retry_after_seconds,omitempty"`
 	} `json:"runs"`
 }
 
 // statusData carries the run's state; the turn names are checked at the
-// report, which every settling path reads.
+// report, which every settling path reads. RateLimited and
+// RetryAfterSeconds are Herder's structured 429 fields (absent on herder
+// <=0.15.0, where observation.evidence is the fallback).
 type statusData struct {
-	Outcome     string `json:"outcome"`
-	Observation struct {
-		State string `json:"state"`
+	Outcome        string `json:"outcome"`
+	RateLimited    bool   `json:"rate_limited,omitempty"`
+	RetryAfterSecs int    `json:"retry_after_seconds,omitempty"`
+	Observation    struct {
+		State       string `json:"state"`
+		Evidence    string `json:"evidence,omitempty"`
+		RateLimited bool   `json:"rate_limited,omitempty"`
 	} `json:"observation"`
 }
 
@@ -179,4 +190,49 @@ type runReply struct {
 type directStatusData struct {
 	statusData
 	Run runView `json:"run"`
+}
+
+// rateLimitEvidence lists the strict rate-limit phrases Herder writes into
+// observation.evidence on versions that predate the structured
+// rate_limited/retry_after_seconds fields. A bare "429" never matches: it
+// appears in ordinary numbers, line counts and timestamps.
+var rateLimitEvidence = []string{
+	"http status 429",
+	"status code 429",
+	"rate_limit_exceeded",
+	"rate limit exceeded",
+	"too many requests",
+}
+
+// rateLimitFromEvidence reports whether Herder's observation.evidence text
+// carries one of the strict rate-limit phrases.
+func rateLimitFromEvidence(evidence string) bool {
+	s := strings.ToLower(evidence)
+	for _, phrase := range rateLimitEvidence {
+		if strings.Contains(s, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+// rateLimited reports whether any of the reply's structured flags or its
+// observation evidence names an HTTP 429, and the retry-after to honour.
+func (d statusData) rateLimited() (bool, int) {
+	if d.RateLimited || d.Observation.RateLimited {
+		return true, d.RetryAfterSecs
+	}
+	return rateLimitFromEvidence(d.Observation.Evidence), d.RetryAfterSecs
+}
+
+// rateLimited reports the wait reply's own 429 signal: the top-level fields
+// or the first run entry's, whatever the state it settled in.
+func (d waitData) rateLimited() (bool, int) {
+	if d.RateLimited {
+		return true, d.RetryAfterSecs
+	}
+	if len(d.Runs) > 0 && d.Runs[0].RateLimited {
+		return true, d.Runs[0].RetryAfterSecs
+	}
+	return false, 0
 }

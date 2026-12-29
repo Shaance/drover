@@ -43,6 +43,10 @@ type progressLine struct {
 	Attempt int         `json:"attempt,omitempty"` // launched, correcting
 	RunRef  string      `json:"run_ref,omitempty"` // launched, correcting
 	Stages  []PlanStage `json:"stages,omitempty"`  // plan
+	// Reason names why a queued call is waiting ("slots", "cooldown",
+	// "pace") when the per-model slot pool is in play. Additive omitempty:
+	// an empty reason keeps every existing queued line byte-identical.
+	Reason string `json:"reason,omitempty"` // queued
 }
 
 // ProgressEvent is one line of <RunDir>/progress.jsonl: non-authoritative UI
@@ -63,6 +67,7 @@ type ProgressEvent struct {
 	Attempt int         // launched, correcting
 	RunRef  string      // launched, correcting
 	Stages  []PlanStage // plan
+	Reason  string      // queued: why the call is waiting
 }
 
 func progressPath(runDir string) string { return filepath.Join(runDir, "progress.jsonl") }
@@ -118,11 +123,13 @@ func (p *progressLog) emitPhase(title string) {
 }
 
 // emitQueued records a call waiting for a cap slot, before any journal line
-// exists. The route rides along so a viewer can show where the call will run.
-func (p *progressLog) emitQueued(key, path, label, phase string, route Route) {
+// exists. The route rides along so a viewer can show where the call will run;
+// reason names the per-model pool wait when there is one, and stays empty
+// otherwise so the line is byte-identical to earlier drovers.
+func (p *progressLog) emitQueued(key, path, label, phase, reason string, route Route) {
 	rj := routeOf(route)
 	p.emitLine(progressLine{Type: string(ProgressQueued), Time: now(), Key: key, Path: path,
-		Label: label, Phase: phase, Route: &rj})
+		Label: label, Phase: phase, Route: &rj, Reason: reason})
 }
 
 // emitLaunched records the executor's live backend run ID for an attempt.
@@ -188,6 +195,7 @@ func ReadProgress(runDir string) ([]ProgressEvent, error) {
 			Attempt: pl.Attempt,
 			RunRef:  pl.RunRef,
 			Stages:  pl.Stages,
+			Reason:  pl.Reason,
 		}
 		switch e.Type {
 		case ProgressStart, ProgressPhase, ProgressQueued, ProgressLaunched, ProgressCorrecting, ProgressPlan:

@@ -462,7 +462,7 @@ func renderCall(s *snapshot, c *callView, now time.Time) string {
 		if c.Label != "" {
 			line += " · " + c.Label
 		}
-		return line + " · waiting for a slot"
+		return line + " · waiting for a slot" + waitReasonGloss(c.WaitReason)
 	case c.State == stOK:
 		return fmt.Sprintf("%s: ok (attempt %d, herder run %s) · %s",
 			c.Path, c.Attempt, c.HerderRunID, ageString(secs(c.ElapsedS))) + callUsageGloss(c)
@@ -510,6 +510,20 @@ func renderCall(s *snapshot, c *callView, now time.Time) string {
 		return line
 	}
 	return "" // unreachable: every callState has an explicit case above
+}
+
+// waitReasonGloss is the queued row's per-model slot wait suffix; an empty
+// reason renders nothing, keeping the legacy queued line byte-identical.
+func waitReasonGloss(reason string) string {
+	switch reason {
+	case "cooldown":
+		return " (model 429 cooldown)"
+	case "pace":
+		return " (model launch stagger)"
+	case "slots":
+		return " (model slots full)"
+	}
+	return ""
 }
 
 // activityGloss is the live-activity column: the last event kind and its age,
@@ -573,6 +587,9 @@ func renderCallCompact(c *callView, now time.Time, dup bool, labelWidth, stateWi
 	}
 	if (c.State == stFailed || c.State == stVerifyFailed) && c.Error != "" {
 		line += " · " + oneLine(c.Error, 60)
+	}
+	if c.State == stQueued {
+		line += waitReasonGloss(c.WaitReason)
 	}
 	if c.State.isInFlight() {
 		if act := compactActivityGloss(c, now); act != "" {

@@ -43,6 +43,7 @@ type runCLI struct {
 	VerifyDeadline string   `name:"verify-deadline" help:"Bounds each herder verify (default 10m)."`
 	Plain          bool     `name:"plain" help:"Disable ANSI TUI redraws and emit plain line-oriented progress."`
 	Quiet          bool     `name:"quiet" short:"q" help:"Suppress progress output on stderr (errors still print)."`
+	NoGlobalCap    bool     `name:"no-global-cap" help:"Ignore the per-model cross-run slot pool for this invocation."`
 }
 
 type workflowsCLI struct {
@@ -66,6 +67,15 @@ type resumeCLI struct {
 	MaxCalls  string   `name:"max-calls" help:"Maximum dispatches across resumes."`
 	MaxTokens string   `name:"max-tokens" help:"Maximum tokens across resumes."`
 	MaxUSD    string   `name:"max-usd" help:"Maximum USD spend across resumes."`
+	Deadline  string   `name:"deadline" help:"Override per-call deadline for this resume (e.g. 30m)."`
+	// NoGlobalCap is per-invocation only and never persisted in meta.json:
+	// it disables the cross-run per-model slot pool for this resume.
+	NoGlobalCap bool `name:"no-global-cap" help:"Ignore the per-model cross-run slot pool for this invocation."`
+}
+
+type limitsCLI struct {
+	Refresh bool `name:"refresh" help:"Force a fresh gateway /model/info fetch."`
+	JSON    bool `name:"json" help:"JSON output."`
 }
 
 type statusCLI struct {
@@ -124,6 +134,9 @@ type cliRoot struct {
 	Result    resultCLI    `cmd:"" name:"result" help:"Print a finished run's result."`
 	Logs      logsCLI      `cmd:"" name:"logs" help:"Show a call's output."`
 	Land      landCLI      `cmd:"" name:"land" help:"Land verified packets."`
+	Limits    limitsCLI    `cmd:"" name:"limits" help:"Show per-model concurrency limits and live slots."`
+	Rm        rmCLI        `cmd:"" name:"rm" help:"Remove finished run directories."`
+	Gc        gcCLI        `cmd:"" name:"gc" help:"Prune old finished run directories."`
 	Web       webCLI       `cmd:"" name:"web" help:"Serve the read-only localhost dashboard."`
 }
 

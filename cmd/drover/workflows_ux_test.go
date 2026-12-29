@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -308,6 +309,244 @@ func TestBuildArgsDefaultsToml(t *testing.T) {
 	m = argsOf(t, map[string][]string{"args": {argsPath}}, "", repo)
 	if m["shared"] != "args" {
 		t.Errorf("shared %v, want the --args value to win over defaults", m["shared"])
+	}
+}
+
+// ---- prompt_file pinning ----
+
+// promptFileArgs writes an args.json under a temp dir (never the cwd), with a
+// prompt files directory beside it, and returns the args path and that dir.
+func promptFileArgs(t *testing.T, argsJSON string) (argsPath, dir string) {
+	t.Helper()
+	dir = t.TempDir()
+	argsPath = filepath.Join(dir, "args.json")
+	mustWrite(t, argsPath, []byte(argsJSON))
+	return argsPath, dir
+}
+
+// TestBuildArgsPromptFileExpansion: every supported prompt_file location pins
+// its file's bytes into the matching field and drops the reference key.
+func TestBuildArgsPromptFileExpansion(t *testing.T) {
+	t.Parallel()
+
+	repo := t.TempDir()
+	argsPath, dir := promptFileArgs(t, `{
+		"prompt_file": "top.md",
+		"synthesizer": {"prompt_file": "syn.md"},
+		"tasks": [{"id": "t1", "prompt_file": "task.md"}],
+		"packets": [{"id": "p1", "prompt_file": "packet.md"}],
+		"cases": [{"id": "c1", "prompt_file": "case.md"}],
+		"arms": [{"id": "a1", "prompt_suffix_file": "suffix.md"}]
+	}`)
+	for name, text := range map[string]string{
+		"top.md": "Top prompt.\n", "syn.md": "Synth prompt.\n", "task.md": "Task prompt.\n",
+		"packet.md": "Packet prompt.\n", "case.md": "Case prompt.\n", "suffix.md": "Prefer table tests.\n",
+	} {
+		mustWrite(t, filepath.Join(dir, name), []byte(text))
+	}
+	m := argsOf(t, map[string][]string{"args": {argsPath}}, "", repo)
+	checks := []struct {
+		what string
+		got  any
+		want string
+	}{
+		{"top-level prompt", m["prompt"], "Top prompt.\n"},
+		{"synthesizer prompt", m["synthesizer"].(map[string]any)["prompt"], "Synth prompt.\n"},
+		{"tasks prompt", m["tasks"].([]any)[0].(map[string]any)["prompt"], "Task prompt.\n"},
+		{"packets prompt", m["packets"].([]any)[0].(map[string]any)["prompt"], "Packet prompt.\n"},
+		{"cases prompt", m["cases"].([]any)[0].(map[string]any)["prompt"], "Case prompt.\n"},
+		{"arms prompt_suffix", m["arms"].([]any)[0].(map[string]any)["prompt_suffix"], "Prefer table tests.\n"},
+	}
+	for _, c := range checks {
+		if c.got != c.want {
+			t.Errorf("%s = %v, want %q", c.what, c.got, c.want)
+		}
+	}
+	// No reference key survives into the canonical args.
+	var walk func(v any, where string)
+	walk = func(v any, where string) {
+		switch x := v.(type) {
+		case map[string]any:
+			for _, k := range []string{"prompt_file", "prompt_suffix_file"} {
+				if _, ok := x[k]; ok {
+					t.Errorf("%s still carries %s", where, k)
+				}
+			}
+			for k, child := range x {
+				walk(child, where+"."+k)
+			}
+		case []any:
+			for i, child := range x {
+				walk(child, where+"["+strconv.Itoa(i)+"]")
+			}
+		}
+	}
+	walk(m, "args")
+}
+
+// TestBuildArgsPromptFileRelativeToArgsDir: a relative prompt_file resolves
+// against the --args file's own directory, not the process working directory.
+func TestBuildArgsPromptFileRelativeToArgsDir(t *testing.T) {
+	repo := t.TempDir()
+	argsPath, dir := promptFileArgs(t, `{"prompt_file": "nested/prompt.md"}`)
+	writeDeep(t, filepath.Join(dir, "nested", "prompt.md"), "From the args directory.\n")
+	// Run from a different working directory that holds a decoy of the same
+	// name: the args file's directory must win.
+	other := t.TempDir()
+	writeDeep(t, filepath.Join(other, "nested", "prompt.md"), "Decoy.\n")
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(other); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(cwd) }()
+
+	m := argsOf(t, map[string][]string{"args": {argsPath}}, "", repo)
+	if m["prompt"] != "From the args directory.\n" {
+		t.Errorf("prompt = %v, want the args-dir file, never the cwd decoy", m["prompt"])
+	}
+}
+
+// TestBuildArgsPromptFileStdinAndArgJSON: --args - and --arg-json resolve
+// relative paths against the working directory and pin the text.
+func TestBuildArgsPromptFileStdinAndArgJSON(t *testing.T) {
+	repo := t.TempDir()
+	dir := t.TempDir()
+	writeDeep(t, filepath.Join(dir, "cwd.md"), "From stdin.\n")
+	writeDeep(t, filepath.Join(dir, "flag.md"), "From arg-json.\n")
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(cwd) }()
+
+	m := argsOf(t, map[string][]string{"args": {"-"}}, `{"prompt_file": "cwd.md"}`, repo)
+	if m["prompt"] != "From stdin.\n" {
+		t.Errorf("stdin prompt = %v, want the cwd file", m["prompt"])
+	}
+	m = argsOf(t, map[string][]string{"arg-json": {`prompt_file="flag.md"`}}, "", repo)
+	if m["prompt"] != "From arg-json.\n" {
+		t.Errorf("--arg-json prompt = %v, want the cwd file", m["prompt"])
+	}
+	m = argsOf(t, map[string][]string{"arg-json": {`arms=[{"id":"a1","prompt_suffix_file":"flag.md"}]`}}, "", repo)
+	if got := m["arms"].([]any)[0].(map[string]any)["prompt_suffix"]; got != "From arg-json.\n" {
+		t.Errorf("--arg-json arm suffix = %v, want the cwd file", got)
+	}
+}
+
+// TestBuildArgsPromptFileFlagCollision: a --arg-json prompt_file expands into
+// prompt, which must not silently overwrite an explicit --arg-json prompt.
+func TestBuildArgsPromptFileFlagCollision(t *testing.T) {
+	repo := t.TempDir()
+	dir := t.TempDir()
+	mustWrite(t, filepath.Join(dir, "both.md"), []byte("From file.\n"))
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(cwd) }()
+	for _, vals := range []map[string][]string{
+		{"arg-json": {`prompt_file="both.md"`, `prompt="inline"`}},
+		{"arg-json": {`prompt="inline"`, `prompt_file="both.md"`}},
+	} {
+		if _, err := buildArgs(vals, strings.NewReader(""), repo); err == nil {
+			t.Errorf("vals %v: prompt_file silently overwrote the explicit prompt", vals)
+		}
+	}
+}
+
+// TestBuildArgsPromptFilePinsBytes: the stored args.json holds the prompt text
+// and no reference, so editing the source file afterwards cannot change it.
+func TestBuildArgsPromptFilePinsBytes(t *testing.T) {
+	t.Parallel()
+
+	repo := t.TempDir()
+	argsPath, dir := promptFileArgs(t, `{"prompt_file": "prompt.md", "tasks": [{"id": "t1", "prompt_file": "p.md"}]}`)
+	src := filepath.Join(dir, "prompt.md")
+	mustWrite(t, src, []byte("Original.\n"))
+	mustWrite(t, filepath.Join(dir, "p.md"), []byte("Original task.\n"))
+	raw, err := buildArgs(map[string][]string{"args": {argsPath}}, strings.NewReader(""), repo)
+	if err != nil {
+		t.Fatalf("buildArgs: %v", err)
+	}
+	if strings.Contains(string(raw), "prompt_file") {
+		t.Errorf("args.json %s kept a prompt_file reference", raw)
+	}
+	mustWrite(t, src, []byte("EDITED LATER.\n"))
+	var stored map[string]any
+	if err := json.Unmarshal(raw, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored["prompt"] != "Original.\n" {
+		t.Errorf("stored prompt = %v, want the pinned bytes Original.", stored["prompt"])
+	}
+	if got := stored["tasks"].([]any)[0].(map[string]any)["prompt"]; got != "Original task.\n" {
+		t.Errorf("stored task prompt = %v, want the pinned bytes", got)
+	}
+}
+
+// TestBuildArgsPromptFileRefusedInDefaultsToml: a repository default carrying
+// prompt_file is refused outright, so an untrusted repo cannot exfiltrate
+// local files into a run's arguments.
+func TestBuildArgsPromptFileRefusedInDefaultsToml(t *testing.T) {
+	for _, tc := range []struct{ name, toml, want string }{
+		{"top-level", "prompt_file = \"/etc/hostname\"\n", "defaults.toml: prompt_file is not allowed in repository defaults"},
+		{"nested task", "tasks = [{id = \"t1\", prompt_file = \"/etc/hostname\"}]\n", "defaults.toml: prompt_file is not allowed in repository defaults"},
+		{"nested arm suffix", "arms = [{id = \"a1\", prompt_suffix_file = \"/etc/hostname\"}]\n", "defaults.toml: prompt_suffix_file is not allowed in repository defaults"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo := t.TempDir()
+			writeDeep(t, filepath.Join(repo, ".drover", "defaults.toml"), tc.toml)
+			if _, err := buildArgs(map[string][]string{}, strings.NewReader(""), repo); err == nil ||
+				!strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err = %v, want it to contain %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// TestBuildArgsPromptFileRefusals: every malformed prompt_file reference fails
+// closed, naming the offending reference.
+func TestBuildArgsPromptFileRefusals(t *testing.T) {
+	repo := t.TempDir()
+	dir := t.TempDir()
+	mustWrite(t, filepath.Join(dir, "good.md"), []byte("ok."))
+	mustWrite(t, filepath.Join(dir, "blank.md"), []byte("  \n\t \n"))
+	mustWrite(t, filepath.Join(dir, "badutf8.md"), []byte{0xff, 0xfe, 0x00})
+	mustWrite(t, filepath.Join(dir, "big.md"), bytes.Repeat([]byte("x"), maxPromptFileBytes+1))
+	herdertest.Mkfifo(t, dir, "prompt.fifo")
+	if err := os.MkdirAll(filepath.Join(dir, "adir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, args, want string }{
+		{"both keys", `{"prompt": "inline", "prompt_file": "good.md"}`, "prompt and prompt_file are mutually exclusive"},
+		{"both keys on an arm", `{"arms":[{"id":"a1","prompt_suffix":"x","prompt_suffix_file":"good.md"}]}`, "prompt_suffix and prompt_suffix_file are mutually exclusive"},
+		{"missing file", `{"prompt_file": "nope.md"}`, "no such file"},
+		{"directory", `{"prompt_file": "adir"}`, "not a regular file"},
+		{"fifo", `{"prompt_file": "prompt.fifo"}`, "not a regular file"},
+		{"oversize", `{"prompt_file": "big.md"}`, "exceeds the"},
+		{"blank contents", `{"prompt_file": "blank.md"}`, "empty prompt text"},
+		{"invalid utf-8", `{"prompt_file": "badutf8.md"}`, "not valid UTF-8"},
+		{"empty path", `{"prompt_file": ""}`, "must be a non-empty file path"},
+		{"non-string path", `{"prompt_file": 7}`, "must be a non-empty file path"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			argsPath := filepath.Join(dir, "case.json")
+			mustWrite(t, argsPath, []byte(tc.args))
+			_, err := buildArgs(map[string][]string{"args": {argsPath}}, strings.NewReader(""), repo)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("buildArgs = %v, want an error containing %q", err, tc.want)
+			}
+		})
 	}
 }
 
@@ -749,5 +988,166 @@ func TestHeaderCommentStripsMarkers(t *testing.T) {
 	}
 	if got := headerComment([]byte("def main():\n    return 1\n")); got != "" {
 		t.Errorf("headerComment without a header = %q, want empty", got)
+	}
+}
+
+// TestBuildArgsTomlTableArraysRefusedInDefaults: TOML [[tasks]] / [[packets]] /
+// [[cases]] / [[arms]] decode to []map[string]any, so the refusal must walk
+// that shape too: an untrusted repo cannot smuggle a prompt_file reference
+// through an array of tables in .drover/defaults.toml.
+func TestBuildArgsTomlTableArraysRefusedInDefaults(t *testing.T) {
+	for _, tc := range []struct{ name, toml, want string }{
+		{
+			"tasks array of tables",
+			"[[tasks]]\nid = \"t1\"\nprompt_file = \"/etc/hostname\"\n",
+			"defaults.toml: prompt_file is not allowed in repository defaults",
+		},
+		{
+			"packets array of tables",
+			"[[packets]]\nid = \"p1\"\nprompt_file = \"/etc/hostname\"\n",
+			"defaults.toml: prompt_file is not allowed in repository defaults",
+		},
+		{
+			"cases array of tables",
+			"[[cases]]\nid = \"c1\"\nprompt_file = \"/etc/hostname\"\n",
+			"defaults.toml: prompt_file is not allowed in repository defaults",
+		},
+		{
+			"arms array of tables",
+			"[[arms]]\nid = \"a1\"\nprompt_suffix_file = \"/etc/hostname\"\n",
+			"defaults.toml: prompt_suffix_file is not allowed in repository defaults",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo := t.TempDir()
+			writeDeep(t, filepath.Join(repo, ".drover", "defaults.toml"), tc.toml)
+			if _, err := buildArgs(map[string][]string{}, strings.NewReader(""), repo); err == nil ||
+				!strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err = %v, want it to contain %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// TestBuildArgsTomlTableArraysExpandedInArgs: a --args TOML file using
+// [[tasks]] / [[packets]] / [[cases]] / [[arms]] pins prompt_file and
+// prompt_suffix_file exactly like the JSON array form, and the pinned text
+// survives into args.json with no reference key.
+func TestBuildArgsTomlTableArraysExpandedInArgs(t *testing.T) {
+	t.Parallel()
+
+	repo := t.TempDir()
+	dir := t.TempDir()
+	argsPath := filepath.Join(dir, "args.toml")
+	mustWrite(t, argsPath, []byte(`
+prompt_file = "top.md"
+
+[synthesizer]
+prompt_file = "syn.md"
+
+[[tasks]]
+id = "t1"
+prompt_file = "task.md"
+
+[[packets]]
+id = "p1"
+prompt_file = "packet.md"
+
+[[cases]]
+id = "c1"
+prompt_file = "case.md"
+
+[[arms]]
+id = "a1"
+prompt_suffix_file = "suffix.md"
+`))
+	for name, text := range map[string]string{
+		"top.md": "Top prompt.\n", "syn.md": "Synth prompt.\n", "task.md": "Task prompt.\n",
+		"packet.md": "Packet prompt.\n", "case.md": "Case prompt.\n", "suffix.md": "Prefer table tests.\n",
+	} {
+		mustWrite(t, filepath.Join(dir, name), []byte(text))
+	}
+	raw, err := buildArgs(map[string][]string{"args": {argsPath}}, strings.NewReader(""), repo)
+	if err != nil {
+		t.Fatalf("buildArgs: %v", err)
+	}
+	if strings.Contains(string(raw), "prompt_file") || strings.Contains(string(raw), "prompt_suffix_file") {
+		t.Errorf("args.json %s kept a prompt_file reference", raw)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	checks := []struct {
+		what string
+		got  any
+		want string
+	}{
+		{"top-level prompt", m["prompt"], "Top prompt.\n"},
+		{"synthesizer prompt", m["synthesizer"].(map[string]any)["prompt"], "Synth prompt.\n"},
+		{"tasks prompt", m["tasks"].([]any)[0].(map[string]any)["prompt"], "Task prompt.\n"},
+		{"packets prompt", m["packets"].([]any)[0].(map[string]any)["prompt"], "Packet prompt.\n"},
+		{"cases prompt", m["cases"].([]any)[0].(map[string]any)["prompt"], "Case prompt.\n"},
+		{"arms prompt_suffix", m["arms"].([]any)[0].(map[string]any)["prompt_suffix"], "Prefer table tests.\n"},
+	}
+	for _, c := range checks {
+		if c.got != c.want {
+			t.Errorf("%s = %v, want %q", c.what, c.got, c.want)
+		}
+	}
+}
+
+// TestBuildArgsArgPromptFileFlag: --arg prompt_file=... and
+// --arg prompt_suffix_file=... pin the file relative to the cwd exactly like
+// the same keys in an --args file, and a collision with a prompt /
+// prompt_suffix set by another flag is refused rather than silently won.
+func TestBuildArgsArgPromptFileFlag(t *testing.T) {
+	repo := t.TempDir()
+	dir := t.TempDir()
+	mustWrite(t, filepath.Join(dir, "flag.md"), []byte("From the flag.\n"))
+	mustWrite(t, filepath.Join(dir, "suffix.md"), []byte("Suffix from the flag.\n"))
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(cwd) }()
+
+	m := argsOf(t, map[string][]string{"arg": {"prompt_file=flag.md"}}, "", repo)
+	if m["prompt"] != "From the flag.\n" {
+		t.Errorf("--arg prompt_file prompt = %v, want the pinned file text", m["prompt"])
+	}
+	if _, kept := m["prompt_file"]; kept {
+		t.Error("--arg prompt_file kept the reference key")
+	}
+	m = argsOf(t, map[string][]string{"arg": {"prompt_suffix_file=suffix.md"}}, "", repo)
+	if m["prompt_suffix"] != "Suffix from the flag.\n" {
+		t.Errorf("--arg prompt_suffix_file prompt_suffix = %v, want the pinned file text", m["prompt_suffix"])
+	}
+	if _, kept := m["prompt_suffix_file"]; kept {
+		t.Error("--arg prompt_suffix_file kept the reference key")
+	}
+	// A collision with the inline key from another flag is refused, in
+	// either flag order.
+	for _, vals := range []map[string][]string{
+		{"arg": {"prompt_file=flag.md", "prompt=inline"}},
+		{"arg": {"prompt=inline", "prompt_file=flag.md"}},
+		{"arg-json": {`prompt="inline"`}, "arg": {"prompt_file=flag.md"}},
+	} {
+		if _, err := buildArgs(vals, strings.NewReader(""), repo); err == nil {
+			t.Errorf("vals %v: prompt_file silently overwrote an explicit prompt", vals)
+		}
+	}
+	// The pinned flag still lands in args.json as the literal text, not a
+	// reference a later edit of the file could change.
+	raw, err := buildArgs(map[string][]string{"arg": {"prompt_file=flag.md"}}, strings.NewReader(""), repo)
+	if err != nil {
+		t.Fatalf("buildArgs: %v", err)
+	}
+	if strings.Contains(string(raw), "prompt_file") {
+		t.Errorf("args.json %s kept a prompt_file reference", raw)
 	}
 }

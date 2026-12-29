@@ -1633,6 +1633,57 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 
+/* ── Model Slots Strip ───────────────────────────────────────────────────── */
+/* Compact, quiet pool state above the Active section: rendered only while a
+   configured model holds slots or a 429 cooldown is live. */
+
+.slots-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 18px;
+}
+
+.slot-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 5px 11px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  font: 12px var(--mono);
+  color: var(--ink-2);
+}
+
+.slot-chip.cooling {
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+}
+
+.slot-model {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.slot-count {
+  color: var(--live);
+  font-weight: 600;
+}
+
+.slot-chip.cooling .slot-count { color: var(--warn); }
+
+.slot-rpm { color: var(--ink-3); }
+
+.slot-flag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+}
+
+.slot-flag.warn { background: var(--warn-bg); color: var(--warn); border: 1px solid var(--warn-border); }
+.slot-flag.fail { background: var(--fail-bg); color: var(--fail); border: 1px solid var(--fail-border); }
+
 /* ── Reduced Motion ──────────────────────────────────────────────────────── */
 
 @media (prefers-reduced-motion: reduce) {
