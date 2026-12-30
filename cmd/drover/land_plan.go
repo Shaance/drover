@@ -73,6 +73,11 @@ func writeLanded(runDir string, recs []landedRecord) error {
 // the superseded packet's identity so its commit_message still applies. It is
 // set only from result.json's authoritative final_receipt mapping, never by
 // guessing from the packet name.
+//
+// baseSHA is the commit this packet's worktree was cut from (its journaled
+// direct spec, else the run's pinned HEAD): every snapshot, diff and
+// merge-base in the landing uses it, so a packet started from an earlier
+// commit composes as a 3-way onto the target.
 type landPacket struct {
 	id, runRef, worktree string
 	origPacketID         string
@@ -80,6 +85,72 @@ type landPacket struct {
 	files, checks        []string
 	verify               *engine.VerifyReceipt
 	treeOID              string
+	baseSHA              string
+}
+
+// sharedPacketBase returns the one base commit every packet in todo agrees on,
+// or fallback when they disagree or carry none. It is the base the landing
+// reports; each packet's own base drives its snapshot and merge.
+func sharedPacketBase(todo []landPacket, fallback string) string {
+	base := todo[0].baseSHA
+	if base == "" {
+		return fallback
+	}
+	for _, p := range todo[1:] {
+		if p.baseSHA != base {
+			return fallback
+		}
+	}
+	return base
+}
+
+// resolveLandBase returns the base ResolveTarget validates the target against
+// and, for a missing --into branch, the commit it seeds that branch at. Using
+// one packet's base would make the landing depend on --packet order, so the
+// whole selection decides: a shared base is used as is, a unique tip every
+// other packet base is an ancestor of is preferred instead, and genuinely
+// incomparable bases refuse to seed a new branch rather than inherit whichever
+// packet happened to be listed first.
+func resolveLandBase(ctx context.Context, repo string, todo []landPacket, into string, createBranch bool) (string, error) {
+	var uniq []string
+	for _, p := range todo {
+		if !slices.Contains(uniq, p.baseSHA) {
+			uniq = append(uniq, p.baseSHA)
+		}
+	}
+	if len(uniq) == 1 {
+		return uniq[0], nil
+	}
+	for _, tip := range uniq {
+		anc := true
+		for _, other := range uniq {
+			if other == tip {
+				continue
+			}
+			ok, err := checkout.IsAncestor(ctx, repo, other, tip)
+			if err != nil {
+				return "", err
+			}
+			if !ok {
+				anc = false
+				break
+			}
+		}
+		if anc {
+			return tip, nil
+		}
+	}
+	// An existing target is checked per packet below against its fixed head, so
+	// any base is safe there; only a branch created here would inherit an
+	// arbitrary ordering-dependent parent.
+	if into != "" && createBranch {
+		if _, exists, err := checkout.RefOID(ctx, repo, into); err != nil {
+			return "", err
+		} else if !exists {
+			return "", fmt.Errorf("mixed packets have incomparable bases; create branch %s explicitly before landing", into)
+		}
+	}
+	return todo[0].baseSHA, nil
 }
 
 func packetID(cs engine.CallState) string {
@@ -127,7 +198,7 @@ func landableErr(cs engine.CallState) error {
 // --packet filters, a cleared ship fix recorded in result.json supersedes its
 // original (shipResultSupersession). Call-path and legacy-label identities live
 // in separate maps so a label can never collide with a path across namespaces.
-func selectPackets(runDir, metaStatus string, states []engine.CallState, landed []landedRecord, want []string) ([]landPacket, error) {
+func selectPackets(runDir, metaStatus string, states []engine.CallState, landed []landedRecord, want []string, fallbackBase string) ([]landPacket, error) {
 	doneCallPaths := map[string]bool{}
 	doneLegacyLabels := map[string]bool{}
 	for _, r := range landed {
@@ -235,7 +306,8 @@ func selectPackets(runDir, metaStatus string, states []engine.CallState, landed 
 		}
 		out = append(out, landPacket{id: packetID(cs), origPacketID: origOf[cs.Path],
 			runRef: cs.RunRef, worktree: cs.Worktree,
-			callPath: cs.Path, files: files, checks: checks, verify: cs.Verify})
+			callPath: cs.Path, files: files, checks: checks, verify: cs.Verify,
+			baseSHA: callBaseSHA(cs, fallbackBase)})
 	}
 	return out, nil
 }
@@ -319,16 +391,19 @@ type landPlan struct {
 	perPacket   []string
 }
 
-// composeLand snapshots each selected packet ONCE, verifies the snapshot tree
-// against the receipt's TreeOID when present (catching content, symlink or
-// mode tamper after herder verify), and composes onto the target in the ODB.
-func composeLand(ctx context.Context, m *meta, base string, target *checkout.TargetInfo, todo []landPacket, o landOpts, runID string) (*landPlan, error) {
+// composeLand snapshots each selected packet ONCE against the commit its
+// worktree was cut from (p.baseSHA), verifies the snapshot tree against the
+// receipt's TreeOID when present (catching content, symlink or mode tamper
+// after herder verify), and composes onto the target in the ODB with that
+// same base as the merge base, so a packet started from an earlier commit
+// lands as a real 3-way.
+func composeLand(ctx context.Context, m *meta, target *checkout.TargetInfo, todo []landPacket, o landOpts, runID string) (*landPlan, error) {
 	cur, finalTree := target.Head, ""
 	perPacket := make([]string, len(todo))
 	for i := range todo {
 		p := &todo[i]
 		o.progressf("composing tree (%s)...", p.id)
-		tree, snap, err := checkout.Snapshot(ctx, checkout.LandPacket{ID: p.id, Worktree: p.worktree, BaseSHA: base, ChangedFiles: p.files})
+		tree, snap, err := checkout.Snapshot(ctx, checkout.LandPacket{ID: p.id, Worktree: p.worktree, BaseSHA: p.baseSHA, ChangedFiles: p.files})
 		if err != nil {
 			return nil, err
 		}
@@ -337,7 +412,7 @@ func composeLand(ctx context.Context, m *meta, base string, target *checkout.Tar
 			return nil, fmt.Errorf("packet %s: content changed after herder verify (tree %s, verified %s); refusing as tampered",
 				p.id, shortSHA(tree), shortSHA(p.verify.TreeOID))
 		}
-		merged, err := checkout.MergeOnto(ctx, m.Repo, base, cur, snap)
+		merged, err := checkout.MergeOnto(ctx, m.Repo, p.baseSHA, cur, snap)
 		if err != nil {
 			var lc *checkout.LandConflict
 			if errors.As(err, &lc) {

@@ -140,6 +140,7 @@ type callView struct {
 	WaitReason string `json:"wait_reason,omitempty"`
 
 	reqID        string    // herder request ID, for open/unresolved rows
+	baseSHA      string    // the call's own journaled direct base, "" for a legacy journal
 	supersededBy int       // attempt that superseded this one
 	startedAt    time.Time // dispatch or queue time, for refresh and sorting
 	settled      time.Time

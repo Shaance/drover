@@ -114,7 +114,6 @@ func cmdLand(args []string, stdout, stderr io.Writer) int {
 // packets. Everything up to materialization happens in the object database,
 // so every refusal leaves the target untouched.
 func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, stdout, stderr io.Writer) int {
-	base := m.Pin.Head
 	states, err := engine.ReadState(runDir)
 	if err != nil {
 		return fail(stderr, 1, "%v", err)
@@ -126,7 +125,7 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	if landed, err = reconcilePending(ctx, m, runDir, landed, o.dryRun, stderr); err != nil {
 		return fail(stderr, 1, "%v", err)
 	}
-	sel, err := selectPackets(runDir, m.Status, states, landed, o.packets)
+	sel, err := selectPackets(runDir, m.Status, states, landed, o.packets, m.Pin.Head)
 	if err != nil {
 		return fail(stderr, 1, "land: %v", err)
 	}
@@ -145,20 +144,60 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 		return fail(stderr, 2, "land: --message with --commit is ambiguous for %d packets; use --squash or a per-packet commit_message in args.json", len(todo))
 	}
 	o.packetMsg = readPacketCommitMessages(runDir)
+	// Every diff, snapshot and merge-base below uses the packet's own base
+	// commit. The target's ancestry is checked against the packets' own bases,
+	// never the run's pinned HEAD, which no packet need have been cut from: a
+	// target holding every packet base as an ancestor is then never refused
+	// for the pin's sake. The reported base stays the one the whole selection
+	// started from: the shared base when all packets agree, else the pinned
+	// HEAD.
+	base := sharedPacketBase(todo, m.Pin.Head)
 	for _, p := range todo {
-		if err := checkout.PreflightWorktree(ctx, p.id, p.worktree, base, p.files); err != nil {
+		if err := checkout.PreflightWorktree(ctx, p.id, p.worktree, p.baseSHA, p.files); err != nil {
 			return fail(stderr, 1, "land: %v", err)
 		}
 	}
-	target, err := checkout.ResolveTarget(ctx, m.Repo, base, o.into, o.commit, o.squash, o.createBranch, o.allowDrift)
+	resolveBase, err := resolveLandBase(ctx, m.Repo, todo, o.into, o.createBranch)
 	if err != nil {
 		return fail(stderr, 1, "land: %v", err)
 	}
+	target, err := checkout.ResolveTarget(ctx, m.Repo, resolveBase, o.into, o.commit, o.squash, o.createBranch, o.allowDrift)
+	if err != nil {
+		return fail(stderr, 1, "land: %v", err)
+	}
+	// ResolveTarget checked resolveBase's ancestry; every packet whose own base
+	// differs from it gets the same fail-closed rule, and target.Drift keeps
+	// the weakest guarantee any of them had (none < fast-forward <
+	// diverged-allowed), so no packet composes a 3-way from a base outside the
+	// target's history and the reported drift matches what the landing
+	// actually did. The checks are order-independent: each one compares a
+	// packet base with the fixed target.Head and only ever weakens Drift.
+	driftBase := resolveBase
+	for _, p := range todo {
+		if p.baseSHA == resolveBase {
+			continue
+		}
+		anc, err := checkout.IsAncestor(ctx, m.Repo, p.baseSHA, target.Head)
+		if err != nil {
+			return fail(stderr, 1, "land: %v", err)
+		}
+		if !anc {
+			if !o.allowDrift {
+				return fail(stderr, 1, "land: packet %s base %s diverged from target %s (pass --allow-drift to compose anyway)",
+					p.id, shortSHA(p.baseSHA), shortSHA(target.Head))
+			}
+			target.Drift = "diverged-allowed"
+			continue
+		}
+		if p.baseSHA != target.Head && target.Drift == "none" {
+			target.Drift, driftBase = "fast-forward", p.baseSHA
+		}
+	}
 	if target.Drift == "fast-forward" {
-		fmt.Fprintf(stderr, "drover: target advanced from base %s; composing 3-way\n", shortSHA(base))
+		fmt.Fprintf(stderr, "drover: target advanced from base %s; composing 3-way\n", shortSHA(driftBase))
 	}
 	o.progressf("planning %d packet(s) onto %s...", len(todo), target.Ref)
-	plan, err := composeLand(ctx, m, base, target, todo, o, runID)
+	plan, err := composeLand(ctx, m, target, todo, o, runID)
 	if err != nil {
 		return fail(stderr, 1, "land: %v", err)
 	}
@@ -223,7 +262,7 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	}
 	var cleaned []string
 	if o.clean {
-		cleaned = cleanLanded(ctx, m, base, todo, o)
+		cleaned = cleanLanded(ctx, m, todo, o)
 	}
 	return printLandResult(stdout, runID, target.Ref, target.Head, base, target.Drift, mode, runVerify, false, todo, plan.perPacket, cleaned, o.jsonOut)
 }

@@ -20,6 +20,7 @@ func (s *snapshot) projectCall(cs engine.CallState, events []engine.ProgressEven
 		Attempt: cs.Attempt, Error: cs.Error, Superseded: superseded, supersededBy: supersededBy,
 		Worktree: cs.Worktree,
 		Kind:     cs.Kind, Verify: cs.Verify,
+		baseSHA:   callBaseSHA(cs, ""),
 		startedAt: cs.Dispatched, settled: cs.Settled,
 	}
 	if !cs.Dispatched.IsZero() {

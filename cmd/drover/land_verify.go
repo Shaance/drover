@@ -183,12 +183,13 @@ func herderClean(ctx context.Context, m *meta, runRef string) error {
 
 // cleanLanded runs herder clean per landed packet, but only after
 // re-verifying each packet worktree still matches the landed state: HEAD is
-// the run base, the changed-file set is exactly the verified set, and the
-// content snapshot hashes to the landed tree. Any mismatch skips the clean.
-func cleanLanded(ctx context.Context, m *meta, base string, sel []landPacket, o landOpts) []string {
+// the packet's own base, the changed-file set is exactly the verified set, and
+// the content snapshot hashes to the landed tree. Any mismatch skips the clean.
+func cleanLanded(ctx context.Context, m *meta, sel []landPacket, o landOpts) []string {
 	stderr := o.stderr
 	cleaned := []string{}
 	for _, p := range sel {
+		base := p.baseSHA
 		cctx, cancel := context.WithTimeout(ctx, landCleanTimeout)
 		skip := func(format string, args ...any) {
 			fmt.Fprintf(stderr, "drover: skipping clean for %s: "+format+"\n", append([]any{p.runRef}, args...)...)

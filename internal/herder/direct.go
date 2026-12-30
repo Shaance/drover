@@ -25,6 +25,14 @@ func (b *Backend) RunDirect(ctx context.Context, call engine.DirectCall) (engine
 	if call.Direct.BaseSHA() == "" {
 		return engine.DirectOutcome{}, fmt.Errorf("direct call %s carries no direct spec", call.Path)
 	}
+	// --expected-head pins the --repo checkout's HEAD (herder's guard against
+	// dispatching from a moved checkout) while --worktree independently selects
+	// the commit to cut the managed worktree from, so the two carry different
+	// values here: the run's pinned HEAD and the call's own base. Fail closed
+	// rather than pass an empty --expected-head literal.
+	if b.cfg.ExpectedHead == "" {
+		return engine.DirectOutcome{}, fmt.Errorf("direct call %s: no expected head configured (herder Config.ExpectedHead)", call.Path)
+	}
 	rec, ok, err := b.readDirectTurn1(call)
 	if err != nil {
 		return engine.DirectOutcome{}, err
@@ -81,7 +89,7 @@ func (b *Backend) RunDirect(ctx context.Context, call engine.DirectCall) (engine
 	}
 	args := dispatchArgs(call.Route, call.Label, id,
 		[]string{"--mode", "direct", "--repo", b.cfg.Repo,
-			"--worktree", call.Direct.BaseSHA(), "--expected-head", call.Direct.BaseSHA(),
+			"--worktree", call.Direct.BaseSHA(), "--expected-head", b.cfg.ExpectedHead,
 			"--brief", briefPath},
 		nil, pathArgs)
 	if call.Reattached {

@@ -40,6 +40,11 @@ type attemptHeader struct {
 	// spillover fired; empty when the primary alias was used. Set before
 	// the dispatch line is journaled and restored from it on reattachment.
 	ChosenAlias string
+	// Direct is the implement() call's direct contract, journaled on the
+	// dispatch line (omitempty) so a later reader can diff the packet against
+	// the commit it was actually cut from. Nil for review calls. Additive:
+	// replay never reads it.
+	Direct *DirectSpecJSON
 	// reserved marks the attempt's reservation slot: set when gate admitted
 	// a fresh dispatch or admitCorrection admitted a re-attached attempt's
 	// corrective turn, cleared exactly once by appendSettle's success or by
@@ -201,7 +206,7 @@ func (r *runner) startAttempt(h *attemptHeader) (*attemptSlots, error) {
 	d := &dispatchLine{
 		Type: "dispatch", Time: t.Format(time.RFC3339Nano), Key: h.Key, Path: h.Path,
 		Attempt: h.Attempt, Route: routeOf(h.Route), Label: h.Label, Phase: h.Phase,
-		Kind: h.Kind, ChosenAlias: h.ChosenAlias,
+		Kind: h.Kind, ChosenAlias: h.ChosenAlias, Direct: h.Direct,
 	}
 	dispatchedAt, fresh, err := r.gate(d, t)
 	if err != nil {

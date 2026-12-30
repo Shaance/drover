@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Shaance/drover/internal/checkout"
+	"github.com/Shaance/drover/internal/engine"
 	"github.com/Shaance/drover/internal/proc"
 )
 
@@ -110,7 +111,7 @@ func cmdLogs(args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, 2, "%v", err)
 	}
 	if cli.Diff {
-		return logsDiff(m, c, stdout, stderr)
+		return logsDiff(m, c, c.diffBase(m.Pin.Head), stdout, stderr)
 	}
 	mode := "tail"
 	if cli.Report {
@@ -296,11 +297,35 @@ func logsCall(runDir string, m *meta, c *callView, mode string, tail int, stdout
 	return 0
 }
 
-// logsDiff prints the call's worktree diff against the run's pinned HEAD:
-// tracked diff plus every untracked file. The worktree comes from the settled
-// call's recorded path, or — in flight — from run.json when worktree_managed
-// and source_repo matches meta.Repo canonically.
-func logsDiff(m *meta, c *callView, stdout, stderr io.Writer) int {
+// callBaseSHA is the commit a call's worktree must be compared against: the
+// base the call itself was cut from (journaled on its dispatch line), or the
+// run's pinned HEAD for a legacy journal without one. One rule for the diff
+// and land views, so the read-only and landing paths cannot disagree.
+func callBaseSHA(cs engine.CallState, fallback string) string {
+	if cs.Direct != nil && cs.Direct.BaseSHA != "" {
+		return cs.Direct.BaseSHA
+	}
+	return fallback
+}
+
+// diffBase is the commit this call's worktree must be diffed against: the
+// base projected onto the view when the snapshot was built, else the run's
+// pinned HEAD for a legacy journal. Reading it from the view keeps the diff
+// on the same journal frame as the snapshot, so a live resume's newer attempt
+// can never swap the base out from under a resolved call.
+func (c *callView) diffBase(fallback string) string {
+	if c.baseSHA != "" {
+		return c.baseSHA
+	}
+	return fallback
+}
+
+// logsDiff prints the call's worktree diff against base (the call's own base
+// commit, or the run's pinned HEAD for a legacy journal): tracked diff plus
+// every untracked file. The worktree comes from the settled call's recorded
+// path, or — in flight — from run.json when worktree_managed and source_repo
+// matches meta.Repo canonically.
+func logsDiff(m *meta, c *callView, base string, stdout, stderr io.Writer) int {
 	wt, state := c.Worktree, "recorded at settle"
 	if wt == "" && c.HerderRunID != "" && m.HerderStateDir != "" {
 		if data, err := os.ReadFile(filepath.Join(m.HerderStateDir, "runs", c.HerderRunID, "run.json")); err == nil {
@@ -321,8 +346,8 @@ func logsDiff(m *meta, c *callView, stdout, stderr io.Writer) int {
 		return fail(stderr, 1, "call %s has no worktree (only implement() calls produce one); nothing to diff", c.Path)
 	}
 	fmt.Fprintf(stdout, "call %s · worktree %s (%s)\n", c.Path, wt, state)
-	fmt.Fprintf(stdout, "tracked diff vs %s:\n", m.Pin.Head)
-	diff, err := checkout.DiffTracked(context.Background(), wt, m.Pin.Head)
+	fmt.Fprintf(stdout, "tracked diff vs %s:\n", base)
+	diff, err := checkout.DiffTracked(context.Background(), wt, base)
 	if err != nil {
 		return fail(stderr, 1, "%v", err)
 	}
