@@ -43,6 +43,16 @@ type reverifyKey struct {
 	HerderRunID string
 }
 
+// key is the record's own 4-tuple identity, and keyOfCall the identity of a
+// call's future record; both feed the single filterReverify below.
+func (r reverifyRecord) key() reverifyKey {
+	return reverifyKey{CallPath: r.CallPath, CallKey: r.CallKey, Attempt: r.Attempt, HerderRunID: r.HerderRunID}
+}
+
+func keyOfCall(cs engine.CallState) reverifyKey {
+	return reverifyKey{CallPath: cs.Path, CallKey: cs.Key, Attempt: cs.Attempt, HerderRunID: cs.RunRef}
+}
+
 func reverifyPath(runDir string) string { return filepath.Join(runDir, "reverify.json") }
 
 func readReverify(runDir string) ([]reverifyRecord, error) {
@@ -68,42 +78,56 @@ func writeReverify(runDir string, recs []reverifyRecord) error {
 	return atomicfile.Write(reverifyPath(runDir), append(data, '\n'), 0o644)
 }
 
+// filterReverify returns recs without the record whose 4-tuple is key, plus
+// whether one was dropped: the one filter upsert, drop and the land lookup all
+// read the same identity through.
+func filterReverify(recs []reverifyRecord, key reverifyKey) (kept []reverifyRecord, dropped bool) {
+	kept = make([]reverifyRecord, 0, len(recs))
+	for _, r := range recs {
+		if r.key() == key {
+			dropped = true
+			continue
+		}
+		kept = append(kept, r)
+	}
+	return kept, dropped
+}
+
 // upsertReverify replaces the record with the same 4-tuple identity or
 // appends a new one, returning the new list.
 func upsertReverify(recs []reverifyRecord, rec reverifyRecord) []reverifyRecord {
-	key := reverifyKey{CallPath: rec.CallPath, CallKey: rec.CallKey, Attempt: rec.Attempt, HerderRunID: rec.HerderRunID}
-	out := make([]reverifyRecord, 0, len(recs)+1)
-	for _, r := range recs {
-		if (reverifyKey{CallPath: r.CallPath, CallKey: r.CallKey, Attempt: r.Attempt, HerderRunID: r.HerderRunID}) == key {
-			continue
-		}
-		out = append(out, r)
-	}
-	return append(out, rec)
+	kept, _ := filterReverify(recs, rec.key())
+	return append(kept, rec)
 }
 
 // dropReverify removes the record with the same 4-tuple identity, reporting
-// whether one was there. A failed reverify calls it so an older passing
-// receipt for the same 4-tuple can never stay eligible for drover land after
-// the same packet has just failed to verify.
+// whether one was there. A failed or errored reverify calls it so an older
+// passing receipt for the same 4-tuple can never stay eligible for drover
+// land after the same packet has just failed to verify.
 func dropReverify(recs []reverifyRecord, key reverifyKey) ([]reverifyRecord, bool) {
-	out := make([]reverifyRecord, 0, len(recs))
-	found := false
-	for _, r := range recs {
-		if (reverifyKey{CallPath: r.CallPath, CallKey: r.CallKey, Attempt: r.Attempt, HerderRunID: r.HerderRunID}) == key {
-			found = true
-			continue
-		}
-		out = append(out, r)
+	return filterReverify(recs, key)
+}
+
+// clearReverifyRecord drops key's record from the sidecar in place. With no
+// such record the sidecar is left alone: a reverify that certified nothing
+// never creates reverify.json.
+func clearReverifyRecord(runDir string, key reverifyKey) error {
+	recs, err := readReverify(runDir)
+	if err != nil {
+		return err
 	}
-	return out, found
+	kept, found := dropReverify(recs, key)
+	if !found {
+		return nil
+	}
+	return writeReverify(runDir, kept)
 }
 
 // reverifyIndex builds the 4-tuple lookup drover land reads.
 func reverifyIndex(recs []reverifyRecord) map[reverifyKey]reverifyRecord {
 	idx := make(map[reverifyKey]reverifyRecord, len(recs))
 	for _, r := range recs {
-		idx[reverifyKey{CallPath: r.CallPath, CallKey: r.CallKey, Attempt: r.Attempt, HerderRunID: r.HerderRunID}] = r
+		idx[r.key()] = r
 	}
 	return idx
 }
@@ -133,7 +157,7 @@ func effectiveDirectState(cs engine.CallState, fallbackBase string, rev map[reve
 	if cs.Status != engine.StatusVerifyFailed && cs.Status != engine.StatusFailed {
 		return cs, false
 	}
-	rec, ok := rev[reverifyKey{CallPath: cs.Path, CallKey: cs.Key, Attempt: cs.Attempt, HerderRunID: cs.RunRef}]
+	rec, ok := rev[keyOfCall(cs)]
 	if !ok || rec.Worktree == "" || rec.Verify == nil {
 		return cs, false
 	}
@@ -155,18 +179,13 @@ func effectiveDirectState(cs engine.CallState, fallbackBase string, rev map[reve
 
 // selectReverifyTarget resolves one direct headline call by packet id (its
 // label or path) or exact path, failing closed on a missing or ambiguous
-// selector or a target that is not eligible for reverify.
+// selector or a target that is not eligible for reverify. headlineDirect
+// already restricts states to direct calls and to one call per path, so a
+// single head can match a selector at most once.
 func selectReverifyTarget(states []engine.CallState, landed []landedRecord, sel string) (engine.CallState, error) {
-	heads := headlineDirect(states)
 	var matches []engine.CallState
-	seenPath := map[string]bool{}
-	for _, cs := range heads {
+	for _, cs := range headlineDirect(states) {
 		if packetID(cs) == sel || cs.Path == sel {
-			// A single call matching both its label and its path is one match.
-			if seenPath[cs.Path] {
-				continue
-			}
-			seenPath[cs.Path] = true
 			matches = append(matches, cs)
 		}
 	}
@@ -182,9 +201,6 @@ func selectReverifyTarget(states []engine.CallState, landed []landedRecord, sel 
 	}
 	cs := matches[0]
 	id := packetID(cs)
-	if cs.Kind != engine.CallKindDirect {
-		return engine.CallState{}, fmt.Errorf("packet %s is not a direct call", id)
-	}
 	switch cs.Status {
 	case engine.StatusVerifyFailed, engine.StatusFailed:
 	default:

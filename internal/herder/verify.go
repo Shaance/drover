@@ -508,7 +508,10 @@ func (b *Backend) checkWorktreePath(wt string) error {
 			return fmt.Errorf("herder state dir %s: %w", b.cfg.StateDir, err)
 		}
 		root := filepath.Join(evalState, "worktrees")
-		if rel, err := filepath.Rel(root, evalWT); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		// The managed root itself is no worktree: a path must be a strict
+		// child directory of <stateDir>/worktrees.
+		if rel, err := filepath.Rel(root, evalWT); err != nil || rel == "." || rel == ".." ||
+			strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("worktree %s is outside the managed worktree root %s; refusing (fail closed)", evalWT, root)
 		}
 	}

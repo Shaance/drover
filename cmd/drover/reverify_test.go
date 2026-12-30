@@ -150,6 +150,27 @@ func TestReverifyFailureWritesNothing(t *testing.T) {
 	if _, err := os.Stat(reverifyPath(runDir)); !os.IsNotExist(err) {
 		t.Errorf("reverify.json written on a failed reverify: %v", err)
 	}
+	// The --json document of a failed reverify must be a complete, non-null
+	// report of the failure rather than a partial one.
+	stdout, stderr, code := e.run("reverify", runID, "--packet", "p1", "--json")
+	if code != 1 {
+		t.Fatalf("reverify --json exit %d, want 1\n%s", code, stderr)
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+		t.Fatalf("unmarshal reverify --json %q: %v", stdout, err)
+	}
+	if got["passed"] != false {
+		t.Errorf("passed = %v, want false", got["passed"])
+	}
+	if sha, _ := got["base_sha"].(string); sha == "" {
+		t.Errorf("base_sha = %v, want the call's base commit", got["base_sha"])
+	}
+	for _, k := range []string{"added_paths", "checks_override"} {
+		if _, ok := got[k].([]any); !ok {
+			t.Errorf("%s = %v, want a JSON array (empty, never null)", k, got[k])
+		}
+	}
 }
 
 // TestReverifyBadAddPathExits2: every invalid --add-path is a usage error
@@ -345,7 +366,9 @@ func TestLandShipGateSurvivesReverify(t *testing.T) {
 // review verdicts are simply gone — must still refuse to auto-land a
 // reverified packet, while the operator's explicit --packet lands it. The run
 // is recognized as a ship run from its recorded script name and from the
-// journaled review phase, so neither signal alone can be lost.
+// journaled recheck phase, so neither signal alone can be lost. A journaled
+// "review" phase is deliberately not one of them: wave.star takes an optional
+// review phase too.
 func TestLandShipGateNoReviewResults(t *testing.T) {
 	t.Parallel()
 
@@ -354,7 +377,7 @@ func TestLandShipGateNoReviewResults(t *testing.T) {
 		scriptName string
 		agents     []fakeAgentCall
 	}{
-		{"no script name, journaled review phase", "", []fakeAgentCall{{label: "review-p1-astra", phase: "review", status: "ok"}}},
+		{"no script name, journaled recheck phase", "", []fakeAgentCall{{label: "recheck-p1-astra", phase: "recheck", status: "ok"}}},
 		{"ship script name, no review call", "ship.star", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -402,6 +425,49 @@ func TestLandShipGateNoReviewResults(t *testing.T) {
 				t.Errorf("file.txt = %q after explicit land", data)
 			}
 		})
+	}
+}
+
+// TestLandReverifiedWaveReviewAutoLands: wave.star takes an optional review
+// phase too, so a journaled "review" phase never marks a run as a ship run. A
+// reviewed wave packet with no ship result.json must therefore still auto-land
+// once it is reverified, instead of demanding the operator's --packet.
+func TestLandReverifiedWaveReviewAutoLands(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	packets := []fakePacket{{id: "p1", phase: "implement", status: "verify_failed", checks: []string{"true"},
+		setup: func(t *testing.T, wt string) {
+			writeFile(t, filepath.Join(wt, "file.txt"), "p1\n")
+		}}}
+	agents := []fakeAgentCall{{label: "review-p1-astra", phase: "review", status: "ok"}}
+	runDir, base, _ := fabricateRun(t, e, "reverify-wave-review", packets, agents)
+	m, err := readMeta(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Status, m.ScriptName = "ok", "wave.star"
+	if err := writeMeta(runDir, m); err != nil {
+		t.Fatal(err)
+	}
+	states, err := engine.ReadState(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cs engine.CallState
+	for _, s := range states {
+		if s.Kind == engine.CallKindDirect {
+			cs = s
+		}
+	}
+	if err := writeReverify(runDir, []reverifyRecord{reverifyRecordFor(t, cs, base, []string{"file.txt"})}); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := e.run("land", "reverify-wave-review", "--commit"); code != 0 {
+		t.Fatalf("auto land exit %d, want the reviewed wave packet to auto-land\n%s", code, stderr)
+	}
+	if data, _ := os.ReadFile(filepath.Join(e.repo, "file.txt")); string(data) != "p1\n" {
+		t.Errorf("file.txt = %q after land", data)
 	}
 }
 
@@ -465,7 +531,7 @@ func TestLandShipGateReadyAutoLands(t *testing.T) {
 // published its planned commit must be reconciled before target selection, so
 // reverify refuses the already-landed packet instead of minting a fresh
 // receipt for it. A pending record that never published is dropped and the
-// packet stays reverifiable.
+// packet stays reverifiable, so the same reverify then succeeds.
 func TestReverifyReconcilesPendingLanding(t *testing.T) {
 	t.Parallel()
 
@@ -479,24 +545,16 @@ func TestReverifyReconcilesPendingLanding(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
+			// A real run, so the packet carries a journaled Direct spec and
+			// its worktree is a managed one the reverify can verify.
 			e := newCLIEnv(t, herdertest.Scenario{})
-			packets := []fakePacket{{id: "p1", status: "verify_failed", checks: []string{"true"},
-				setup: func(t *testing.T, wt string) {
-					writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
-				}}}
-			runID := "reverify-pending-" + map[bool]string{true: "published", false: "dropped"}[tc.published]
+			runID := reverifyScopeFailedRun(t, e)
 			runDir := runDirPath(e.stateDir, runID)
-			fabricateLandRun(t, e, runID, packets)
 			// Land the incurable packet with an explicit reverify first: that
 			// is what leaves a committed landing record to simulate the crash
 			// from.
-			states, err := engine.ReadState(runDir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			base := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
-			if err := writeReverify(runDir, []reverifyRecord{reverifyRecordFor(t, states[0], base, []string{"a.txt"})}); err != nil {
-				t.Fatal(err)
+			if _, stderr, code := e.run("reverify", runID, "--packet", "p1", "--add-path", "extra/"); code != 0 {
+				t.Fatalf("setup reverify exit %d\n%s", code, stderr)
 			}
 			if _, stderr, code := e.run("land", runID, "--packet", "p1", "--commit"); code != 0 {
 				t.Fatalf("setup land exit %d\n%s", code, stderr)
@@ -522,7 +580,7 @@ func TestReverifyReconcilesPendingLanding(t *testing.T) {
 			if err := writeLanded(runDir, []landedRecord{pending}); err != nil {
 				t.Fatal(err)
 			}
-			_, stderr, code := e.run("reverify", runID, "--packet", "p1")
+			_, stderr, code := e.run("reverify", runID, "--packet", "p1", "--add-path", "extra/")
 			if tc.published {
 				if code != 1 || !strings.Contains(stderr, "already landed") {
 					t.Fatalf("reverify exit %d stderr %q, want exit 1 refusing the already-landed packet", code, stderr)
@@ -535,13 +593,17 @@ func TestReverifyReconcilesPendingLanding(t *testing.T) {
 				return
 			}
 			// The unpublished pending record is resolved and dropped before
-			// target selection, so the stale intent is persisted away and the
-			// packet is no longer treated as landed.
+			// target selection, so the stale intent is persisted away, the
+			// packet is no longer treated as landed, and the reverify itself
+			// goes on to succeed.
 			if !strings.Contains(stderr, "dropping stale pending landing") {
 				t.Errorf("reverify stderr %q, want the stale pending landing dropped", stderr)
 			}
 			if strings.Contains(stderr, "already landed") {
 				t.Errorf("reverify stderr %q, want the unpublished pending record not to read as landed", stderr)
+			}
+			if code != 0 {
+				t.Fatalf("reverify exit %d after dropping the stale pending landing, want 0\n%s", code, stderr)
 			}
 			if recs := readLandedFile(t, e, runID); len(recs) != 0 {
 				t.Errorf("landed.json after reconcile = %+v, want the stale pending record dropped", recs)
@@ -628,6 +690,37 @@ func TestReverifyFailureClearsStaleReceipt(t *testing.T) {
 	}
 	if len(recs) != 1 || recs[0].CallPath != other.CallPath {
 		t.Fatalf("reverify.json after the failing reverify = %+v, want only the unrelated call's record", recs)
+	}
+}
+
+// TestReverifyTimeoutClearsStaleReceipt: a reverify killed at its verify
+// deadline never produced a fresh verdict, so the earlier passing receipt for
+// that exact 4-tuple must be dropped instead of surviving a verify that
+// certified nothing.
+func TestReverifyTimeoutClearsStaleReceipt(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	runID := reverifyScopeFailedRun(t, e)
+	runDir := runDirPath(e.stateDir, runID)
+	if _, stderr, code := e.run("reverify", runID, "--packet", "p1", "--add-path", "extra/"); code != 0 {
+		t.Fatalf("passing reverify exit %d\n%s", code, stderr)
+	}
+	if recs, err := readReverify(runDir); err != nil || len(recs) != 1 {
+		t.Fatalf("reverify.json = %v (err %v), want the one passing record", recs, err)
+	}
+	// The next verify blocks on a FIFO no one releases, so drover's own
+	// verify deadline is what ends it.
+	fifo := herdertest.Mkfifo(t, t.TempDir(), "verify-gate")
+	e.scenario = herdertest.WriteScenario(t, t.TempDir(), herdertest.Scenario{
+		Rules: []herdertest.Rule{{Cmd: "verify", Fifo: fifo}},
+	})
+	_, stderr, code := e.run("reverify", runID, "--packet", "p1", "--add-path", "extra/", "--verify-deadline", "200ms")
+	if code != 1 || !strings.Contains(stderr, "exceeded the 200ms verify deadline") {
+		t.Fatalf("timed-out reverify exit %d stderr %q, want exit 1 naming the verify deadline", code, stderr)
+	}
+	if recs, err := readReverify(runDir); err != nil || len(recs) != 0 {
+		t.Fatalf("reverify.json after the timed-out reverify = %+v (err %v), want the stale passing receipt dropped", recs, err)
 	}
 }
 

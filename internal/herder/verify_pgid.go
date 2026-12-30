@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -63,6 +64,26 @@ func verifyGateCommand(r *os.File, bin string, args ...string) *exec.Cmd {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.ExtraFiles = []*os.File{r}
 	return cmd
+}
+
+// verifyGitSelectors lists the inherited GIT_* variables that select a
+// repository, worktree, index or object store. herder verify runs its checks
+// in the run's managed worktree, so a git-aware check that received one of
+// these would read (or write) a foreign repository instead.
+var verifyGitSelectors = []string{
+	"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+	"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES", "GIT_SUPER_PREFIX", "GIT_PREFIX",
+}
+
+// verifyEnv returns env without the repo-selecting GIT_* variables, keeping
+// every other inherited variable (internal/checkout's stripGitEnv, plus the
+// ceiling/super-prefix selectors herder verify would honour).
+func verifyEnv(env []string) []string {
+	return slices.DeleteFunc(slices.Clone(env), func(kv string) bool {
+		key, _, _ := strings.Cut(kv, "=")
+		return slices.Contains(verifyGitSelectors, key)
+	})
 }
 
 // groupAlive reports whether any process still lives in process group pgid.
@@ -279,7 +300,7 @@ func (b *Backend) startVerifyGate(ctx context.Context, recordPath, herderRunID s
 		return nil, fmt.Errorf("verify gate pipe: %w", err)
 	}
 	cmd := verifyGateCommand(r, b.cfg.Bin, args...)
-	cmd.Env = append(os.Environ(), "HERDER_STATE_DIR="+b.cfg.StateDir)
+	cmd.Env = append(verifyEnv(os.Environ()), "HERDER_STATE_DIR="+b.cfg.StateDir)
 	cmd.Env = append(cmd.Env, b.cfg.ExtraEnv...)
 	g := &verifyGate{done: make(chan error, 1), recordPath: recordPath, termGrace: b.verifyTermGrace()}
 	if g.outFile, err = os.CreateTemp(b.cfg.RunDir, ".verify-out-"); err != nil {

@@ -151,23 +151,22 @@ func cmdReverify(args []string, stdout, stderr io.Writer) int {
 		ExpectedHead: m.Pin.Head, VerifyCap: 1, VerifyDeadline: verifyDeadline, BootID: bootID,
 	}, func(ctx context.Context) error { return checkout.Verify(ctx, m.Repo, m.Pin) })
 	worktree, receipt, passed, err := backend.Reverify(ctx, cs.RunRef, spec)
+	// A reverify that errored or did not pass has just failed to certify this
+	// call, so an older passing receipt for its exact 4-tuple must not stay
+	// eligible for drover land. With no prior record nothing is written: the
+	// sidecar is never created by a reverify that certified nothing.
+	if err != nil || !passed {
+		if cerr := clearReverifyRecord(runDir, keyOfCall(cs)); cerr != nil {
+			if err != nil {
+				return fail(stderr, 1, "reverify: %v (and clearing the stale reverify.json record: %v)", err, cerr)
+			}
+			return fail(stderr, 1, "reverify: clearing stale reverify.json record: %v", cerr)
+		}
+	}
 	if err != nil {
 		return fail(stderr, 1, "reverify: %v", err)
 	}
 	if !passed {
-		// A fresh failure must not leave an older passing receipt for this
-		// exact call eligible for drover land, so drop it atomically. With no
-		// prior record the sidecar is never created by a failed reverify.
-		key := reverifyKey{CallPath: cs.Path, CallKey: cs.Key, Attempt: cs.Attempt, HerderRunID: cs.RunRef}
-		recs, err := readReverify(runDir)
-		if err != nil {
-			return fail(stderr, 1, "%v", err)
-		}
-		if dropped, found := dropReverify(recs, key); found {
-			if err := writeReverify(runDir, dropped); err != nil {
-				return fail(stderr, 1, "reverify: clearing stale reverify.json record: %v", err)
-			}
-		}
 		return printReverifyFailure(stdout, stderr, cli.JSON, cs, reverifyReport{
 			BaseSHA: baseSHA, Worktree: worktree, AddedPaths: addPaths, ChecksOverride: cli.Check,
 			Verify: receipt,

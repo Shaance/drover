@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Shaance/drover/internal/engine"
 	"github.com/Shaance/drover/internal/herdertest"
@@ -178,18 +179,30 @@ func TestReverifyFailClosed(t *testing.T) {
 		t.Parallel()
 
 		// A directory that exists and is no symlink, but sits outside the
-		// herder state directory, is not a managed worktree.
+		// herder state directory, is not a managed worktree; and the managed
+		// root <stateDir>/worktrees is not one either, only a strict child is.
 		repo, head := newDirectRepo(t)
-		stateDir, runDir := t.TempDir(), t.TempDir()
-		wt := t.TempDir()
-		envelope := fmt.Sprintf(`{"ok":true,"data":{"run":{"id":"stub-9999","attempt":1,"repo":%q,"source_repo":%q,"worktree_managed":true,"verifications":[]},"observation":{"state":"finished"}}}`, wt, repo)
-		sc := herdertest.Scenario{Rules: []herdertest.Rule{
-			{Cmd: "status", Envelope: json.RawMessage(envelope)},
-		}}
-		b := newDirectBackendAt(t, repo, head, runDir, stateDir, sc, nil, 0)
-		_, _, _, err := b.Reverify(context.Background(), "stub-9999", reverifySpec(t, head, "true"))
-		if err == nil || !contains(err.Error(), "outside the managed worktree root") {
-			t.Fatalf("Reverify with an unmanaged worktree: err = %v, want the managed-root refusal", err)
+		for _, tc := range []struct {
+			name string
+			at   func(stateDir string) string
+		}{
+			{"unmanaged directory", func(string) string { return t.TempDir() }},
+			{"the managed root itself", func(stateDir string) string { return filepath.Join(stateDir, "worktrees") }},
+		} {
+			stateDir, runDir := t.TempDir(), t.TempDir()
+			wt := tc.at(stateDir)
+			if err := os.MkdirAll(wt, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			envelope := fmt.Sprintf(`{"ok":true,"data":{"run":{"id":"stub-9999","attempt":1,"repo":%q,"source_repo":%q,"worktree_managed":true,"verifications":[]},"observation":{"state":"finished"}}}`, wt, repo)
+			sc := herdertest.Scenario{Rules: []herdertest.Rule{
+				{Cmd: "status", Envelope: json.RawMessage(envelope)},
+			}}
+			b := newDirectBackendAt(t, repo, head, runDir, stateDir, sc, nil, 0)
+			_, _, _, err := b.Reverify(context.Background(), "stub-9999", reverifySpec(t, head, "true"))
+			if err == nil || !contains(err.Error(), "outside the managed worktree root") {
+				t.Errorf("%s: Reverify err = %v, want the managed-root refusal", tc.name, err)
+			}
 		}
 	})
 
@@ -259,6 +272,46 @@ func TestReverifyFailClosed(t *testing.T) {
 			t.Fatalf("Reverify without authoritative changed_files: err = %v, want the unbound-tree refusal", err)
 		}
 	})
+}
+
+// TestReverifyStripsGitSelectors: herder verify runs its checks inside the
+// run's managed worktree, so an inherited GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE
+// must never reach the subprocess, where a git-aware check would read a
+// foreign repository instead. HERDER_STATE_DIR and the rest of the inherited
+// environment still arrive.
+func TestReverifyStripsGitSelectors(t *testing.T) {
+	// Not parallel: t.Setenv mutates the process environment.
+	dir := t.TempDir()
+	dump := filepath.Join(dir, "env")
+	fake := filepath.Join(dir, "herder")
+	mustWrite(t, fake, []byte("#!/bin/sh\nenv > \""+dump+"\"\necho '{\"ok\":true}'\n"), 0o755)
+	selectors := map[string]bool{
+		"GIT_DIR": true, "GIT_WORK_TREE": true, "GIT_INDEX_FILE": true,
+		"GIT_COMMON_DIR": true, "GIT_CEILING_DIRECTORIES": true, "GIT_SUPER_PREFIX": true,
+	}
+	for k, v := range map[string]string{
+		"GIT_DIR": "/foreign/.git", "GIT_WORK_TREE": "/foreign", "GIT_INDEX_FILE": "/foreign/index",
+		"GIT_COMMON_DIR": "/foreign/common", "GIT_CEILING_DIRECTORIES": "/foreign",
+		"GIT_SUPER_PREFIX": "foreign",
+	} {
+		t.Setenv(k, v)
+	}
+	runDir, stateDir := t.TempDir(), t.TempDir()
+	b := New(Config{Bin: fake, Repo: "/repo", StateDir: stateDir, RunID: "r", RunDir: runDir,
+		VerifyDeadline: 30 * time.Second, BootID: "test-boot"}, noopCheckPin)
+	recordPath := filepath.Join(VerifyPGIDDir(runDir), "reverify-test-t1.json")
+	if _, err := b.runVerifyProcess(context.Background(), recordPath, "herder-1", "herder-1"); err != nil {
+		t.Fatalf("runVerifyProcess: %v", err)
+	}
+	child := strings.Split(strings.TrimSpace(string(mustRead(t, dump))), "\n")
+	for _, kv := range child {
+		if k, _, _ := strings.Cut(kv, "="); selectors[k] {
+			t.Errorf("herder verify received inherited %s; a git-aware check would read a foreign repository", k)
+		}
+	}
+	if !slices.Contains(child, "HERDER_STATE_DIR="+stateDir) {
+		t.Errorf("herder verify env is missing HERDER_STATE_DIR=%s", stateDir)
+	}
 }
 
 // contains reports whether s contains every wanted substring.

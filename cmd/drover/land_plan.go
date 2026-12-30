@@ -491,17 +491,18 @@ func reverifyShipGate(ship []shipResultPacket, shipRun bool, metaStatus string, 
 // independent signals count, because a lost result.json must not let a
 // reviewed run pass the review gate off as a plain implementation run: a
 // decodable result.json (only ship writes one), the run's recorded script
-// name, and the journaled phases (ship is the only workflow whose calls sit
-// under a "review" or "recheck" phase).
+// name, and the journaled "recheck" phase (only ship has one). The "review"
+// phase is NOT a ship signal: wave.star takes an optional review phase too,
+// so a reviewed wave packet must stay eligible to auto-land.
 func isShipRun(scriptName string, ship []shipResultPacket, states []engine.CallState) bool {
 	if ship != nil {
 		return true
 	}
-	if filepath.Base(scriptName) == "ship.star" {
+	if base := filepath.Base(scriptName); base == "ship.star" || base == "ship" {
 		return true
 	}
 	for _, cs := range states {
-		if cs.Phase == "review" || cs.Phase == "recheck" {
+		if cs.Phase == "recheck" {
 			return true
 		}
 	}
