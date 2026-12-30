@@ -36,9 +36,13 @@ const metaVersion = 5
 const metaVersionDirectRepair = 4
 
 // metaVersionInfraRetry is the version that introduced the engine-layer
-// bounded infra retry and turn-keyed turn_usage. Kept independent of
-// metaVersion so a later bump never changes which resumed runs may retry.
+// bounded infra retry, turn-keyed turn_usage, and @<effort> --route grammar.
+// Kept independent of metaVersion so a later bump (v6+) never changes which
+// resumed runs may retry or misclassifies v5 saved @effort flags as legacy.
 const metaVersionInfraRetry = 5
+
+// metaVersionRouteEffort is the version that introduced @<effort> in --route.
+const metaVersionRouteEffort = 5
 
 // metaVersionFor returns the version a run writes: metaVersion when the
 // engine-layer infra retry is enabled for the run (multi-turn attempts with

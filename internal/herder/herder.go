@@ -570,6 +570,7 @@ func (b *Backend) sendLaunch(ctx context.Context, kind launchKind, args []string
 
 func refusedOutcome(executor, matched string) *engine.Outcome {
 	out := engine.Failed("", "", fmt.Sprintf("herder refused the launch on an isolated checkout (executor %s, matched %s)", executor, matched))
+	out.NoLaunch = true
 	return &out
 }
 

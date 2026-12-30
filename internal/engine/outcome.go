@@ -48,6 +48,11 @@ type Outcome struct {
 	// session behind RunRef (a launched non-agy run with a confirmed
 	// session), so an in-session resume can continue the attempt.
 	ResumableSession bool
+	// NoLaunch reports that the backend confirmed no worker launched for this
+	// turn (for example, an isolated_repo refusal before launch), so zero new
+	// spend occurred and an infra retry preserves prior turns' known usage
+	// and run identity rather than merging nil into unknown spend.
+	NoLaunch bool
 }
 
 // Status is the outcome's settle status; "" on the zero Outcome.
@@ -99,6 +104,7 @@ type DirectOutcome struct {
 	RetryableInfra   bool
 	RetryAfter       time.Duration
 	ResumableSession bool
+	NoLaunch         bool
 	// RepairOutput is the bounded failing-check output carried to the repair
 	// brief. It is display/build input for the delta, never persisted in
 	// journal.jsonl.

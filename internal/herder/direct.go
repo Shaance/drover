@@ -196,7 +196,9 @@ func (b *Backend) RetryInfraDirect(ctx context.Context, call engine.DirectCall, 
 	}
 	if launch.failed != nil {
 		b.unregister(prev.RunRef)
-		return engine.DirectFailed("", launch.failed.RunRef, prev.Worktree, launch.failed.Error), nil
+		out := engine.DirectFailed("", launch.failed.RunRef, prev.Worktree, launch.failed.Error)
+		out.NoLaunch = launch.failed.NoLaunch
+		return out, nil
 	}
 	b.register(launch.runID)
 	if call.OnLaunched != nil {
@@ -244,7 +246,9 @@ func (b *Backend) CorrectDirect(ctx context.Context, call engine.DirectCall, pre
 	}
 	if launch.failed != nil {
 		b.unregister(prev.RunRef)
-		return engine.DirectFailed("", launch.failed.RunRef, prev.Worktree, launch.failed.Error), nil
+		out := engine.DirectFailed("", launch.failed.RunRef, prev.Worktree, launch.failed.Error)
+		out.NoLaunch = launch.failed.NoLaunch
+		return out, nil
 	}
 	b.register(launch.runID)
 	if call.OnLaunched != nil {

@@ -499,7 +499,7 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	// grammar via LegacyFlags, and refuse combining legacy literal-'@' flags
 	// with new v5 @<effort> overrides (RouteFlags cannot store both grammars).
 	flags := append(append([]string{}, m.RouteFlags...), cli.Route...)
-	legacyRouteGrammar := m.Version < metaVersion
+	legacyRouteGrammar := m.Version < metaVersionRouteEffort
 	if legacyRouteGrammar && routes.HasPinnedEffort(m.RouteFlags) && routes.HasPinnedEffort(cli.Route) {
 		return fail(stderr, 2, "resume refused: pre-v5 run has saved --route flags containing '@'; cannot combine with @<effort> overrides")
 	}
@@ -582,12 +582,12 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if v := metaVersionFor(maxTokens, maxUSD, len(m.ModuleHashes) > 0, m.Version >= metaVersionDirectRepair && !m.NoDirectRepair, false); v > m.Version {
 		m.Version = v
 	}
-	if routes.HasPinnedEffort(cli.Route) && m.Version < metaVersion {
+	if routes.HasPinnedEffort(cli.Route) && m.Version < metaVersionRouteEffort {
 		if m.Version < metaVersionDirectRepair {
 			m.NoDirectRepair = true
 		}
 		m.NoRetry = true
-		m.Version = metaVersion
+		m.Version = metaVersionRouteEffort
 	}
 	m.RouteFlags = flags
 	m.Routes = table.Snapshot()

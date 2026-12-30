@@ -841,3 +841,38 @@ func TestRetryBriefsPassLinter(t *testing.T) {
 		t.Errorf("direct retry brief fails the linter: %v\n%s", err, out)
 	}
 }
+
+// TestRetryInfraIsolatedRefusalSetsNoLaunch: when herder refuses a /retry1
+// resume before launching (isolated_repo), both RetryInfra and
+// RetryInfraDirect mark NoLaunch=true so the engine preserves prior spend.
+func TestRetryInfraIsolatedRefusalSetsNoLaunch(t *testing.T) {
+	t.Parallel()
+
+	isolated := json.RawMessage(`{"ok":false,"data":{"outcome":"isolated_repo","executor":"claude","matched":"work"},"error":"isolated"}`)
+	b, _, _ := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "resume", Envelope: isolated},
+	}}, nil)
+	call := testCall(1)
+	prev := engine.Failed("", "run-1", "rate_limited")
+	out, err := b.RetryInfra(context.Background(), call, prev, 1)
+	if err != nil {
+		t.Fatalf("RetryInfra: %v", err)
+	}
+	if out.Status() != engine.StatusFailed || !out.NoLaunch {
+		t.Errorf("RetryInfra = (status=%s noLaunch=%v), want (failed, true)", out.Status(), out.NoLaunch)
+	}
+
+	repo, head := newDirectRepo(t)
+	bd, _, _ := newDirectBackend(t, repo, head, herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "resume", Envelope: isolated},
+	}}, nil, 0)
+	dcall := directCall(t, head, 1, "true")
+	dprev := engine.DirectFailed("", "run-d1", "/wt/d1", "rate_limited")
+	dout, err := bd.RetryInfraDirect(context.Background(), dcall, dprev, 1)
+	if err != nil {
+		t.Fatalf("RetryInfraDirect: %v", err)
+	}
+	if dout.Status() != engine.StatusFailed || !dout.NoLaunch {
+		t.Errorf("RetryInfraDirect = (status=%s noLaunch=%v), want (failed, true)", dout.Status(), dout.NoLaunch)
+	}
+}

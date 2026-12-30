@@ -1271,3 +1271,103 @@ func TestInfraRetrySiblingSpendDuringBackoff(t *testing.T) {
 		t.Errorf("turn_usage lines = %d, want a's durable failed-turn spend", got)
 	}
 }
+
+// TestInfraRetryNoLaunchRefusalPreservesKnownSpendAndRunRef: when herder
+// refuses an infra retry before launching (NoLaunch=true, RunRef="",
+// Usage=nil), both review and direct retry paths preserve the failed turn's
+// known spend and run identity on settlement instead of merging nil into
+// unknown spend and blocking later budgeted dispatches.
+func TestInfraRetryNoLaunchRefusalPreservesKnownSpendAndRunRef(t *testing.T) {
+	t.Parallel()
+
+	t.Run("review", func(t *testing.T) {
+		t.Parallel()
+		refused := Failed("", "", "herder refused the launch on an isolated checkout")
+		refused.NoLaunch = true
+		uA := tokUsage(10, 5)
+		uB := tokUsage(4, 2)
+		fake := &infraFake{
+			runScript: map[string][]Outcome{
+				"a": {retryableFail("a", 1, uA)},
+				"b": {OK("ok-b", "run-b").WithUsage(uB)},
+			},
+			retryScript: map[string][]Outcome{
+				"a": {refused},
+			},
+		}
+		script := `def main():
+    a = agent("a", model="m", label="a")
+    b = agent("b", model="m", label="b")
+    return {"a": a, "b": b}
+`
+		cfg := infraConfig(t, fake, fakeResolver{})
+		cfg.MaxTokens = 50
+		if _, err := runScript(t, cfg, script, ""); err != nil {
+			t.Fatalf("Run failed (unknown spend from NoLaunch refusal blocked budgeted b): %v", err)
+		}
+		settles := settlesOf(readJournal(t, cfg.RunDir))
+		if len(settles) != 2 {
+			t.Fatalf("settles = %d, want 2 (a failed with known spend, b ok)", len(settles))
+		}
+		states, err := ReadState(cfg.RunDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(states) != 2 || states[0].Status != StatusFailed || states[0].RunRef != "run-a" {
+			t.Errorf("states = %+v, want a failed with run_ref=run-a", states)
+		}
+		aSettle := settles[0]
+		if aSettle.Usage == nil || aSettle.Usage.UnknownReason != "" || *aSettle.Usage.InputTokens != 10 || *aSettle.Usage.OutputTokens != 5 {
+			t.Errorf("a settle usage = %+v, want known 10/5 from turn 1", aSettle.Usage)
+		}
+		if settles[1].Status != StatusOK {
+			t.Errorf("b settle status = %s, want ok", settles[1].Status)
+		}
+	})
+
+	t.Run("direct", func(t *testing.T) {
+		t.Parallel()
+		refused := DirectFailed("", "", "/wt/a", "herder refused the launch on an isolated checkout")
+		refused.NoLaunch = true
+		uA := tokUsage(10, 5)
+		uB := tokUsage(4, 2)
+		fake := &infraFake{
+			directScript: map[string][]DirectOutcome{
+				"a": {retryableDirectFail("a", 1, uA)},
+				"b": {DirectOK("ok-b", "run-b", "/wt/b", VerifyReceipt{Verdict: "pass", ScopeOK: true, Checks: []CheckResult{{Cmd: "true", Passed: true}}}).WithUsage(uB)},
+			},
+			directRetry: map[string][]DirectOutcome{
+				"a": {refused},
+			},
+		}
+		script := `def main():
+    a = implement("a", model="m", paths=["a"], checks=["true"], label="a")
+    b = implement("b", model="m", paths=["b"], checks=["true"], label="b")
+    return {"a": a["status"], "b": b["status"]}
+`
+		cfg := infraConfig(t, fake, fakeResolver{})
+		cfg.BaseSHA = "1111111111111111111111111111111111111111"
+		cfg.MaxTokens = 50
+		if _, err := runScript(t, cfg, script, ""); err != nil {
+			t.Fatalf("Run failed (unknown spend from direct NoLaunch refusal blocked budgeted b): %v", err)
+		}
+		settles := settlesOf(readJournal(t, cfg.RunDir))
+		if len(settles) != 2 {
+			t.Fatalf("settles = %d, want 2", len(settles))
+		}
+		states, err := ReadState(cfg.RunDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(states) != 2 || states[0].Status != StatusFailed || states[0].RunRef != "run-a" {
+			t.Errorf("states = %+v, want a failed with run_ref=run-a", states)
+		}
+		aSettle := settles[0]
+		if aSettle.Usage == nil || aSettle.Usage.UnknownReason != "" || *aSettle.Usage.InputTokens != 10 || *aSettle.Usage.OutputTokens != 5 {
+			t.Errorf("a settle usage = %+v, want known 10/5 from turn 1", aSettle.Usage)
+		}
+		if settles[1].Status != StatusOK {
+			t.Errorf("b settle status = %s, want ok", settles[1].Status)
+		}
+	})
+}

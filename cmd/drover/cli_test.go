@@ -1900,28 +1900,44 @@ func TestResumePreV5LiteralAtRoutePreserved(t *testing.T) {
 
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	script := e.writeScript("one.star", oneAgentScript)
-	// Create a v1 run (--no-retry) then rewrite its meta + journal to simulate
-	// a pre-v5 run that saved a literal '@' inside its executor model name.
-	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--no-retry"); code != 0 {
+	// Seed an authentic historical journal settled under literal model
+	// "org/model@v2" via routes.toml (--no-retry -> v1), then remove
+	// routes.toml and move the route into meta.RouteFlags to reproduce a
+	// pre-v5 run that persisted a literal '@' inside a --route flag.
+	routesDir := filepath.Join(e.home, ".config", "drover")
+	if err := os.MkdirAll(routesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	routesPath := filepath.Join(routesDir, "routes.toml")
+	if err := os.WriteFile(routesPath, []byte("[models.m]\nexecutor = \"vibe\"\nmodel = \"org/model@v2\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--no-retry"); code != 0 {
 		t.Fatalf("seed run exit %d\n%s", code, stderr)
+	}
+	if err := os.Remove(routesPath); err != nil {
+		t.Fatal(err)
 	}
 	runDir := e.runDir()
 	runID := filepath.Base(runDir)
-	m, err := readMeta(runDir)
+	oldMeta, err := readMeta(runDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.Version = 1
-	m.RouteFlags = []string{"m=vibe:org/model@v2"}
-	m.Routes = json.RawMessage(`{"models":{"m":{"source":"flag","executor":"vibe","model":"org/model@v2"}}}`)
-	if err := writeMeta(runDir, m); err != nil {
+	oldMeta.Version = 1
+	oldMeta.RouteFlags = []string{"m=vibe:org/model@v2"}
+	oldMeta.Routes = json.RawMessage(`{"models":{"m":{"source":"flag","executor":"vibe","model":"org/model@v2"}}}`)
+	if err := writeMeta(runDir, oldMeta); err != nil {
 		t.Fatal(err)
 	}
-	// Replace journal with empty so resume dispatches once under the legacy
-	// route, proving LegacyFlags keeps "org/model@v2" intact and version stays 1.
-	if err := os.WriteFile(filepath.Join(runDir, "journal.jsonl"), nil, 0o644); err != nil {
-		t.Fatal(err)
+	dispatchesBefore := 0
+	for _, entry := range herdertest.ReadLog(t, e.herderDir) {
+		if entry.Command() == "dispatch" {
+			dispatchesBefore++
+		}
 	}
+	// The VERY FIRST plain resume must replay the historical journal with zero
+	// new dispatches and keep Version=1 and Model="org/model@v2".
 	if _, stderr, code := e.run("resume", runID); code != 0 {
 		t.Fatalf("plain resume exit %d\n%s", code, stderr)
 	}
@@ -1939,16 +1955,6 @@ func TestResumePreV5LiteralAtRoutePreserved(t *testing.T) {
 	if got := snap["m"]; got.Model != "org/model@v2" || got.Effort != "" {
 		t.Errorf("plain resume corrupted literal-@ model in routes snapshot: %+v", got)
 	}
-	dispatchesBefore := 0
-	for _, entry := range herdertest.ReadLog(t, e.herderDir) {
-		if entry.Command() == "dispatch" {
-			dispatchesBefore++
-		}
-	}
-	// A second plain resume replays the settled call with zero new dispatches.
-	if _, stderr, code := e.run("resume", runID); code != 0 {
-		t.Fatalf("second plain resume exit %d\n%s", code, stderr)
-	}
 	dispatchesAfter := 0
 	for _, entry := range herdertest.ReadLog(t, e.herderDir) {
 		if entry.Command() == "dispatch" {
@@ -1956,7 +1962,7 @@ func TestResumePreV5LiteralAtRoutePreserved(t *testing.T) {
 		}
 	}
 	if dispatchesAfter != dispatchesBefore {
-		t.Errorf("second plain resume dispatched %d new call(s), want 0 (replayed)", dispatchesAfter-dispatchesBefore)
+		t.Errorf("first plain resume dispatched %d new call(s), want 0 (replayed historical pre-v5 key)", dispatchesAfter-dispatchesBefore)
 	}
 	// Combining the pre-v5 literal-@ flag with a new @effort override fails closed.
 	if _, stderr, code := e.run("resume", runID, "--route", "other=vibe:m2@high"); code != 2 {

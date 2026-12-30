@@ -231,13 +231,23 @@ func (r *runner) infraRetryReview(h *attemptHeader, call *Call, out Outcome, slo
 		}
 		// The retry turn's own outcome is the result: the failed turn's text
 		// (which may hold a valid fenced json block) never leaks into the
-		// retry's report. Only the spend merges, cumulatively over all turns.
-		next.Usage = MergeUsage(prev.Usage, next.Usage)
-		if next.Turn > 0 {
-			turn = next.Turn
-		} else {
-			turn++
+		// retry's report. For a confirmed pre-launch refusal (NoLaunch), zero
+		// new spend occurred so prior turns' known usage and run identity
+		// stand; otherwise spend merges cumulatively over all turns.
+		if next.RunRef == "" {
+			next.RunRef = prev.RunRef
+		}
+		if next.NoLaunch {
+			next.Usage = prev.Usage
 			next.Turn = turn
+		} else {
+			next.Usage = MergeUsage(prev.Usage, next.Usage)
+			if next.Turn > 0 {
+				turn = next.Turn
+			} else {
+				turn++
+				next.Turn = turn
+			}
 		}
 		out = next
 	}
@@ -294,14 +304,24 @@ func (r *runner) infraRetryDirect(h *attemptHeader, call *DirectCall, out Direct
 		}
 		// The retry turn's own outcome is the result — its verify receipt and
 		// RepairOutput diagnostics included, so a retried writer whose checks
-		// failed passes its real failure output to the repair turn. Only the
-		// spend merges, cumulatively over all turns.
-		next.Usage = MergeUsage(prev.Usage, next.Usage)
-		if next.Turn > 0 {
-			turn = next.Turn
-		} else {
-			turn++
+		// failed passes its real failure output to the repair turn. For a
+		// confirmed pre-launch refusal (NoLaunch), zero new spend occurred so
+		// prior turns' known usage and run identity stand; otherwise spend
+		// merges cumulatively over all turns.
+		if next.RunRef == "" {
+			next.RunRef = prev.RunRef
+		}
+		if next.NoLaunch {
+			next.Usage = prev.Usage
 			next.Turn = turn
+		} else {
+			next.Usage = MergeUsage(prev.Usage, next.Usage)
+			if next.Turn > 0 {
+				turn = next.Turn
+			} else {
+				turn++
+				next.Turn = turn
+			}
 		}
 		out = next
 	}
