@@ -133,13 +133,15 @@ def run_council(cfg):
             fams.append(m["family"])
     expected = {}
     # A reviewer that returned None (failed call or invalid schema) leaves the
-    # review incomplete: the check phase is skipped entirely so dead checkers
-    # against a half-finished roster never burn calls, and a resume that
-    # recovers the failed reviewer enters the check phase once with the same
-    # fixed call-tree slots and zero key shift. Members that answered but
-    # settled review_incomplete or inconsistent stay terminal: they are never
-    # retried, and the gate stays incomplete (fail closed).
+    # review incomplete: reserve the check stage's empty parallel() slot
+    # without dispatching checkers so any downstream parallel() in a composing
+    # workflow keeps identical replay keys before and after a failed reviewer
+    # recovers on resume. Members that answered but settled review_incomplete
+    # or inconsistent stay terminal: they are never retried, and the gate
+    # stays incomplete (fail closed).
     review_incomplete = any([r == None for r in reviews])
+    if check_mode != "off" and review_incomplete:
+        parallel([])
     if check_mode != "off" and not review_incomplete:
         phase("check")
         queues = {m["model"]: 0 for m in roster}

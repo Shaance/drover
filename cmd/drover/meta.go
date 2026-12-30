@@ -80,6 +80,13 @@ type meta struct {
 	MaxCalls       int             `json:"max_calls"`
 	MaxTokens      int64           `json:"max_tokens,omitempty"`
 	MaxUSD         float64         `json:"max_usd,omitempty"`
+	// NoRetry and NoDirectRepair decouple v5 route-grammar protection
+	// (persisted @effort overrides that pre-v5 binaries would mis-parse) from
+	// retry and verify-repair eligibility: a --no-retry run or a pre-v5 run
+	// resumed with @effort bumps Version to 5 while setting these flags so
+	// its original lifecycle semantics stay unchanged.
+	NoRetry        bool `json:"no_retry,omitempty"`
+	NoDirectRepair bool `json:"no_direct_repair,omitempty"`
 	// ModuleHashes pins every loaded module's SHA256 by canonical module ID
 	// ("@drover/lib" or "./helpers/a.star"). The module bytes are snapshotted
 	// at <runDir>/modules/<sha256>.star; resume reloads and re-verifies each

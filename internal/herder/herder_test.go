@@ -839,8 +839,8 @@ func TestCorrectSavesTurn1BeforeResume(t *testing.T) {
 	if rec["text"] != "turn one without a json block" || rec["run_ref"] != first.RunRef {
 		t.Errorf("turn-1 record %v", rec)
 	}
-	if rec["turn"] != float64(1) {
-		t.Errorf("turn-1 record turn = %v, want 1 (the first turn)", rec["turn"])
+	if _, has := rec["turn"]; has {
+		t.Errorf("turn-1 record %v unexpectedly carried turn (turn 1 omits it for pre-v5 byte compat)", rec)
 	}
 	delta := mustRead(t, filepath.Join(runDir, "briefs", testKey+"-1-fix.md"))
 	if string(delta) != wantDelta {
@@ -1720,7 +1720,7 @@ func TestCorrectTurn1WriteFailure(t *testing.T) {
 	restore()
 	mustCorrect(t, b, call, first, "problem")
 	data := mustRead(t, filepath.Join(briefs, testKey+"-1-turn1.json"))
-	want := fmt.Sprintf(`{"text":%s,"run_ref":%s,"turn":1}`, strconv.Quote(first.Text), strconv.Quote(first.RunRef))
+	want := fmt.Sprintf(`{"text":%s,"run_ref":%s}`, strconv.Quote(first.Text), strconv.Quote(first.RunRef))
 	if string(data) != want {
 		t.Errorf("turn-1 record %s, want %s", data, want)
 	}

@@ -174,9 +174,13 @@ func (b *Backend) writeDirectTurn1(call engine.DirectCall, prev engine.DirectOut
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("direct turn-1 record: %w", err)
 	}
+	turn := prev.Turn
+	if turn <= 1 {
+		turn = 0
+	}
 	rec := directTurn1Record{
 		Text: prev.Text, RunRef: prev.RunRef, Worktree: prev.Worktree,
-		Error: prev.Error, Turn: prev.Turn, Usage: prev.Usage,
+		Error: prev.Error, Turn: turn, Usage: prev.Usage,
 	}
 	if v := prev.Verify(); v != nil {
 		rec.Verify = *v
@@ -360,7 +364,11 @@ func (b *Backend) writeTurn1(call engine.Call, prev engine.Outcome) error {
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("turn-1 record: %w", err)
 	}
-	data, err := json.Marshal(turn1Record{Text: prev.Text, RunRef: prev.RunRef, Turn: prev.Turn, Usage: prev.Usage})
+	turn := prev.Turn
+	if turn <= 1 {
+		turn = 0
+	}
+	data, err := json.Marshal(turn1Record{Text: prev.Text, RunRef: prev.RunRef, Turn: turn, Usage: prev.Usage})
 	if err != nil {
 		return err
 	}

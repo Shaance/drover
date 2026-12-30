@@ -222,10 +222,10 @@ func (b *Backend) Run(ctx context.Context, call engine.Call) (engine.Outcome, er
 // runReattached collects a re-attached review attempt whose earlier turns
 // this invocation did not witness: the keyed dispatch replays to the original
 // herder run, the run's request attempts are inspected for the latest turn
-// this call's request family reserved (/retry<k> or /fix, descending), and
-// that turn is awaited with the authoritative per-turn usage summed over all
-// turns so far. A replay that reserved nothing beyond turn 1 collects turn 1
-// exactly like the fresh path.
+// this call's request family reserved (/retry<k>, descending), and that turn
+// is awaited with the authoritative per-turn usage summed over all turns so
+// far. A replay that reserved nothing beyond turn 1 collects turn 1 exactly
+// like the fresh path.
 func (b *Backend) runReattached(ctx context.Context, call engine.Call, id string, args []string) (engine.Outcome, error) {
 	launch, err := b.sendLaunch(ctx, dispatchLaunch(id, false), args)
 	if err != nil {

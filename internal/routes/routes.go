@@ -302,6 +302,19 @@ func (t *Table) applyFlag(flag string) error {
 	return nil
 }
 
+// HasPinnedEffort reports whether any --route flag carries an @<effort> suffix
+// (v5 route grammar that pre-v5 binaries would treat as part of the model name).
+func HasPinnedEffort(flags []string) bool {
+	for _, flag := range flags {
+		if _, rest, ok := strings.Cut(flag, "="); ok {
+			if _, exModel, ok := strings.Cut(rest, ":"); ok && strings.LastIndexByte(exModel, '@') >= 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // checkEffort accepts a non-empty @<effort> suffix with no whitespace or
 // control characters, the same shape herder's ArmSpec::parse takes.
 func checkEffort(effort string) error {

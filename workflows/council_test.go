@@ -1356,3 +1356,56 @@ func TestCouncilTerminalIncompleteKeepsCheck(t *testing.T) {
 		t.Errorf("findings = %+v, want one checked blocking finding", res.Findings)
 	}
 }
+
+// TestCouncilIncompleteReservesCheckParallelSlotForComposedWorkflow: when a
+// composing workflow runs another parallel() after run_council(), skipping
+// checkers on an incomplete review still reserves the check stage's parallel()
+// slot so downstream calls keep identical replay keys after resume recovery.
+func TestCouncilIncompleteReservesCheckParallelSlotForComposedWorkflow(t *testing.T) {
+	wrapper := `load("@drover/council", "run_council")
+def main():
+    c = run_council(args)
+    post = parallel([lambda: agent("summarize", model="opus", label="post")])
+    return {"council": c, "post": post[0]}
+`
+	reports := map[string]string{
+		"opus":             reviewReport("changes_requested", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:1", "Blocking P1", true)),
+		"model-a":          reviewReport("approve", 0, 0, 0),
+		"model-b":          reviewReport("approve", 0, 0, 0),
+		"check:model-a:b1": checkReport(checkResultJSON("C1", "upheld", true, "evC1")),
+		"post":             "final summary",
+	}
+	statuses := map[string]engine.Status{"model-b": engine.StatusFailed}
+	h := newHarness(t, councilIncompleteArgs(), reports, nil, statuses)
+	h.script = []byte(wrapper)
+	h.run()
+	var postFirst []engine.Call
+	for _, c := range h.fake.calls {
+		if c.Options.Label == "post" {
+			postFirst = append(postFirst, c)
+		}
+	}
+	if len(postFirst) != 1 || postFirst[0].Path != "main/parallel2[0]/agent0" {
+		t.Fatalf("first run post calls = %+v, want 1 call at main/parallel2[0]/agent0", postFirst)
+	}
+	// Resume: model-b recovers, check runs on parallel1, and post replays
+	// without re-dispatching because its slot stayed main/parallel2[0]/agent0.
+	delete(h.fake.statuses, "model-b")
+	h.resume()
+	var postAll []engine.Call
+	var checkPaths []string
+	for _, c := range h.fake.calls {
+		if c.Options.Label == "post" {
+			postAll = append(postAll, c)
+		}
+		if strings.HasPrefix(c.Options.Label, "check:") {
+			checkPaths = append(checkPaths, c.Path)
+		}
+	}
+	if len(postAll) != 0 {
+		t.Fatalf("resume re-dispatched post %d times (%+v), want 0 (replayed)", len(postAll), postAll)
+	}
+	if len(checkPaths) != 1 || checkPaths[0] != "main/parallel1[0]/agent0" {
+		t.Fatalf("check paths = %v, want [main/parallel1[0]/agent0]", checkPaths)
+	}
+}

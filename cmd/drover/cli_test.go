@@ -1945,6 +1945,53 @@ func TestRunMetaVersion5Default(t *testing.T) {
 	if got := e2.readMeta(t, e2.runDir())["version"]; got != float64(1) {
 		t.Errorf("--no-retry run meta.json version = %v, want the legacy tier 1", got)
 	}
+
+	// --no-retry combined with @effort still writes metaVersion 5 so pre-v5
+	// binaries fail closed instead of mis-parsing @effort as part of the model,
+	// while persisting no_retry and no_direct_repair to keep retry/repair off.
+	e3 := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	script3 := e3.writeScript("one.star", oneAgentScript)
+	if _, stderr, code := e3.run("run", script3, "--repo", e3.repo, "--route", "m=vibe:m1@high", "--no-retry"); code != 0 {
+		t.Fatalf("--no-retry @effort run exit %d\n%s", code, stderr)
+	}
+	m3, err := readMeta(e3.runDir())
+	if err != nil {
+		t.Fatalf("readMeta: %v", err)
+	}
+	if m3.Version != 5 || !m3.NoRetry || !m3.NoDirectRepair {
+		t.Errorf("m3 = (v=%d noRetry=%v noDirectRepair=%v), want (5, true, true)", m3.Version, m3.NoRetry, m3.NoDirectRepair)
+	}
+	table, err := routes.Load(routes.Sources{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, cfg3 := engineFor(m3, e3.runDir(), table, 30*time.Minute, 10*time.Minute, nil, "", nil, false)
+	if cfg3.MaxInfraRetries != 0 || cfg3.DirectRepair {
+		t.Errorf("engineFor(m3) = (retries=%d repair=%v), want (0, false)", cfg3.MaxInfraRetries, cfg3.DirectRepair)
+	}
+	// status -v surfaces the pinned @effort recorded in meta.Routes.
+	if statusOut, stderr, code := e3.run("status", m3.RunID, "-v"); code != 0 {
+		t.Fatalf("status -v exit %d\n%s", code, stderr)
+	} else if !strings.Contains(statusOut, "m=vibe:m1@high") {
+		t.Errorf("status -v output missing pinned @effort route:\n%s", statusOut)
+	}
+
+	// Resuming a pre-v5 run with @effort bumps metaVersion to 5 while setting
+	// no_retry and preserving the run's pre-v4 DirectRepair eligibility.
+	if _, stderr, code := e2.run("resume", filepath.Base(e2.runDir()), "--route", "m=vibe:m1@max"); code != 0 {
+		t.Fatalf("resume @effort exit %d\n%s", code, stderr)
+	}
+	m2, err := readMeta(e2.runDir())
+	if err != nil {
+		t.Fatalf("readMeta(e2): %v", err)
+	}
+	if m2.Version != 5 || !m2.NoRetry || !m2.NoDirectRepair {
+		t.Errorf("resumed legacy run m2 = (v=%d noRetry=%v noDirectRepair=%v), want (5, true, true)", m2.Version, m2.NoRetry, m2.NoDirectRepair)
+	}
+	_, cfg2 := engineFor(m2, e2.runDir(), table, 30*time.Minute, 10*time.Minute, nil, "", nil, false)
+	if cfg2.MaxInfraRetries != 0 || cfg2.DirectRepair {
+		t.Errorf("engineFor(m2) = (retries=%d repair=%v), want (0, false)", cfg2.MaxInfraRetries, cfg2.DirectRepair)
+	}
 }
 
 // TestCLIInfraRetryEndToEnd: a review turn that fails with a scripted

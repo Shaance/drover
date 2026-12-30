@@ -1506,7 +1506,7 @@
   };
   const ACT_TOOL_LABEL = [
     ['bash', 'Bash'], ['read', 'Read'], ['edit', 'Edit'], ['write', 'Edit'],
-    ['todo', 'Plan'], ['search', 'Search'], ['web_search', 'Web'], ['grep', 'Search']
+    ['todo', 'Plan'], ['web_search', 'Web'], ['search', 'Search'], ['grep', 'Search']
   ];
   const ACT_TALLY_KEY = [['bash', 'bash'], ['read', 'reads'], ['search', 'searches'], ['edit', 'edits']];
 

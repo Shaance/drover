@@ -421,7 +421,11 @@ func routePairs(m *meta) ([]string, error) {
 	}
 	var pairs []string
 	for name, e := range models {
-		pairs = append(pairs, name+"="+e.Executor+":"+e.Model)
+		pair := name + "=" + e.Executor + ":" + e.Model
+		if e.Effort != "" {
+			pair += "@" + e.Effort
+		}
+		pairs = append(pairs, pair)
 	}
 	slices.Sort(pairs)
 	return pairs, nil

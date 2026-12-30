@@ -301,9 +301,13 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	defer lock.Close()
 	sum := sha256.Sum256(script)
+	pinnedEffort := routes.HasPinnedEffort(cli.Route)
+	ver := metaVersionFor(maxTokens, maxUSD, len(modules) > 0, hasDirectRepair, !cli.NoRetry || pinnedEffort)
 	m := &meta{
-		Version: metaVersionFor(maxTokens, maxUSD, len(modules) > 0, hasDirectRepair, !cli.NoRetry),
-		RunID:   runID, Repo: repo, Pin: pin,
+		Version:        ver,
+		NoRetry:        cli.NoRetry && ver >= metaVersionInfraRetry,
+		NoDirectRepair: cli.NoRetry && pinnedEffort && !hasDirectRepair && ver >= metaVersionDirectRepair,
+		RunID:          runID, Repo: repo, Pin: pin,
 		ScriptName: scriptName, ScriptSHA256: hex.EncodeToString(sum[:]),
 		Title:     deriveRunTitle(cli.Title, scriptName, argsJSON),
 		HerderBin: bin, HerderStateDir: herderDir,
@@ -556,13 +560,21 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if cli.Deadline != "" {
 		m.Deadline = deadline.String()
 	}
-	// The version reflects the run's current semantics without the retry
-	// lifecycle: 4 when the run is repair-capable, 3 when modules are pinned,
-	// 2 when budgets are set, 1 otherwise. It never decreases, so a legacy
-	// v1/v2/v3 resume never upgrades into the repair lifecycle, and no resume
-	// ever upgrades into the v5 infra-retry lifecycle mid-run.
-	if v := metaVersionFor(maxTokens, maxUSD, len(m.ModuleHashes) > 0, m.Version >= metaVersionDirectRepair, false); v > m.Version {
+	// The version reflects the run's current semantics without turning on
+	// retry or repair mid-run: 4 when the run is repair-capable, 3 when
+	// modules are pinned, 2 when budgets are set, 1 otherwise. Persisting an
+	// @effort --route override on a pre-v5 run bumps Version to 5 so older
+	// binaries refuse to mis-parse the effort suffix, while setting NoRetry
+	// (and NoDirectRepair for v1-v3 runs) so legacy lifecycle semantics hold.
+	if v := metaVersionFor(maxTokens, maxUSD, len(m.ModuleHashes) > 0, m.Version >= metaVersionDirectRepair && !m.NoDirectRepair, false); v > m.Version {
 		m.Version = v
+	}
+	if routes.HasPinnedEffort(flags) && m.Version < metaVersion {
+		if m.Version < metaVersionDirectRepair {
+			m.NoDirectRepair = true
+		}
+		m.NoRetry = true
+		m.Version = metaVersion
 	}
 	m.RouteFlags = flags
 	m.Routes = table.Snapshot()
@@ -738,16 +750,17 @@ func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDead
 		CleanTracks: func(ctx context.Context) error { return checkout.RequireCleanTracked(ctx, m.Repo) },
 		Exec:        backend, Routes: table,
 		Modules: modules,
-		// DirectRepair is the v4 lifecycle: only a v4+ run (one whose script
-		// calls implement()) may repair a failed verification, so a legacy
-		// v1/v2/v3 resume keeps settling verify_failed the way it always did.
-		DirectRepair: m.Version >= metaVersionDirectRepair,
+		// DirectRepair is the v4 lifecycle: only a v4+ run whose script calls
+		// implement() (and was not bumped solely for v5 @effort grammar) may
+		// repair a failed verification, so legacy v1/v2/v3 resumes keep
+		// settling verify_failed the way they always did.
+		DirectRepair: m.Version >= metaVersionDirectRepair && !m.NoDirectRepair,
 		// CallDeadline lets the engine check the remaining-deadline floor
 		// before launching an infra retry; it is the same value the backend
 		// counts its waits from.
 		CallDeadline: deadline,
 	}
-	if m.Version >= metaVersionInfraRetry && !noRetry {
+	if m.Version >= metaVersionInfraRetry && !m.NoRetry && !noRetry {
 		cfg.MaxInfraRetries = 2
 	}
 	if lim != nil {
