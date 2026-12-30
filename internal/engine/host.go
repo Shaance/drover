@@ -59,10 +59,11 @@ type threadState struct {
 	phase     string // latest phase() title on this thread; child threads inherit it
 	counts    map[string]int
 	ancestors map[string]string // frame identity -> function name
-	// scope is the path-reservation scope of the enclosing parallel() frame,
-	// nil outside one; child threads inherit it, and each parallel() call
-	// gives its own children a fresh scope (see flow.go).
-	scope *pathScope
+	// scope is the path-reservation binding of the enclosing parallel() or
+	// pipeline() frame — its scope paired with the owner this branch
+	// reserves under — nil outside every frame; child threads inherit it,
+	// and each frame gives its own children a fresh binding (see flow.go).
+	scope *scopeBinding
 	// inFanout marks a thread created by parallel()/pipeline() fanout;
 	// plan() refuses to run on one (it declares the tree upfront, from
 	// main() only).
@@ -81,7 +82,7 @@ func (h *host) newThread(parent *starlark.Thread, path string) *starlark.Thread 
 	t.Load = h.loadModule
 	ancestors := map[string]string{}
 	var phase string
-	var scope *pathScope
+	var scope *scopeBinding
 	var inFanout bool
 	if parent != nil {
 		t.Print = parent.Print

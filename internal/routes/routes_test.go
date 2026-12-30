@@ -569,3 +569,127 @@ func TestSnapshotEffortOverride(t *testing.T) {
 		t.Errorf("plain = %+v, want no recorded effort", e)
 	}
 }
+
+// TestFallbackValidation: the 1-hop flat fallback contract — valid chains
+// load, self-reference, duplicates, unknown targets and 2-hop chaining are
+// all refused at Load.
+func TestFallbackValidation(t *testing.T) {
+	t.Parallel()
+
+	base := `[models.primary]
+executor = "vibe"
+model = "p1"
+
+[models.secondary]
+executor = "vibe"
+model = "s1"
+`
+
+	t.Run("valid chain loads", func(t *testing.T) {
+		path := writeFile(t, "routes.toml", base+`fallback = ["secondary"]
+`)
+		// The fallback key must be inside [models.primary]; rewrite properly.
+		path = writeFile(t, "routes.toml", `[models.primary]
+executor = "vibe"
+model = "p1"
+fallback = ["secondary"]
+
+[models.secondary]
+executor = "vibe"
+model = "s1"
+`)
+		table := load(t, Sources{RoutesPath: path})
+		if got := table.Fallbacks("primary"); len(got) != 1 || got[0] != "secondary" {
+			t.Errorf("Fallbacks(primary) = %v, want [secondary]", got)
+		}
+		if got := table.Fallbacks("secondary"); got != nil {
+			t.Errorf("Fallbacks(secondary) = %v, want nil", got)
+		}
+		if !table.HasFallbacks() {
+			t.Error("HasFallbacks() = false, want true")
+		}
+		if !table.HasScheduling() {
+			t.Error("HasScheduling() = false, want true (fallbacks count)")
+		}
+		// Snapshot preserves the fallback chain.
+		models, err := ReadSnapshot(table.Snapshot())
+		if err != nil {
+			t.Fatalf("ReadSnapshot: %v", err)
+		}
+		if got := models["primary"].Fallback; len(got) != 1 || got[0] != "secondary" {
+			t.Errorf("snapshot primary.Fallback = %v, want [secondary]", got)
+		}
+		if got := models["secondary"].Fallback; len(got) != 0 {
+			t.Errorf("snapshot secondary.Fallback = %v, want empty", got)
+		}
+		_ = path
+	})
+
+	t.Run("no fallbacks means no scheduling", func(t *testing.T) {
+		path := writeFile(t, "routes.toml", base)
+		table := load(t, Sources{RoutesPath: path})
+		if table.HasFallbacks() {
+			t.Error("HasFallbacks() = true, want false")
+		}
+		if table.HasScheduling() {
+			t.Error("HasScheduling() = true, want false (no gateway, no limits, no fallbacks)")
+		}
+	})
+
+	t.Run("self-reference refused", func(t *testing.T) {
+		path := writeFile(t, "routes.toml", `[models.primary]
+executor = "vibe"
+model = "p1"
+fallback = ["primary"]
+`)
+		if _, err := Load(Sources{RoutesPath: path}); err == nil || !strings.Contains(err.Error(), "itself") {
+			t.Errorf("Load err = %v, want a self-reference refusal", err)
+		}
+	})
+
+	t.Run("duplicate target refused", func(t *testing.T) {
+		path := writeFile(t, "routes.toml", `[models.primary]
+executor = "vibe"
+model = "p1"
+fallback = ["secondary", "secondary"]
+
+[models.secondary]
+executor = "vibe"
+model = "s1"
+`)
+		if _, err := Load(Sources{RoutesPath: path}); err == nil || !strings.Contains(err.Error(), "duplicate") {
+			t.Errorf("Load err = %v, want a duplicate refusal", err)
+		}
+	})
+
+	t.Run("unknown target refused", func(t *testing.T) {
+		path := writeFile(t, "routes.toml", `[models.primary]
+executor = "vibe"
+model = "p1"
+fallback = ["nonexistent"]
+`)
+		if _, err := Load(Sources{RoutesPath: path}); err == nil || !strings.Contains(err.Error(), "no route") {
+			t.Errorf("Load err = %v, want an unknown-target refusal", err)
+		}
+	})
+
+	t.Run("2-hop chaining refused", func(t *testing.T) {
+		path := writeFile(t, "routes.toml", `[models.primary]
+executor = "vibe"
+model = "p1"
+fallback = ["secondary"]
+
+[models.secondary]
+executor = "vibe"
+model = "s1"
+fallback = ["tertiary"]
+
+[models.tertiary]
+executor = "vibe"
+model = "t1"
+`)
+		if _, err := Load(Sources{RoutesPath: path}); err == nil || !strings.Contains(err.Error(), "2-hop") {
+			t.Errorf("Load err = %v, want a 2-hop refusal", err)
+		}
+	})
+}

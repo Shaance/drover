@@ -11,6 +11,7 @@ import (
 var implementOptions = map[string]bool{
 	"model": true, "effort": true, "paths": true, "checks": true,
 	"ignore_globs": true, "label": true, "phase": true, "allow_overlap": true,
+	"allow_fallback": true,
 }
 
 // checkImplementOptionName rejects an implement() option name, with a
@@ -103,11 +104,12 @@ func unpackImplementArgs(args starlark.Tuple, kwargs []starlark.Tuple) (string, 
 	}
 	var prompt, model, effort, label, phase string
 	var pathsV, checksV, globsV starlark.Value
-	var allowOverlap bool
+	var allowOverlap, allowFallback bool
 	if err := starlark.UnpackArgs("implement", args, kwargs,
 		"prompt", &prompt, "model", &model, "paths", &pathsV, "checks", &checksV,
 		"effort?", &effort, "ignore_globs?", &globsV,
-		"label?", &label, "phase?", &phase, "allow_overlap?", &allowOverlap); err != nil {
+		"label?", &label, "phase?", &phase, "allow_overlap?", &allowOverlap,
+		"allow_fallback?", &allowFallback); err != nil {
 		return "", opts, nil, nil, nil, false, err
 	}
 	if prompt == "" {
@@ -132,6 +134,7 @@ func unpackImplementArgs(args starlark.Tuple, kwargs []starlark.Tuple) (string, 
 	}
 	opts.Model, opts.Effort = model, effort
 	opts.Label, opts.Phase = label, phase
+	opts.AllowFallback = allowFallback
 	return prompt, opts, paths, checks, globs, allowOverlap, nil
 }
 
@@ -170,7 +173,11 @@ func (h *host) implement(t *starlark.Thread, b *starlark.Builtin, args starlark.
 	if err != nil {
 		return nil, h.r.fail(fmt.Errorf("implement: %w", err))
 	}
-	call := DirectCall{Key: key, Path: path, Prompt: prompt, Label: opts.Label, Phase: opts.Phase, Model: opts.Model, Route: route, Direct: spec}
+	call := DirectCall{Key: key, Path: path, Prompt: prompt, Label: opts.Label, Phase: opts.Phase, Model: opts.Model, RequestedEffort: opts.Effort, Route: route, Direct: spec, AllowFallback: opts.AllowFallback}
+	// The enclosing frame's binding carries both the scope and the owner this
+	// call reserves under: the frame's own owner per level (a parallel()
+	// sibling's call key, or a pipeline() item's path that its stage threads
+	// inherit), nil when the call is unframed.
 	value, err := h.r.answerDirect(call, ts(t).scope)
 	if err != nil {
 		return nil, h.r.fail(err)

@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"maps"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Shaance/drover/internal/herdertest"
 )
@@ -268,5 +270,90 @@ func TestCLIStatusBadInterval(t *testing.T) {
 	}
 	if _, _, code := e.run("status", "20260101-000000-0000", "--interval", "bogus"); code != 2 {
 		t.Errorf("exit %d, want 2", code)
+	}
+}
+
+// TestCLIPlainTransitionsCarryLabels: piped run output names the call's label
+// on every settled and in-flight transition as a strictly additive trailing
+// suffix — the legacy line text (herder run ref included) stays an exact
+// prefix — while a label-less call keeps its exact legacy line.
+func TestCLIPlainTransitionsCarryLabels(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	var buf bytes.Buffer
+	v := &liveView{w: &buf, seen: map[string]callState{}}
+	v.emitTransitionsLocked(&snapshot{Calls: []*callView{
+		{Path: "main/a0", Key: "k0", Label: "reviewer-7", Attempt: 1, State: stRunning},
+		{Path: "main/a1", Key: "k1", Label: "reviewer-7", Attempt: 1, State: stCorrecting},
+		{Path: "main/a2", Key: "k2", Label: "reviewer-7", Attempt: 1, State: stOK, HerderRunID: "h2", ElapsedS: 5},
+		{Path: "main/a3", Key: "k3", Label: "reviewer-7", Attempt: 1, State: stSchemaNull, HerderRunID: "h3", ElapsedS: 5},
+		{Path: "main/a4", Key: "k4", Label: "reviewer-7", Attempt: 1, State: stFailed, HerderRunID: "h4", ElapsedS: 5},
+		{Path: "main/a5", Key: "k5", Label: "reviewer-7", Attempt: 1, State: stVerifyFailed, HerderRunID: "h5", ElapsedS: 5},
+		{Path: "main/a6", Key: "k6", Attempt: 1, State: stOK, HerderRunID: "h6", ElapsedS: 5},
+	}}, now)
+	lines := strings.Split(strings.TrimRight(buf.String(), "\n"), "\n")
+	if len(lines) != 7 {
+		t.Fatalf("transitions = %d lines, want 7:\n%s", len(lines), buf.String())
+	}
+	legacy := []string{
+		"12:00:00 ● main/a0 dispatched (attempt 1)",
+		"12:00:00 ◐ main/a1 correcting (attempt 1)",
+		"12:00:00 ✓ main/a2 ok 5s (herder run h2)",
+		"12:00:00 ◌ main/a3 null after retry 5s (herder run h3)",
+		"12:00:00 ✗ main/a4 failed 5s (herder run h4)",
+		"12:00:00 ✗ main/a5 verify failed (terminal) 5s (herder run h5)",
+		"12:00:00 ✓ main/a6 ok 5s (herder run h6)",
+	}
+	for i, want := range []string{
+		"12:00:00 ● main/a0 dispatched (attempt 1) · reviewer-7",
+		"12:00:00 ◐ main/a1 correcting (attempt 1) · reviewer-7",
+		"12:00:00 ✓ main/a2 ok 5s (herder run h2) · reviewer-7",
+		"12:00:00 ◌ main/a3 null after retry 5s (herder run h3) · reviewer-7",
+		"12:00:00 ✗ main/a4 failed 5s (herder run h4) · reviewer-7",
+		"12:00:00 ✗ main/a5 verify failed (terminal) 5s (herder run h5) · reviewer-7",
+		"12:00:00 ✓ main/a6 ok 5s (herder run h6)",
+	} {
+		if lines[i] != want {
+			t.Errorf("line %d = %q, want %q", i, lines[i], want)
+		}
+		// The legacy line text is an exact prefix before the " · <label>"
+		// suffix (byte-identical for the label-less call).
+		if !strings.HasPrefix(lines[i], legacy[i]) {
+			t.Errorf("line %d = %q, want the legacy prefix %q preserved", i, lines[i], legacy[i])
+		}
+		if i < 6 && !strings.HasPrefix(lines[i][len(legacy[i]):], " · reviewer-7") {
+			t.Errorf("line %d = %q, want the label suffix after the legacy prefix", i, lines[i])
+		}
+	}
+}
+
+// TestCLIPlainHeartbeatCarriesLabel: the 30s plain-mode heartbeat names the
+// oldest open call's label as an additive suffix after the legacy
+// "(oldest <path> <age>)" text, so a background pane sees which packet is
+// still running while the legacy prefix stays byte-identical.
+func TestCLIPlainHeartbeatCarriesLabel(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	now := time.Now().UTC()
+	at := func(d time.Duration) string { return now.Add(-d).UTC().Format(time.RFC3339Nano) }
+	dir := craftRun(t, e, "run-hb1", &meta{Status: "running", ScriptName: "w.star", Repo: e.repo, Started: at(10 * time.Minute)},
+		obsDispatch("k1", "main/a0", "reviewer-7", at(9*time.Minute), 1),
+	)
+	var buf bytes.Buffer
+	v := &liveView{w: &buf, runDir: dir, runID: "run-hb1", seen: map[string]callState{}}
+	v.openSince = now.Add(-31 * time.Second)
+	v.plainTickLocked(now)
+	out := buf.String()
+	if !strings.Contains(out, "(oldest main/a0 ") {
+		t.Errorf("heartbeat %q, want the legacy oldest-call prefix", out)
+	}
+	// The label rides after the closing paren, not inside it.
+	if !strings.Contains(out, ") · reviewer-7\n") {
+		t.Errorf("heartbeat %q, want the label suffix after the legacy prefix", out)
+	}
+	if strings.Contains(out, "(oldest main/a0 ·") {
+		t.Errorf("heartbeat %q, the label moved inside the legacy parens", out)
 	}
 }

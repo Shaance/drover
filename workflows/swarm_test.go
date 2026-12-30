@@ -85,8 +85,9 @@ func TestSwarmFanout(t *testing.T) {
 	h := newScriptRun(t, "swarm.star", argsJSON, reports, nil, nil)
 	result := h.run()
 	// Exact result bytes: entries in task order with sorted keys, null
-	// synthesis without a synthesizer, values the validated json blocks.
-	want := `{"synthesis":null,"tasks":[` +
+	// synthesis without a synthesizer, values the validated json blocks,
+	// and the additive complete/incomplete_ids completeness fields.
+	want := `{"complete":true,"incomplete_ids":[],"synthesis":null,"tasks":[` +
 		`{"artifact":"swarm-out/t1.md","id":"t1","status":"ok","value":{"findings":["F1"],"summary":"ok"}},` +
 		`{"artifact":"custom/t2.md","id":"t2","status":"ok","value":{"findings":["F2"],"summary":"issues"}}` +
 		`]}`
@@ -669,4 +670,129 @@ func TestSwarmFlatReplay(t *testing.T) {
 	checkReplay(t, "swarm.star",
 		`{"default_model": "opus", "default_effort": "high", "prompt": "Audit the auth module."}`,
 		map[string]string{"task": "Auth audit.\n"})
+}
+
+// TestSwarmAllowFallback: task agent() calls opt into allow_fallback=True;
+// the synthesizer call never does.
+func TestSwarmAllowFallback(t *testing.T) {
+	t.Parallel()
+	h := newScriptRun(t, "swarm.star", swarmSynArgs(), swarmSynReports(), nil, nil)
+	h.run()
+	if n := len(h.fake.calls); n != 3 {
+		t.Fatalf("want 3 agent calls (2 tasks + 1 synthesizer), got %d", n)
+	}
+	by := reviewByLabel(h.fake.calls)
+	for _, label := range []string{"t1", "t2"} {
+		c, ok := by[label]
+		if !ok {
+			t.Fatalf("no task call labeled %s", label)
+		}
+		if !c.Options.AllowFallback {
+			t.Errorf("task call %q AllowFallback = false, want true (workhorse opt-in)", label)
+		}
+	}
+	syn, ok := by["synthesize"]
+	if !ok {
+		t.Fatal("no synthesizer call labeled synthesize")
+	}
+	if syn.Options.AllowFallback {
+		t.Errorf("synthesizer AllowFallback = true, want false (synthesis never opts in)")
+	}
+}
+
+// TestSwarmCompletenessGate: the additive complete/incomplete_ids fields and
+// the require_complete opt-in that skips the synthesizer on a partial fan-out.
+func TestSwarmCompletenessGate(t *testing.T) {
+	t.Parallel()
+
+	t.Run("complete fan-out reports complete true", func(t *testing.T) {
+		t.Parallel()
+		h := newScriptRun(t, "swarm.star", swarmSynArgs(), swarmSynReports(), nil, nil)
+		result := h.run()
+		var out struct {
+			Complete      bool     `json:"complete"`
+			IncompleteIDs []string `json:"incomplete_ids"`
+		}
+		if err := json.Unmarshal(result, &out); err != nil {
+			t.Fatalf("result %s: %v", result, err)
+		}
+		if !out.Complete || len(out.IncompleteIDs) != 0 {
+			t.Errorf("complete=%v incomplete_ids=%v, want true and empty", out.Complete, out.IncompleteIDs)
+		}
+	})
+
+	t.Run("partial fan-out with default require_complete still synthesizes", func(t *testing.T) {
+		t.Parallel()
+		reports := swarmSynReports()
+		delete(reports, "t2") // t2 returns no canned report: the call fails
+		h := newScriptRun(t, "swarm.star", swarmSynArgs(), reports,
+			nil, map[string]engine.Status{"t2": engine.StatusFailed})
+		result := h.run()
+		var out struct {
+			Tasks         []swarmTask     `json:"tasks"`
+			Synthesis     json.RawMessage `json:"synthesis"`
+			Complete      bool            `json:"complete"`
+			IncompleteIDs []string        `json:"incomplete_ids"`
+		}
+		if err := json.Unmarshal(result, &out); err != nil {
+			t.Fatalf("result %s: %v", result, err)
+		}
+		if out.Complete {
+			t.Errorf("complete = true, want false for a partial fan-out")
+		}
+		if len(out.IncompleteIDs) != 1 || out.IncompleteIDs[0] != "t2" {
+			t.Errorf("incomplete_ids = %v, want [t2]", out.IncompleteIDs)
+		}
+		if string(out.Synthesis) == "null" {
+			t.Errorf("synthesis = null, want the synthesizer to still run with require_complete unset")
+		}
+	})
+
+	t.Run("require_complete true skips synthesis on a partial fan-out", func(t *testing.T) {
+		t.Parallel()
+		argsJSON := strings.Replace(swarmSynArgs(), `"default_model": "opus",`,
+			`"default_model": "opus", "require_complete": true,`, 1)
+		reports := swarmSynReports()
+		delete(reports, "t2")
+		h := newScriptRun(t, "swarm.star", argsJSON, reports,
+			nil, map[string]engine.Status{"t2": engine.StatusFailed})
+		result := h.run()
+		var out struct {
+			Synthesis     json.RawMessage `json:"synthesis"`
+			Complete      bool            `json:"complete"`
+			IncompleteIDs []string        `json:"incomplete_ids"`
+		}
+		if err := json.Unmarshal(result, &out); err != nil {
+			t.Fatalf("result %s: %v", result, err)
+		}
+		if out.Complete {
+			t.Errorf("complete = true, want false")
+		}
+		if len(out.IncompleteIDs) != 1 || out.IncompleteIDs[0] != "t2" {
+			t.Errorf("incomplete_ids = %v, want [t2]", out.IncompleteIDs)
+		}
+		if string(out.Synthesis) != "null" {
+			t.Errorf("synthesis = %s, want null (require_complete skips the synthesizer)", out.Synthesis)
+		}
+		// The synthesizer call was never dispatched.
+		for _, c := range h.fake.calls {
+			if c.Options.Label == "synthesize" {
+				t.Errorf("synthesizer dispatched despite require_complete on an incomplete fan-out")
+			}
+		}
+	})
+
+	t.Run("require_complete rejects a non-boolean value upfront", func(t *testing.T) {
+		t.Parallel()
+		argsJSON := strings.Replace(swarmSynArgs(), `"default_model": "opus",`,
+			`"default_model": "opus", "require_complete": "yes",`, 1)
+		h := newScriptRun(t, "swarm.star", argsJSON, nil, nil, nil)
+		err := h.runErr()
+		if err == nil || !strings.Contains(err.Error(), "require_complete must be a boolean") {
+			t.Errorf("err = %v, want a require_complete boolean failure", err)
+		}
+		if n := len(h.fake.calls); n != 0 {
+			t.Errorf("dispatched %d calls before the validation error, want 0", n)
+		}
+	})
 }

@@ -12,6 +12,9 @@
 # default_effort: optional defaults; arms (non-empty), judge (required),
 # artifact_dir: optional.
 # Full documentation: workflows/lib/race.star and DESIGN.md.
+#
+# Example args:
+# {"prompt": "Implement the feature.", "paths": ["src/"], "checks": ["make test"], "arms": [{"id": "a1", "model": "model-a"}, {"id": "a2", "model": "model-b"}], "judge": {"model": "model-c"}}
 load("@drover/race", "run_race")
 
 def main():

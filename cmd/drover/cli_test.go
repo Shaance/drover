@@ -1889,6 +1889,29 @@ func TestRouteRekeyNoticeAccuracy(t *testing.T) {
 			t.Errorf("notice %q, want no definite will re-run when effort is unpinned", out)
 		}
 	})
+
+	t.Run("spilled calls skip their fallback alias and phrase conservatively", func(t *testing.T) {
+		// A call that spilled to fallback "fb" settled under a key that
+		// hashed its PRIMARY route; the journal records the chosen route
+		// and alias. Rerouting "fb" itself never re-keys the call, so its
+		// notice counts nothing.
+		spilled := `{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k1","path":"main/agent0","attempt":1,"route":{"executor":"vibe","model":"m2","effort":"","profile":""},"chosen_alias":"fb"}`
+		fbSnap := `{"models":{"fb":{"source":"flag","executor":"vibe","model":"m2"}}}`
+		if out := notice(t, fbSnap, []string{"fb=vibe:m9"}, spilled, settle("k1", "ok")); out != "" {
+			t.Errorf("notice %q, want none (the spilled call's key hashed the primary route, not fb's)", out)
+		}
+		// Counted against a different alias whose old entry matches the
+		// chosen route, the rerun is potential: the journal never records
+		// which alias's route the key hashed.
+		mSnap := `{"models":{"m":{"source":"flag","executor":"vibe","model":"m2"}}}`
+		out := notice(t, mSnap, []string{"m=vibe:m9"}, spilled, settle("k1", "ok"))
+		if !strings.Contains(out, "on m; they may re-run") {
+			t.Errorf("notice %q, want the spilled call phrased as may re-run", out)
+		}
+		if strings.Contains(out, "will re-run") {
+			t.Errorf("notice %q, want no definite will re-run for a spilled call", out)
+		}
+	})
 }
 
 // TestResumePreV5LiteralAtRoutePreserved: a pre-v5 run whose saved --route
@@ -2085,6 +2108,199 @@ func TestRunMetaVersion5Default(t *testing.T) {
 	}
 }
 
+// TestRunMetaVersion6AllowFallback: any script using the allow_fallback=
+// syntax — direct or aliased — stamps metaVersion 6 even when no fallback
+// chain is configured anywhere, because a pre-v6 binary rejects the option
+// as unknown and must refuse the run at readMeta. A --no-retry review-only
+// run with the syntax records NoRetry and NoDirectRepair, and resuming a
+// legacy run into v6 preserves its original lifecycle semantics instead of
+// silently enabling retry or repair mid-run.
+func TestRunMetaVersion6AllowFallback(t *testing.T) {
+	t.Parallel()
+
+	// (a) direct and aliased allow_fallback= both stamp v6 with no fallbacks
+	// configured.
+	for _, tc := range []struct{ name, script string }{
+		{"direct", `def main():
+    return agent("hello", model="m", allow_fallback=True)
+`},
+		{"aliased", `def main():
+    fn = agent
+    return fn("hello", model="m", allow_fallback=True)
+`},
+		// A ** splat can carry allow_fallback invisibly: the static gate
+		// counts the splat itself, so the run still stamps v6.
+		{"splatted kwargs", `def main():
+    fn = agent
+    return fn("hello", model="m", **{"allow_fallback": True})
+`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+			script := e.writeScript("fb.star", tc.script)
+			if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1"); code != 0 {
+				t.Fatalf("run exit %d\n%s", code, stderr)
+			}
+			if got := e.readMeta(t, e.runDir())["version"]; got != float64(6) {
+				t.Errorf("meta.json version = %v, want 6 (allow_fallback syntax, no fallbacks configured)", got)
+			}
+		})
+	}
+
+	// (b) a --no-retry review-only run with the syntax records version 6
+	// with NoRetry and NoDirectRepair, and engineFor keeps both lifecycles
+	// off for it.
+	t.Run("no-retry review-only run records both flags", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+		script := e.writeScript("fb.star", `def main():
+    return agent("hello", model="m", allow_fallback=True)
+`)
+		if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--no-retry"); code != 0 {
+			t.Fatalf("run exit %d\n%s", code, stderr)
+		}
+		m, err := readMeta(e.runDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.Version != 6 || !m.NoRetry || !m.NoDirectRepair {
+			t.Errorf("meta = (v=%d noRetry=%v noDirectRepair=%v), want (6, true, true)", m.Version, m.NoRetry, m.NoDirectRepair)
+		}
+		table, err := routes.Load(routes.Sources{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, cfg := engineFor(m, e.runDir(), table, 30*time.Minute, 10*time.Minute, nil, "", nil, false)
+		if cfg.MaxInfraRetries != 0 || cfg.DirectRepair {
+			t.Errorf("engineFor = (retries=%d repair=%v), want (0, false)", cfg.MaxInfraRetries, cfg.DirectRepair)
+		}
+		// A v6 run may spill, so the runtime fallback gate is open.
+		if cfg.DisableFallbacks {
+			t.Error("engineFor disabled fallbacks for a v6 run, want enabled")
+		}
+	})
+
+	// (b2) a pre-v6 run never gets fallback spillover at runtime: an older
+	// binary cannot read a chosen_alias dispatch line, so engineFor gates it
+	// even when a call reaches allow_fallback through an indirect **kwargs
+	// splat the static scan cannot see.
+	t.Run("pre-v6 run disables fallbacks at runtime", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+		script := e.writeScript("one.star", oneAgentScript)
+		if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--no-retry"); code != 0 {
+			t.Fatalf("run exit %d\n%s", code, stderr)
+		}
+		m, err := readMeta(e.runDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.Version >= metaVersionFallback {
+			t.Fatalf("legacy run version = %d, want below %d", m.Version, metaVersionFallback)
+		}
+		table, err := routes.Load(routes.Sources{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, cfg := engineFor(m, e.runDir(), table, 30*time.Minute, 10*time.Minute, nil, "", nil, false)
+		if !cfg.DisableFallbacks {
+			t.Errorf("engineFor DisableFallbacks = false for a v%d run, want true", m.Version)
+		}
+	})
+
+	// (c) resume never upgrades a pre-v6 run to v6: the run's recorded version
+	// is what the runtime fallback gate reads, and a resume is not a new run. A
+	// pre-v5 run whose script splats a ** expression (the same shape that
+	// stamps v6 on a NEW run) and whose saved --route flags carry a literal
+	// '@' from the pre-v5 grammar resumes cleanly: no unsolicited v6 bump, no
+	// refusal, the stored lifecycle flags untouched, and engineFor keeps
+	// fallback spillover disabled for it.
+	writeRoutes := func(t *testing.T, e *cliEnv, withFallback bool) {
+		t.Helper()
+		dir := filepath.Join(e.home, ".config", "drover")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		toml := "[models.m]\nexecutor = \"vibe\"\nmodel = \"m1\"\n"
+		if withFallback {
+			toml += "fallback = [\"fb\"]\n\n[models.fb]\nexecutor = \"vibe\"\nmodel = \"m2\"\n"
+		}
+		if err := os.WriteFile(filepath.Join(dir, "routes.toml"), []byte(toml), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	splatScript := `def main():
+    if False:
+        fn = agent
+        fn("hello", model="m", **{"k": 1})
+    return 1
+`
+	for _, tc := range []struct {
+		name    string
+		version int
+	}{
+		{"v1 review-only", 1},
+		{"v4 implement run keeps repair", 4},
+	} {
+		t.Run("resume keeps the recorded pre-v6 lifecycle/"+tc.name, func(t *testing.T) {
+			e := newCLIEnv(t, herdertest.Scenario{})
+			writeRoutes(t, e, false)
+			script := e.writeScript("fb.star", splatScript)
+			if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:org/model@v2", "--no-retry"); code != 0 {
+				t.Fatalf("run exit %d\n%s", code, stderr)
+			}
+			runDir := e.runDir()
+			// Pin the stored meta to the authentic pre-v5 shape: the version
+			// tier, no lifecycle flags, and the literal-'@' saved flag a
+			// pre-v5 binary wrote.
+			m, err := readMeta(runDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.Version = tc.version
+			m.NoRetry = false
+			m.NoDirectRepair = false
+			m.RouteFlags = []string{"m=vibe:org/model@v2"}
+			if err := writeMeta(runDir, m); err != nil {
+				t.Fatal(err)
+			}
+			// Fallbacks appear in routes.toml afterwards.
+			writeRoutes(t, e, true)
+			if _, stderr, code := e.run("resume", filepath.Base(runDir)); code != 0 {
+				t.Fatalf("resume exit %d, want 0 (a resume never refuses the recorded flags)\n%s", code, stderr)
+			}
+			m2, err := readMeta(runDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The version is kept: no unsolicited bump to v6 (or to v5 from
+			// the saved literal-'@' flags). Crossing no lifecycle threshold
+			// means the stored lifecycle flags stay as recorded, and the
+			// engine built from them keeps the run's original semantics: no
+			// infra retry, no direct repair, and fallback spillover disabled.
+			if m2.Version != tc.version {
+				t.Errorf("resumed version = %d, want the recorded pre-v6 version %d kept", m2.Version, tc.version)
+			}
+			if m2.NoRetry || m2.NoDirectRepair {
+				t.Errorf("resumed meta = (noRetry=%v noDirectRepair=%v), want both flags still unset: no threshold was crossed",
+					m2.NoRetry, m2.NoDirectRepair)
+			}
+			table, err := routes.Load(routes.Sources{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, cfg := engineFor(m2, runDir, table, 30*time.Minute, 10*time.Minute, nil, "", nil, false)
+			if cfg.MaxInfraRetries != 0 {
+				t.Errorf("MaxInfraRetries = %d, want 0 (a legacy run never gains the retry mid-run)", cfg.MaxInfraRetries)
+			}
+			if wantRepair := tc.version >= metaVersionDirectRepair; cfg.DirectRepair != wantRepair {
+				t.Errorf("DirectRepair = %v for a v%d run, want %v", cfg.DirectRepair, m2.Version, wantRepair)
+			}
+			if !cfg.DisableFallbacks {
+				t.Errorf("engineFor DisableFallbacks = false for a v%d run, want true", m2.Version)
+			}
+		})
+	}
+}
+
 // TestCLIInfraRetryEndToEnd: a review turn that fails with a scripted
 // retryable 429 resumes in-session under /retry1 through the real engine and
 // herder backend, and the run settles ok with the failed turn's spend
@@ -2151,5 +2367,430 @@ func TestCLIInfraRetryEndToEnd(t *testing.T) {
 	}
 	if got := e.readMeta(t, runDir)["version"]; got != float64(5) {
 		t.Errorf("meta version = %v, want 5", got)
+	}
+}
+
+// TestRunCheckPreflight: --check validates the script, args and routes
+// without creating a run directory. A script with a validate() hook runs the
+// hook; a validate() that calls a side-effecting builtin fails; a bad route
+// fails; a passing check exits 0 and leaves drover ls untouched.
+func TestRunCheckPreflight(t *testing.T) {
+	t.Parallel()
+
+	t.Run("passing check creates no run directory", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+		script := e.writeScript("one.star", oneAgentScript)
+		stdout, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--check")
+		if code != 0 {
+			t.Fatalf("check exit %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+		}
+		if !strings.Contains(stdout, "ok:") {
+			t.Errorf("stdout = %q, want an ok summary", stdout)
+		}
+		if n := len(e.runs()); n != 0 {
+			t.Errorf("runs = %d, want 0 (--check creates no run directory)", n)
+		}
+	})
+
+	t.Run("validate hook runs and its summary prints", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+		script := e.writeScript("hook.star", `def validate():
+    return {"summary": "preflight ok", "models": ["m"]}
+
+def main():
+    return agent("hello", model="m")
+`)
+		stdout, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--check")
+		if code != 0 {
+			t.Fatalf("check exit %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+		}
+		if !strings.Contains(stdout, "preflight ok") {
+			t.Errorf("stdout = %q, want the validate() summary", stdout)
+		}
+		if n := len(e.runs()); n != 0 {
+			t.Errorf("runs = %d, want 0", n)
+		}
+	})
+
+	t.Run("validate hook calling agent is refused", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+		script := e.writeScript("bad.star", `def validate():
+    return agent("nope", model="m")
+
+def main():
+    return None
+`)
+		_, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--check")
+		if code == 0 {
+			t.Fatal("check exit 0, want failure for a side-effecting validate()")
+		}
+		if !strings.Contains(stderr, "refused") {
+			t.Errorf("stderr = %q, want a refusal naming the builtin", stderr)
+		}
+		if n := len(e.runs()); n != 0 {
+			t.Errorf("runs = %d, want 0", n)
+		}
+	})
+
+	t.Run("bad route fails the check", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+		script := e.writeScript("one.star", oneAgentScript)
+		_, _, code := e.run("run", script, "--repo", e.repo, "--check")
+		if code == 0 {
+			t.Fatal("check exit 0, want failure for an unresolvable model")
+		}
+		if n := len(e.runs()); n != 0 {
+			t.Errorf("runs = %d, want 0", n)
+		}
+	})
+
+	t.Run("validate hook returning an unknown model fails", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+		script := e.writeScript("badmodel.star", `def validate():
+    return {"models": ["nonexistent"]}
+
+def main():
+    return None
+`)
+		_, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--check")
+		if code == 0 {
+			t.Fatal("check exit 0, want failure for an unknown model in validate()")
+		}
+		if !strings.Contains(stderr, "nonexistent") {
+			t.Errorf("stderr = %q, want it to name the unknown model", stderr)
+		}
+	})
+
+	t.Run("json output is structured", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+		script := e.writeScript("one.star", oneAgentScript)
+		stdout, _, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--check", "--json")
+		if code != 0 {
+			t.Fatalf("check exit %d, want 0", code)
+		}
+		if !strings.Contains(stdout, `"ok":true`) {
+			t.Errorf("stdout = %q, want structured JSON with ok:true", stdout)
+		}
+	})
+}
+
+// TestRunCheckNestedRelativeModules: a script whose module loads a sibling
+// by a relative specifier (./sub/a.star loading ./b.star) resolves the
+// nested import against the importing module's directory under --check, and
+// the loaded module's globals are frozen so validate() cannot mutate them.
+func TestRunCheckNestedRelativeModules(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nested relative import resolves", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		dir := t.TempDir()
+		mustMkdir(t, filepath.Join(dir, "sub"))
+		mustWrite(t, filepath.Join(dir, "main.star"), []byte(`load("./sub/a.star", "helper")
+def validate():
+    return {"summary": "nested " + helper()}
+def main():
+    return helper()
+`))
+		mustWrite(t, filepath.Join(dir, "sub", "a.star"), []byte(`load("./b.star", "base")
+def helper():
+    return base() + "-a"
+`))
+		mustWrite(t, filepath.Join(dir, "sub", "b.star"), []byte(`def base():
+    return "b"
+`))
+		stdout, stderr, code := e.run("run", filepath.Join(dir, "main.star"), "--repo", e.repo, "--check")
+		if code != 0 {
+			t.Fatalf("check exit %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+		}
+		if !strings.Contains(stdout, "nested b-a") {
+			t.Errorf("stdout = %q, want the nested module summary", stdout)
+		}
+		if n := len(e.runs()); n != 0 {
+			t.Errorf("runs = %d, want 0", n)
+		}
+	})
+
+	t.Run("validate cannot mutate a module global", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		dir := t.TempDir()
+		mustWrite(t, filepath.Join(dir, "mod.star"), []byte("ITEMS = []\n"))
+		mustWrite(t, filepath.Join(dir, "main.star"), []byte(`load("./mod.star", "ITEMS")
+def validate():
+    ITEMS.append("x")
+    return None
+def main():
+    return None
+`))
+		_, stderr, code := e.run("run", filepath.Join(dir, "main.star"), "--repo", e.repo, "--check")
+		if code == 0 {
+			t.Fatal("check exit 0, want failure for mutating a frozen module global")
+		}
+		if !strings.Contains(stderr, "frozen") {
+			t.Errorf("stderr = %q, want it to name the frozen global", stderr)
+		}
+		if n := len(e.runs()); n != 0 {
+			t.Errorf("runs = %d, want 0", n)
+		}
+	})
+}
+
+// TestRunCheckValidatesModelEffortPairs: a validate() hook's "models" list
+// accepts bare model name strings (resolved with effort "") and
+// {"model", "effort"} dicts (resolved with the given effort), so --check
+// validates the exact (model, effort) compatibility the run will dispatch.
+func TestRunCheckValidatesModelEffortPairs(t *testing.T) {
+	t.Parallel()
+
+	// routes.toml restricts model m to one mapped effort.
+	writeRoutes := func(t *testing.T, e *cliEnv) {
+		t.Helper()
+		dir := filepath.Join(e.home, ".config", "drover")
+		mustMkdir(t, dir)
+		mustWrite(t, filepath.Join(dir, "routes.toml"), []byte("[models.m]\nexecutor = \"vibe\"\nmodel = \"m1\"\n\n[models.m.efforts]\nlow = \"low\"\n"))
+	}
+	check := func(t *testing.T, models string) (string, string, int) {
+		t.Helper()
+		e := newCLIEnv(t, herdertest.Scenario{})
+		writeRoutes(t, e)
+		script := e.writeScript("hook.star", `def validate():
+    return {"models": `+models+`}
+def main():
+    return None
+`)
+		return e.run("run", script, "--repo", e.repo, "--check")
+	}
+
+	t.Run("unmapped effort rejected", func(t *testing.T) {
+		_, stderr, code := check(t, `[{"model": "m", "effort": "high"}]`)
+		if code == 0 {
+			t.Fatal("check exit 0, want failure for an unmapped effort")
+		}
+		if !strings.Contains(stderr, "high") {
+			t.Errorf("stderr = %q, want it to name the rejected effort", stderr)
+		}
+	})
+	t.Run("mapped effort passes", func(t *testing.T) {
+		stdout, stderr, code := check(t, `[{"model": "m", "effort": "low"}]`)
+		if code != 0 {
+			t.Fatalf("check exit %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+		}
+	})
+	t.Run("bare model string resolves with empty effort", func(t *testing.T) {
+		stdout, stderr, code := check(t, `["m"]`)
+		if code != 0 {
+			t.Fatalf("check exit %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+		}
+		if !strings.Contains(stdout, "models: m") {
+			t.Errorf("stdout = %q, want the resolved model listed", stdout)
+		}
+	})
+	t.Run("bad entry shape rejected", func(t *testing.T) {
+		_, stderr, code := check(t, `[{"effort": "low"}]`)
+		if code == 0 {
+			t.Fatal("check exit 0, want failure for a dict without a model key")
+		}
+		if !strings.Contains(stderr, "model") {
+			t.Errorf("stderr = %q, want it to name the missing model key", stderr)
+		}
+	})
+}
+
+// TestRunCheckJSONFailuresAreStructured: under --check --json EVERY
+// preflight failure — static validation, bad args, bad routes — emits one
+// structured CheckSummary document on stdout (never plain stderr text with
+// empty stdout) and exits 1.
+func TestRunCheckJSONFailuresAreStructured(t *testing.T) {
+	t.Parallel()
+
+	checkJSON := func(t *testing.T, e *cliEnv, args ...string) (int, map[string]any) {
+		t.Helper()
+		stdout, stderr, code := e.run(args...)
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(stdout), &doc); err != nil {
+			t.Fatalf("stdout is not one JSON document: %v\nstdout: %s\nstderr: %s", err, stdout, stderr)
+		}
+		if doc["ok"] != false {
+			t.Errorf("ok = %v, want false", doc["ok"])
+		}
+		if doc["script"] == nil || doc["script"] == "" {
+			t.Errorf("doc %v, want a script name", doc)
+		}
+		if doc["error"] == nil || doc["error"] == "" {
+			t.Errorf("doc %v, want an error message", doc)
+		}
+		return code, doc
+	}
+
+	t.Run("static validation error", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		script := e.writeScript("bad.star", `def main():
+    return agent("x", model="m", bogus_option=1)
+`)
+		code, _ := checkJSON(t, e, "run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--check", "--json")
+		if code != 1 {
+			t.Errorf("exit %d, want 1", code)
+		}
+	})
+	t.Run("bad args", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		script := e.writeScript("one.star", oneAgentScript)
+		code, _ := checkJSON(t, e, "run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--arg-json", "x=<bad>", "--check", "--json")
+		if code != 1 {
+			t.Errorf("exit %d, want 1", code)
+		}
+	})
+	t.Run("bad route flag", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		script := e.writeScript("one.star", oneAgentScript)
+		code, _ := checkJSON(t, e, "run", script, "--repo", e.repo, "--route", "bogus", "--check", "--json")
+		if code != 1 {
+			t.Errorf("exit %d, want 1", code)
+		}
+	})
+	t.Run("unresolvable model", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		script := e.writeScript("one.star", oneAgentScript)
+		code, doc := checkJSON(t, e, "run", script, "--repo", e.repo, "--check", "--json")
+		if code != 1 {
+			t.Errorf("exit %d, want 1", code)
+		}
+		if !strings.Contains(doc["error"].(string), "m") {
+			t.Errorf("error %q, want it to name the unresolvable model", doc["error"])
+		}
+	})
+	// Early usage and repo failures route through the same runner, so
+	// --check --json always answers with a structured document.
+	t.Run("bad repo path", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		code, _ := checkJSON(t, e, "run", "ship", "--repo", "/nonexistent/path/xyz", "--check", "--json")
+		if code != 1 {
+			t.Errorf("exit %d, want 1", code)
+		}
+	})
+	t.Run("cap out of range", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		code, doc := checkJSON(t, e, "run", "ship", "--repo", e.repo, "--cap", "99", "--check", "--json")
+		if code != 1 {
+			t.Errorf("exit %d, want 1", code)
+		}
+		if !strings.Contains(doc["error"].(string), "cap 99 out of range") {
+			t.Errorf("error %q, want it to name the out-of-range cap", doc["error"])
+		}
+	})
+	t.Run("bad numeric flag", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		code, doc := checkJSON(t, e, "run", "ship", "--repo", e.repo, "--max-calls", "lots", "--check", "--json")
+		if code != 1 {
+			t.Errorf("exit %d, want 1", code)
+		}
+		if !strings.Contains(doc["error"].(string), "max-calls") {
+			t.Errorf("error %q, want it to name the flag", doc["error"])
+		}
+	})
+	t.Run("bad deadline", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		code, _ := checkJSON(t, e, "run", "ship", "--repo", e.repo, "--deadline", "soon", "--check", "--json")
+		if code != 1 {
+			t.Errorf("exit %d, want 1", code)
+		}
+	})
+	// The non---check path keeps its legacy contract: the usage error goes to
+	// stderr and the exit code stays 2, with nothing on stdout.
+	t.Run("usage errors without --check still exit 2", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		stdout, stderr, code := e.run("run", "ship", "--repo", e.repo, "--cap", "99")
+		if code != 2 {
+			t.Errorf("exit %d, want 2", code)
+		}
+		if stdout != "" {
+			t.Errorf("stdout = %q, want empty", stdout)
+		}
+		if !strings.Contains(stderr, "cap 99 out of range") {
+			t.Errorf("stderr = %q, want it to name the out-of-range cap", stderr)
+		}
+	})
+	t.Run("workflow resolution failure", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		code, _ := checkJSON(t, e, "run", "nonexistent-workflow", "--repo", e.repo, "--check", "--json")
+		if code != 1 {
+			t.Errorf("exit %d, want 1", code)
+		}
+	})
+}
+
+// TestRunBuiltinHelpAppendsWorkflowContract: `drover run ship --help` prints
+// the generic run help followed by the built-in workflow's header contract.
+func TestRunBuiltinHelpAppendsWorkflowContract(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	stdout, _, code := e.run("run", "ship", "--help")
+	if code != 0 {
+		t.Fatalf("help exit %d, want 0", code)
+	}
+	if !strings.Contains(stdout, "Usage:") && !strings.Contains(stdout, "usage:") {
+		t.Errorf("stdout missing generic run help:\n%s", stdout)
+	}
+	// The ship workflow's header contract must appear after the generic help.
+	if !strings.Contains(stdout, "ship") {
+		t.Errorf("stdout missing the workflow name:\n%s", stdout)
+	}
+}
+
+// TestStatusCompactFlag: --compact forces the compact single-line format on
+// a piped non-TTY buffer, and refuses to combine with --verbose or --json.
+func TestStatusCompactFlag(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	script := e.writeScript("one.star", oneAgentScript)
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--no-retry"); code != 0 {
+		t.Fatalf("run exit %d\n%s", code, stderr)
+	}
+	runID := e.runs()[0]
+
+	// --compact on a piped (non-TTY) buffer renders compact labels without
+	// raw 64-char request IDs.
+	stdout, _, code := e.run("status", runID, "--compact")
+	if code != 0 {
+		t.Fatalf("status --compact exit %d, want 0", code)
+	}
+	if strings.Contains(stdout, "routes:") {
+		t.Errorf("compact output carries the routes wall:\n%s", stdout)
+	}
+
+	// --compact refuses --verbose and --json.
+	for _, args := range [][]string{
+		{"status", runID, "--compact", "--verbose"},
+		{"status", runID, "--compact", "--json"},
+	} {
+		_, stderr, code := e.run(args...)
+		if code != 2 {
+			t.Errorf("%v: exit %d, want 2", args, code)
+		}
+		if !strings.Contains(stderr, "--compact") {
+			t.Errorf("%v: stderr %q, want it to name --compact", args, stderr)
+		}
+	}
+
+	// Zero live runs (the run above finished): --compact forces the human
+	// TITLE-column recent-runs table on a piped buffer, while plain status
+	// keeps the legacy columns byte-identical.
+	stdout, _, code = e.run("status", "--compact")
+	if code != 0 {
+		t.Fatalf("status --compact (zero live) exit %d, want 0", code)
+	}
+	if !strings.Contains(stdout, "no live runs; most recent:") {
+		t.Errorf("status --compact (zero live) output missing the recent-runs header:\n%s", stdout)
+	}
+	if !strings.Contains(stdout, "TITLE") {
+		t.Errorf("compact zero-live output missing the TITLE column:\n%s", stdout)
+	}
+	stdout, _, code = e.run("status")
+	if code != 0 {
+		t.Fatalf("status (zero live) exit %d, want 0", code)
+	}
+	if strings.Contains(stdout, "TITLE") {
+		t.Errorf("legacy zero-live output gained the TITLE column:\n%s", stdout)
 	}
 }

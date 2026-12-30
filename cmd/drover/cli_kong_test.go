@@ -516,3 +516,45 @@ func TestKongLimitsCommandAndSchedulingFlags(t *testing.T) {
 		}
 	}
 }
+
+// TestKongRoutesCommand: root help lists the routes command, and routes
+// help carries --route and --json.
+func TestKongRoutesCommand(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	stdout, stderr, code := e.run("--help")
+	if code != 0 {
+		t.Fatalf("--help exit %d, stderr %q", code, stderr)
+	}
+	if !strings.Contains(stdout, "routes") {
+		t.Errorf("root help missing the routes command\n%s", stdout)
+	}
+	routesHelp, stderr, code := e.run("routes", "--help")
+	if code != 0 {
+		t.Fatalf("routes --help exit %d, stderr %q", code, stderr)
+	}
+	for _, want := range []string{"--route", "--json"} {
+		if !strings.Contains(routesHelp, want) {
+			t.Errorf("routes --help missing %q\n%s", want, routesHelp)
+		}
+	}
+	// run help carries the new --check and --json flags.
+	runHelp, _, code := e.run("run", "--help")
+	if code != 0 {
+		t.Fatalf("run --help exit %d", code)
+	}
+	for _, want := range []string{"--check", "--json"} {
+		if !strings.Contains(runHelp, want) {
+			t.Errorf("run --help missing %q\n%s", want, runHelp)
+		}
+	}
+	// status help carries --compact.
+	statusHelp, _, code := e.run("status", "--help")
+	if code != 0 {
+		t.Fatalf("status --help exit %d", code)
+	}
+	if !strings.Contains(statusHelp, "--compact") {
+		t.Errorf("status --help missing --compact\n%s", statusHelp)
+	}
+}

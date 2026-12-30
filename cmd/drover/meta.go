@@ -27,8 +27,11 @@ import (
 // Version 5 marks runs carrying the engine-layer bounded infra retry: their
 // attempts can span several herder turns (/retry<k> resumes) with turn-keyed
 // cumulative turn_usage lines, replay and budget semantics a pre-v5 drover
-// would mis-execute, so it refuses them instead.
-const metaVersion = 5
+// would mis-execute, so it refuses them instead. Version 6 marks runs
+// carrying fallback spillover: their dispatch lines can carry a chosen_alias
+// and a route that differs from the call key's primary route, replay
+// semantics a pre-v6 drover would mis-execute, so it refuses them instead.
+const metaVersion = 6
 
 // metaVersionDirectRepair is the version that introduced the one-turn
 // verify-repair lifecycle. Kept independent of metaVersion so a later bump
@@ -44,21 +47,30 @@ const metaVersionInfraRetry = 5
 // metaVersionRouteEffort is the version that introduced @<effort> in --route.
 const metaVersionRouteEffort = 5
 
-// metaVersionFor returns the version a run writes: metaVersion when the
-// engine-layer infra retry is enabled for the run (multi-turn attempts with
-// /retry<k> resumes and turn-keyed cumulative turn_usage lines are replay
-// and budget semantics an older binary would mis-execute, so a pre-v5 drover
-// refuses them instead), 4 when the script calls implement() (one-turn
-// verify repair), 3 when it loads modules (snapshotted under
-// <runDir>/modules/ with ModuleHashes pinning them), 2 when F1 budgets are
-// set, 1 — byte-identical to pre-F1 — when none applies. --no-retry passes
-// infraRetry=false and preserves the lower tiers. Resume never passes
-// infraRetry=true: a legacy run never upgrades into the retry lifecycle
-// mid-run.
-func metaVersionFor(maxTokens int64, maxUSD float64, hasModules, hasDirectRepair, infraRetry bool) int {
+// metaVersionFallback is the version that introduced fallback spillover:
+// dispatch lines carrying chosen_alias and a chosen route that differs from
+// the call key's primary route. Kept independent of metaVersion so a later
+// bump never changes which resumed runs may spill.
+const metaVersionFallback = 6
+
+// metaVersionFor returns the version a run writes: 6 when the script uses
+// the allow_fallback= keyword syntax at all (a pre-v6 binary rejects the
+// option as unknown, so it must refuse the run at readMeta instead of
+// mis-executing fallback dispatch lines), 5 when the engine-layer infra
+// retry is enabled (multi-turn attempts with /retry<k> resumes and
+// turn-keyed cumulative turn_usage lines), 4 when the script calls
+// implement() (one-turn verify repair), 3 when it loads modules
+// (snapshotted under <runDir>/modules/ with ModuleHashes pinning them), 2
+// when F1 budgets are set, 1 — byte-identical to pre-F1 — when none applies.
+// --no-retry passes infraRetry=false and preserves the lower tiers. Resume
+// never passes infraRetry=true: a legacy run never upgrades into the retry
+// lifecycle mid-run.
+func metaVersionFor(maxTokens int64, maxUSD float64, hasModules, hasDirectRepair, infraRetry, hasFallback bool) int {
 	switch {
+	case hasFallback:
+		return metaVersionFallback
 	case infraRetry:
-		return metaVersion
+		return metaVersionInfraRetry
 	case hasDirectRepair:
 		return metaVersionDirectRepair
 	case hasModules:
@@ -84,11 +96,12 @@ type meta struct {
 	MaxCalls       int             `json:"max_calls"`
 	MaxTokens      int64           `json:"max_tokens,omitempty"`
 	MaxUSD         float64         `json:"max_usd,omitempty"`
-	// NoRetry and NoDirectRepair decouple v5 route-grammar protection
-	// (persisted @effort overrides that pre-v5 binaries would mis-parse) from
-	// retry and verify-repair eligibility: a --no-retry run or a pre-v5 run
-	// resumed with @effort bumps Version to 5 while setting these flags so
-	// its original lifecycle semantics stay unchanged.
+	// NoRetry and NoDirectRepair decouple version-bump protection (persisted
+	// @effort overrides that pre-v5 binaries would mis-parse, and the
+	// allow_fallback syntax that pre-v6 binaries reject) from retry and
+	// verify-repair eligibility: a --no-retry run, or a legacy run resumed
+	// into a higher version, sets these flags so its original lifecycle
+	// semantics stay unchanged across the bump.
 	NoRetry        bool `json:"no_retry,omitempty"`
 	NoDirectRepair bool `json:"no_direct_repair,omitempty"`
 	// ModuleHashes pins every loaded module's SHA256 by canonical module ID

@@ -481,3 +481,312 @@ def main():
 		t.Errorf("model-b call missing from labels %q", labels)
 	}
 }
+
+// fallbackResolver is a fakeResolver that also implements FallbackResolver.
+type fallbackResolver struct {
+	fakeResolver
+	fallbacks map[string][]string
+}
+
+func (r fallbackResolver) Fallbacks(alias string) []string {
+	return r.fallbacks[alias]
+}
+
+// TestFallbackSpillover: with allow_fallback=True and a configured fallback
+// chain, a primary pool refusal on "slots" or "cooldown" spills the attempt
+// to the first fallback whose pool admits; the dispatch line journals the
+// chosen alias and route; the call key still hashes the primary (K2).
+func TestFallbackSpillover(t *testing.T) {
+	t.Parallel()
+
+	newCfg := func(t *testing.T, lim *fakeLimiter, fb map[string][]string) (Config, *fakeExec) {
+		fake := &fakeExec{}
+		cfg := testConfig(t, fake, fallbackResolver{fallbacks: fb})
+		cfg.Limiter = lim
+		return cfg, fake
+	}
+
+	t.Run("spills on slots full", func(t *testing.T) {
+		lim := newFakeLimiter(map[string]int{"primary": 1, "fallback": 4})
+		blocker := lim.occupy("primary")
+		defer blocker()
+		cfg, fake := newCfg(t, lim, map[string][]string{"primary": {"fallback"}})
+		script := `def main():
+    return agent("hello", model="primary", allow_fallback=True)
+`
+		if _, err := runScript(t, cfg, script, ""); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		// The executor saw the fallback model, not the primary.
+		if got := fake.labels(); len(got) != 1 {
+			t.Fatalf("labels = %v, want 1 call", got)
+		}
+		// The limiter recorded the acquire against the fallback.
+		if n := lim.acquires("fallback"); n != 1 {
+			t.Errorf("fallback acquires = %d, want 1", n)
+		}
+		if n := lim.acquires("primary"); n != 0 {
+			t.Errorf("primary acquires = %d, want 0 (spilled before acquiring)", n)
+		}
+	})
+
+	t.Run("no spill without allow_fallback", func(t *testing.T) {
+		lim := newFakeLimiter(map[string]int{"primary": 1, "fallback": 4})
+		blocker := lim.occupy("primary")
+		defer blocker()
+		cfg, _ := newCfg(t, lim, map[string][]string{"primary": {"fallback"}})
+		script := `def main():
+    return agent("hello", model="primary")
+`
+		done := make(chan error, 1)
+		go func() { _, err := runScript(t, cfg, script, ""); done <- err }()
+		// The call blocks on the primary; release after a short wait and it
+		// proceeds on the primary, never spilling.
+		time.Sleep(200 * time.Millisecond)
+		blocker()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("run: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("run did not finish after releasing the primary slot")
+		}
+		if n := lim.acquires("fallback"); n != 0 {
+			t.Errorf("fallback acquires = %d, want 0 (no allow_fallback)", n)
+		}
+	})
+
+	t.Run("no spill on pace reason", func(t *testing.T) {
+		lim := newFakeLimiter(map[string]int{"primary": 1, "fallback": 4})
+		lim.reason = "pace"
+		blocker := lim.occupy("primary")
+		defer blocker()
+		cfg, _ := newCfg(t, lim, map[string][]string{"primary": {"fallback"}})
+		script := `def main():
+    return agent("hello", model="primary", allow_fallback=True)
+`
+		done := make(chan error, 1)
+		go func() { _, err := runScript(t, cfg, script, ""); done <- err }()
+		time.Sleep(200 * time.Millisecond)
+		blocker()
+		lim.reason = ""
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("run: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("run did not finish")
+		}
+		if n := lim.acquires("fallback"); n != 0 {
+			t.Errorf("fallback acquires = %d, want 0 (pace never spills)", n)
+		}
+	})
+
+	t.Run("spills on cooldown reason", func(t *testing.T) {
+		lim := newFakeLimiter(map[string]int{"primary": 1, "fallback": 4})
+		lim.reason = "cooldown"
+		blocker := lim.occupy("primary")
+		defer blocker()
+		cfg, _ := newCfg(t, lim, map[string][]string{"primary": {"fallback"}})
+		script := `def main():
+    return agent("hello", model="primary", allow_fallback=True)
+`
+		if _, err := runScript(t, cfg, script, ""); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if n := lim.acquires("fallback"); n != 1 {
+			t.Errorf("fallback acquires = %d, want 1 (cooldown spills)", n)
+		}
+	})
+
+	t.Run("all fallbacks busy waits and retries", func(t *testing.T) {
+		lim := newFakeLimiter(map[string]int{"primary": 1, "fb1": 1, "fb2": 1})
+		blockP := lim.occupy("primary")
+		blockF1 := lim.occupy("fb1")
+		blockF2 := lim.occupy("fb2")
+		defer blockP()
+		defer blockF1()
+		defer blockF2()
+		cfg, _ := newCfg(t, lim, map[string][]string{"primary": {"fb1", "fb2"}})
+		script := `def main():
+    return agent("hello", model="primary", allow_fallback=True)
+`
+		done := make(chan error, 1)
+		go func() { _, err := runScript(t, cfg, script, ""); done <- err }()
+		// All pools busy: the attempt waits. Release fb2 and it spills there.
+		time.Sleep(200 * time.Millisecond)
+		blockF2()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("run: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("run did not finish after releasing fb2")
+		}
+		if n := lim.acquires("fb2"); n != 1 {
+			t.Errorf("fb2 acquires = %d, want 1", n)
+		}
+	})
+}
+
+// TestDisableFallbacks: cfg.DisableFallbacks turns spillover off at runtime
+// even when the call passes allow_fallback=True, so a pre-v6 run can never
+// write a chosen_alias dispatch line. The attempt waits on its primary pool
+// and launches there once a slot frees, exactly as if it had not opted in.
+func TestDisableFallbacks(t *testing.T) {
+	t.Parallel()
+
+	lim := newFakeLimiter(map[string]int{"primary": 1, "fallback": 4})
+	blocker := lim.occupy("primary")
+	fake := &fakeExec{}
+	cfg := testConfig(t, fake, fallbackResolver{fallbacks: map[string][]string{"primary": {"fallback"}}})
+	cfg.Limiter = lim
+	cfg.DisableFallbacks = true
+	script := `def main():
+    return agent("hello", model="primary", allow_fallback=True)
+`
+	done := make(chan error, 1)
+	go func() { _, err := runScript(t, cfg, script, ""); done <- err }()
+	// The primary is full and a fallback is free: without the gate the
+	// attempt would spill immediately. Release the primary after a short
+	// wait and the call must launch there instead.
+	time.Sleep(200 * time.Millisecond)
+	blocker()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("run: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not finish after releasing the primary slot")
+	}
+	if n := lim.acquires("fallback"); n != 0 {
+		t.Errorf("fallback acquires = %d, want 0 (DisableFallbacks gates spillover)", n)
+	}
+	if n := lim.acquires("primary"); n != 1 {
+		t.Errorf("primary acquires = %d, want 1 (the attempt waited on its primary)", n)
+	}
+	// The journal carries no chosen_alias dispatch line.
+	data, err := os.ReadFile(filepath.Join(cfg.RunDir, "journal.jsonl"))
+	if err != nil {
+		t.Fatalf("read journal: %v", err)
+	}
+	if strings.Contains(string(data), "chosen_alias") {
+		t.Errorf("journal carries a chosen_alias dispatch line under DisableFallbacks:\n%s", data)
+	}
+}
+
+// TestFallbackChosenAliasJournaled: a spilled attempt's dispatch line carries
+// chosen_alias and the chosen route; a re-attached attempt reuses them.
+func TestFallbackChosenAliasJournaled(t *testing.T) {
+	t.Parallel()
+
+	lim := newFakeLimiter(map[string]int{"primary": 1, "fallback": 4})
+	blocker := lim.occupy("primary")
+	defer blocker()
+	fake := &fakeExec{}
+	cfg := testConfig(t, fake, fallbackResolver{fallbacks: map[string][]string{"primary": {"fallback"}}})
+	cfg.Limiter = lim
+	script := `def main():
+    return agent("hello", model="primary", allow_fallback=True)
+`
+	if _, err := runScript(t, cfg, script, ""); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	// Read the journal: the dispatch line carries chosen_alias="fallback".
+	data, err := os.ReadFile(filepath.Join(cfg.RunDir, "journal.jsonl"))
+	if err != nil {
+		t.Fatalf("read journal: %v", err)
+	}
+	if !strings.Contains(string(data), `"chosen_alias":"fallback"`) {
+		t.Errorf("journal missing chosen_alias:\n%s", data)
+	}
+	// The dispatch route is the fallback's resolved route.
+	if !strings.Contains(string(data), `"model":"fallback"`) {
+		t.Errorf("journal dispatch route missing the fallback model:\n%s", data)
+	}
+}
+
+// TestFallbackReattachOpenAttempt: a crash mid-call leaves an unsettled
+// spilled dispatch line (chosen_alias + the fallback route) in the journal.
+// The resume re-attaches to that attempt: the executor sees the persisted
+// fallback alias and route — never the primary — no second dispatch line is
+// written, and when the collected outcome is a retryable 429 the infra
+// retry's slot re-acquisition targets the FALLBACK pool that actually ran,
+// so the cooldown pressure lands on the fallback, not the primary.
+func TestFallbackReattachOpenAttempt(t *testing.T) {
+	t.Parallel()
+
+	script := `def main():
+    return agent("hello", model="primary", allow_fallback=True, label="a1")
+`
+	// The primary pool is saturated from outside: any slot acquisition that
+	// targeted the primary would block here, so the assertions below prove
+	// the re-attached attempt and its retry stayed on the fallback.
+	lim := newFakeLimiter(map[string]int{"primary": 1, "fallback": 4})
+	blocker := lim.occupy("primary")
+	defer blocker()
+
+	rateLimited := Failed("", "run-a1", "rate_limited (HTTP 429): slow down")
+	rateLimited.Turn = 1
+	rateLimited.RetryableInfra = true
+	rateLimited.ResumableSession = true
+	fake := &infraFake{
+		recovered: map[string]Outcome{"a1": rateLimited},
+		retryScript: map[string][]Outcome{
+			"a1": {OK("recovered report", "run-a1")},
+		},
+	}
+	cfg := testConfig(t, fake, fallbackResolver{fallbacks: map[string][]string{"primary": {"fallback"}}})
+	cfg.Limiter = lim
+	cfg.MaxInfraRetries = 1
+	cfg.InfraRetryBackoff = func(retry int, retryAfter time.Duration) time.Duration { return 0 }
+
+	// Seed the crash window: an unsettled spilled dispatch line whose key
+	// hashed the PRIMARY route but whose route and chosen_alias record the
+	// fallback that actually ran.
+	key := mustCallKey(t, script, "primary", Route{})
+	line := `{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"` + key +
+		`","path":"main/agent0","attempt":1,"route":{"executor":"fake","model":"fallback","effort":"","profile":""},` +
+		`"label":"a1","chosen_alias":"fallback"}` + "\n"
+	if err := os.WriteFile(filepath.Join(cfg.RunDir, "journal.jsonl"), []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := runScript(t, cfg, script, ""); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	// The re-attached collection saw the persisted fallback alias and route.
+	if len(fake.runCalls) != 1 {
+		t.Fatalf("executor Run calls = %d, want 1 (the re-attached collection)", len(fake.runCalls))
+	}
+	call := fake.runCalls[0]
+	if !call.Reattached {
+		t.Errorf("call.Reattached = false, want the open attempt re-attached")
+	}
+	if call.Options.Model != "fallback" || call.Route.Model != "fallback" {
+		t.Errorf("call model/route = %q/%q, want the persisted fallback alias and route", call.Options.Model, call.Route.Model)
+	}
+	// No second dispatch line: the re-attach writes none.
+	data, err := os.ReadFile(filepath.Join(cfg.RunDir, "journal.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(data), `"type":"dispatch"`); n != 1 {
+		t.Errorf("dispatch lines = %d, want 1 (the re-attach writes none)", n)
+	}
+	// The retryable 429 drove one retry turn, and its slot re-acquisition
+	// cooled the FALLBACK pool that actually ran — never the primary.
+	if len(fake.retryCalls) != 1 || fake.retryCalls[0] != 1 {
+		t.Errorf("retry calls = %v, want [1]", fake.retryCalls)
+	}
+	if n := lim.acquires("fallback"); n != 1 {
+		t.Errorf("fallback acquires = %d, want 1 (the retry turn re-acquired the fallback pool)", n)
+	}
+	if n := lim.acquires("primary"); n != 0 {
+		t.Errorf("primary acquires = %d, want 0 (the re-attached attempt never targets the primary)", n)
+	}
+}

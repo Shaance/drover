@@ -54,6 +54,7 @@ type entry struct {
 	efforts        []string          // presets: the allowed efforts
 	effortMap      map[string]string // routes.toml: requested -> executor effort; nil passes through
 	effortOverride string            // --route m=exec:model@effort: pins the effort for this model
+	fallback       []string          // routes.toml: opt-in 1-hop fallback alias chain
 }
 
 // validate checks a routes.toml or --route entry; flag entries never carry a
@@ -88,6 +89,7 @@ type Table struct {
 }
 
 var _ engine.Resolver = (*Table)(nil)
+var _ engine.FallbackResolver = (*Table)(nil)
 
 // Load merges the layers: presets.json, then routes.toml, then the --route
 // flags; a later layer replaces an earlier one for the same model. Load stays
@@ -110,7 +112,104 @@ func Load(src Sources) (*Table, error) {
 			return nil, err
 		}
 	}
+	if err := t.validateFallbacks(src.RoutesPath); err != nil {
+		return nil, err
+	}
 	return t, nil
+}
+
+// validateFallbacks enforces the 1-hop flat fallback contract across the
+// merged table: no self-reference, no duplicate entries in one list, every
+// target alias must exist in the merged table, and no target may itself
+// define a fallback (2-hop chaining is refused). Sorted names keep the
+// reported error deterministic.
+func (t *Table) validateFallbacks(routesPath string) error {
+	for _, name := range slices.Sorted(maps.Keys(t.byModel)) {
+		fb := t.byModel[name].fallback
+		if len(fb) == 0 {
+			continue
+		}
+		seen := map[string]bool{}
+		for _, target := range fb {
+			if target == name {
+				return &FileError{Path: routesPath, Err: fmt.Errorf("models.%s: fallback lists itself", name)}
+			}
+			if seen[target] {
+				return &FileError{Path: routesPath, Err: fmt.Errorf("models.%s: duplicate fallback target %q", name, target)}
+			}
+			seen[target] = true
+			te, ok := t.byModel[target]
+			if !ok {
+				return &FileError{Path: routesPath, Err: fmt.Errorf("models.%s: fallback target %q has no route in the merged table", name, target)}
+			}
+			if len(te.fallback) > 0 {
+				return &FileError{Path: routesPath, Err: fmt.Errorf("models.%s: fallback target %q itself defines fallback (2-hop chaining is not allowed)", name, target)}
+			}
+		}
+	}
+	return nil
+}
+
+// Fallbacks returns a copy of the alias's configured fallback chain, or nil
+// when the alias defines none.
+func (t *Table) Fallbacks(alias string) []string {
+	e, ok := t.byModel[alias]
+	if !ok || len(e.fallback) == 0 {
+		return nil
+	}
+	return slices.Clone(e.fallback)
+}
+
+// HasFallbacks reports whether any model in the merged table defines a
+// fallback chain.
+func (t *Table) HasFallbacks() bool {
+	for _, e := range t.byModel {
+		if len(e.fallback) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// RouteRows returns every model's routing entry sorted by alias, for offline
+// display (drover routes). Each row carries the alias, source layer, executor,
+// executor-side model, profile, the layer's effort rule, and the fallback
+// chain.
+type RouteRow struct {
+	Alias    string
+	Source   string
+	Executor string
+	Model    string
+	Profile  string
+	Efforts  string // raw JSON per layer shape, "" when absent
+	Effort   string // @effort pin from a --route flag
+	Fallback []string
+}
+
+// Rows projects the merged table into display rows sorted by alias.
+func (t *Table) Rows() []RouteRow {
+	out := make([]RouteRow, 0, len(t.byModel))
+	for _, name := range slices.Sorted(maps.Keys(t.byModel)) {
+		e := t.byModel[name]
+		r := RouteRow{
+			Alias: name, Source: e.source, Executor: e.executor, Model: e.model,
+			Profile: e.profile, Effort: e.effortOverride, Fallback: slices.Clone(e.fallback),
+		}
+		switch e.source {
+		case "presets":
+			if b, err := json.Marshal(e.efforts); err == nil {
+				r.Efforts = string(b)
+			}
+		case "routes":
+			if e.effortMap != nil {
+				if b, err := json.Marshal(e.effortMap); err == nil {
+					r.Efforts = string(b)
+				}
+			}
+		}
+		out = append(out, r)
+	}
+	return out
 }
 
 // loadPresets applies layer 1: every model in the presets.json models object
@@ -151,6 +250,7 @@ type tomlModel struct {
 	Model    string            `toml:"model"`
 	Profile  string            `toml:"profile"`
 	Efforts  map[string]string `toml:"efforts"`
+	Fallback []string          `toml:"fallback"`
 }
 
 type tomlGateway struct {
@@ -188,7 +288,7 @@ func (t *Table) loadRoutes(path string) error {
 	// Sorted names keep the reported error deterministic.
 	for _, name := range slices.Sorted(maps.Keys(doc.Models)) {
 		m := doc.Models[name]
-		e := entry{source: "routes", executor: m.Executor, model: m.Model, profile: m.Profile, effortMap: m.Efforts}
+		e := entry{source: "routes", executor: m.Executor, model: m.Model, profile: m.Profile, effortMap: m.Efforts, fallback: m.Fallback}
 		if e.profile != "" && !filepath.IsAbs(e.profile) {
 			if strings.HasPrefix(e.profile, "~") {
 				return &FileError{Path: path, Err: fmt.Errorf("models.%s: profile %q: tilde expansion is not supported; use an absolute path or a path relative to routes.toml", name, e.profile)}
@@ -380,7 +480,7 @@ func (t *Table) Resolve(model, effort string) (engine.Route, error) {
 // SnapshotEntry is one model's route as recorded in a snapshot: the layer
 // that set it, the executor and executor-side model, and the layer's effort
 // rule (profile, efforts as raw JSON per layer shape, and the @effort a
-// --route flag pinned).
+// --route flag pinned). Fallback is the opt-in 1-hop fallback alias chain.
 type SnapshotEntry struct {
 	Source   string          `json:"source"`
 	Executor string          `json:"executor"`
@@ -388,6 +488,7 @@ type SnapshotEntry struct {
 	Profile  string          `json:"profile,omitempty"`
 	Efforts  json.RawMessage `json:"efforts,omitempty"`
 	Effort   string          `json:"effort,omitempty"`
+	Fallback []string        `json:"fallback,omitempty"`
 }
 
 // ReadSnapshot decodes the bytes Snapshot writes. It stays lenient — unknown
@@ -408,7 +509,7 @@ func ReadSnapshot(data []byte) (map[string]SnapshotEntry, error) {
 func (t *Table) Snapshot() json.RawMessage {
 	models := make(map[string]SnapshotEntry, len(t.byModel))
 	for name, e := range t.byModel {
-		s := SnapshotEntry{Source: e.source, Executor: e.executor, Model: e.model, Profile: e.profile, Effort: e.effortOverride}
+		s := SnapshotEntry{Source: e.source, Executor: e.executor, Model: e.model, Profile: e.profile, Effort: e.effortOverride, Fallback: slices.Clone(e.fallback)}
 		switch e.source {
 		case "presets":
 			s.Efforts, _ = json.Marshal(e.efforts)

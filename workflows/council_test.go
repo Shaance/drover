@@ -1409,3 +1409,20 @@ def main():
 		t.Fatalf("check paths = %v, want [main/parallel1[0]/agent0]", checkPaths)
 	}
 }
+
+// TestCouncilNoAllowFallback: council review and check calls never opt into
+// allow_fallback; the opt-in is reserved for workhorse implement() and swarm
+// task calls.
+func TestCouncilNoAllowFallback(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, councilPanelArgs(), councilPanelReports(), nil, nil)
+	h.run()
+	if n := len(h.fake.calls); n == 0 {
+		t.Fatal("no executor calls recorded")
+	}
+	for _, c := range h.fake.calls {
+		if c.Options.AllowFallback {
+			t.Errorf("council call %q AllowFallback = true, want false", c.Options.Label)
+		}
+	}
+}

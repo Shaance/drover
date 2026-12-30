@@ -67,6 +67,68 @@ func ScriptUsesImplement(script []byte, modules map[string][]byte) bool {
 	return false
 }
 
+// ScriptUsesAllowFallback reports whether the root script or any resolved
+// module passes an allow_fallback= keyword argument to ANY call, or splats a
+// ** expression as a call argument, so a caller can gate the v6
+// fallback-spillover metaVersion on the script's actual call surface. The
+// callee is deliberately not checked: an aliased (fn = agent;
+// fn(..., allow_fallback=True)) or helper-wrapped call stamps the same
+// version, and any use of the syntax at all must stamp v6 because a pre-v6
+// binary rejects allow_fallback as an unknown option. A ** splat is counted
+// because it can carry the keyword invisibly: fn("p", **{"allow_fallback":
+// True}) never spells it as a keyword argument. Like ScriptUsesImplement, an
+// unresolvable binding (a parse failure) counts as no: the static checks
+// report those errors on their own before anything runs.
+func ScriptUsesAllowFallback(script []byte, modules map[string][]byte) bool {
+	if fileUsesKeyword(script, "script", isPredeclared, "allow_fallback") {
+		return true
+	}
+	for canonID, src := range modules {
+		if fileUsesKeyword(src, canonID, isModulePredeclared, "allow_fallback") {
+			return true
+		}
+	}
+	return false
+}
+
+// fileUsesKeyword compiles one file with its resolver surface and walks the
+// resolved AST for any call that passes the named keyword argument, or that
+// splats a ** expression (whose dict can carry that keyword invisibly),
+// regardless of the callee.
+func fileUsesKeyword(src []byte, filename string, predeclared func(string) bool, keyword string) bool {
+	file, _, err := starlark.SourceProgramOptions(&syntax.FileOptions{}, filename, src, predeclared)
+	if err != nil {
+		return false
+	}
+	found := false
+	syntax.Walk(file, func(n syntax.Node) bool {
+		call, ok := n.(*syntax.CallExpr)
+		if !ok {
+			return true
+		}
+		for _, a := range call.Args {
+			switch a := a.(type) {
+			case *syntax.BinaryExpr:
+				if a.Op == syntax.EQ {
+					if id, ok := a.X.(*syntax.Ident); ok && id.Name == keyword {
+						found = true
+						return false
+					}
+				}
+			case *syntax.UnaryExpr:
+				// **kwargs: the splatted dict may carry the keyword without
+				// ever spelling it as a keyword argument.
+				if a.Op == syntax.STARSTAR {
+					found = true
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return found
+}
+
 // fileUsesImplement compiles one file with its resolver surface and walks the
 // resolved AST for an implement() call.
 func fileUsesImplement(src []byte, filename string, predeclared func(string) bool) bool {

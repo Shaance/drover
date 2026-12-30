@@ -17,7 +17,13 @@
 # a 1-element packets list before any dispatch. Flat keys never mix with
 # packets.
 # Full documentation: workflows/lib/wave.star and DESIGN.md.
-load("@drover/wave", "run_wave")
+#
+# Example args:
+# {"default_model": "model-a", "packets": [{"id": "p1", "prompt": "Implement the feature.", "paths": ["src/"], "checks": ["make test"]}]}
+load("@drover/wave", "run_wave", "validate_wave")
+
+def validate():
+    return validate_wave(args)
 
 def main():
     p = args.get("phase") or "implement"

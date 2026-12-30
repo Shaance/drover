@@ -23,12 +23,23 @@ type attemptHeader struct {
 	Phase     string
 	// Model is the script's requested model name, carried alongside the
 	// resolved Route so a per-model limit keyed by the alias still resolves.
+	// After spillover it becomes the chosen fallback alias.
 	Model        string
 	Route        Route
 	Kind         CallKind
 	DispatchedAt time.Time
 	Reattached   bool
 	OnLaunched   func(runRef string)
+	// AllowFallback opts the attempt into pre-launch spillover to the
+	// model's configured fallback chain. Not part of the call key (K2).
+	AllowFallback bool
+	// RequestedEffort is the script's requested effort (before primary effort
+	// mapping or @effort pinning) used when resolving fallback candidates.
+	RequestedEffort string
+	// ChosenAlias is the fallback alias the attempt dispatched under when
+	// spillover fired; empty when the primary alias was used. Set before
+	// the dispatch line is journaled and restored from it on reattachment.
+	ChosenAlias string
 	// reserved marks the attempt's reservation slot: set when gate admitted
 	// a fresh dispatch or admitCorrection admitted a re-attached attempt's
 	// corrective turn, cleared exactly once by appendSettle's success or by
@@ -52,7 +63,7 @@ type settleOutcome struct {
 // settled lines, otherwise by dispatching to the Executor. It returns the
 // value as JSON, whether the script should see None, and a workflow error.
 func (r *runner) answer(call Call) (json.RawMessage, bool, error) {
-	h := &attemptHeader{Key: call.Key, Path: call.Path, Label: call.Options.Label, Phase: call.Options.Phase, Model: call.Options.Model, Route: call.Route, Kind: CallKindReview}
+	h := &attemptHeader{Key: call.Key, Path: call.Path, Label: call.Options.Label, Phase: call.Options.Phase, Model: call.Options.Model, Route: call.Route, Kind: CallKindReview, AllowFallback: call.Options.AllowFallback, RequestedEffort: call.Options.Effort}
 	return r.answerCall(h, []Status{StatusOK, StatusSchemaNull}, func(s *settleLine) error {
 		if err := r.writeArtifact(call, s.Report); err != nil {
 			return r.fail(err)
@@ -99,10 +110,17 @@ func (r *runner) answerCall(h *attemptHeader, results []Status, onResult func(*s
 		// same attempt and its journaled label, so a replayed dispatch sends
 		// the same --name; the gate writes no second dispatch line. The label
 		// is not part of the call key, so the script may name it differently
-		// on resume.
+		// on resume. A spilled attempt also restores the chosen fallback
+		// route and alias from the journal, so the re-attached dispatch and
+		// any rate-limit cooldown target the fallback that actually ran.
 		h.Attempt = ks.disp.Attempt
 		h.Label = ks.disp.Label
 		h.Reattached = true
+		if ks.disp.ChosenAlias != "" {
+			h.ChosenAlias = ks.disp.ChosenAlias
+			h.Model = ks.disp.ChosenAlias
+			h.Route = routeFromJSON(ks.disp.Route)
+		}
 		return dispatch()
 	}
 	h.Attempt = 1
@@ -127,6 +145,12 @@ func (r *runner) dispatchReview(h *attemptHeader, prompt string, opts Options) (
 	}
 	defer slots.release()
 	opts.Label, opts.Phase = h.Label, h.Phase
+	// When spillover fired, the executor sees the chosen fallback alias as
+	// the model (so OnRateLimit cools the fallback pool that actually ran)
+	// and the chosen route. The call key still hashes the primary (K2).
+	if h.ChosenAlias != "" {
+		opts.Model = h.ChosenAlias
+	}
 	call := Call{Key: h.Key, Path: h.Path, Attempt: h.Attempt, DispatchedAt: h.DispatchedAt, Reattached: h.Reattached, Prompt: prompt, Options: opts, Route: h.Route, OnLaunched: h.OnLaunched}
 	out, err := r.cfg.Exec.Run(r.ctx, call)
 	if ctxErr := r.ctx.Err(); ctxErr != nil {
@@ -177,7 +201,7 @@ func (r *runner) startAttempt(h *attemptHeader) (*attemptSlots, error) {
 	d := &dispatchLine{
 		Type: "dispatch", Time: t.Format(time.RFC3339Nano), Key: h.Key, Path: h.Path,
 		Attempt: h.Attempt, Route: routeOf(h.Route), Label: h.Label, Phase: h.Phase,
-		Kind: h.Kind,
+		Kind: h.Kind, ChosenAlias: h.ChosenAlias,
 	}
 	dispatchedAt, fresh, err := r.gate(d, t)
 	if err != nil {
@@ -209,6 +233,16 @@ func releaseModel(release func()) {
 // When forRetry is true and CallDeadline is set, waiting also stops as soon
 // as the remaining call deadline crosses InfraRetryMinDeadline, returning
 // errRetryDeadlineFloor so the retry loop settles the original failure.
+//
+// Fallback spillover: when h.AllowFallback is set, the attempt is fresh (not
+// re-attached, not a retry), and the primary model pool refuses with "slots"
+// or "cooldown" (never "pace"), each configured fallback alias is tried in
+// order. The first fallback whose (alias, requested effort) resolves and
+// whose pool admits becomes the chosen route: h.Model, h.Route and
+// h.ChosenAlias are updated in place before the dispatch line is journaled,
+// so the journal records the fallback that actually ran and a re-attached
+// attempt cools the fallback pool that actually 429'd. The call key still
+// hashes the primary route only (K2).
 func (r *runner) acquireSlots(h *attemptHeader, forRetry bool) (func(), error) {
 	lastReason := ""
 	sleep := func(d time.Duration) error {
@@ -216,6 +250,18 @@ func (r *runner) acquireSlots(h *attemptHeader, forRetry bool) (func(), error) {
 			return r.retryWaitSleep(h, d)
 		}
 		return r.sleepSlotWait(d)
+	}
+	// spillEligible reports whether this attempt may spill to a fallback:
+	// only a fresh, pre-launch, non-retry attempt that opted in, and only
+	// when the run permits fallbacks at all. cfg.DisableFallbacks gates the
+	// pre-v6 runs, whose chosen_alias dispatch line an older binary could
+	// not read.
+	spillEligible := !r.cfg.DisableFallbacks && h.AllowFallback && !forRetry && !h.Reattached && h.ChosenAlias == ""
+	var fallbacks []string
+	if spillEligible {
+		if fr, ok := r.cfg.Routes.(FallbackResolver); ok {
+			fallbacks = fr.Fallbacks(h.Model)
+		}
 	}
 	for {
 		if err := r.ctx.Err(); err != nil {
@@ -244,6 +290,23 @@ func (r *runner) acquireSlots(h *attemptHeader, forRetry bool) (func(), error) {
 		if ok {
 			return release, nil
 		}
+		// Primary refused. Before dropping the cap slot, try the fallback
+		// chain when spillover is eligible and the refusal reason is one
+		// spillover acts on ("slots" or "cooldown", never "pace").
+		if spillEligible && len(fallbacks) > 0 && (reason == "slots" || reason == "cooldown") {
+			fbRelease, fbAlias, fbRoute, fbWait, fbOK := r.tryFallbacks(h, fallbacks)
+			if fbOK {
+				h.Model = fbAlias
+				h.Route = fbRoute
+				h.ChosenAlias = fbAlias
+				return fbRelease, nil
+			}
+			// Every candidate busy: wait on the shortest of the primary and
+			// fallback waits, then loop.
+			if fbWait > 0 && (wait <= 0 || fbWait < wait) {
+				wait = fbWait
+			}
+		}
 		// Model slot refused: release the cap slot IMMEDIATELY so a healthy
 		// model's sibling can use it, emit a reason change, then sleep.
 		<-r.sem
@@ -259,6 +322,39 @@ func (r *runner) acquireSlots(h *attemptHeader, forRetry bool) (func(), error) {
 			return nil, err
 		}
 	}
+}
+
+// tryFallbacks walks the configured fallback chain in order while the caller
+// holds the run-level cap slot. For each alias it resolves (alias, requested
+// effort) through the router; a fallback whose effort is incompatible with
+// the request is skipped (never a replay failure: effort resolution stays
+// after replay classification). The first fallback whose pool admits wins:
+// it returns the pool release, the chosen alias, the chosen route and ok=true.
+// When every candidate is busy or unresolvable it returns ok=false and the
+// shortest wait across all candidates, so the caller sleeps on the soonest
+// possible retry.
+func (r *runner) tryFallbacks(h *attemptHeader, fallbacks []string) (release func(), alias string, route Route, shortestWait time.Duration, ok bool) {
+	reqEffort := h.RequestedEffort
+	for _, fbAlias := range fallbacks {
+		fbRoute, err := r.cfg.Routes.Resolve(fbAlias, reqEffort)
+		if err != nil {
+			// An incompatible effort on a fallback candidate skips that
+			// candidate; it never fails the attempt (the primary already
+			// resolved, so replay classification is unaffected).
+			continue
+		}
+		rel, wait, _, acquired, err := r.cfg.Limiter.TryAcquire(fbAlias, fbRoute)
+		if err != nil {
+			continue
+		}
+		if acquired {
+			return rel, fbAlias, fbRoute, 0, true
+		}
+		if wait > 0 && (shortestWait == 0 || wait < shortestWait) {
+			shortestWait = wait
+		}
+	}
+	return nil, "", Route{}, shortestWait, false
 }
 
 // sleepSlotWait waits d while watching r.ctx and r.isStopped, so a cancelled

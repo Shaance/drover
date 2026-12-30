@@ -50,6 +50,9 @@
 # owner_decision. A case whose solve or judge call returned no value, or whose
 # judge returned contradictory winner-vs-scores, records outcome "incomplete",
 # null scores and consistent: false (fail closed).
+#
+# Example args:
+# {"cases": [{"id": "c1", "prompt": "Ship it?", "owner_decision": "ship", "owner_rationale": "It works."}], "control": {"model": "model-a"}, "treatment": {"model": "model-b"}, "judge": {"model": "model-c"}}
 load("@drover/lib", "check_name")
 
 SOLVE_SCHEMA = {

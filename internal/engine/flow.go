@@ -93,15 +93,18 @@ func (h *host) parallel(t *starlark.Thread, b *starlark.Builtin, args starlark.T
 		return nil, h.r.fail(err)
 	}
 	base := ts(t).next("parallel")
-	// Each parallel() frame gets its own path-reservation scope, parented on
-	// the enclosing frame's scope: sibling implement() calls inside it must
-	// keep disjoint paths unless one passes allow_overlap, and a nested frame
-	// checks and registers across the whole enclosing chain so nesting cannot
-	// bypass the guard. Child threads inherit their parent's scope everywhere
-	// else (pipeline stages, nested flows), so the guard follows the frame.
-	scope := newPathScope(ts(t).scope)
+	// Each parallel() frame gets its own path-reservation scope, bound to the
+	// enclosing branch's binding so a nested frame checks and registers across
+	// the whole enclosing chain — nesting can then neither bypass the guard
+	// nor self-conflict with the enclosing pipeline() item's own reservation,
+	// because the enclosing frame's owner is carried per level. Siblings
+	// reserve under their branch call-tree path: two thunks inside one frame
+	// are concurrent and must not share a single reservation. Child threads
+	// inherit their parent's binding everywhere else (pipeline stages, nested
+	// flows), so the guard follows the frame.
+	scope := newPathScope()
 	res, err := h.fanout(t, base, thunks.Len(), func(i int, ct *starlark.Thread) (starlark.Value, error) {
-		ts(ct).scope = scope
+		ts(ct).scope = &scopeBinding{parent: ts(t).scope, scope: scope, owner: ts(ct).path}
 		return starlark.Call(ct, thunks.Index(i), nil, nil)
 	})
 	if err != nil {
@@ -134,7 +137,19 @@ func (h *host) pipeline(t *starlark.Thread, b *starlark.Builtin, args starlark.T
 		}
 	}
 	base := ts(t).next("pipeline")
+	// Each pipeline() frame gets its own path-reservation scope, bound to the
+	// enclosing branch's binding: different items run concurrently and must
+	// keep disjoint paths unless one passes allow_overlap, exactly like
+	// parallel() siblings. Each item thread reserves under its own owner —
+	// its call-tree path, unique per item and stable across resume — which
+	// its sequential stage threads inherit, so the stages of ONE item may
+	// call implement() on the same paths without self-conflicting while
+	// different items still refuse overlapping paths. Child threads inherit
+	// their parent's binding everywhere else (nested flows), so the guard
+	// follows the frame.
+	scope := newPathScope()
 	res, err := h.fanout(t, base, items.Len(), func(i int, ct *starlark.Thread) (starlark.Value, error) {
+		ts(ct).scope = &scopeBinding{parent: ts(t).scope, scope: scope, owner: ts(ct).path}
 		item, idx := items.Index(i), starlark.MakeInt(i)
 		v, err := h.runStage(ct, stages[0], starlark.Tuple{item, idx}, 0)
 		if err != nil {

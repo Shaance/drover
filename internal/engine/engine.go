@@ -29,6 +29,17 @@ type Resolver interface {
 	Resolve(model, effort string) (Route, error)
 }
 
+// FallbackResolver is the optional upgrade of Resolver for routing tables
+// that configure opt-in fallback chains. The engine type-asserts Config.Routes
+// to this interface when a call passes allow_fallback=True; a Resolver without
+// it simply has no fallbacks to spill to.
+type FallbackResolver interface {
+	Resolver
+	// Fallbacks returns the alias's configured fallback chain (a copy), or
+	// nil when the alias defines none.
+	Fallbacks(alias string) []string
+}
+
 // SlotLimiter is the optional cross-run per-model concurrency pool the engine
 // arbitrates against when Config.Limiter is set. alias is the script's
 // requested model name and route its resolved executor/model: a limit may be
@@ -42,11 +53,13 @@ type SlotLimiter interface {
 }
 
 // Options are the agent() keyword options. Label, Phase and Artifact are not
-// part of the call key.
+// part of the call key. AllowFallback is a scheduling opt-in, not part of the
+// call key either: the key hashes the primary resolved route only (K2).
 type Options struct {
 	Model, Effort          string
 	Schema                 json.RawMessage
 	Label, Phase, Artifact string
+	AllowFallback          bool
 }
 
 // CallKind distinguishes read-only review agent() calls from direct-mode
@@ -143,11 +156,14 @@ func isPinnedSHA(s string) bool {
 }
 
 // CheckResult is one herder verify check result; ExitCode is nil when a check
-// was killed or timed out without an exit status.
+// was killed or timed out without an exit status. Output carries the last
+// 1 KiB of the check's trimmed output, populated only when the check failed:
+// passing checks keep Output empty so their JSON stays byte-identical.
 type CheckResult struct {
 	Cmd      string `json:"cmd"`
 	ExitCode *int   `json:"exit_code"`
 	Passed   bool   `json:"passed"`
+	Output   string `json:"output,omitempty"`
 }
 
 // VerifyReceipt is the structured verification record saved on a direct settle.
@@ -206,9 +222,14 @@ type DirectCall struct {
 	Label, Phase string
 	// Model is the script's requested model name (implement(model=...)), the
 	// alias a per-model limit may be keyed by.
-	Model  string
-	Route  Route
-	Direct DirectSpec
+	Model           string
+	RequestedEffort string
+	Route           Route
+	Direct          DirectSpec
+	// AllowFallback opts this call into pre-launch spillover to the model's
+	// configured fallback chain when the primary slot pool refuses with
+	// "slots" or "cooldown". Not part of the call key (K2).
+	AllowFallback bool
 	// OnLaunched is Call's hook, wired by the engine before RunDirect.
 	OnLaunched func(runRef string)
 }
@@ -300,6 +321,12 @@ type Config struct {
 	// per-model slots and cooldowns entirely: the engine then only honours
 	// the run-level Cap. Re-attached attempts never wait on it.
 	Limiter SlotLimiter
+	// DisableFallbacks turns fallback spillover off at runtime even when a
+	// call passes allow_fallback=True. cmd/drover sets it for pre-v6 runs (a
+	// resumed run whose metaVersion predates the fallback lifecycle), so an
+	// indirect **kwargs call can never write a v6 chosen_alias dispatch line
+	// into a run that an older binary would then read.
+	DisableFallbacks bool
 	// DirectRepair enables the one-turn verify-repair of a failed direct
 	// call: a verify_failed outcome whose scope row passed on a runnable
 	// worktree gets one corrective turn through the executor's

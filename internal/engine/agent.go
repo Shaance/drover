@@ -9,6 +9,7 @@ import (
 // allowedOptions is the agent() option set; anything else is rejected.
 var allowedOptions = map[string]bool{
 	"model": true, "effort": true, "schema": true, "label": true, "phase": true, "artifact": true,
+	"allow_fallback": true,
 }
 
 // checkOptionName rejects an option name, with a specific message for the
@@ -42,9 +43,11 @@ func unpackAgentArgs(args starlark.Tuple, kwargs []starlark.Tuple, t *starlark.T
 	}
 	var prompt, model, effort, label, phase, artifact string
 	var schema starlark.Value
+	var allowFallback bool
 	if err := starlark.UnpackArgs("agent", args, kwargs,
 		"prompt", &prompt, "model", &model, "effort?", &effort,
-		"schema??", &schema, "label?", &label, "phase?", &phase, "artifact?", &artifact); err != nil {
+		"schema??", &schema, "label?", &label, "phase?", &phase, "artifact?", &artifact,
+		"allow_fallback?", &allowFallback); err != nil {
 		return "", opts, err
 	}
 	if schema != nil {
@@ -56,6 +59,7 @@ func unpackAgentArgs(args starlark.Tuple, kwargs []starlark.Tuple, t *starlark.T
 	}
 	opts.Model, opts.Effort = model, effort
 	opts.Label, opts.Phase, opts.Artifact = label, phase, artifact
+	opts.AllowFallback = allowFallback
 	return prompt, opts, nil
 }
 

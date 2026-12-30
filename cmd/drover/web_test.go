@@ -258,6 +258,88 @@ func TestWebStaticAndSPA(t *testing.T) {
 	}
 }
 
+// cssRuleDecls returns the declarations of the rule whose selector is exactly
+// selector (matched at a line start, so compound selectors and pseudo-classes
+// do not collide), as a property -> value map. Testing the declared behavior
+// this way — not the rule's exact text — keeps the assertion stable across
+// cosmetic restyles and declaration reordering.
+func cssRuleDecls(t *testing.T, css, selector string) map[string]string {
+	t.Helper()
+	needle := selector + " {"
+	search := 0
+	for {
+		i := strings.Index(css[search:], needle)
+		if i < 0 {
+			t.Fatalf("style.css has no rule for selector %q", selector)
+		}
+		i += search
+		if i == 0 || css[i-1] == '\n' {
+			body := css[i+len(needle):]
+			end := strings.Index(body, "}")
+			if end < 0 {
+				t.Fatalf("style.css rule for %q is unterminated", selector)
+			}
+			decls := map[string]string{}
+			for _, d := range strings.Split(body[:end], ";") {
+				prop, val, ok := strings.Cut(d, ":")
+				if !ok {
+					continue
+				}
+				decls[strings.TrimSpace(prop)] = strings.TrimSpace(val)
+			}
+			return decls
+		}
+		search = i + 1
+	}
+}
+
+// TestWebAssetsWaveCUxFixes: the served assets carry the Wave C UX fixes —
+// unbroken check commands wrap inside their card instead of bleeding into the
+// neighbour, the failed verify card prints the failing command once, a failing
+// check's captured output renders as a bounded tail, and Activity timestamps
+// format as single-line HH:MM:SS with the full ISO string in the tooltip. The
+// JS anchors are the behavioral hooks; the CSS assertions check the declaration
+// that produces each fixed behavior, not the rule's exact text, so a cosmetic
+// restyle cannot break them.
+func TestWebAssetsWaveCUxFixes(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	srv := webTestServer(t, e)
+	code, _, appJS := webGet(t, srv, "/app.js")
+	if code != 200 {
+		t.Fatalf("GET /app.js: status %d", code)
+	}
+	code, _, styleCSS := webGet(t, srv, "/style.css")
+	if code != 200 {
+		t.Fatalf("GET /style.css: status %d", code)
+	}
+	js := string(appJS)
+	for _, want := range []string{
+		"function fmtActTs",    // ISO-8601 collapses to HH:MM:SS
+		"ts.short !== ts.full", // the full ISO string rides in the tooltip only when collapsed
+		"function outputTail",  // the output block is bounded
+		"ch.output",            // reads the additive CheckResult.output
+		"vd-output-line",       // cards get a one-line preview
+		"c.error && !diag",     // no duplicate command: the error callout yields to the diag
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("/app.js missing %q", want)
+		}
+	}
+	css := string(styleCSS)
+	for _, tc := range []struct{ selector, prop, want string }{
+		{".act-ts", "white-space", "nowrap"},            // Activity timestamps stay on one line
+		{".worker-card", "min-width", "0"},              // a grid card can shrink below its content's width
+		{".vd-check .badge", "flex-shrink", "0"},        // the check badge never squeezes
+		{".wrap-anywhere", "overflow-wrap", "anywhere"}, // unbroken commands wrap inside their track
+		{".vd-output", "white-space", "pre-wrap"},       // the output tail keeps its line breaks
+	} {
+		decls := cssRuleDecls(t, css, tc.selector)
+		if got := decls[tc.prop]; got != tc.want {
+			t.Errorf("/style.css %s declares %s: %q, want %q (rule decls %v)", tc.selector, tc.prop, got, tc.want, decls)
+		}
+	}
+}
+
 // ---- runs list and detail ----
 
 // webLiveRun crafts a live run (lock held) with one settled ok call and one

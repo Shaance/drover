@@ -1015,6 +1015,7 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   flex-direction: column;
   gap: 8px;
   text-align: left;
+  min-width: 0;
   transition:
     transform var(--t-fast) var(--ease-spring),
     border-color var(--t-fast) ease,
@@ -1050,6 +1051,8 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   font-size: 13.5px;
   color: var(--ink);
   line-height: 1.3;
+  min-width: 0;
+  overflow-wrap: anywhere;
   word-break: break-word;
 }
 .wc-mid {
@@ -1067,6 +1070,11 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   border: 1px solid var(--fail-border);
   padding: 5px 8px;
   border-radius: 5px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: pre-wrap;
 }
 .wc-bottom {
   display: flex;
@@ -1362,7 +1370,7 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   color: #FFF;
   flex-shrink: 0;
 }
-.act-fail-text { white-space: pre-wrap; word-break: break-word; min-width: 0; }
+.act-fail-text { white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; min-width: 0; }
 
 .act-plan {
   border: 1px solid var(--border);
@@ -1420,7 +1428,7 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 }
 .act-row-main:hover:not(:disabled) { background: var(--surface); }
 .act-row-main:disabled { cursor: default; }
-.act-ts { color: var(--ink-3); font-size: 11px; }
+.act-ts { color: var(--ink-3); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .act-badge {
   font-size: 10px;
   font-weight: 650;
@@ -1648,7 +1656,7 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 
 /* ── Verify failure diagnostics ──────────────────────────────────────────── */
 
-.vd-block { display: flex; flex-direction: column; gap: 4px; text-align: left; }
+.vd-block { display: flex; flex-direction: column; gap: 4px; text-align: left; min-width: 0; max-width: 100%; }
 .vd-card {
   margin-top: 6px;
   padding: 7px 9px;
@@ -1656,9 +1664,19 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   border-radius: var(--r-sm);
   background: var(--fail-bg);
 }
-.vd-scope { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; font-size: 11.5px; color: var(--fail); }
+/* wrap-anywhere keeps an unbroken command or error string inside its flex or
+   grid track: the text wraps at any character instead of blowing the track
+   past the card border into the neighbouring card. */
+.wrap-anywhere {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+.vd-scope { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; font-size: 11.5px; color: var(--fail); min-width: 0; max-width: 100%; }
 .vd-label { font-weight: 620; text-transform: uppercase; letter-spacing: 0.02em; font-size: 10.5px; }
-.vd-scope code { font: 11px var(--mono); background: #FFF; border: 1px solid var(--fail-border); border-radius: 4px; padding: 0 5px; }
+.vd-scope code { font: 11px var(--mono); background: #FFF; border: 1px solid var(--fail-border); border-radius: 4px; padding: 0 5px; overflow-wrap: anywhere; word-break: break-word; }
 .vd-scope em { font-style: normal; color: var(--fail); }
 .vd-check {
   display: flex;
@@ -1667,6 +1685,34 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   gap: 10px;
   font: 11.5px var(--mono);
   color: var(--ink);
+  min-width: 0;
+  max-width: 100%;
+}
+.vd-check .badge { flex-shrink: 0; }
+.vd-output {
+  margin: 0;
+  padding: 5px 8px;
+  font: 11px/1.5 var(--mono);
+  color: var(--ink-2);
+  background: #FFF;
+  border: 1px solid var(--fail-border);
+  border-radius: 4px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+  max-width: 100%;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.vd-output-line {
+  font: 11px var(--mono);
+  color: var(--ink-2);
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .diag-row td { padding: 0 12px 8px; background: var(--surface); }
 
@@ -1728,7 +1774,10 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   gap: 10px;
   font: 12px var(--mono);
   padding: 3px 0;
+  min-width: 0;
+  max-width: 100%;
 }
+.verify-check .badge { flex-shrink: 0; }
 
 .json-tree {
   font: 12px/1.55 var(--mono);

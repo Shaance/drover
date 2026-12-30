@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/Shaance/drover/internal/atomicfile"
 	"github.com/Shaance/drover/internal/checkout"
@@ -27,6 +28,7 @@ import (
 	"github.com/Shaance/drover/internal/herder"
 	"github.com/Shaance/drover/internal/proc"
 	"github.com/Shaance/drover/internal/routes"
+	"github.com/Shaance/drover/workflows"
 )
 
 func fail(stderr io.Writer, code int, format string, args ...any) int {
@@ -147,60 +149,148 @@ func positiveDuration(raw, label string, def time.Duration, stored bool) (time.D
 	return d, nil
 }
 
+// runHelpAppender appends a built-in workflow's header contract after the
+// generic `drover run` help text when the script argument is a bare built-in
+// name, so agents discover required args without reading .star source.
+func runHelpAppender(args []string, w io.Writer) {
+	// Find the first positional argument: skip flags and their values. The
+	// script arg is the first bare token that is not a flag value.
+	var scriptArg string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "-h" || a == "--help" {
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			// A value flag consumes the next argument; bool flags and
+			// --flag=value forms consume nothing. We cannot know which is
+			// which without the kong meta, so skip the common value flags
+			// explicitly and treat unknown --flag value pairs conservatively.
+			name := strings.TrimPrefix(a, "--")
+			if i := strings.IndexByte(name, '='); i >= 0 {
+				continue // --flag=value form
+			}
+			switch name {
+			case "args", "title", "repo", "route", "max-calls", "max-tokens", "max-usd", "cap", "deadline", "verify-cap", "verify-deadline", "arg", "arg-json":
+				i++ // value flag: skip its value
+			}
+			continue
+		}
+		scriptArg = a
+		break
+	}
+	if scriptArg == "" || strings.ContainsRune(scriptArg, '/') || strings.ContainsRune(scriptArg, os.PathSeparator) || strings.HasSuffix(scriptArg, ".star") {
+		return // explicit path, not a bare built-in name
+	}
+	src, _, ok := workflows.BuiltinSource(scriptArg)
+	if !ok {
+		return // not a built-in
+	}
+	desc := headerComment(src)
+	if desc == "" {
+		return
+	}
+	fmt.Fprintf(w, "\nWorkflow %q header contract:\n\n%s\n", scriptArg, desc)
+}
+
+// emitCheckSummary renders one preflight result through the --check output
+// contract and returns the exit code: structured CheckSummary JSON on
+// stdout under --json (a failure never leaves stdout empty), the plain ok
+// line on stdout, or the error on stderr otherwise. A failed check exits 1.
+func emitCheckSummary(jsonOut bool, stdout, stderr io.Writer, s engine.CheckSummary) int {
+	if jsonOut {
+		out, _ := json.Marshal(s)
+		fmt.Fprintln(stdout, string(out))
+	} else if s.OK {
+		fmt.Fprintf(stdout, "ok: %s", sanitizeTerminalText(s.Script))
+		if len(s.Models) > 0 {
+			models := make([]string, len(s.Models))
+			for i, m := range s.Models {
+				models[i] = sanitizeTerminalText(m)
+			}
+			fmt.Fprintf(stdout, " (models: %s)", strings.Join(models, ", "))
+		}
+		if s.Summary != "" {
+			fmt.Fprintf(stdout, "\n%s", sanitizeTerminalText(s.Summary))
+		}
+		fmt.Fprintln(stdout)
+	} else {
+		fmt.Fprintf(stderr, "drover: check failed: %s\n", sanitizeTerminalText(s.Error))
+	}
+	if !s.OK {
+		return 1
+	}
+	return 0
+}
+
 func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var cli runCLI
-	if code := parseCommandArgs("run", args, &cli, stdout, stderr); code >= 0 {
+	if code := parseCommandArgs("run", args, &cli, stdout, stderr, runHelpAppender); code >= 0 {
 		return code
+	}
+	// preflightFail routes one preflight error through the --check output
+	// contract when --check is set — a structured CheckSummary on stdout
+	// under --json, never plain stderr text with empty stdout — and through
+	// the legacy fail path otherwise. scriptName names the script being
+	// checked (the raw argument until resolution succeeds). It is defined
+	// first so EVERY early failure below it, up to the run directory, emits
+	// the same structured document: drover run --check --json never answers
+	// a usage or repo error with bare stderr text and empty stdout.
+	preflightFail := func(scriptName string, code int, err error) int {
+		if !cli.Check {
+			return fail(stderr, code, "%v", err)
+		}
+		return emitCheckSummary(cli.JSON, stdout, stderr, engine.CheckSummary{Script: scriptName, Error: err.Error()})
 	}
 	maxCalls, err := intFlag(cli.MaxCalls, "max-calls", 200)
 	if err != nil {
-		return fail(stderr, 2, "%v", err)
+		return preflightFail(cli.Script, 2, err)
 	}
 	maxTokens, err := int64Flag(cli.MaxTokens, "max-tokens", 0)
 	if err != nil {
-		return fail(stderr, 2, "%v", err)
+		return preflightFail(cli.Script, 2, err)
 	}
 	maxUSD, err := usdFlag(cli.MaxUSD, "max-usd", 0)
 	if err != nil {
-		return fail(stderr, 2, "%v", err)
+		return preflightFail(cli.Script, 2, err)
 	}
 	capN, err := intFlag(cli.Cap, "cap", 8)
 	if err != nil {
-		return fail(stderr, 2, "%v", err)
+		return preflightFail(cli.Script, 2, err)
 	}
 	if capN < 1 || capN > 32 {
 		// Usage error before any setup: no checkout read, no run directory.
-		return fail(stderr, 2, "cap %d out of range 1..32", capN)
+		return preflightFail(cli.Script, 2, fmt.Errorf("cap %d out of range 1..32", capN))
 	}
 	deadline, err := positiveDuration(cli.Deadline, "--deadline", 30*time.Minute, false)
 	if err != nil {
-		return fail(stderr, 2, "%v", err)
+		return preflightFail(cli.Script, 2, err)
 	}
 	verifyCap, err := intFlag(cli.VerifyCap, "verify-cap", 1)
 	if err != nil {
-		return fail(stderr, 2, "%v", err)
+		return preflightFail(cli.Script, 2, err)
 	}
 	if verifyCap < 1 {
-		return fail(stderr, 2, "verify-cap %d out of range (must be at least 1)", verifyCap)
+		return preflightFail(cli.Script, 2, fmt.Errorf("verify-cap %d out of range (must be at least 1)", verifyCap))
 	}
 	verifyDeadline, err := positiveDuration(cli.VerifyDeadline, "--verify-deadline", 10*time.Minute, false)
 	if err != nil {
-		return fail(stderr, 2, "%v", err)
+		return preflightFail(cli.Script, 2, err)
 	}
 	repo := cli.Repo
 	if repo == "" {
 		if repo, err = os.Getwd(); err != nil {
-			return fail(stderr, 2, "cwd: %v", err)
+			return preflightFail(cli.Script, 2, fmt.Errorf("cwd: %v", err))
 		}
 	}
 	// The canonical checkout (absolute, symlinks resolved) is what every
 	// herder call and the pin use, so a resume from another directory cannot
 	// silently accept a different clone.
 	if repo, err = absNoClean(repo); err != nil {
-		return fail(stderr, 2, "cwd: %v", err)
+		return preflightFail(cli.Script, 2, fmt.Errorf("cwd: %v", err))
 	}
 	if repo, err = filepath.EvalSymlinks(repo); err != nil {
-		return fail(stderr, 2, "repo: %v", err)
+		return preflightFail(cli.Script, 2, fmt.Errorf("repo: %v", err))
 	}
 	// The script resolves after the repo so a bare name can find the repo's
 	// .drover/workflows override; all usage validation above stays I/O-free.
@@ -211,7 +301,7 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	script, scriptName, sourceLabel, err := resolveWorkflow(repo, cli.Script, notice)
 	if err != nil {
-		return fail(stderr, 2, "%v", err)
+		return preflightFail(cli.Script, 2, err)
 	}
 	// Determine the script root directory for ./relative.star resolution:
 	// the directory containing the script file for file/override scripts,
@@ -221,13 +311,13 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if strings.ContainsRune(cli.Script, '/') || strings.ContainsRune(cli.Script, os.PathSeparator) || strings.HasSuffix(cli.Script, ".star") {
 		abs, err := filepath.Abs(cli.Script)
 		if err != nil {
-			return fail(stderr, 2, "script path: %v", err)
+			return preflightFail(cli.Script, 2, fmt.Errorf("script path: %v", err))
 		}
 		// Resolve symlinks BEFORE Dir/Base so a symlink followed by ".."
 		// cannot select helpers outside the script's physical directory.
 		abs, err = filepath.EvalSymlinks(abs)
 		if err != nil {
-			return fail(stderr, 2, "script path: %v", err)
+			return preflightFail(cli.Script, 2, fmt.Errorf("script path: %v", err))
 		}
 		scriptRootDir = filepath.Dir(abs)
 		rootRelPath = filepath.Base(abs)
@@ -236,7 +326,7 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		overridePath := sourceLabel[i+1:]
 		resolved, err := filepath.EvalSymlinks(overridePath)
 		if err != nil {
-			return fail(stderr, 2, "script path: %v", err)
+			return preflightFail(cli.Script, 2, fmt.Errorf("script path: %v", err))
 		}
 		scriptRootDir = filepath.Dir(resolved)
 		rootRelPath = filepath.Base(resolved)
@@ -246,31 +336,39 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	// missing module) leaves no run artifacts behind.
 	modules, err := engine.ResolveModules(script, scriptRootDir, rootRelPath, moduleLookup())
 	if err != nil {
-		return fail(stderr, 2, "%v", err)
+		return preflightFail(scriptName, 2, err)
 	}
 	argsJSON, err := buildArgs(runArgsVals(cli), stdin, repo)
 	if err != nil {
-		return fail(stderr, 2, "%v", err)
+		return preflightFail(scriptName, 2, err)
 	}
 	ctx := context.Background()
 	pin, err := checkout.Read(ctx, repo)
 	if err != nil {
-		return fail(stderr, exitCode(err), "%v", err)
+		return preflightFail(scriptName, exitCode(err), err)
 	}
 	src, err := routeSources(cli.Route)
 	if err != nil {
-		return fail(stderr, 2, "%v", err)
+		return preflightFail(scriptName, 2, err)
 	}
 	table, err := routes.Load(src)
 	if err != nil {
-		return fail(stderr, exitCode(err), "%v", err)
+		return preflightFail(scriptName, exitCode(err), err)
 	}
 	// Validate the script and every resolved module BEFORE reserving the run
 	// directory: a parseable-but-invalid helper module (referencing args, an
 	// undefined symbol, or an unknown route) fails with exit 2 and leaves
 	// zero directories in runsDir.
 	if _, err := engine.ValidateScript(engine.Config{Routes: table}, scriptName, script, modules); err != nil {
-		return fail(stderr, 2, "%v", err)
+		return preflightFail(scriptName, 2, err)
+	}
+	// --check: preflight only. Run the full check (static validation plus the
+	// optional validate() hook with side-effecting builtins refused and the
+	// global args bound to the decoded args JSON), print the summary, and
+	// exit without creating a run directory or resolving herder.
+	if cli.Check {
+		summary := engine.Check(engine.Config{Routes: table}, scriptName, script, modules, argsJSON)
+		return emitCheckSummary(cli.JSON, stdout, stderr, summary)
 	}
 	// A script that calls implement() gets the one-turn verify-repair
 	// lifecycle, which older drovers would silently skip on resume: those
@@ -302,11 +400,22 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	defer lock.Close()
 	sum := sha256.Sum256(script)
 	pinnedEffort := routes.HasPinnedEffort(cli.Route)
-	ver := metaVersionFor(maxTokens, maxUSD, len(modules) > 0, hasDirectRepair, !cli.NoRetry || pinnedEffort)
+	// v6 whenever the script uses the allow_fallback= syntax at all, even
+	// when the table configures no fallback chains today: a pre-v6 binary
+	// rejects the option as an unknown option, so the run must refuse to
+	// resume there at readMeta instead of unlinking result.json before
+	// rejecting the call. Ordinary runs without the syntax stay at v5 (or
+	// the --no-retry legacy tiers).
+	hasFallback := engine.ScriptUsesAllowFallback(script, modules)
+	ver := metaVersionFor(maxTokens, maxUSD, len(modules) > 0, hasDirectRepair, !cli.NoRetry || pinnedEffort, hasFallback)
 	m := &meta{
-		Version:        ver,
-		NoRetry:        cli.NoRetry && ver >= metaVersionInfraRetry,
-		NoDirectRepair: cli.NoRetry && pinnedEffort && !hasDirectRepair && ver >= metaVersionDirectRepair,
+		Version: ver,
+		NoRetry: cli.NoRetry && ver >= metaVersionInfraRetry,
+		// NoDirectRepair is deliberately NOT gated on --no-retry or @effort:
+		// any v4+ run whose script never calls implement() records it, so a
+		// later version bump (allow_fallback syntax, @effort) can never
+		// silently enable the repair lifecycle mid-run.
+		NoDirectRepair: !hasDirectRepair && ver >= metaVersionDirectRepair,
 		RunID:          runID, Repo: repo, Pin: pin,
 		ScriptName: scriptName, ScriptSHA256: hex.EncodeToString(sum[:]),
 		Title:     deriveRunTitle(cli.Title, scriptName, argsJSON),
@@ -575,19 +684,32 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	}
 	// The version reflects the run's current semantics without turning on
 	// retry or repair mid-run: 4 when the run is repair-capable, 3 when
-	// modules are pinned, 2 when budgets are set, 1 otherwise. Persisting an
-	// @effort --route override on a pre-v5 run bumps Version to 5 so older
-	// binaries refuse to mis-parse the effort suffix, while setting NoRetry
-	// (and NoDirectRepair for v1-v3 runs) so legacy lifecycle semantics hold.
-	if v := metaVersionFor(maxTokens, maxUSD, len(m.ModuleHashes) > 0, m.Version >= metaVersionDirectRepair && !m.NoDirectRepair, false); v > m.Version {
-		m.Version = v
+	// modules are pinned, 2 when budgets are set, 1 otherwise. A resume keeps
+	// the fallback lifecycle the run already recorded: a v6 run stays v6, and
+	// a pre-v6 run stays pre-v6 — allow_fallback= syntax on a resumed script
+	// never upgrades the run, because the run's version is what the runtime
+	// fallback gate reads (engineFor sets DisableFallbacks for every pre-v6
+	// run), and a resume is not a new run. Persisting an @effort --route
+	// override on a pre-v5 run bumps Version to 5 so older binaries refuse to
+	// mis-parse the effort suffix. Crossing a lifecycle threshold never
+	// silently enables that lifecycle mid-run: NoRetry / NoDirectRepair
+	// preserve the run's original semantics across the bump. (The pre-v5
+	// literal-'@' saved-flag refusal happens early, above, before any bump
+	// path can persist a corrupted grammar: the only bump left for a pre-v5
+	// run is the @effort override, which that refusal rejects.)
+	resumeHasFallback := m.Version >= metaVersionFallback
+	want := metaVersionFor(maxTokens, maxUSD, len(m.ModuleHashes) > 0, m.Version >= metaVersionDirectRepair && !m.NoDirectRepair, false, resumeHasFallback)
+	if routes.HasPinnedEffort(cli.Route) && want < metaVersionRouteEffort {
+		want = metaVersionRouteEffort
 	}
-	if routes.HasPinnedEffort(cli.Route) && m.Version < metaVersionRouteEffort {
-		if m.Version < metaVersionDirectRepair {
+	if want > m.Version {
+		if m.Version < metaVersionDirectRepair && want >= metaVersionDirectRepair {
 			m.NoDirectRepair = true
 		}
-		m.NoRetry = true
-		m.Version = metaVersionRouteEffort
+		if m.Version < metaVersionInfraRetry && want >= metaVersionInfraRetry {
+			m.NoRetry = true
+		}
+		m.Version = want
 	}
 	m.RouteFlags = flags
 	m.Routes = table.Snapshot()
@@ -654,6 +776,7 @@ func routeRekeyNotice(stderr io.Writer, m *meta, table *routes.Table, runDir str
 		// route already matches the new entry — effective effort included —
 		// keeps its key and replays, so it is skipped.
 		count := 0
+		spilled := false
 		for _, cs := range states {
 			switch cs.Status {
 			case engine.StatusOK, engine.StatusSchemaNull, engine.StatusVerifyFailed:
@@ -666,8 +789,21 @@ func routeRekeyNotice(stderr io.Writer, m *meta, table *routes.Table, runDir str
 			if o.Effort != "" && cs.Route.Effort != o.Effort {
 				continue
 			}
+			// A spilled call's replay key hashed its PRIMARY route, not the
+			// chosen fallback route the journal records: rerouting the
+			// fallback alias itself never re-keys the call, so it is not
+			// counted against that alias's notice.
+			if cs.ChosenAlias != "" && cs.ChosenAlias == alias {
+				continue
+			}
 			if !settledRouteRekeys(cs.Route, o, n) {
 				continue
+			}
+			// A spilled call counted against a different alias is ambiguous:
+			// the journal never records which alias's route its key hashed,
+			// so the rerun is potential, not definite.
+			if cs.ChosenAlias != "" {
+				spilled = true
 			}
 			count++
 		}
@@ -676,10 +812,12 @@ func routeRekeyNotice(stderr io.Writer, m *meta, table *routes.Table, runDir str
 		}
 		// The journal records a call's resolved route, never the requested
 		// alias or requested effort: when another alias shared the old target,
-		// or when removing a pin/efforts map could still match the script's
-		// requested effort, phrase the warning as potential reruns.
+		// when removing a pin/efforts map could still match the script's
+		// requested effort, or when a counted call spilled to a fallback
+		// (its key hashed an unrecorded primary route), phrase the warning
+		// as potential reruns.
 		verb := "will re-run"
-		if sharedRouteTarget(oldSnap, alias, o) || ambiguousEffortChange(o, n) {
+		if sharedRouteTarget(oldSnap, alias, o) || ambiguousEffortChange(o, n) || spilled {
 			verb = "may re-run"
 		}
 		fmt.Fprintf(stderr, "drover: --route override changes key for %d settled call(s) on %s; they %s\n", count, alias, verb)
@@ -776,6 +914,11 @@ func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDead
 		// repair a failed verification, so legacy v1/v2/v3 resumes keep
 		// settling verify_failed the way they always did.
 		DirectRepair: m.Version >= metaVersionDirectRepair && !m.NoDirectRepair,
+		// Fallback spillover is v6 semantics: a pre-v6 run must never write a
+		// chosen_alias dispatch line into its journal, even when a call
+		// reaches allow_fallback through an indirect **kwargs splat the
+		// static gate cannot see.
+		DisableFallbacks: m.Version < metaVersionFallback,
 		// CallDeadline lets the engine check the remaining-deadline floor
 		// before launching an infra retry; it is the same value the backend
 		// counts its waits from.
@@ -1074,6 +1217,72 @@ func stripControls(s string) string {
 		}
 		return r
 	}, s)
+}
+
+// stripTerminalEscapes neutralizes terminal control sequences in s: ANSI CSI
+// sequences (ESC [ ... final byte) and OSC sequences (ESC ] ... terminated by
+// BEL or ESC \) are removed whole, a bare ESC is dropped, and every remaining
+// C0/DEL/C1 control character is deleted. Check output captured from a
+// subprocess is repository-controlled text, so this boundary keeps a supplied
+// escape sequence from reaching the terminal through status output; printable
+// text, including UTF-8, passes through unchanged. An unterminated sequence at
+// the end of the string drops the rest of it (fail closed).
+func stripTerminalEscapes(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == 0x1b {
+			switch {
+			case i+1 < len(s) && s[i+1] == '[':
+				// CSI: skip to the final byte (0x40-0x7e).
+				i += 2
+				for i < len(s) {
+					c := s[i]
+					i++
+					if c >= 0x40 && c <= 0x7e {
+						break
+					}
+				}
+			case i+1 < len(s) && s[i+1] == ']':
+				// OSC: skip to BEL or the ST terminator (ESC \).
+				i += 2
+				for i < len(s) {
+					if s[i] == 0x07 {
+						i++
+						break
+					}
+					if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '\\' {
+						i += 2
+						break
+					}
+					i++
+				}
+			default:
+				i++ // bare ESC: drop it
+			}
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if unicode.IsControl(r) {
+			i += size
+			continue
+		}
+		b.WriteRune(r)
+		i += size
+	}
+	return b.String()
+}
+
+// sanitizeTerminalText neutralizes terminal escape sequences in one
+// human-readable check output field while keeping its intentional line
+// breaks: stripTerminalEscapes deletes every control character including
+// '\n', so it runs per line and the newlines are restored between them.
+func sanitizeTerminalText(s string) string {
+	lines := strings.Split(s, "\n")
+	for i, ln := range lines {
+		lines[i] = stripTerminalEscapes(ln)
+	}
+	return strings.Join(lines, "\n")
 }
 
 // titleLine sanitizes one raw title candidate for storage and terminal

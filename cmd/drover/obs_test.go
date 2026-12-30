@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/Shaance/drover/internal/checkout"
 	"github.com/Shaance/drover/internal/engine"
@@ -545,6 +546,71 @@ func TestCompactRenderUnresolvedPreservesReqID(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("compact output missing %q\n%s", want, out)
 		}
+	}
+}
+
+// TestRenderCallLabelGlossNonTTY: non-TTY rows append the call's label on
+// every settled and in-flight state while the legacy prefix stays intact; an
+// empty label or one repeating the path adds nothing, and the unresolved row
+// keeps its request-ID identity without a label gloss.
+func TestRenderCallLabelGlossNonTTY(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	tok := int64(1500)
+	cost := 0.03
+	s := &snapshot{RunID: "run0001"}
+	base := func(state callState, label string) *callView {
+		return &callView{
+			Path: "main/agent0", Key: "k1", Label: label, Phase: "Wave", State: state,
+			Attempt: 1, HerderRunID: "h1", ElapsedS: 12, Tokens: &tok, CostUSD: &cost,
+			reqID: "drover:run0001:k1:1", startedAt: now.Add(-12 * time.Second),
+		}
+	}
+	for _, tc := range []struct {
+		state      callState
+		wantPrefix string
+	}{
+		{stOK, "main/agent0: ok (attempt 1, herder run h1) · 12s"},
+		{stSchemaNull, "main/agent0: null after retry (attempt 1, herder run h1) · 12s"},
+		{stFailed, "main/agent0: failed (attempt 1, herder run h1) · 12s"},
+		{stVerifyFailed, "✗ main/agent0: verify failed (terminal) (attempt 1, herder run h1) · 12s"},
+		{stRunning, "main/agent0: open attempt 1 (dispatched 12s ago, request ID drover:run0001:k1:1)"},
+		{stCorrecting, "main/agent0: open attempt 1 (dispatched 12s ago, request ID drover:run0001:k1:1)"},
+	} {
+		got := renderCall(s, base(tc.state, "reviewer-7"), now)
+		if !strings.HasPrefix(got, tc.wantPrefix) {
+			t.Errorf("%s row %q, want the legacy prefix %q intact", tc.state, got, tc.wantPrefix)
+		}
+		if !strings.HasSuffix(got, " · reviewer-7") {
+			t.Errorf("%s row %q, want the appended label suffix", tc.state, got)
+		}
+	}
+	// A label repeating the path adds nothing: no duplicated path gloss.
+	if got := renderCall(s, base(stOK, "main/agent0"), now); strings.Contains(got, " · main/agent0") {
+		t.Errorf("path-equal label duplicated the path: %q", got)
+	}
+	// An empty label keeps the legacy row byte-identical.
+	want := "main/agent0: ok (attempt 1, herder run h1) · 12s · 1.5k tok · $0.03"
+	if got := renderCall(s, base(stOK, ""), now); got != want {
+		t.Errorf("label-less ok row = %q, want the legacy %q", got, want)
+	}
+	// The unresolved row keeps its request-ID identity, no label gloss.
+	if got := renderCall(s, base(stUnresolved, "reviewer-7"), now); strings.Contains(got, "reviewer-7") {
+		t.Errorf("unresolved row gained a label gloss: %q", got)
+	}
+	// The queued row already rendered its label; it still does.
+	if got := renderCall(s, base(stQueued, "reviewer-7"), now); !strings.Contains(got, "queued · reviewer-7 · waiting for a slot") {
+		t.Errorf("queued row = %q, want the label between the state and the wait gloss", got)
+	}
+	// The non-TTY status frame carries the labeled row end to end.
+	integ := &snapshot{
+		RunID: "run0001", Script: "wave.star", Status: "ok", hasMeta: true,
+		Calls:  []*callView{base(stOK, "reviewer-7")},
+		Phases: []*phaseView{{Name: "Wave", Done: 1, Seen: 1, Complete: true, WallS: 12}},
+	}
+	if out := renderText(integ, renderOpts{}, now); !strings.Contains(out, want+" · reviewer-7") {
+		t.Errorf("non-TTY status output missing the labeled row:\n%s", out)
 	}
 }
 
@@ -1714,5 +1780,333 @@ func TestLiveViewPlainQuietModes(t *testing.T) {
 	}
 	if w, ok := v.errWriter().(*bytes.Buffer); !ok || w != &buf {
 		t.Errorf("quiet errWriter = %T, want the underlying writer so errors print", v.errWriter())
+	}
+}
+
+// TestStatusVerifyFailedPrintsCheckOutput: a stVerifyFailed call whose verify
+// receipt carries a failed check with non-empty CheckResult.Output prints a
+// bounded excerpt of that output underneath the call row, in both the legacy
+// and compact renderers; an empty Output prints nothing extra.
+func TestStatusVerifyFailedPrintsCheckOutput(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	exit1 := 1
+	mkCall := func(output string) *callView {
+		return &callView{
+			Path: "main/implement0", Key: "k1", Label: "impl", Phase: "implement",
+			State: stVerifyFailed, Attempt: 1, HerderRunID: "h1", ElapsedS: 5,
+			Kind: engine.CallKindDirect,
+			Verify: &engine.VerifyReceipt{
+				Verdict: "fail", ScopeOK: true,
+				Checks: []engine.CheckResult{
+					{Cmd: "make build", ExitCode: &exit1, Passed: false, Output: output},
+					{Cmd: "make lint", ExitCode: &exit1, Passed: true},
+				},
+			},
+		}
+	}
+	snap := func(c *callView) *snapshot {
+		return &snapshot{
+			RunID: "run0001", Script: "ship.star", Status: "ok", hasMeta: true,
+			Calls:  []*callView{c},
+			Phases: []*phaseView{{Name: "implement", Done: 1, Seen: 1, Complete: true, WallS: 5}},
+		}
+	}
+
+	t.Run("legacy renderer prints the excerpt", func(t *testing.T) {
+		t.Parallel()
+		out := renderText(snap(mkCall("line one\nline two\nFAIL: TestFoo expected true\n")), renderOpts{}, now)
+		if !strings.Contains(out, "✗ main/implement0: verify failed (terminal)") {
+			t.Errorf("missing the main verify-failed row:\n%s", out)
+		}
+		for _, want := range []string{"line one", "line two", "FAIL: TestFoo expected true"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("output missing %q:\n%s", want, out)
+			}
+		}
+		// The passing check's (empty) output prints nothing.
+		if strings.Contains(out, "make lint") {
+			t.Errorf("passing check leaked into the excerpt:\n%s", out)
+		}
+	})
+
+	t.Run("compact renderer prints the excerpt", func(t *testing.T) {
+		t.Parallel()
+		out := renderText(snap(mkCall("FAIL: TestFoo expected true\n")), renderOpts{Compact: true}, now)
+		if !strings.Contains(out, "FAIL: TestFoo expected true") {
+			t.Errorf("compact output missing the check output:\n%s", out)
+		}
+	})
+
+	t.Run("empty Output prints nothing extra", func(t *testing.T) {
+		t.Parallel()
+		withOutput := renderText(snap(mkCall("some failure detail\n")), renderOpts{}, now)
+		withoutOutput := renderText(snap(mkCall("")), renderOpts{}, now)
+		if strings.Contains(withoutOutput, "some failure detail") {
+			t.Errorf("empty Output leaked excerpt lines:\n%s", withoutOutput)
+		}
+		// The main row is byte-identical whether or not Output is populated.
+		rowOf := func(out string) string {
+			for _, ln := range strings.Split(out, "\n") {
+				if strings.Contains(ln, "verify failed") {
+					return ln
+				}
+			}
+			return ""
+		}
+		if rowOf(withOutput) != rowOf(withoutOutput) {
+			t.Errorf("main row changed with Output populated:\nwith:    %q\nwithout: %q",
+				rowOf(withOutput), rowOf(withoutOutput))
+		}
+	})
+
+	t.Run("excerpt is bounded to the last few lines", func(t *testing.T) {
+		t.Parallel()
+		var b strings.Builder
+		for i := 0; i < 10; i++ {
+			fmt.Fprintf(&b, "line %d\n", i)
+		}
+		out := renderText(snap(mkCall(b.String())), renderOpts{}, now)
+		if strings.Contains(out, "line 0") || strings.Contains(out, "line 5") {
+			t.Errorf("excerpt not bounded to the last lines:\n%s", out)
+		}
+		for _, want := range []string{"line 7", "line 8", "line 9"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("bounded excerpt missing %q:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("no Verify receipt prints nothing extra", func(t *testing.T) {
+		t.Parallel()
+		c := mkCall("ignored")
+		c.Verify = nil
+		out := renderText(snap(c), renderOpts{}, now)
+		if strings.Contains(out, "ignored") {
+			t.Errorf("nil Verify leaked output:\n%s", out)
+		}
+	})
+
+	t.Run("terminal control sequences are neutralized", func(t *testing.T) {
+		t.Parallel()
+		// CSI color codes, a BEL, an OSC title sequence and bold codes ride
+		// in the captured check output; none may reach the terminal, while
+		// the printable text around them survives.
+		out := renderText(snap(mkCall("\x1b[31mboom\x1b[0m\x07\n\x1b]0;evil-title\x07after-osc\nplain\x1b[1m bold\x1b[0m\n")), renderOpts{}, now)
+		for _, want := range []string{"boom", "after-osc", "plain bold"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("output missing printable text %q:\n%q", want, out)
+			}
+		}
+		if strings.Contains(out, "evil-title") || strings.Contains(out, "31m") {
+			t.Errorf("escape sequence payload leaked into the output:\n%q", out)
+		}
+		for _, r := range out {
+			if r != '\n' && unicode.IsControl(r) {
+				t.Errorf("rendered output carries control rune %q:\n%q", r, out)
+				break
+			}
+		}
+		// The compact renderer neutralizes the same output.
+		cout := renderText(snap(mkCall("\x1b[31mboom\x1b[0m\x07\n")), renderOpts{Compact: true}, now)
+		if strings.ContainsRune(cout, '\x1b') || strings.ContainsRune(cout, '\x07') || !strings.Contains(cout, "boom") {
+			t.Errorf("compact output not neutralized:\n%q", cout)
+		}
+	})
+}
+
+// TestStatusWatchCompactOnPipe: `drover status <id> -w --compact` renders the
+// compact glyph frame even when stdout is a pipe; the default non-TTY watch
+// stays legacy lossless. watchStatusV's --verbose wins over --compact (the
+// CLI refuses the combination, so the override is pinned at that seam).
+func TestStatusWatchCompactOnPipe(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	script := e.writeScript("one.star", oneAgentScript)
+	_, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1")
+	if code != 0 {
+		t.Fatalf("run exit %d\n%s", code, stderr)
+	}
+	runID := runIDFrom(t, stderr)
+
+	watch := func(t *testing.T, extra ...string) string {
+		t.Helper()
+		args := append([]string{"status", runID, "--watch", "--interval", "150ms"}, extra...)
+		stdout, errOut, c := e.run(args...)
+		if c != 0 {
+			t.Fatalf("status %v exit %d\nstdout: %s\nstderr: %s", args, c, stdout, errOut)
+		}
+		// The CLI test's stdout is a pipe, never a TTY: --compact is the only
+		// way to reach the compact view from here.
+		return stdout
+	}
+
+	// The compact frame is recognizable by its header (workflow name without
+	// .star, no "drover " prefix, no routes wall) — never by a glyph alone,
+	// since both views carry the phase check mark.
+	compactFrame := func(out string) bool {
+		return !strings.Contains(out, "routes:") && !strings.Contains(out, "drover "+runID)
+	}
+	compactOut := watch(t, "--compact")
+	if !compactFrame(compactOut) {
+		t.Errorf("--compact on a pipe did not render the compact frame:\n%s", compactOut)
+	}
+	if !strings.Contains(compactOut, "one · ") {
+		t.Errorf("compact watch frame has no compact header:\n%s", compactOut)
+	}
+	// The default non-TTY watch stays legacy lossless.
+	defaultOut := watch(t)
+	if compactFrame(defaultOut) {
+		t.Errorf("default non-TTY watch rendered the compact frame:\n%s", defaultOut)
+	}
+	if !strings.Contains(defaultOut, "drover "+runID) {
+		t.Errorf("default non-TTY watch missing the legacy header:\n%s", defaultOut)
+	}
+	if !strings.Contains(defaultOut, "routes:") {
+		t.Errorf("default non-TTY watch dropped the routes wall:\n%s", defaultOut)
+	}
+
+	// --verbose wins over --compact, per watchStatusV's seam contract (the
+	// CLI refuses the combination outright, so the override is pinned here).
+	runDir := e.runDir()
+	var verboseOut, errBuf bytes.Buffer
+	if c := watchStatusV(runDir, runID, 150*time.Millisecond, false, false, true, true, &verboseOut, &errBuf); c != 0 {
+		t.Fatalf("watchStatusV exit %d\n%s", c, errBuf.String())
+	}
+	if compactFrame(verboseOut.String()) {
+		t.Errorf("watchStatusV verbose over compact rendered the compact frame:\n%s", verboseOut.String())
+	}
+	if !strings.Contains(verboseOut.String(), "drover "+runID) {
+		t.Errorf("watchStatusV verbose over compact missing the legacy header:\n%s", verboseOut.String())
+	}
+}
+
+// TestRenderCallLabelSanitized: a call label carrying newlines or terminal
+// control sequences is flattened and neutralized by the row gloss, so no
+// ESC/BEL/newline byte from a label reaches the terminal in a rendered call
+// row or in the plain live view.
+func TestRenderCallLabelSanitized(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	evil := "fix\x1b[31m the\nbug\x1b]0;owned\x07\n"
+	mkCall := func(state callState, label string) *callView {
+		return &callView{
+			Path: "main/agent0", Key: "k1", Label: label, Phase: "Work",
+			State: state, Attempt: 1, HerderRunID: "h1", ElapsedS: 5,
+		}
+	}
+	snap := func(c *callView) *snapshot {
+		return &snapshot{
+			RunID: "run0001", Script: "one.star", Status: "ok", hasMeta: true,
+			Calls:  []*callView{c},
+			Phases: []*phaseView{{Name: "Work", Done: 1, Seen: 1, Complete: true, WallS: 5}},
+		}
+	}
+
+	t.Run("callLabelGloss sanitizes the label", func(t *testing.T) {
+		t.Parallel()
+		gloss := callLabelGloss(mkCall(stOK, evil))
+		if !strings.HasPrefix(gloss, " · ") {
+			t.Fatalf("gloss = %q, want the \" · \" suffix", gloss)
+		}
+		if strings.ContainsAny(gloss, "\x1b\x07\n\r") {
+			t.Errorf("gloss carries a control byte: %q", gloss)
+		}
+		if !strings.Contains(gloss, "fix the bug") {
+			t.Errorf("gloss = %q, want the printable label text on one line", gloss)
+		}
+		// A label that only repeated the path adds nothing once its control
+		// bytes are gone, and neither does one with no printable text.
+		if g := callLabelGloss(mkCall(stOK, "main/agent0\x1b[0m\n")); g != "" {
+			t.Errorf("gloss = %q, want empty for a label that only repeats the path", g)
+		}
+		if g := callLabelGloss(mkCall(stOK, "\x1b[0m\n\t")); g != "" {
+			t.Errorf("gloss = %q, want empty for a label with no printable text", g)
+		}
+	})
+
+	// The legacy row glosses the label, so the evil label rides there.
+	t.Run("legacy row carries no control bytes", func(t *testing.T) {
+		t.Parallel()
+		out := renderText(snap(mkCall(stOK, evil)), renderOpts{}, now)
+		if !strings.Contains(out, "· fix the bug") {
+			t.Errorf("legacy row missing the sanitized label gloss:\n%q", out)
+		}
+		assertNoControlBytes(t, out)
+	})
+
+	// The compact TTY view leads with the label, so the same evil label rides
+	// the leading name column; the row keeps its glue on one line.
+	t.Run("compact row sanitizes the leading label", func(t *testing.T) {
+		t.Parallel()
+		out := renderText(snap(mkCall(stOK, evil)), renderOpts{Compact: true}, now)
+		if !strings.Contains(out, "fix the bug") {
+			t.Errorf("compact row missing the sanitized label:\n%q", out)
+		}
+		assertNoControlBytes(t, out)
+		if n := strings.Count(out, "\n"); n != 3 {
+			t.Errorf("compact row broke into %d lines, want 3 (header, one row, blank):\n%q", n, out)
+		}
+	})
+
+	// Two calls whose labels collide once sanitized still disambiguate: the
+	// duplicate map is keyed on the sanitized label, and the appended path
+	// carries no control byte from either label.
+	t.Run("compact duplicate labels disambiguate on the sanitized text", func(t *testing.T) {
+		t.Parallel()
+		first := mkCall(stOK, evil)
+		second := mkCall(stOK, "fix the bug\x1b[1m")
+		second.Path, second.Key, second.HerderRunID = "main/agent1", "k2", "h2"
+		s := snap(first)
+		s.Calls = []*callView{first, second}
+		out := renderText(s, renderOpts{Compact: true}, now)
+		if !strings.Contains(out, "main/agent0") || !strings.Contains(out, "main/agent1") {
+			t.Errorf("compact rows did not disambiguate the colliding labels:\n%q", out)
+		}
+		if strings.Count(out, "fix the bug") < 2 {
+			t.Errorf("compact rows lost a sanitized label:\n%q", out)
+		}
+		assertNoControlBytes(t, out)
+	})
+
+	// A queued row prints the label in its legacy text, not only through the
+	// gloss, so it must be sanitized there too.
+	t.Run("queued row carries no control bytes", func(t *testing.T) {
+		t.Parallel()
+		out := renderText(snap(mkCall(stQueued, evil)), renderOpts{}, now)
+		if !strings.Contains(out, "fix the bug") {
+			t.Errorf("queued row missing the sanitized label:\n%q", out)
+		}
+		assertNoControlBytes(t, out)
+		if n := strings.Count(out, "\n"); n != 3 {
+			t.Errorf("queued row broke into %d lines, want 3 (header, one row, blank):\n%q", n, out)
+		}
+	})
+
+	// The plain live view prints its transition lines through the same gloss.
+	t.Run("plain live output carries no control bytes", func(t *testing.T) {
+		t.Parallel()
+		var buf bytes.Buffer
+		v := &liveView{w: &buf, runID: "run0001", seen: map[string]callState{}}
+		v.emitTransitionsLocked(snap(mkCall(stOK, evil)), now)
+		out := buf.String()
+		if !strings.Contains(out, "fix the bug") {
+			t.Errorf("live transition line missing the sanitized label:\n%q", out)
+		}
+		assertNoControlBytes(t, out)
+	})
+}
+
+// assertNoControlBytes asserts one rendered frame carries no ESC, BEL or
+// other C0 control byte besides its own newlines.
+func assertNoControlBytes(t *testing.T, out string) {
+	t.Helper()
+	for _, r := range out {
+		if r != '\n' && unicode.IsControl(r) {
+			t.Errorf("rendered frame carries control rune %q:\n%q", r, out)
+			break
+		}
 	}
 }

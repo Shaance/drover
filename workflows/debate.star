@@ -12,6 +12,9 @@
 # args: prompt or brief_path (at least one); default_effort, members (>=2),
 # synthesizer, artifact_dir, contract, schema: optional.
 # Full documentation: workflows/lib/debate.star and DESIGN.md.
+#
+# Example args:
+# {"prompt": "Should we adopt the retry policy?", "members": [{"model": "model-a", "role": "Proposer"}, {"model": "model-b", "role": "Critic"}]}
 load("@drover/debate", "run_debate")
 
 def main():

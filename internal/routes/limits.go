@@ -470,11 +470,12 @@ func clampInt(v, lo, hi int) int {
 }
 
 // HasScheduling reports whether routes.toml configures any per-model
-// scheduling: a [gateway] table or at least one [limits.<model>] entry.
-// Without either, drover run installs no slot limiter at all and every model
-// stays unlimited; an ambient $LITELLM_BASE_URL alone never opts a run into
-// gateway traffic.
-func (t *Table) HasScheduling() bool { return t.gatewaySet || len(t.limits) > 0 }
+// scheduling: a [gateway] table, at least one [limits.<model>] entry, or at
+// least one model with a fallback chain (fallback spillover arbitrates
+// through the same slot pool). Without any of these, drover run installs no
+// slot limiter at all and every model stays unlimited; an ambient
+// $LITELLM_BASE_URL alone never opts a run into gateway traffic.
+func (t *Table) HasScheduling() bool { return t.gatewaySet || len(t.limits) > 0 || t.HasFallbacks() }
 
 // GatewayConfigured reports whether routes.toml carries a [gateway] table
 // and the gateway therefore has a usable base_url (from the table or

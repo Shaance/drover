@@ -793,3 +793,34 @@ func TestWaveFlatValidation(t *testing.T) {
 		})
 	}
 }
+
+// TestWaveAllowFallback: workhorse implement() calls opt into
+// allow_fallback=True; the optional review agent() calls never do.
+func TestWaveAllowFallback(t *testing.T) {
+	t.Parallel()
+	argsJSON := `{
+		"default_model": "opus",
+		"packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["make a"]}],
+		"review": {"members": [{"model": "astra"}]}
+	}`
+	outcomes := map[string]engine.DirectOutcome{
+		"p1": shipOk("run-p1", "/wt/p1", "a/x.go"),
+	}
+	reports := map[string]string{
+		"review-p1-astra": "Looks good.",
+	}
+	h := newWaveRun(t, argsJSON, outcomes, reports)
+	h.run()
+	if n := len(h.fake.directs); n != 1 {
+		t.Fatalf("want 1 implement call, got %d", n)
+	}
+	if !h.fake.directs[0].AllowFallback {
+		t.Errorf("implement call AllowFallback = false, want true (workhorse opt-in)")
+	}
+	if n := len(h.fake.calls); n != 1 {
+		t.Fatalf("want 1 review call, got %d", n)
+	}
+	if h.fake.calls[0].Options.AllowFallback {
+		t.Errorf("review call AllowFallback = true, want false (reviews never opt in)")
+	}
+}
