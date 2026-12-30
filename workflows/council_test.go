@@ -364,6 +364,8 @@ func councilPanelReports() map[string]string {
 // (P0 double-checked across two other families, blocking P1s round-robin by
 // smallest queue), and the full gate result.
 func TestCouncilPanel(t *testing.T) {
+	t.Parallel()
+
 	reports := councilPanelReports()
 	h := newHarness(t, councilPanelArgs(), reports, nil, nil)
 	res := decodeResult(t, h.run())
@@ -484,6 +486,8 @@ func TestCouncilPanel(t *testing.T) {
 // model prefix (two claude-* models share one family, so only the gpt model
 // is an eligible checker).
 func TestCouncilDefaults(t *testing.T) {
+	t.Parallel()
+
 	t.Run("omitted check and artifact_dir with inferred families", func(t *testing.T) {
 		args := argsJSON("src/a.go", "",
 			memberJSON("claude-opus-4", "max", "Reviewer", ""),
@@ -560,6 +564,8 @@ func TestCouncilDefaults(t *testing.T) {
 // workflow cids C1..C6 stay distinct although both authors reused the ids
 // F1..F3.
 func TestCouncilBatchedBlockingP1s(t *testing.T) {
+	t.Parallel()
+
 	args := argsJSON("src/a.go", "",
 		memberJSON("opus", "max", "Reviewer", "anthropic"),
 		memberJSON("astra", "high", "Reviewer", "openai"))
@@ -623,6 +629,8 @@ func TestCouncilBatchedBlockingP1s(t *testing.T) {
 // TestCouncilBatchChunking proves check_batch_size splits one checker's queue
 // into labelled chunks, and that a non-positive or non-int size fails upfront.
 func TestCouncilBatchChunking(t *testing.T) {
+	t.Parallel()
+
 	args := argsJSON("src/a.go", `, "check_batch_size": 2`,
 		memberJSON("opus", "max", "Reviewer", "anthropic"),
 		memberJSON("astra", "high", "Reviewer", "openai"))
@@ -668,6 +676,8 @@ func TestCouncilBatchChunking(t *testing.T) {
 // a split verdict (one refuted, one upheld) keeps the P0 blocking, while two
 // refutations retire it.
 func TestCouncilP0DoubleVerification(t *testing.T) {
+	t.Parallel()
+
 	args := argsJSON("src/a.go", "",
 		memberJSON("opus", "max", "Reviewer", "anthropic"),
 		memberJSON("astra", "high", "Reviewer", "openai"),
@@ -720,6 +730,8 @@ func TestCouncilP0DoubleVerification(t *testing.T) {
 // downgrade an upheld P1 to the backlog, and check_all_p1 opts non-blocking
 // P1s into checking.
 func TestCouncilBlockingRubric(t *testing.T) {
+	t.Parallel()
+
 	members := []string{
 		memberJSON("opus", "max", "Reviewer", "anthropic"),
 		memberJSON("astra", "high", "Reviewer", "openai"),
@@ -780,6 +792,8 @@ func TestCouncilBlockingRubric(t *testing.T) {
 // checker response keep findings unchecked and blocking, with gate status
 // incomplete, instead of silently dropping them.
 func TestCouncilFailClosed(t *testing.T) {
+	t.Parallel()
+
 	members := []string{
 		memberJSON("opus", "max", "Reviewer", "anthropic"),
 		memberJSON("astra", "high", "Reviewer", "openai"),
@@ -829,6 +843,8 @@ func TestCouncilFailClosed(t *testing.T) {
 // identical result bytes, and the resume makes zero executor calls (journal
 // replay covers the batched checker calls too).
 func TestCouncilDeterminism(t *testing.T) {
+	t.Parallel()
+
 	reports := councilPanelReports()
 	run := func() (json.RawMessage, *harness) {
 		h := newHarness(t, councilPanelArgs(), reports, nil, nil)
@@ -857,6 +873,8 @@ func TestCouncilDeterminism(t *testing.T) {
 // schema=REVIEW so the backend's brief contract stays the single schema
 // source.
 func TestCouncilPromptContract(t *testing.T) {
+	t.Parallel()
+
 	args := `{"target": "src/payments/ledger.go", "identity": "` + testIdentity + `", "artifact_dir": ".vibe-council/round-1", "contract": "Review contract.", "base": "main", "preset": "council-reviewers", "check": false, "members": [` +
 		memberJSON("opus", "max", "Correctness reviewer", "anthropic") + `, ` +
 		memberJSON("astra", "high", "Security reviewer", "openai") + `]}`
@@ -894,6 +912,8 @@ func TestCouncilPromptContract(t *testing.T) {
 // keep blocking without making the gate incomplete (no eligible family
 // existed).
 func TestCouncilSingleFamily(t *testing.T) {
+	t.Parallel()
+
 	args := `{"target": "src/payments/ledger.go", "identity": "` + testIdentity + `", "artifact_dir": ".vibe-council/round-2", "contract": "Review contract.", "members": [` +
 		memberJSON("opus", "max", "Reviewer", "anthropic") + `, ` +
 		memberJSON("astra", "high", "Reviewer", "anthropic") + `, ` +
@@ -930,6 +950,8 @@ func TestCouncilSingleFamily(t *testing.T) {
 // an invalid json block and whose correction is valid ends ok; a member
 // invalid twice ends review_incomplete and makes the gate incomplete.
 func TestCouncilCorrections(t *testing.T) {
+	t.Parallel()
+
 	args := `{"target": "src/payments/ledger.go", "identity": "` + testIdentity + `", "artifact_dir": ".vibe-council/round-3", "contract": "Review contract.", "members": [` +
 		memberJSON("opus", "max", "Reviewer", "anthropic") + `, ` +
 		memberJSON("astra", "high", "Reviewer", "openai") + `], "check": false}`
@@ -975,6 +997,8 @@ func TestCouncilCorrections(t *testing.T) {
 // TestCouncilValidation proves every upfront validation fails before any
 // agent() dispatch.
 func TestCouncilValidation(t *testing.T) {
+	t.Parallel()
+
 	valid := memberJSON("opus", "max", "Reviewer", "anthropic")
 	cases := []struct {
 		name string
@@ -1007,6 +1031,8 @@ func TestCouncilValidation(t *testing.T) {
 // counts contradict its actual findings records consistent: false and forces
 // the gate to incomplete, never pass.
 func TestCouncilContradictoryReview(t *testing.T) {
+	t.Parallel()
+
 	members := []string{
 		memberJSON("opus", "max", "Reviewer", "anthropic"),
 		memberJSON("astra", "high", "Reviewer", "openai"),
@@ -1060,6 +1086,8 @@ func TestCouncilContradictoryReview(t *testing.T) {
 // the check phase entirely, an unknown value fails upfront, and check=false
 // combined with check_mode != "off" fails upfront.
 func TestCouncilCheckMode(t *testing.T) {
+	t.Parallel()
+
 	members := []string{
 		memberJSON("opus", "max", "Reviewer", "anthropic"),
 		memberJSON("astra", "high", "Reviewer", "openai"),
@@ -1221,6 +1249,8 @@ func councilIncompleteReports() map[string]string {
 // reviewers returns None, the check phase is skipped entirely — zero checker
 // calls against a half-finished roster — and the gate stays incomplete.
 func TestCouncilIncompleteReviewSkipsCheck(t *testing.T) {
+	t.Parallel()
+
 	statuses := map[string]engine.Status{"model-b": engine.StatusFailed}
 	h := newHarness(t, councilIncompleteArgs(), councilIncompleteReports(), nil, statuses)
 	res := decodeResult(t, h.run())
@@ -1260,6 +1290,8 @@ func TestCouncilIncompleteReviewSkipsCheck(t *testing.T) {
 // runs all three reviews' checks in the same fixed slots a fresh run uses
 // (zero replay-key shift), and reaches the same gate verdict.
 func TestCouncilResumeAfterReviewerRecovers(t *testing.T) {
+	t.Parallel()
+
 	// Baseline: every reviewer answers on the first run, so the check phase
 	// runs from a clean start and defines the canonical slot paths.
 	baseline := newHarness(t, councilIncompleteArgs(), councilIncompleteReports(), nil, nil)
@@ -1335,6 +1367,8 @@ func TestCouncilResumeAfterReviewerRecovers(t *testing.T) {
 // settled review_incomplete is terminal, not a None, so the check phase still
 // runs on the answers that arrived and the gate still stays incomplete.
 func TestCouncilTerminalIncompleteKeepsCheck(t *testing.T) {
+	t.Parallel()
+
 	reports := map[string]string{
 		"opus":             reviewReport("changes_requested", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:1", "Blocking P1", true)),
 		"model-a":          reviewReport("review_incomplete", 0, 0, 0),
@@ -1362,6 +1396,8 @@ func TestCouncilTerminalIncompleteKeepsCheck(t *testing.T) {
 // checkers on an incomplete review still reserves the check stage's parallel()
 // slot so downstream calls keep identical replay keys after resume recovery.
 func TestCouncilIncompleteReservesCheckParallelSlotForComposedWorkflow(t *testing.T) {
+	t.Parallel()
+
 	wrapper := `load("@drover/council", "run_council")
 def main():
     c = run_council(args)

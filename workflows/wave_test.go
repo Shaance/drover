@@ -181,6 +181,8 @@ func reviewByLabel(calls []engine.Call) map[string]engine.Call {
 
 // TestWaveUpfrontValidation: every manifest error fails before any dispatch.
 func TestWaveUpfrontValidation(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct{ name, argsJSON, want string }{
 		{"no packets", `{}`, "non-empty packets list"},
 		{"duplicate ids", `{"default_model": "opus", "packets": [
@@ -276,6 +278,8 @@ func TestWaveUpfrontValidation(t *testing.T) {
 // receipts (one ok, one verify_failed with a nullable exit_code), maps the
 // packet fields onto the direct calls, and reports passed/failed.
 func TestWaveParallelReceipts(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"default_model": "opus",
 		"default_effort": "high",
@@ -358,6 +362,8 @@ func TestWaveParallelReceipts(t *testing.T) {
 // review stage runs one read-only agent() per member on each passing
 // packet's worktree.
 func TestWaveOverlapsAndReview(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"default_model": "opus",
 		"packets": [
@@ -439,6 +445,8 @@ func TestWaveOverlapsAndReview(t *testing.T) {
 // TestWaveAllowOverlap: packets that pass allow_overlap=True race on the
 // same paths; the upfront disjointness check exempts them.
 func TestWaveAllowOverlap(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"default_model": "opus",
 		"packets": [
@@ -469,6 +477,8 @@ func TestWaveAllowOverlap(t *testing.T) {
 // wave whose packets all settled terminally (ok or verify_failed) replays
 // with zero executor calls and identical bytes.
 func TestWaveReplay(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"default_model": "opus",
 		"packets": [
@@ -505,6 +515,8 @@ func TestWaveReplay(t *testing.T) {
 // pass the upfront preflight and reach implement(), which normalizes them
 // before keying and dispatch.
 func TestWaveTrailingSlashPaths(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"default_model": "opus",
 		"packets": [
@@ -538,6 +550,8 @@ func TestWaveTrailingSlashPaths(t *testing.T) {
 // inherit the top-level default_checks/default_ignore_globs, and a packet
 // with its own values keeps them.
 func TestWaveDefaultChecks(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"default_model": "opus",
 		"default_checks": ["make default"],
@@ -593,6 +607,8 @@ func flatReviewReports() map[string]string {
 // so all four review calls share the single review frame main/parallel1
 // instead of waiting for one packet's whole panel before the next starts.
 func TestWaveFlatReviews(t *testing.T) {
+	t.Parallel()
+
 	okOutcome := func(run, wt string) engine.DirectOutcome {
 		return engine.DirectOK("", run, wt, engine.VerifyReceipt{Verdict: "pass", ScopeOK: true})
 	}
@@ -623,6 +639,8 @@ func TestWaveFlatReviews(t *testing.T) {
 // p2's journaled review keys never shift, so p2's reviews replay with zero
 // executor calls instead of re-dispatching under moved keys.
 func TestWaveResumeReviewStability(t *testing.T) {
+	t.Parallel()
+
 	okOutcome := func(run, wt string) engine.DirectOutcome {
 		return engine.DirectOK("", run, wt, engine.VerifyReceipt{Verdict: "pass", ScopeOK: true})
 	}
@@ -672,6 +690,8 @@ func TestWaveResumeReviewStability(t *testing.T) {
 // TestWaveCustomPhaseMatchesPlan: a custom phase arg renames the declared
 // plan's implement stage to match, keeping review? optional.
 func TestWaveCustomPhaseMatchesPlan(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"phase": "build",
 		"default_model": "opus",
@@ -702,6 +722,8 @@ func TestWaveCustomPhaseMatchesPlan(t *testing.T) {
 // normalized into one packet before dispatch, so prompt/paths/checks/model/
 // effort behave exactly as a one-element packets list.
 func TestWaveFlatPacket(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"default_model": "opus",
 		"default_effort": "high",
@@ -764,6 +786,8 @@ func TestWaveFlatPacket(t *testing.T) {
 // TestWaveFlatValidation: malformed flat packets and flat/packets mixing fail
 // before any dispatch.
 func TestWaveFlatValidation(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct{ name, argsJSON, want string }{
 		{"flat without paths", `{"default_model": "opus", "prompt": "A."}`, "needs a non-empty paths list"},
 		{"flat with empty paths", `{"default_model": "opus", "prompt": "A.", "paths": []}`, "needs a non-empty paths list"},

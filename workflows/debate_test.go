@@ -73,6 +73,8 @@ func entryText(t *testing.T, e debateEntry) string {
 // the OTHER member's position, and a synthesizer that receives both rounds
 // plus the args schema; artifacts are named r1-/r2-<label>.md and synthesis.md.
 func TestDebateFullRounds(t *testing.T) {
+	t.Parallel()
+
 	reports := debateReports()
 	h := newScriptRun(t, "debate.star", debateArgs(), reports, nil, nil)
 	res := decodeDebate(t, h.run())
@@ -159,6 +161,8 @@ func TestDebateFullRounds(t *testing.T) {
 // TestDebateNoSynthesizer: without a synthesizer the run is just the two
 // rounds, labels default to models, and no artifact is configured.
 func TestDebateNoSynthesizer(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"prompt": "Decide: do we ship?",
 		"members": [
@@ -192,6 +196,8 @@ func TestDebateNoSynthesizer(t *testing.T) {
 // None; Round 2 still runs, the others see a clean "no position" note, and
 // the failed member still cross-examines the surviving positions.
 func TestDebatePartialRound1(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"prompt": "Decide: do we ship?",
 		"members": [
@@ -227,6 +233,8 @@ func TestDebatePartialRound1(t *testing.T) {
 
 // TestDebateUpfrontValidation: every manifest error fails before any dispatch.
 func TestDebateUpfrontValidation(t *testing.T) {
+	t.Parallel()
+
 	twoMembers := `"members": [{"model": "opus", "role": "Proposer", "label": "prop"}, {"model": "astra", "role": "Opposer", "label": "opp"}]`
 	for _, tc := range []struct{ name, argsJSON, want string }{
 		{"no brief", `{` + twoMembers + `}`, "needs prompt or brief_path"},
@@ -256,5 +264,7 @@ func TestDebateUpfrontValidation(t *testing.T) {
 // TestDebateReplay: two fresh runs and a resume of the first return identical
 // result bytes, and the resume makes zero executor calls.
 func TestDebateReplay(t *testing.T) {
+	t.Parallel()
+
 	checkReplay(t, "debate.star", debateArgs(), debateReports())
 }

@@ -67,6 +67,8 @@ func swarmSynReports() map[string]string {
 // TestSwarmFanout runs the fan-out alone: default inheritance, per-task
 // overrides, the shared contract, artifacts, and a null synthesis.
 func TestSwarmFanout(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"default_model": "opus",
 		"default_effort": "high",
@@ -139,6 +141,8 @@ func TestSwarmFanout(t *testing.T) {
 // every task's structured result as compact text and its own schema and
 // artifact; the result carries the synthesis value.
 func TestSwarmSynthesizer(t *testing.T) {
+	t.Parallel()
+
 	reports := swarmSynReports()
 	h := newScriptRun(t, "swarm.star", swarmSynArgs(), reports, nil, nil)
 	tasks, synthesis := decodeSwarm(t, h.run())
@@ -192,6 +196,8 @@ func TestSwarmSynthesizer(t *testing.T) {
 // incomplete with a null value and the synthesizer prompt says so; the
 // synthesizer without a schema returns its raw text.
 func TestSwarmPartialFailure(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"default_model": "opus",
 		"default_effort": "high",
@@ -236,6 +242,8 @@ func TestSwarmPartialFailure(t *testing.T) {
 // TestSwarmMissingModel: a task with no model and no default_model fails the
 // run cleanly before any dispatch.
 func TestSwarmMissingModel(t *testing.T) {
+	t.Parallel()
+
 	h := newScriptRun(t, "swarm.star", `{"tasks": [{"id": "t1", "prompt": "Audit."}]}`, nil, nil, nil)
 	err := h.runErr()
 	if err == nil || !strings.Contains(err.Error(), "swarm: task t1 has no model and no default_model") {
@@ -250,6 +258,8 @@ func TestSwarmMissingModel(t *testing.T) {
 // repeated ids under artifact_dir, identical explicit artifacts, or a
 // synthesizer destination overlapping a task — fail before any dispatch.
 func TestSwarmDuplicateArtifact(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct{ name, argsJSON, want string }{
 		{"duplicate id with artifact_dir", `{
 			"default_model": "opus", "artifact_dir": "swarm-out",
@@ -287,6 +297,8 @@ func TestSwarmDuplicateArtifact(t *testing.T) {
 // TestSwarmReplay: two fresh runs and a resume of the first return identical
 // result bytes, and the resume makes zero executor calls.
 func TestSwarmReplay(t *testing.T) {
+	t.Parallel()
+
 	checkReplay(t, "swarm.star", swarmSynArgs(), swarmSynReports())
 }
 
@@ -328,6 +340,8 @@ func swarmModelSeq(t *testing.T, h *scriptRun, n int) (models, efforts []string)
 // TestSwarmDefaultModelsStriping: weights 1 vs 4 across 10 tasks stripe into
 // exact counts 2 and 8, smooth enough that neither model runs 5 in a row.
 func TestSwarmDefaultModelsStriping(t *testing.T) {
+	t.Parallel()
+
 	const n = 10
 	argsJSON := swarmStripedArgs(`["alpha-model", {"model": "beta-model", "weight": 4}]`, n)
 	h := newScriptRun(t, "swarm.star", argsJSON, swarmReportsFor(n), nil, nil)
@@ -363,6 +377,8 @@ func TestSwarmDefaultModelsStriping(t *testing.T) {
 // the SWRR counter untouched and never inherits a striped slot's effort, so the
 // unpinned tasks' ratio is exactly the same as if the pinned task were absent.
 func TestSwarmStripingExplicitModelDoesNotAdvance(t *testing.T) {
+	t.Parallel()
+
 	pool := `["alpha-model", {"model": "beta-model", "effort": "max", "weight": 4}]`
 	baseline := newScriptRun(t, "swarm.star", swarmStripedArgs(pool, 4), swarmReportsFor(4), nil, nil)
 	baseline.run()
@@ -410,6 +426,8 @@ func TestSwarmStripingExplicitModelDoesNotAdvance(t *testing.T) {
 // TestSwarmSlotEffortInheritance: a task-level effort wins over the slot
 // effort, which wins over default_effort.
 func TestSwarmSlotEffortInheritance(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"default_models": [{"model": "alpha-model", "effort": "max"}],
 		"default_effort": "low",
@@ -432,6 +450,8 @@ func TestSwarmSlotEffortInheritance(t *testing.T) {
 // TestSwarmStripingReplay: a striped run resumes with identical result bytes
 // and zero executor calls, so the stripe allocation is deterministic.
 func TestSwarmStripingReplay(t *testing.T) {
+	t.Parallel()
+
 	checkReplay(t, "swarm.star",
 		swarmStripedArgs(`[{"model": "alpha-model", "weight": 2}, {"model": "beta-model", "weight": 3}]`, 6),
 		swarmReportsFor(6))
@@ -440,6 +460,8 @@ func TestSwarmStripingReplay(t *testing.T) {
 // TestSwarmDefaultModelsValidation: every malformed default_models shape is
 // rejected upfront, before any dispatch.
 func TestSwarmDefaultModelsValidation(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct{ name, defaultModels, want string }{
 		{"empty list", `[]`, "default_models must be a non-empty list"},
 		{"not a list", `"alpha-model"`, "default_models must be a non-empty list"},
@@ -471,6 +493,8 @@ func TestSwarmDefaultModelsValidation(t *testing.T) {
 // TestSwarmDefaultModelAndModelsConflict: supplying both default_model and
 // default_models is rejected before any dispatch.
 func TestSwarmDefaultModelAndModelsConflict(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"default_model": "alpha-model",
 		"default_models": ["beta-model"],
@@ -489,6 +513,8 @@ func TestSwarmDefaultModelAndModelsConflict(t *testing.T) {
 // TestSwarmCustomPhaseMatchesPlan: a custom phase arg renames the declared
 // plan's first stage to match, keeping synthesize? optional.
 func TestSwarmCustomPhaseMatchesPlan(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"phase": "audit",
 		"default_model": "opus",
@@ -512,6 +538,8 @@ func TestSwarmCustomPhaseMatchesPlan(t *testing.T) {
 // TestSwarmFlatPrompt: the flat one-liner (Friction #2) runs one task from
 // prompt alone, with id defaulting to "task" and an optional model/effort.
 func TestSwarmFlatPrompt(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{"default_model": "opus", "default_effort": "high", "prompt": "Audit the auth module."}`
 	reports := map[string]string{"task": "Auth audit.\n"}
 	h := newScriptRun(t, "swarm.star", argsJSON, reports, nil, nil)
@@ -544,6 +572,8 @@ func TestSwarmFlatPrompt(t *testing.T) {
 // task per model with deterministic slug ids, so duplicate or punctuation-
 // bearing model names still get unique artifact destinations.
 func TestSwarmFlatModelsBroadcast(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"default_effort": "high",
 		"artifact_dir": "swarm-out",
@@ -589,6 +619,8 @@ func TestSwarmFlatModelsBroadcast(t *testing.T) {
 // one flat prompt — the task has no model, so the pool picks it one model
 // exactly as if it had arrived in a tasks list.
 func TestSwarmFlatDefaultModelsPool(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"default_models": [{"model": "alpha-model", "effort": "max"}, "beta-model"],
 		"default_effort": "high",
@@ -609,6 +641,8 @@ func TestSwarmFlatDefaultModelsPool(t *testing.T) {
 // TestSwarmFlatValidation: every malformed flat one-liner fails before any
 // dispatch, and flat keys never mix with tasks or with each other.
 func TestSwarmFlatValidation(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct{ name, argsJSON, want string }{
 		{"empty args", `{}`, "swarm: args needs a non-empty tasks list or a flat prompt"},
 		{"empty prompt", `{"prompt": ""}`, "swarm: args needs a non-empty tasks list or a flat prompt"},
@@ -648,6 +682,8 @@ func TestSwarmFlatValidation(t *testing.T) {
 // rejected upfront in both the manifest and the flat one-liner shapes, before
 // any dispatch.
 func TestSwarmTaskIDPathEscape(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct{ name, argsJSON string }{
 		{"manifest task id", `{"default_model": "opus", "tasks": [{"id": "../escape", "prompt": "A."}]}`},
 		{"flat id", `{"default_model": "opus", "prompt": "A.", "id": "../escape"}`},
@@ -667,6 +703,8 @@ func TestSwarmTaskIDPathEscape(t *testing.T) {
 
 // TestSwarmFlatReplay: the flat one-liner replays identically on resume.
 func TestSwarmFlatReplay(t *testing.T) {
+	t.Parallel()
+
 	checkReplay(t, "swarm.star",
 		`{"default_model": "opus", "default_effort": "high", "prompt": "Audit the auth module."}`,
 		map[string]string{"task": "Auth audit.\n"})

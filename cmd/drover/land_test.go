@@ -191,6 +191,8 @@ func readLandedFile(t *testing.T, e *cliEnv, runID string) []landedRecord {
 // three modes — default stages uncommitted, --commit creates one bisectable
 // commit per packet, --squash creates one combined commit.
 func TestLandModes(t *testing.T) {
+	t.Parallel()
+
 	t.Run("uncommitted", func(t *testing.T) {
 		e, base, _ := landTwoPacketEnv(t, "land-uncommitted")
 		stdout, stderr, code := e.run("land", "land-uncommitted")
@@ -272,6 +274,8 @@ func TestLandModes(t *testing.T) {
 // with exit 1 and leaves the target checkout, HEAD and refs untouched; --clean
 // never runs on a failed landing.
 func TestLandConflictAtomic(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
 		writeFile(t, filepath.Join(wt, "file.txt"), "alpha\n")
@@ -311,6 +315,8 @@ func TestLandConflictAtomic(t *testing.T) {
 // (here: an extra untracked file, which changes the verified file set)
 // refuses the landing before the target is touched.
 func TestLandTamperGuard(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	var wtAlpha string
 	packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
@@ -334,6 +340,8 @@ func TestLandTamperGuard(t *testing.T) {
 // TestLandOverlapGuard: two passing packets touching the same file are
 // refused without --packet and land when one is picked.
 func TestLandOverlapGuard(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	packets := []fakePacket{
 		{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
@@ -364,6 +372,8 @@ func TestLandOverlapGuard(t *testing.T) {
 // fail on the composed result abort with exit 1 before the target moves, and
 // --clean never runs.
 func TestLandCombinedVerifyFail(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	packets := []fakePacket{
 		{id: "alpha", checks: []string{"test -f a.txt", "test ! -f b.txt"}, setup: func(t *testing.T, wt string) {
@@ -395,6 +405,8 @@ func TestLandCombinedVerifyFail(t *testing.T) {
 // TestLandIntoCreateBranch: --into <missing> --create-branch --commit creates
 // and advances the branch without touching the checked-out branch.
 func TestLandIntoCreateBranch(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
 		writeFile(t, filepath.Join(wt, "alpha.txt"), "A\n")
@@ -435,6 +447,8 @@ func TestLandIntoCreateBranch(t *testing.T) {
 // TestLandDryRunAndDoubleLand: --dry-run touches nothing, and a second landing
 // of the same packets is refused via landed.json.
 func TestLandDryRunAndDoubleLand(t *testing.T) {
+	t.Parallel()
+
 	e, base, _ := landTwoPacketEnv(t, "land-dry")
 	stdout, stderr, code := e.run("land", "land-dry", "--dry-run")
 	if code != 0 || !strings.Contains(stdout, "alpha") || !strings.Contains(stdout, "beta") || !strings.Contains(stdout, "dry-run") {
@@ -475,6 +489,8 @@ func TestLandDryRunAndDoubleLand(t *testing.T) {
 // TestLandCleanAfterSuccess: --clean invokes herder clean once per landed
 // packet, only after the landing succeeded.
 func TestLandCleanAfterSuccess(t *testing.T) {
+	t.Parallel()
+
 	e, _, _ := landTwoPacketEnv(t, "land-clean")
 	_, stderr, code := e.run("land", "land-clean", "--clean")
 	if code != 0 {
@@ -490,6 +506,8 @@ func TestLandCleanAfterSuccess(t *testing.T) {
 // --verify forces it. A receipt WITHOUT a TreeOID predates content binding
 // and forces combined verification even for a single packet.
 func TestLandSinglePacketTrustsReceipt(t *testing.T) {
+	t.Parallel()
+
 	marker := filepath.Join(t.TempDir(), "marker")
 	mk := func(runID string, noTreeOID bool) *cliEnv {
 		e := newCLIEnv(t, herdertest.Scenario{})
@@ -528,6 +546,8 @@ func TestLandSinglePacketTrustsReceipt(t *testing.T) {
 // TestLandDivergedRefused: a target that diverged from the run base refuses
 // without --allow-drift.
 func TestLandDivergedRefused(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
 		writeFile(t, filepath.Join(wt, "alpha.txt"), "A\n")
@@ -546,6 +566,8 @@ func TestLandDivergedRefused(t *testing.T) {
 
 // TestLandUsage: flag and argument errors exit 2, help exits 0.
 func TestLandUsage(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	for _, args := range [][]string{
 		{"land"},
@@ -570,8 +592,12 @@ func TestLandUsage(t *testing.T) {
 // ignored file byte-for-byte with unchanged HEAD, index, landed.json and
 // zero herder clean calls. (P0-1)
 func TestLandIgnoredFileCollision(t *testing.T) {
+	t.Parallel()
+
 	for _, mode := range []string{"--commit", "--squash"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+
 			e := newCLIEnv(t, herdertest.Scenario{})
 			packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
 				writeFile(t, filepath.Join(wt, "config.local"), "packet\n")
@@ -614,6 +640,8 @@ func TestLandIgnoredFileCollision(t *testing.T) {
 // (same filename set) is caught by the TreeOID binding and refused before
 // the target is touched. (P1-2 / Opus P1-4)
 func TestLandContentTamper(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	var wtAlpha string
 	packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
@@ -638,6 +666,8 @@ func TestLandContentTamper(t *testing.T) {
 // TestLandSymlinkTamper: replacing a verified file with a symlink (same
 // filename) is caught by the TreeOID binding. (P1-2)
 func TestLandSymlinkTamper(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	var wtAlpha string
 	packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
@@ -662,6 +692,8 @@ func TestLandSymlinkTamper(t *testing.T) {
 
 // TestLandDuplicatePacketFlag: repeating --packet <id> exits 2. (P1-4)
 func TestLandDuplicatePacketFlag(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
 		writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
@@ -676,6 +708,8 @@ func TestLandDuplicatePacketFlag(t *testing.T) {
 // TestLandExplicitOverlap: --packet alpha --packet beta with overlapping
 // files refuses, same as auto-selection. (P1-4 / Opus P1-2)
 func TestLandExplicitOverlap(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	packets := []fakePacket{
 		{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
@@ -698,6 +732,8 @@ func TestLandExplicitOverlap(t *testing.T) {
 // TestLandIntoInvalidRef: --into with an invalid refname exits 2 upfront.
 // (P1-5 / Opus P1-5)
 func TestLandIntoInvalidRef(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
 		writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
@@ -714,6 +750,8 @@ func TestLandIntoInvalidRef(t *testing.T) {
 // TestLandCreateBranchWithoutInto: --create-branch without --into exits 2.
 // (P1-5 / Opus P1-5)
 func TestLandCreateBranchWithoutInto(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
 		writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
@@ -728,6 +766,8 @@ func TestLandCreateBranchWithoutInto(t *testing.T) {
 // TestLandSymbolicRefAlias: --into <alias> where the branch is a symbolic-ref
 // alias is refused. (P1-6)
 func TestLandSymbolicRefAlias(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
 		writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
@@ -746,6 +786,8 @@ func TestLandSymbolicRefAlias(t *testing.T) {
 // TestLandInvalidRunID: a run ID that is not a single clean path segment
 // exits 2 before any lock is acquired. (P1-11)
 func TestLandInvalidRunID(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	for _, bad := range []string{"../evil", "a/b", `a\b`, "..", ""} {
 		_, _, code := e.run("land", bad)
@@ -758,6 +800,8 @@ func TestLandInvalidRunID(t *testing.T) {
 // TestLandSymlinkRunDir: a symlinked run directory is refused before locking.
 // (P1-11)
 func TestLandSymlinkRunDir(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
 		writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
@@ -780,6 +824,8 @@ func TestLandSymlinkRunDir(t *testing.T) {
 // TestLandJSONNeverNull: --json output serializes commits and cleaned as []
 // never null, in every mode. (Opus P2-4)
 func TestLandJSONNeverNull(t *testing.T) {
+	t.Parallel()
+
 	e, _, _ := landTwoPacketEnv(t, "land-json-null")
 	// Uncommitted mode: commits is empty.
 	stdout, _, code := e.run("land", "land-json-null", "--dry-run", "--json")
@@ -804,6 +850,8 @@ func TestLandJSONNeverNull(t *testing.T) {
 // TestLandIntoImpliesCommit: --into <current-branch> without --commit lands
 // as a commit, not uncommitted. (P1-5 / Opus P1-5)
 func TestLandIntoImpliesCommit(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
 		writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
@@ -825,6 +873,8 @@ func TestLandIntoImpliesCommit(t *testing.T) {
 // TestLandTOCTOUBranchSwitch: switching branches during combined verification
 // is caught by the post-verify revalidation and refused. (P1-5 TOCTOU)
 func TestLandTOCTOUBranchSwitch(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	origBranch := strings.TrimSpace(git(t, e.repo, "symbolic-ref", "-q", "--short", "HEAD"))
 	packets := []fakePacket{
@@ -848,6 +898,8 @@ func TestLandTOCTOUBranchSwitch(t *testing.T) {
 // TestLandTOCTOUHeadAdvance: advancing HEAD during combined verification is
 // caught by the post-verify revalidation and refused. (P1-5 TOCTOU)
 func TestLandTOCTOUHeadAdvance(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	packets := []fakePacket{
 		{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
@@ -878,6 +930,8 @@ func TestLandTOCTOUHeadAdvance(t *testing.T) {
 // worktree during combined verification is caught by cleanLanded's
 // LandChangedFiles check, skipping the herder clean. (R2-01)
 func TestLandCleanSkipsExtraFile(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	pathFile := filepath.Join(t.TempDir(), "wtpath")
 	packets := []fakePacket{{id: "alpha", checks: []string{"touch $(cat " + pathFile + ")/evil.txt"}, setup: func(t *testing.T, wt string) {
@@ -902,6 +956,8 @@ func TestLandCleanSkipsExtraFile(t *testing.T) {
 // CheckCollisions re-run inside RevalidateTarget must refuse before
 // MaterializeUncommitted clobbers it. (R2-05)
 func TestLandTOCTOUIgnoredFile(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	packets := []fakePacket{
 		{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
@@ -930,6 +986,8 @@ func TestLandTOCTOUIgnoredFile(t *testing.T) {
 // and persist immediately so the early exit never leaves a stale pending
 // record on disk. (R2-07)
 func TestLandReconcilePendingAdvance(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
 		writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
@@ -969,6 +1027,8 @@ func TestLandReconcilePendingAdvance(t *testing.T) {
 // TestLandSymlinkLock: a symlinked lock file is refused before TryLock.
 // (R2-08)
 func TestLandSymlinkLock(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	packets := []fakePacket{{id: "alpha", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
 		writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
@@ -1069,6 +1129,8 @@ func writeShipResult(t *testing.T, runDir, id, status string) {
 func TestLandAutoPrefersFixPacket(t *testing.T) {
 	t.Parallel()
 	t.Run("auto-select lands only the fix", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		packets, agents := shipFixPair("p1", "")
 		runDir, base, _ := fabricateRun(t, e, "land-fix-pref", packets, agents)
@@ -1092,6 +1154,8 @@ func TestLandAutoPrefersFixPacket(t *testing.T) {
 		}
 	})
 	t.Run("fix round keeps the original packet commit_message", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		packets, agents := shipFixPair("p1", "")
 		runDir, _, _ := fabricateRun(t, e, "land-fix-msg", packets, agents)
@@ -1106,6 +1170,8 @@ func TestLandAutoPrefersFixPacket(t *testing.T) {
 		}
 	})
 	t.Run("re-land never resurrects the superseded original", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		packets, agents := shipFixPair("p1", "")
 		runDir, base, _ := fabricateRun(t, e, "land-fix-reland", packets, agents)
@@ -1130,6 +1196,8 @@ func TestLandAutoPrefersFixPacket(t *testing.T) {
 		}
 	})
 	t.Run("blocked ship fix refuses auto-landing both original and fix", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		packets, agents := shipFixPair("p1", "")
 		runDir, base, _ := fabricateRun(t, e, "land-fix-blocked", packets, agents)
@@ -1146,6 +1214,8 @@ func TestLandAutoPrefersFixPacket(t *testing.T) {
 		}
 	})
 	t.Run("failed fix blocks the unfixed original", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		packets, agents := shipFixPair("p1", "none")
 		packets[1].status = "verify_failed"
@@ -1163,6 +1233,8 @@ func TestLandAutoPrefersFixPacket(t *testing.T) {
 		}
 	})
 	t.Run("failed recheck keeps the overlap refusal", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		packets, agents := shipFixPair("p1", "failed")
 		_, base, _ := fabricateRun(t, e, "land-fix-recheck-failed", packets, agents)
@@ -1175,6 +1247,8 @@ func TestLandAutoPrefersFixPacket(t *testing.T) {
 		}
 	})
 	t.Run("missing recheck keeps the overlap refusal", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		packets, agents := shipFixPair("p1", "none")
 		_, base, _ := fabricateRun(t, e, "land-fix-no-recheck", packets, agents)
@@ -1187,9 +1261,13 @@ func TestLandAutoPrefersFixPacket(t *testing.T) {
 		}
 	})
 	t.Run("name twins without the ship phases keep the normal rules", func(t *testing.T) {
+		t.Parallel()
+
 		// Two independent packets named p1 and fix-p1 in an unphased
 		// (non-ship) journal: name inference alone must never suppress one.
 		t.Run("disjoint both land", func(t *testing.T) {
+			t.Parallel()
+
 			e := newCLIEnv(t, herdertest.Scenario{})
 			packets := []fakePacket{
 				{id: "p1", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
@@ -1208,6 +1286,8 @@ func TestLandAutoPrefersFixPacket(t *testing.T) {
 			}
 		})
 		t.Run("overlapping still refused", func(t *testing.T) {
+			t.Parallel()
+
 			e := newCLIEnv(t, herdertest.Scenario{})
 			packets, _ := shipFixPair("p1", "none")
 			for i := range packets {
@@ -1224,6 +1304,8 @@ func TestLandAutoPrefersFixPacket(t *testing.T) {
 		})
 	})
 	t.Run("fix-prefixed packet id pairs with its fix-fix replacement", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		packets, agents := shipFixPair("fix-auth", "")
 		runDir, _, _ := fabricateRun(t, e, "land-fix-prefixed", packets, agents)
@@ -1240,6 +1322,8 @@ func TestLandAutoPrefersFixPacket(t *testing.T) {
 		}
 	})
 	t.Run("explicit --packet selection is untouched", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		packets, agents := shipFixPair("p1", "")
 		runDir, base, _ := fabricateRun(t, e, "land-fix-explicit", packets, agents)
@@ -1263,6 +1347,8 @@ func TestLandAutoPrefersFixPacket(t *testing.T) {
 		}
 	})
 	t.Run("unrelated overlapping packets still fail closed", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		packets := []fakePacket{
 			{id: "p1", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
@@ -1390,6 +1476,8 @@ func TestLandShipFixEndToEnd(t *testing.T) {
 // per slow stage on stderr, so a monorepo run never sits silent; --json
 // leaves both streams spotless.
 func TestLandProgressLines(t *testing.T) {
+	t.Parallel()
+
 	e, _, _ := landTwoPacketEnv(t, "land-progress")
 	_, stderr, code := e.run("land", "land-progress", "--clean")
 	if code != 0 {
@@ -1431,6 +1519,8 @@ func TestLandMonorepoTimeouts(t *testing.T) {
 // it sets the squash and single-packet commit subject; and an args.json
 // per-packet commit_message is honored when no --message is given.
 func TestLandMessageUsageAndCommit(t *testing.T) {
+	t.Parallel()
+
 	e, _, _ := landTwoPacketEnv(t, "land-message-usage")
 	for _, tc := range []struct {
 		args []string
@@ -1481,6 +1571,8 @@ func TestLandMessageUsageAndCommit(t *testing.T) {
 // (default "packet") and honored on a --commit landing; an explicit --message
 // still wins over it.
 func TestLandFlatCommitMessage(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct{ name, runID, packetID, argsJSON, want string }{
 		{"default id", "land-flat-msg-default", "packet",
 			`{"prompt": "Implement the fee change.", "paths": ["a"], "checks": ["true"], "commit_message": "flat subject from args"}`,
@@ -1490,6 +1582,8 @@ func TestLandFlatCommitMessage(t *testing.T) {
 			"solo subject from args"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			e := newCLIEnv(t, herdertest.Scenario{})
 			runDir, _, _ := fabricateLandRun(t, e, tc.runID, []fakePacket{{id: tc.packetID, checks: []string{"true"}, setup: func(t *testing.T, wt string) {
 				writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
@@ -1504,6 +1598,8 @@ func TestLandFlatCommitMessage(t *testing.T) {
 		})
 	}
 	t.Run("explicit --message wins", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		runDir, _, _ := fabricateLandRun(t, e, "land-flat-msg-override", []fakePacket{{id: "packet", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
 			writeFile(t, filepath.Join(wt, "a.txt"), "A\n")

@@ -48,6 +48,8 @@ func (c *child) join(t *testing.T) error {
 }
 
 func TestChildJoinOnce(t *testing.T) {
+	t.Parallel()
+
 	c := startChild(t, exec.Command("/bin/sleep", "30"))
 	c.cmd.Process.Kill()
 	first := c.join(t)

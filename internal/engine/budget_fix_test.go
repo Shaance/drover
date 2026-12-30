@@ -738,6 +738,8 @@ func TestInFlightReservationBlocksSiblingDispatch(t *testing.T) {
 		{"explicit reserve 60 of 100", 0, 60, 10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			dir := t.TempDir()
 			if tc.seedTokens > 0 {
 				at := time.Now().UTC().Format(time.RFC3339Nano)
@@ -831,6 +833,8 @@ func TestAdmitCorrectionFreshAttemptReusesReservation(t *testing.T) {
 		{"default reserve, 99 spent of 100", 0, 99},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			dir := t.TempDir()
 			cfg := Config{RunDir: dir, WorkDir: dir, Exec: &fakeExec{}, Routes: fakeResolver{}, MaxTokens: 100, ReserveTokens: tc.reserveTokens}
 			r, err := openRunner(context.Background(), cfg, 4)

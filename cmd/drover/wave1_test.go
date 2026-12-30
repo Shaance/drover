@@ -377,6 +377,8 @@ func TestSnapshotStaleQueuedAfterStart(t *testing.T) {
 	}
 
 	t.Run("stale queued from an earlier invocation is dropped", func(t *testing.T) {
+		t.Parallel()
+
 		runDir := t.TempDir()
 		writeRunMeta(t, runDir, "r1", "running")
 		writeProgress(t, runDir,
@@ -400,6 +402,8 @@ func TestSnapshotStaleQueuedAfterStart(t *testing.T) {
 	})
 
 	t.Run("no start marker keeps the old behavior", func(t *testing.T) {
+		t.Parallel()
+
 		runDir := t.TempDir()
 		writeRunMeta(t, runDir, "r1", "running")
 		writeProgress(t, runDir, queuedLine("kOld", "main/agent9"))

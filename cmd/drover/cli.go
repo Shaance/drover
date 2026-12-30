@@ -38,7 +38,7 @@ type runCLI struct {
 	MaxTokens      string   `name:"max-tokens" help:"Maximum tokens across resumes (0: unlimited)."`
 	MaxUSD         string   `name:"max-usd" help:"Maximum USD spend across resumes (0: unlimited)."`
 	Cap            string   `name:"cap" help:"Concurrent call cap (1..32, default 8)."`
-	Deadline       string   `name:"deadline" help:"Bounds each call (default 30m)."`
+	Deadline       string   `name:"deadline" help:"Bounds each call (default 60m)."`
 	VerifyCap      string   `name:"verify-cap" help:"Concurrent verify cap (default 1)."`
 	VerifyDeadline string   `name:"verify-deadline" help:"Bounds each herder verify (default 10m)."`
 	Plain          bool     `name:"plain" help:"Disable ANSI TUI redraws and emit plain line-oriented progress."`
@@ -70,7 +70,7 @@ type resumeCLI struct {
 	MaxCalls  string   `name:"max-calls" help:"Maximum dispatches across resumes."`
 	MaxTokens string   `name:"max-tokens" help:"Maximum tokens across resumes."`
 	MaxUSD    string   `name:"max-usd" help:"Maximum USD spend across resumes."`
-	Deadline  string   `name:"deadline" help:"Override per-call deadline for this resume (e.g. 30m)."`
+	Deadline  string   `name:"deadline" help:"Override per-call deadline for this resume (e.g. 60m)."`
 	// NoGlobalCap is per-invocation only and never persisted in meta.json:
 	// it disables the cross-run per-model slot pool for this resume.
 	NoGlobalCap bool `name:"no-global-cap" help:"Ignore the per-model cross-run slot pool for this invocation."`

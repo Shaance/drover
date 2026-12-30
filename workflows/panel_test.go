@@ -162,6 +162,8 @@ func decodePanel(t *testing.T, result json.RawMessage) []panelMember {
 // exact result bytes and artifact files, schema pass-through, custom and
 // default labels, and the default read-only contract in every prompt.
 func TestPanelMembers(t *testing.T) {
+	t.Parallel()
+
 	reports := panelReports()
 	h := newScriptRun(t, "panel.star", panelArgs(), reports, nil, nil)
 	result := h.run()
@@ -219,6 +221,8 @@ func TestPanelMembers(t *testing.T) {
 // TestPanelPartialFailure: a member whose call fails comes back None, so its
 // entry is incomplete with a null value while the others stay ok.
 func TestPanelPartialFailure(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"prompt": "Review the retry policy.",
 		"schema": ` + panelSchema + `,
@@ -253,6 +257,8 @@ func TestPanelPartialFailure(t *testing.T) {
 // final-message text, brief_path is read in the checkout, a custom contract
 // replaces the default, and no artifact is written without artifact_dir.
 func TestPanelNoSchema(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"brief_path": "reviews/brief.md",
 		"contract": "Answer in one paragraph.",
@@ -293,6 +299,8 @@ func TestPanelNoSchema(t *testing.T) {
 // TestPanelMissingBrief: neither prompt nor brief_path fails the run cleanly
 // before any dispatch.
 func TestPanelMissingBrief(t *testing.T) {
+	t.Parallel()
+
 	h := newScriptRun(t, "panel.star", `{"members": [{"model": "opus", "effort": "max", "role": "Decider"}]}`, nil, nil, nil)
 	err := h.runErr()
 	if err == nil || !strings.Contains(err.Error(), "panel: args needs prompt or brief_path") {
@@ -307,6 +315,8 @@ func TestPanelMissingBrief(t *testing.T) {
 // path fail before any dispatch — parallel publication would otherwise be
 // last-writer-wins on the shared file, and replay could republish both.
 func TestPanelDuplicateArtifact(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct{ name, argsJSON, wantPath string }{
 		{"same label", `{
 			"prompt": "Decide.",
@@ -341,6 +351,8 @@ func TestPanelDuplicateArtifact(t *testing.T) {
 // TestPanelMemberLabelPathEscape: a member label that could escape the
 // artifact dir is rejected before any dispatch.
 func TestPanelMemberLabelPathEscape(t *testing.T) {
+	t.Parallel()
+
 	h := newScriptRun(t, "panel.star", `{
 		"prompt": "Decide.",
 		"artifact_dir": "panel-out",
@@ -360,6 +372,8 @@ func TestPanelMemberLabelPathEscape(t *testing.T) {
 // TestPanelReplay: two fresh runs and a resume of the first return identical
 // result bytes, and the resume makes zero executor calls.
 func TestPanelReplay(t *testing.T) {
+	t.Parallel()
+
 	checkReplay(t, "panel.star", panelArgs(), panelReports())
 }
 
@@ -383,6 +397,8 @@ func planStages(t *testing.T, runDir string) []engine.PlanStage {
 // TestPanelCustomPhaseMatchesPlan: a custom phase arg renames the declared
 // plan's only stage to match the phase the run actually enters.
 func TestPanelCustomPhaseMatchesPlan(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"phase": "council",
 		"prompt": "Decide: do we ship the retry policy change?",

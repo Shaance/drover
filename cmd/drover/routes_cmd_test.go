@@ -13,6 +13,8 @@ func TestRoutesCommand(t *testing.T) {
 	t.Parallel()
 
 	t.Run("empty table", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		stdout, _, code := e.run("routes")
 		if code != 0 {
@@ -24,6 +26,8 @@ func TestRoutesCommand(t *testing.T) {
 	})
 
 	t.Run("flag routes print as a table", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		stdout, _, code := e.run("routes", "--route", "m=vibe:m1", "--route", "n=codex:n1@high")
 		if code != 0 {
@@ -37,6 +41,8 @@ func TestRoutesCommand(t *testing.T) {
 	})
 
 	t.Run("json output", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		stdout, _, code := e.run("routes", "--route", "m=vibe:m1", "--json")
 		if code != 0 {
@@ -51,6 +57,8 @@ func TestRoutesCommand(t *testing.T) {
 	})
 
 	t.Run("bad flag is a usage error", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		_, stderr, code := e.run("routes", "--route", "bad")
 		if code != 2 {

@@ -245,11 +245,18 @@ func BuildStub(tb TB) string {
 	return stubPath
 }
 
-// RemoveBuildDirs removes the process-scoped stub build directory; call it
-// from TestMain after m.Run() so the suite's binaries do not leak.
+// RemoveBuildDirs removes the process-scoped stub build directory and the
+// template repositories; call it from TestMain after m.Run() so the suite's
+// directories do not leak.
 func RemoveBuildDirs() {
 	if stubPath != "" {
 		os.RemoveAll(filepath.Dir(stubPath))
+	}
+	templateMu.Lock()
+	defer templateMu.Unlock()
+	for key, dir := range templateRepos {
+		os.RemoveAll(dir)
+		delete(templateRepos, key)
 	}
 }
 

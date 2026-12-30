@@ -105,6 +105,8 @@ func TestLimitsJSON(t *testing.T) {
 // answer keeps `drover limits` at exit 0 without --refresh (with the failure
 // on stderr) and exits 1 under an explicit --refresh.
 func TestLimitsGatewayFetchAndRefreshFailure(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	// A closed listener: the URL is valid but nothing answers.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
@@ -286,8 +288,8 @@ func TestResumeDeadlineOverride(t *testing.T) {
 	runID := e.runs()[0]
 	runDir := e.runDir()
 	before := e.readMeta(t, runDir)
-	if got := before["deadline"]; got != "30m0s" {
-		t.Fatalf("default deadline = %v, want 30m0s", got)
+	if got := before["deadline"]; got != "1h0m0s" {
+		t.Fatalf("default deadline = %v, want 1h0m0s", got)
 	}
 	if got := before["version"]; got != float64(1) {
 		t.Fatalf("version = %v, want 1", got)
@@ -304,7 +306,7 @@ func TestResumeDeadlineOverride(t *testing.T) {
 			t.Errorf("stderr = %q, want it to name --deadline", stderr)
 		}
 		after := e.readMeta(t, runDir)
-		if after["deadline"] != "30m0s" {
+		if after["deadline"] != "1h0m0s" {
 			t.Errorf("invalid --deadline %q mutated meta.json deadline: %v", bad, after["deadline"])
 		}
 	}

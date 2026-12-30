@@ -130,6 +130,8 @@ func TestRunDirectFailedWriterFallsBackToStatusUsage(t *testing.T) {
 // minted from a fresh pass with authoritative reply.ChangedFiles, so drover
 // land must fail closed and run fresh combined verification. (R2-02/R2-03)
 func TestRunDirectReattachedNoTreeOID(t *testing.T) {
+	t.Parallel()
+
 	repo, head := newDirectRepo(t)
 	stateDir, runDir := t.TempDir(), t.TempDir()
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{

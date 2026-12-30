@@ -13,6 +13,8 @@ import (
 )
 
 func TestBuiltinNames(t *testing.T) {
+	t.Parallel()
+
 	want := []string{"ab_eval", "council", "debate", "panel", "race", "ship", "swarm", "wave"}
 	if got := BuiltinNames(); !reflect.DeepEqual(got, want) {
 		t.Errorf("BuiltinNames() = %v, want %v", got, want)
@@ -31,6 +33,8 @@ func TestBuiltinNames(t *testing.T) {
 // ok=false. Traversal names are rejected. Repo and user overrides can never
 // hijack a @drover/ specifier.
 func TestModuleSource(t *testing.T) {
+	t.Parallel()
+
 	for _, name := range []string{"lib", "council", "wave", "debate", "race"} {
 		src, id, ok := ModuleSource(name)
 		if !ok {
@@ -69,6 +73,8 @@ func TestModuleSource(t *testing.T) {
 // TestBuiltinSourceMatchesDisk: every embedded script is byte-identical to
 // the file on disk, and an unknown name is not ok.
 func TestBuiltinSourceMatchesDisk(t *testing.T) {
+	t.Parallel()
+
 	for _, name := range BuiltinNames() {
 		src, filename, ok := BuiltinSource(name)
 		if !ok {
@@ -98,6 +104,8 @@ func TestBuiltinSourceMatchesDisk(t *testing.T) {
 // proves the embedded bytes compiled; with empty args each script then fails
 // its own upfront validation, which this test does not care about.
 func TestBuiltinLoadParse(t *testing.T) {
+	t.Parallel()
+
 	for _, name := range BuiltinNames() {
 		t.Run(name, func(t *testing.T) {
 			src, filename, ok := BuiltinSource(name)
@@ -127,6 +135,8 @@ func TestBuiltinLoadParse(t *testing.T) {
 // transitive load graph. ValidateScript compiles the root and every resolved
 // module and runs static checks, returning any error directly.
 func TestLibModulesCompileClean(t *testing.T) {
+	t.Parallel()
+
 	// Each module loads one of its real exported symbols.
 	exports := map[string]string{
 		"lib":     "check_path",
@@ -158,6 +168,8 @@ func TestLibModulesCompileClean(t *testing.T) {
 // stability: the second run on the same run directory makes zero executor
 // calls and returns byte-identical JSON.
 func TestComposeLibModulesRun(t *testing.T) {
+	t.Parallel()
+
 	script := []byte(`
 load("@drover/debate", "run_debate")
 def main():

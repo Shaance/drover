@@ -14,6 +14,8 @@ import (
 // its own after the self-timeout instead of blocking forever. This is the one
 // test that shrinks the FIFO self-timeout; every other fixture pins it.
 func TestStubFifoSelfTimeout(t *testing.T) {
+	t.Parallel()
+
 	stateDir := t.TempDir()
 	fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 	scenario := herdertest.WriteScenario(t, t.TempDir(), herdertest.Scenario{Rules: []herdertest.Rule{

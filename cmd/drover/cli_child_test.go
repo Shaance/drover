@@ -84,7 +84,8 @@ func (e *cliEnv) observerPID(t *testing.T) int {
 // internal/engine/kill_test.go) and resuming produces exactly one new herder
 // run; the first two are not relaunched.
 func TestCLIKillDuringThirdDispatch(t *testing.T) {
-	// Serial: 10s waitForCondition timeouts are tight under full parallel load.
+	t.Parallel()
+
 	fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "dispatch", Limit: 1, Match: map[string]string{"executor": "claude"}, Fifo: fifo},
@@ -281,6 +282,8 @@ func TestCLIRule4Orphan(t *testing.T) {
 	t.Parallel()
 
 	t.Run("the orphan publishes, the replay reuses its receipt", func(t *testing.T) {
+		t.Parallel()
+
 		fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 			{Cmd: "dispatch", Limit: 1, Fifo: fifo},
@@ -335,6 +338,8 @@ func TestCLIRule4Orphan(t *testing.T) {
 	})
 
 	t.Run("the orphan claimed a receipt but never published: unresolved", func(t *testing.T) {
+		t.Parallel()
+
 		fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 			// The orphan blocks, claims the receipt for a run it never
@@ -560,6 +565,8 @@ func TestWaitOrphansUnit(t *testing.T) {
 		code int
 	}{{"dispatch", 0}, {"resume", 1}, {"stop", 1}} {
 		t.Run("refuses while a "+tc.op+" mutator outlives the bound", func(t *testing.T) {
+			t.Parallel()
+
 			fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 			args := []string{"--json", tc.op, "--repo", "/repo"}
 			if tc.op == "dispatch" {
@@ -584,6 +591,8 @@ func TestWaitOrphansUnit(t *testing.T) {
 	}
 
 	t.Run("ignores a herder child started before the recorded start", func(t *testing.T) {
+		t.Parallel()
+
 		fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 		brief := filepath.Join(t.TempDir(), "b.md")
 		mustWrite(t, brief, []byte("brief"))
@@ -611,6 +620,8 @@ func TestWaitOrphansUnit(t *testing.T) {
 	})
 
 	t.Run("ignores a different boot ID", func(t *testing.T) {
+		t.Parallel()
+
 		// A recorded boot ID that is not this machine's means nothing from
 		// the killed drover survived: the gate returns at once, waiting for
 		// and signalling nothing. The child is held blocked on its FIFO with
@@ -648,6 +659,8 @@ func TestWaitOrphansUnit(t *testing.T) {
 	})
 
 	t.Run("terminates a stale observer by signal", func(t *testing.T) {
+		t.Parallel()
+
 		fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 		c, started := startStub(t, herdertest.Scenario{Rules: []herdertest.Rule{
 			{Cmd: "wait", Fifo: fifo},
@@ -766,7 +779,7 @@ func TestCLIDeadlinePreservedAcrossResume(t *testing.T) {
 		}
 	}
 	if len(timeouts) != 2 || timeouts[0] != "1" || timeouts[1] != "1" {
-		t.Errorf("wait timeouts %v, want [1 1] (the exact 500ms deadline rounded up, not the 30m default)", timeouts)
+		t.Errorf("wait timeouts %v, want [1 1] (the exact 500ms deadline rounded up, not the 60m default)", timeouts)
 	}
 }
 
@@ -1016,6 +1029,8 @@ func TestCLIRecordedStoreRootOnResume(t *testing.T) {
 		return startChildCmd(t, cmd)
 	}
 	t.Run("retargeted symlink", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 			{Cmd: "wait", Limit: 1, Crash: 70}, finishedWaitRule()}})
 		root := t.TempDir()

@@ -66,6 +66,8 @@ func decodeGC(t *testing.T, stdout string) gcResult {
 }
 
 func TestParseAgeDuration(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		in   string
 		want time.Duration

@@ -123,14 +123,13 @@ func newCLIEnv(t *testing.T, sc herdertest.Scenario) *cliEnv {
 	return e
 }
 
+// initRepo fills dir with a private copy of the boilerplate repository every
+// CLI test starts from: a one-file commit named "init".
 func initRepo(t *testing.T, dir string) {
 	t.Helper()
-	git(t, dir, "init", "-q")
-	if err := os.WriteFile(filepath.Join(dir, "file.txt"), []byte("hello\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	git(t, dir, "-c", "user.email=t@example.com", "-c", "user.name=t", "add", "-A")
-	git(t, dir, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "init")
+	herdertest.CopyRepo(t, dir, herdertest.RepoTemplate{
+		Files: map[string]string{"file.txt": "hello\n"},
+	})
 }
 
 func git(t *testing.T, dir string, args ...string) string {
@@ -523,7 +522,7 @@ func TestCLIRunPanel(t *testing.T) {
 	if m["status"] != "ok" {
 		t.Errorf("meta status %v", m["status"])
 	}
-	if m["max_calls"] != float64(200) || m["cap"] != float64(8) || m["deadline"] != "30m0s" {
+	if m["max_calls"] != float64(200) || m["cap"] != float64(8) || m["deadline"] != "1h0m0s" {
 		t.Errorf("meta caps %v", m)
 	}
 	head := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
@@ -773,6 +772,8 @@ func TestCLIResumeRefusedAfterCheckoutChange(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 			script := e.writeScript("one.star", `def main():
     return agent("review", model="m")
@@ -868,11 +869,13 @@ func TestCLIResumeBadMeta(t *testing.T) {
 		want     string
 		editRepo bool
 	}{
-		{"unparsable deadline", `"deadline": "30m0s"`, `"deadline": "bogus"`, "bad deadline", false},
-		{"deadline before the checkout check", `"deadline": "30m0s"`, `"deadline": "0s"`, "bad deadline", true},
+		{"unparsable deadline", `"deadline": "1h0m0s"`, `"deadline": "bogus"`, "bad deadline", false},
+		{"deadline before the checkout check", `"deadline": "1h0m0s"`, `"deadline": "0s"`, "bad deadline", true},
 		{"missing herder_state_dir", `"herder_state_dir"`, `"herder_state_dir_removed"`, "missing herder_state_dir", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 			script := e.writeScript("one.star", oneAgentScript)
 			if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1"); code != 0 {
@@ -966,6 +969,8 @@ func TestCLIResumeBadJournalView(t *testing.T) {
 	t.Parallel()
 
 	t.Run("before the run", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 		script := e.writeScript("one.star", oneAgentScript)
 		if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1"); code != 0 {
@@ -991,6 +996,8 @@ func TestCLIResumeBadJournalView(t *testing.T) {
 		}
 	})
 	t.Run("after the run", func(t *testing.T) {
+		t.Parallel()
+
 		fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 			{Cmd: "wait", Limit: 1, Fifo: fifo, SetState: "finished", SetReport: stubReport},
@@ -1113,6 +1120,8 @@ func TestCLIStatus(t *testing.T) {
 	t.Parallel()
 
 	t.Run("settled run", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 		script := e.writeScript("one.star", `def main():
     return agent("review", model="m")
@@ -1138,6 +1147,8 @@ func TestCLIStatus(t *testing.T) {
 		}
 	})
 	t.Run("open attempt", func(t *testing.T) {
+		t.Parallel()
+
 		fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 			{Cmd: "wait", Fifo: fifo, SetState: "finished", SetReport: stubReport},
@@ -1241,6 +1252,8 @@ func TestCLIFinalWriteObstructed(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 			e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 				{Cmd: "wait", Limit: 1, Fifo: fifo, SetState: "finished", SetReport: stubReport},
@@ -1296,6 +1309,8 @@ func TestCLIExit3FailedCalls(t *testing.T) {
 	t.Parallel()
 
 	t.Run("failed call exits 3 and resume retries it", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 			{Cmd: "wait", Match: map[string]string{"run": "stub-0001"}, SetState: "failed"},
 			finishedWaitRule(),
@@ -1339,6 +1354,8 @@ func TestCLIExit3FailedCalls(t *testing.T) {
 		}
 	})
 	t.Run("schema_null is not a failure", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 			{Cmd: "wait", Limit: 1, SetState: "finished", SetReport: "turn one without a json block"},
 			{Cmd: "resume", SetReport: "turn two without a json block"},
@@ -1354,6 +1371,8 @@ func TestCLIExit3FailedCalls(t *testing.T) {
 		}
 	})
 	t.Run("a route change recovers: exit 0, then a pure replay", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 			{Cmd: "wait", Match: map[string]string{"run": "stub-0001"}, SetState: "failed"},
 			finishedWaitRule(),
@@ -1394,6 +1413,8 @@ func TestCLIExit3FailedCalls(t *testing.T) {
 		}
 	})
 	t.Run("the same key failing again on a later invocation", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 			{Cmd: "wait", Limit: 1, Crash: 70}, {Cmd: "wait", Limit: 2, SetState: "failed"}}})
 		script := e.writeScript("one.star", oneAgentScript)
@@ -1474,6 +1495,8 @@ func TestReserveRunDir(t *testing.T) {
 	t.Parallel()
 
 	t.Run("retries on collision", func(t *testing.T) {
+		t.Parallel()
+
 		dir := t.TempDir()
 		if err := os.Mkdir(filepath.Join(dir, "taken"), 0o755); err != nil {
 			t.Fatal(err)
@@ -1492,6 +1515,8 @@ func TestReserveRunDir(t *testing.T) {
 		}
 	})
 	t.Run("bounded when every ID collides", func(t *testing.T) {
+		t.Parallel()
+
 		dir := t.TempDir()
 		if err := os.Mkdir(filepath.Join(dir, "taken"), 0o755); err != nil {
 			t.Fatal(err)
@@ -1532,6 +1557,8 @@ func TestCLIStatusHeadlineAndStall(t *testing.T) {
 	ago := func(d time.Duration) string { return time.Now().Add(-d).UTC().Format(time.RFC3339Nano) }
 
 	t.Run("one headline per path from the latest attempt", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		runDir := filepath.Join(e.stateDir, "runs", "run0001")
 		// Two keys for one path (a route change between invocations): an old
@@ -1560,6 +1587,8 @@ func TestCLIStatusHeadlineAndStall(t *testing.T) {
 	})
 
 	t.Run("stall counts from the latest settle, not a fresh dispatch", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		runDir := filepath.Join(e.stateDir, "runs", "run0002")
 		writeJournalLines(t, runDir,
@@ -1591,6 +1620,8 @@ func TestCLIStatusHeadlineAndStall(t *testing.T) {
 	})
 
 	t.Run("nothing settled: the earliest open dispatch starts the clock", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		runDir := filepath.Join(e.stateDir, "runs", "run0003")
 		writeJournalLines(t, runDir,
@@ -1616,6 +1647,8 @@ func TestCLIStatusHeadlineAndStall(t *testing.T) {
 	})
 
 	t.Run("same key failed then open: the clock counts from the failed settle", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		runDir := filepath.Join(e.stateDir, "runs", "run0004")
 		writeJournalLines(t, runDir,
@@ -1641,6 +1674,8 @@ func TestCLIStatusHeadlineAndStall(t *testing.T) {
 	})
 
 	t.Run("a superseded open attempt is listed as a diagnostic", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		runDir := filepath.Join(e.stateDir, "runs", "run0005")
 		writeJournalLines(t, runDir,
@@ -1663,6 +1698,8 @@ func TestCLIStatusHeadlineAndStall(t *testing.T) {
 	})
 
 	t.Run("an open attempt headlines over another key's older settle", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		runDir := filepath.Join(e.stateDir, "runs", "run0006")
 		writeJournalLines(t, runDir,
@@ -2019,6 +2056,8 @@ func TestEngineForInfraRetryGate(t *testing.T) {
 		{"v4 run with --no-retry", 4, true, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			m := &meta{
 				Version: tc.version, RunID: "r1", Repo: "/repo", HerderBin: "/bin/true",
 				HerderStateDir: t.TempDir(), MaxCalls: 200, Cap: 8, Deadline: "30m0s",
@@ -2136,6 +2175,8 @@ func TestRunMetaVersion6AllowFallback(t *testing.T) {
 `},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 			script := e.writeScript("fb.star", tc.script)
 			if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1"); code != 0 {
@@ -2151,6 +2192,8 @@ func TestRunMetaVersion6AllowFallback(t *testing.T) {
 	// with NoRetry and NoDirectRepair, and engineFor keeps both lifecycles
 	// off for it.
 	t.Run("no-retry review-only run records both flags", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 		script := e.writeScript("fb.star", `def main():
     return agent("hello", model="m", allow_fallback=True)
@@ -2184,6 +2227,8 @@ func TestRunMetaVersion6AllowFallback(t *testing.T) {
 	// even when a call reaches allow_fallback through an indirect **kwargs
 	// splat the static scan cannot see.
 	t.Run("pre-v6 run disables fallbacks at runtime", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 		script := e.writeScript("one.star", oneAgentScript)
 		if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--no-retry"); code != 0 {
@@ -2241,6 +2286,8 @@ func TestRunMetaVersion6AllowFallback(t *testing.T) {
 		{"v4 implement run keeps repair", 4},
 	} {
 		t.Run("resume keeps the recorded pre-v6 lifecycle/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			e := newCLIEnv(t, herdertest.Scenario{})
 			writeRoutes(t, e, false)
 			script := e.writeScript("fb.star", splatScript)
@@ -2378,6 +2425,8 @@ func TestRunCheckPreflight(t *testing.T) {
 	t.Parallel()
 
 	t.Run("passing check creates no run directory", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 		script := e.writeScript("one.star", oneAgentScript)
 		stdout, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--check")
@@ -2393,6 +2442,8 @@ func TestRunCheckPreflight(t *testing.T) {
 	})
 
 	t.Run("validate hook runs and its summary prints", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 		script := e.writeScript("hook.star", `def validate():
     return {"summary": "preflight ok", "models": ["m"]}
@@ -2413,6 +2464,8 @@ def main():
 	})
 
 	t.Run("validate hook calling agent is refused", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 		script := e.writeScript("bad.star", `def validate():
     return agent("nope", model="m")
@@ -2433,6 +2486,8 @@ def main():
 	})
 
 	t.Run("bad route fails the check", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 		script := e.writeScript("one.star", oneAgentScript)
 		_, _, code := e.run("run", script, "--repo", e.repo, "--check")
@@ -2445,6 +2500,8 @@ def main():
 	})
 
 	t.Run("validate hook returning an unknown model fails", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 		script := e.writeScript("badmodel.star", `def validate():
     return {"models": ["nonexistent"]}
@@ -2462,6 +2519,8 @@ def main():
 	})
 
 	t.Run("json output is structured", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 		script := e.writeScript("one.star", oneAgentScript)
 		stdout, _, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--check", "--json")
@@ -2482,6 +2541,8 @@ func TestRunCheckNestedRelativeModules(t *testing.T) {
 	t.Parallel()
 
 	t.Run("nested relative import resolves", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		dir := t.TempDir()
 		mustMkdir(t, filepath.Join(dir, "sub"))
@@ -2511,6 +2572,8 @@ def helper():
 	})
 
 	t.Run("validate cannot mutate a module global", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		dir := t.TempDir()
 		mustWrite(t, filepath.Join(dir, "mod.star"), []byte("ITEMS = []\n"))
@@ -2622,6 +2685,8 @@ func TestRunCheckJSONFailuresAreStructured(t *testing.T) {
 	}
 
 	t.Run("static validation error", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		script := e.writeScript("bad.star", `def main():
     return agent("x", model="m", bogus_option=1)
@@ -2632,6 +2697,8 @@ func TestRunCheckJSONFailuresAreStructured(t *testing.T) {
 		}
 	})
 	t.Run("bad args", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		script := e.writeScript("one.star", oneAgentScript)
 		code, _ := checkJSON(t, e, "run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--arg-json", "x=<bad>", "--check", "--json")
@@ -2640,6 +2707,8 @@ func TestRunCheckJSONFailuresAreStructured(t *testing.T) {
 		}
 	})
 	t.Run("bad route flag", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		script := e.writeScript("one.star", oneAgentScript)
 		code, _ := checkJSON(t, e, "run", script, "--repo", e.repo, "--route", "bogus", "--check", "--json")
@@ -2648,6 +2717,8 @@ func TestRunCheckJSONFailuresAreStructured(t *testing.T) {
 		}
 	})
 	t.Run("unresolvable model", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		script := e.writeScript("one.star", oneAgentScript)
 		code, doc := checkJSON(t, e, "run", script, "--repo", e.repo, "--check", "--json")
@@ -2661,6 +2732,8 @@ func TestRunCheckJSONFailuresAreStructured(t *testing.T) {
 	// Early usage and repo failures route through the same runner, so
 	// --check --json always answers with a structured document.
 	t.Run("bad repo path", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		code, _ := checkJSON(t, e, "run", "ship", "--repo", "/nonexistent/path/xyz", "--check", "--json")
 		if code != 1 {
@@ -2668,6 +2741,8 @@ func TestRunCheckJSONFailuresAreStructured(t *testing.T) {
 		}
 	})
 	t.Run("cap out of range", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		code, doc := checkJSON(t, e, "run", "ship", "--repo", e.repo, "--cap", "99", "--check", "--json")
 		if code != 1 {
@@ -2678,6 +2753,8 @@ func TestRunCheckJSONFailuresAreStructured(t *testing.T) {
 		}
 	})
 	t.Run("bad numeric flag", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		code, doc := checkJSON(t, e, "run", "ship", "--repo", e.repo, "--max-calls", "lots", "--check", "--json")
 		if code != 1 {
@@ -2688,6 +2765,8 @@ func TestRunCheckJSONFailuresAreStructured(t *testing.T) {
 		}
 	})
 	t.Run("bad deadline", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		code, _ := checkJSON(t, e, "run", "ship", "--repo", e.repo, "--deadline", "soon", "--check", "--json")
 		if code != 1 {
@@ -2697,6 +2776,8 @@ func TestRunCheckJSONFailuresAreStructured(t *testing.T) {
 	// The non---check path keeps its legacy contract: the usage error goes to
 	// stderr and the exit code stays 2, with nothing on stdout.
 	t.Run("usage errors without --check still exit 2", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		stdout, stderr, code := e.run("run", "ship", "--repo", e.repo, "--cap", "99")
 		if code != 2 {
@@ -2710,6 +2791,8 @@ func TestRunCheckJSONFailuresAreStructured(t *testing.T) {
 		}
 	})
 	t.Run("workflow resolution failure", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		code, _ := checkJSON(t, e, "run", "nonexistent-workflow", "--repo", e.repo, "--check", "--json")
 		if code != 1 {

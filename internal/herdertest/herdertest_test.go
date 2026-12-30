@@ -95,6 +95,8 @@ func envelopeData(t *testing.T, out string) map[string]any {
 }
 
 func TestStubDispatchReceiptReplayAndConflict(t *testing.T) {
+	t.Parallel()
+
 	stateDir := t.TempDir()
 	brief := writeBrief(t, t.TempDir(), "b.md", "brief one")
 	args := []string{"--json", "dispatch", "--mode", "review", "--repo", "/repo", "--brief", brief,
@@ -125,6 +127,8 @@ func TestStubDispatchReceiptReplayAndConflict(t *testing.T) {
 }
 
 func TestStubWaitReportStatusLifecycle(t *testing.T) {
+	t.Parallel()
+
 	stateDir := t.TempDir()
 	brief := writeBrief(t, t.TempDir(), "b.md", "brief")
 	out, _ := runStub(t, stateDir, "", "--json", "dispatch", "--repo", "/repo", "--brief", brief,
@@ -159,6 +163,8 @@ func TestStubWaitReportStatusLifecycle(t *testing.T) {
 // TestStubStop: stop is accepted only in running or blocked (herder refuses
 // any other state) and a missing run is an error.
 func TestStubStop(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name     string
 		state    string // "" means no such run
@@ -172,6 +178,8 @@ func TestStubStop(t *testing.T) {
 		{"missing run", "", 1, "unknown run"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			stateDir := t.TempDir()
 			brief := writeBrief(t, t.TempDir(), "b.md", "brief")
 			out, _ := runStub(t, stateDir, "", "--json", "dispatch", "--repo", "/repo", "--brief", brief,
@@ -191,6 +199,8 @@ func TestStubStop(t *testing.T) {
 }
 
 func TestStubResumeAdvancesReportAndReplays(t *testing.T) {
+	t.Parallel()
+
 	stateDir := t.TempDir()
 	brief := writeBrief(t, t.TempDir(), "b.md", "brief")
 	out, _ := runStub(t, stateDir, "", "--json", "dispatch", "--repo", "/repo", "--brief", brief,
@@ -246,6 +256,8 @@ func TestStubResumeAdvancesReportAndReplays(t *testing.T) {
 // filter), and verify without --repo appends a real-herder-shaped entry to
 // data.run.verifications.
 func TestStubDirectDispatchAndVerify(t *testing.T) {
+	t.Parallel()
+
 	stateDir := t.TempDir()
 	brief := writeBrief(t, t.TempDir(), "b.md", "brief")
 	out, code := runStub(t, stateDir, "", "--json", "dispatch", "--mode", "direct", "--repo", "/repo",
@@ -334,6 +346,8 @@ func TestMain(m *testing.M) {
 // that drops --repo from a direct wait therefore fails loudly instead of
 // settling on stub-only fields.
 func TestStubWaitScopeFidelity(t *testing.T) {
+	t.Parallel()
+
 	stateDir := t.TempDir()
 	brief := writeBrief(t, t.TempDir(), "b.md", "brief")
 	out, _ := runStub(t, stateDir, "", "--json", "dispatch", "--repo", "/repo", "--brief", brief,

@@ -580,6 +580,8 @@ func TestC6SchemaInputs(t *testing.T) {
 	t.Parallel()
 
 	t.Run("file ref fails before dispatch", func(t *testing.T) {
+		t.Parallel()
+
 		dir := t.TempDir()
 		schemaFile := filepath.Join(dir, "s.json")
 		if err := os.WriteFile(schemaFile, []byte(`{"type": "integer"}`), 0o644); err != nil {
@@ -1618,6 +1620,8 @@ func TestFreezeCycle(t *testing.T) {
 	}
 	for _, sc := range freezeScenarios {
 		t.Run(sc.name, func(t *testing.T) {
+			t.Parallel()
+
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run", "^TestFreezeCycle$", "--", "freeze-child", sc.name, t.TempDir())

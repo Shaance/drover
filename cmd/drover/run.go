@@ -31,6 +31,10 @@ import (
 	"github.com/Shaance/drover/workflows"
 )
 
+// defaultCallDeadline is the per-call deadline used when neither --deadline
+// nor a stored meta.json deadline is present.
+const defaultCallDeadline = 60 * time.Minute
+
 func fail(stderr io.Writer, code int, format string, args ...any) int {
 	fmt.Fprintf(stderr, "drover: "+format+"\n", args...)
 	return code
@@ -262,7 +266,7 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		// Usage error before any setup: no checkout read, no run directory.
 		return preflightFail(cli.Script, 2, fmt.Errorf("cap %d out of range 1..32", capN))
 	}
-	deadline, err := positiveDuration(cli.Deadline, "--deadline", 30*time.Minute, false)
+	deadline, err := positiveDuration(cli.Deadline, "--deadline", defaultCallDeadline, false)
 	if err != nil {
 		return preflightFail(cli.Script, 2, err)
 	}
@@ -479,7 +483,7 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	}
 	// An invalid --deadline is a usage error before anything touches the run:
 	// no lock, no orphan handling, no meta write.
-	overrideDeadline, err := positiveDuration(cli.Deadline, "--deadline", 30*time.Minute, false)
+	overrideDeadline, err := positiveDuration(cli.Deadline, "--deadline", defaultCallDeadline, false)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
