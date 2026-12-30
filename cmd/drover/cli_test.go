@@ -31,6 +31,12 @@ var (
 	droverErr  error
 )
 
+// buildEnv is the environment captured at package init, before any test can
+// call t.Setenv("HOME", t.TempDir()) in a shuffled order. A build inheriting
+// that HOME with GOPATH unset downloads the whole read-only module cache into
+// the temp dir, then fails t.TempDir() cleanup with "permission denied".
+var buildEnv = os.Environ()
+
 // buildDrover builds the CLI binary once per test process: every CLI test
 // exercises the real entrypoint as a child process.
 func buildDrover(t *testing.T) string {
@@ -43,6 +49,7 @@ func buildDrover(t *testing.T) string {
 		}
 		droverPath = filepath.Join(dir, "drover")
 		cmd := exec.Command("go", "build", "-o", droverPath, "github.com/Shaance/drover/cmd/drover")
+		cmd.Env = buildEnv
 		if out, err := cmd.CombinedOutput(); err != nil {
 			droverErr = fmt.Errorf("building drover: %v\n%s", err, out)
 		}
