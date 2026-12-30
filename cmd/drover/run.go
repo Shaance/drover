@@ -202,16 +202,20 @@ func emitCheckSummary(jsonOut bool, stdout, stderr io.Writer, s engine.CheckSumm
 		out, _ := json.Marshal(s)
 		fmt.Fprintln(stdout, string(out))
 	} else if s.OK {
-		fmt.Fprintf(stdout, "ok: %s", s.Script)
+		fmt.Fprintf(stdout, "ok: %s", sanitizeTerminalText(s.Script))
 		if len(s.Models) > 0 {
-			fmt.Fprintf(stdout, " (models: %s)", strings.Join(s.Models, ", "))
+			models := make([]string, len(s.Models))
+			for i, m := range s.Models {
+				models[i] = sanitizeTerminalText(m)
+			}
+			fmt.Fprintf(stdout, " (models: %s)", strings.Join(models, ", "))
 		}
 		if s.Summary != "" {
-			fmt.Fprintf(stdout, "\n%s", s.Summary)
+			fmt.Fprintf(stdout, "\n%s", sanitizeTerminalText(s.Summary))
 		}
 		fmt.Fprintln(stdout)
 	} else {
-		fmt.Fprintf(stderr, "drover: check failed: %s\n", s.Error)
+		fmt.Fprintf(stderr, "drover: check failed: %s\n", sanitizeTerminalText(s.Error))
 	}
 	if !s.OK {
 		return 1
@@ -1267,6 +1271,18 @@ func stripTerminalEscapes(s string) string {
 		i += size
 	}
 	return b.String()
+}
+
+// sanitizeTerminalText neutralizes terminal escape sequences in one
+// human-readable check output field while keeping its intentional line
+// breaks: stripTerminalEscapes deletes every control character including
+// '\n', so it runs per line and the newlines are restored between them.
+func sanitizeTerminalText(s string) string {
+	lines := strings.Split(s, "\n")
+	for i, ln := range lines {
+		lines[i] = stripTerminalEscapes(ln)
+	}
+	return strings.Join(lines, "\n")
 }
 
 // titleLine sanitizes one raw title candidate for storage and terminal

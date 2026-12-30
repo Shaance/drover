@@ -2276,7 +2276,7 @@ func TestRunMetaVersion6AllowFallback(t *testing.T) {
 			// means the stored lifecycle flags stay as recorded, and the
 			// engine built from them keeps the run's original semantics: no
 			// infra retry, no direct repair, and fallback spillover disabled.
-			if m2.Version >= metaVersionFallback {
+			if m2.Version != tc.version {
 				t.Errorf("resumed version = %d, want the recorded pre-v6 version %d kept", m2.Version, tc.version)
 			}
 			if m2.NoRetry || m2.NoDirectRepair {
@@ -2291,8 +2291,8 @@ func TestRunMetaVersion6AllowFallback(t *testing.T) {
 			if cfg.MaxInfraRetries != 0 {
 				t.Errorf("MaxInfraRetries = %d, want 0 (a legacy run never gains the retry mid-run)", cfg.MaxInfraRetries)
 			}
-			if cfg.DirectRepair != (m2.Version >= metaVersionDirectRepair) {
-				t.Errorf("DirectRepair = %v for a v%d run, want %v", cfg.DirectRepair, m2.Version, m2.Version >= metaVersionDirectRepair)
+			if wantRepair := tc.version >= metaVersionDirectRepair; cfg.DirectRepair != wantRepair {
+				t.Errorf("DirectRepair = %v for a v%d run, want %v", cfg.DirectRepair, m2.Version, wantRepair)
 			}
 			if !cfg.DisableFallbacks {
 				t.Errorf("engineFor DisableFallbacks = false for a v%d run, want true", m2.Version)

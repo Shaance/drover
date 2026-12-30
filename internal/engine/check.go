@@ -161,6 +161,9 @@ func runValidateHook(cfg Config, prog *starlark.Program, filename string, script
 		"args": argsVal,
 	}
 	thread := &starlark.Thread{Name: "check"}
+	// print() is a no-op during preflight: a workflow's diagnostic prints
+	// must never leak to the process stderr of `drover run --check`.
+	thread.Print = func(*starlark.Thread, string) {}
 	thread.SetLocal("canonID", rootModuleID)
 	thread.SetMaxExecutionSteps(maxSteps)
 	thread.OnMaxSteps = func(th *starlark.Thread) {
@@ -216,6 +219,7 @@ func runValidateHook(cfg Config, prog *starlark.Program, filename string, script
 		// specifiers against its directory.
 		mt := &starlark.Thread{Name: "load " + canonID}
 		mt.SetLocal("canonID", canonID)
+		mt.Print = thread.Print
 		mt.Load = thread.Load
 		mt.SetMaxExecutionSteps(maxSteps)
 		mt.OnMaxSteps = thread.OnMaxSteps

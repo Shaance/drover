@@ -32,14 +32,14 @@ func newPathScope() *pathScope {
 // scopeBinding pairs one frame's path scope with the owner its branch
 // reserves under, and chains to the enclosing frame's binding. Pairing per
 // FRAME is what keeps nesting honest: a parallel() frame's children reserve
-// under their call key (siblings are concurrent and must stay disjoint), a
-// pipeline() item thread reserves under its own call-tree path — unique per
-// item and stable across resume — which its sequential stage threads inherit,
-// so the stages of one item may touch the same paths while different items
-// still conflict, and a nested frame checks and registers against every
-// enclosing frame under ITS parent's owner, so nesting can neither bypass the
-// guard nor self-conflict with the enclosing item's own earlier stage. Nil
-// scope outside every frame.
+// under their branch call-tree path (siblings are concurrent and must stay
+// disjoint), a pipeline() item thread reserves under its own call-tree path
+// — unique per item and stable across resume — which its sequential stage
+// threads inherit, so the stages of one item may touch the same paths while
+// different items still conflict, and a nested frame checks and registers
+// against every enclosing frame under ITS parent's owner, so nesting can
+// neither bypass the guard nor self-conflict with the enclosing item's own
+// earlier stage. Nil scope outside every frame.
 type scopeBinding struct {
 	parent *scopeBinding
 	scope  *pathScope

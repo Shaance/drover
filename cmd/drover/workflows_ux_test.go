@@ -1525,3 +1525,143 @@ func TestBuiltinValidateHookPassingArgs(t *testing.T) {
 		})
 	}
 }
+
+// TestCheckSuppressesPrintAndSanitizesHumanOutput: workflow print() calls at
+// top level, in a loaded module, and inside validate() never reach the process
+// stderr of `drover run --check` (plain, --quiet, or --json), and the human
+// --check output carries no terminal escape or control bytes off a validate()
+// summary or error while --json keeps the raw strings.
+func TestCheckSuppressesPrintAndSanitizesHumanOutput(t *testing.T) {
+	t.Parallel()
+
+	// controlFree reports the first byte of s that is a C0 control other than
+	// the intentional '\n', or DEL, or 0x1b.
+	controlFree := func(t *testing.T, name, s string) {
+		t.Helper()
+		for i := 0; i < len(s); i++ {
+			b := s[i]
+			if b == '\n' {
+				continue
+			}
+			if b < 0x20 || b == 0x7f {
+				t.Errorf("%s contains control byte %#x at %d: %q", name, b, i, s)
+				return
+			}
+		}
+	}
+
+	const ansiSummary = "one \x1b[31mred\x1b]0;title\x07\ntwo"
+	const ansiFail = "\x1b[31mbad\x1b]0;x\x07"
+
+	writePair := func(t *testing.T, root string) string {
+		t.Helper()
+		writeDeep(t, filepath.Join(root, "helper.star"), "print(\"module noise\")\nVALUE = 1\n")
+		scriptPath := filepath.Join(root, "noisy.star")
+		mustWrite(t, scriptPath, []byte(`load("./helper.star", "VALUE")
+
+print("top-level noise")
+
+def validate():
+    print("validate noise")
+    return {"summary": "clean", "models": []}
+
+def main():
+    return VALUE
+`))
+		return scriptPath
+	}
+
+	t.Run("print is silent under --check --json and --check --quiet", func(t *testing.T) {
+		t.Parallel()
+		e := newCLIEnv(t, herdertest.Scenario{})
+		script := writePair(t, t.TempDir())
+		for _, extra := range [][]string{{"--check", "--json"}, {"--check", "--quiet"}, {"--check"}} {
+			argv := append([]string{"run", script, "--repo", e.repo}, extra...)
+			stdout, stderr, code := e.run(argv...)
+			if code != 0 {
+				t.Fatalf("%v exit %d, want 0\nstdout: %s\nstderr: %s", extra, code, stdout, stderr)
+			}
+			if strings.Contains(stderr, "noise") {
+				t.Errorf("%v stderr %q carries a workflow print() statement", extra, stderr)
+			}
+			if strings.Contains(stdout, "noise") {
+				t.Errorf("%v stdout %q carries a workflow print() statement", extra, stdout)
+			}
+		}
+	})
+
+	t.Run("human summary sanitized, json keeps the raw string", func(t *testing.T) {
+		t.Parallel()
+		e := newCLIEnv(t, herdertest.Scenario{})
+		dir := t.TempDir()
+		scriptPath := filepath.Join(dir, "ansi.star")
+		mustWrite(t, scriptPath, []byte(`def validate():
+    return {"summary": "one \x1b[31mred\x1b]0;title\x07\ntwo", "models": []}
+
+def main():
+    return 1
+`))
+		stdout, stderr, code := e.run("run", scriptPath, "--repo", e.repo, "--check")
+		if code != 0 {
+			t.Fatalf("--check exit %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+		}
+		controlFree(t, "--check stdout", stdout)
+		controlFree(t, "--check stderr", stderr)
+		if !strings.Contains(stdout, "one red\ntwo") {
+			t.Errorf("--check stdout %q, want the summary text kept across its line break", stdout)
+		}
+		jsonOut, _, code := e.run("run", scriptPath, "--repo", e.repo, "--check", "--json")
+		if code != 0 {
+			t.Fatalf("--check --json exit %d, want 0\n%s", code, jsonOut)
+		}
+		var got struct {
+			OK      bool   `json:"ok"`
+			Summary string `json:"summary"`
+		}
+		if err := json.Unmarshal([]byte(jsonOut), &got); err != nil {
+			t.Fatalf("--check --json not JSON: %v\n%s", err, jsonOut)
+		}
+		if !got.OK || got.Summary != ansiSummary {
+			t.Errorf("--check --json ok=%v summary=%q, want ok=true summary=%q", got.OK, got.Summary, ansiSummary)
+		}
+	})
+
+	t.Run("human failure error sanitized, json keeps the raw string", func(t *testing.T) {
+		t.Parallel()
+		e := newCLIEnv(t, herdertest.Scenario{})
+		dir := t.TempDir()
+		scriptPath := filepath.Join(dir, "angry.star")
+		mustWrite(t, scriptPath, []byte(`def validate():
+    fail("\x1b[31mbad\x1b]0;x\x07")
+
+def main():
+    return 1
+`))
+		stdout, stderr, code := e.run("run", scriptPath, "--repo", e.repo, "--check")
+		if code == 0 {
+			t.Fatalf("--check exit 0, want 1\nstdout: %s", stdout)
+		}
+		controlFree(t, "--check stdout", stdout)
+		controlFree(t, "--check stderr", stderr)
+		if !strings.Contains(stderr, "bad") {
+			t.Errorf("--check stderr %q, want the sanitized failure text", stderr)
+		}
+		jsonOut, _, code := e.run("run", scriptPath, "--repo", e.repo, "--check", "--json")
+		if code == 0 {
+			t.Fatalf("--check --json exit 0, want 1\n%s", jsonOut)
+		}
+		var got struct {
+			OK    bool   `json:"ok"`
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(jsonOut), &got); err != nil {
+			t.Fatalf("--check --json not JSON: %v\n%s", err, jsonOut)
+		}
+		if got.OK {
+			t.Error("--check --json ok=true for a failed check")
+		}
+		if !strings.Contains(got.Error, ansiFail) {
+			t.Errorf("--check --json error %q, want the raw failing text %q preserved", got.Error, ansiFail)
+		}
+	})
+}

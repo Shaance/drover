@@ -89,6 +89,7 @@ type Table struct {
 }
 
 var _ engine.Resolver = (*Table)(nil)
+var _ engine.FallbackResolver = (*Table)(nil)
 
 // Load merges the layers: presets.json, then routes.toml, then the --route
 // flags; a later layer replaces an earlier one for the same model. Load stays

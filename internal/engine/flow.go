@@ -98,8 +98,8 @@ func (h *host) parallel(t *starlark.Thread, b *starlark.Builtin, args starlark.T
 	// the whole enclosing chain — nesting can then neither bypass the guard
 	// nor self-conflict with the enclosing pipeline() item's own reservation,
 	// because the enclosing frame's owner is carried per level. Siblings
-	// reserve under their call key: two thunks inside one frame are
-	// concurrent and must not share a single reservation. Child threads
+	// reserve under their branch call-tree path: two thunks inside one frame
+	// are concurrent and must not share a single reservation. Child threads
 	// inherit their parent's binding everywhere else (pipeline stages, nested
 	// flows), so the guard follows the frame.
 	scope := newPathScope()
