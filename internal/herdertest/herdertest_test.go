@@ -344,12 +344,13 @@ func TestMain(m *testing.M) {
 // into a signing failure, so the template's own config disables it.
 func TestCopyRepoDisablesGpgSign(t *testing.T) {
 	home := t.TempDir()
-	if err := os.WriteFile(filepath.Join(home, ".gitconfig"), []byte("[commit]\n\tgpgsign = true\n"), 0o644); err != nil {
+	cfgPath := filepath.Join(home, ".gitconfig")
+	if err := os.WriteFile(cfgPath, []byte("[commit]\n\tgpgsign = true\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", home)
-	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(home, ".gitconfig"))
+	t.Setenv("GIT_CONFIG_GLOBAL", cfgPath)
 	dir := t.TempDir()
 	herdertest.CopyRepo(t, dir, herdertest.RepoTemplate{
 		Branch:    "main",
@@ -357,7 +358,24 @@ func TestCopyRepoDisablesGpgSign(t *testing.T) {
 		UserEmail: "test@example.com",
 		Files:     map[string]string{"tracked.txt": "hello\n"},
 	})
+	// Strip inherited GIT_* repository/index selectors so git commands target
+	// dir alone even when go test runs inside a git hook, while keeping the
+	// simulated global gpgsign=true config active.
+	env := make([]string, 0, len(os.Environ())+4)
+	for _, kv := range os.Environ() {
+		if key, _, _ := strings.Cut(kv, "="); strings.HasPrefix(key, "GIT_") || key == "HOME" || key == "XDG_CONFIG_HOME" {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env,
+		"HOME="+home,
+		"XDG_CONFIG_HOME="+home,
+		"GIT_CONFIG_GLOBAL="+cfgPath,
+		"GIT_CONFIG_NOSYSTEM=1",
+	)
 	cmd := exec.Command("git", "-C", dir, "config", "--local", "commit.gpgsign")
+	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git config --local commit.gpgsign: %v\n%s", err, out)
@@ -369,7 +387,7 @@ func TestCopyRepoDisablesGpgSign(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd = exec.Command("git", "-C", dir, "commit", "-qam", "second")
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
+	cmd.Env = env
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("commit in a copied repo with global gpgsign: %v\n%s", err, out)
 	}
