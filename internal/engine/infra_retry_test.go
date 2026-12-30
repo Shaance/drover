@@ -25,16 +25,13 @@ type infraFake struct {
 	recovered        map[string]Outcome
 	directScript     map[string][]DirectOutcome
 	directRetry      map[string][]DirectOutcome
-	directRecovered  map[string]DirectOutcome
 	correctScript    map[string]DirectOutcome
 	runCalls         []Call
 	retryCalls       []int
 	directCalls      []DirectCall
 	directRetryCalls []int
 	correctCalls     []DirectCall
-	// onRetry, when set, runs on the retry goroutine before the retry turn
-	// answers; the backoff test uses it to prove slot release.
-	onRetry func(label string, retry int)
+	correctPrev      []DirectOutcome
 }
 
 func (f *infraFake) Run(_ context.Context, call Call) (Outcome, error) {
@@ -64,7 +61,6 @@ func (f *infraFake) RetryInfra(_ context.Context, call Call, prev Outcome, retry
 	f.mu.Lock()
 	label := call.Options.Label
 	f.retryCalls = append(f.retryCalls, retry)
-	onRetry := f.onRetry
 	script := f.retryScript[label]
 	var out Outcome
 	var err error
@@ -74,9 +70,6 @@ func (f *infraFake) RetryInfra(_ context.Context, call Call, prev Outcome, retry
 	}
 	err = f.retryErr[label]
 	f.mu.Unlock()
-	if onRetry != nil {
-		onRetry(label, retry)
-	}
 	if err != nil {
 		return Outcome{}, err
 	}
@@ -91,11 +84,6 @@ func (f *infraFake) RunDirect(_ context.Context, call DirectCall) (DirectOutcome
 	defer f.mu.Unlock()
 	f.directCalls = append(f.directCalls, call)
 	label := call.Label
-	if call.Reattached {
-		if out, ok := f.directRecovered[label]; ok {
-			return out, nil
-		}
-	}
 	script := f.directScript[label]
 	if len(script) == 0 {
 		return DirectOK("", "run-"+label, "/wt/"+label, VerifyReceipt{Verdict: "pass", ScopeOK: true}), nil
@@ -109,7 +97,6 @@ func (f *infraFake) RetryInfraDirect(_ context.Context, call DirectCall, prev Di
 	f.mu.Lock()
 	label := call.Label
 	f.directRetryCalls = append(f.directRetryCalls, retry)
-	onRetry := f.onRetry
 	script := f.directRetry[label]
 	var out DirectOutcome
 	if len(script) > 0 {
@@ -117,9 +104,6 @@ func (f *infraFake) RetryInfraDirect(_ context.Context, call DirectCall, prev Di
 		f.directRetry[label] = script[1:]
 	}
 	f.mu.Unlock()
-	if onRetry != nil {
-		onRetry(label, retry)
-	}
 	if out.Status() == "" {
 		return DirectOK("retried "+label, prev.RunRef, prev.Worktree, VerifyReceipt{Verdict: "pass", ScopeOK: true}), nil
 	}
@@ -130,6 +114,7 @@ func (f *infraFake) CorrectDirect(_ context.Context, call DirectCall, prev Direc
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.correctCalls = append(f.correctCalls, call)
+	f.correctPrev = append(f.correctPrev, prev)
 	if out, ok := f.correctScript[call.Label]; ok {
 		return out, nil
 	}
@@ -177,11 +162,14 @@ const oneAgentLabelScript = `def main():
 
 // turnUsageJSON is the raw decode of one turn_usage journal line, keeping
 // the additive turn field the shared journalLine test view does not carry.
+// hasTurn records the field's raw presence, so a turn-1 line is asserted to
+// OMIT it rather than decoding it through the production normTurn.
 type turnUsageJSON struct {
 	Key     string `json:"key"`
 	Attempt int    `json:"attempt"`
 	Turn    int    `json:"turn"`
 	Usage   *Usage `json:"usage"`
+	hasTurn bool
 }
 
 // turnUsageLines returns the journal's raw turn_usage lines for one key.
@@ -210,13 +198,15 @@ func turnUsageLines(t *testing.T, runDir, key string) []turnUsageJSON {
 		if err := json.Unmarshal([]byte(ln), &l); err != nil {
 			t.Fatalf("parsing turn_usage line: %v", err)
 		}
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(ln), &raw); err != nil {
+			t.Fatalf("parsing turn_usage line fields: %v", err)
+		}
+		_, l.hasTurn = raw["turn"]
 		out = append(out, l)
 	}
 	return out
 }
-
-// journalLineTurn decodes a turn_usage line's turn the way the loader does.
-func journalLineTurn(l turnUsageJSON) int { return normTurn(l.Turn) }
 
 // TestInfraRetryAgentSucceeds: a review turn that fails with a retryable
 // infrastructure error resumes in-session under /retry1 and settles ok with
@@ -261,8 +251,8 @@ func TestInfraRetryAgentSucceeds(t *testing.T) {
 	if len(tus) != 1 {
 		t.Fatalf("turn_usage lines = %d, want 1", len(tus))
 	}
-	if got := journalLineTurn(tus[0]); got != 1 {
-		t.Errorf("turn_usage turn = %d, want 1 (omitted field)", got)
+	if tus[0].hasTurn {
+		t.Errorf("turn_usage line carries a raw turn field %d, want it omitted on turn 1", tus[0].Turn)
 	}
 	if tus[0].Usage == nil || *tus[0].Usage.InputTokens != 10 {
 		t.Errorf("turn_usage usage = %+v, want the failed turn's 10 input tokens", tus[0].Usage)
@@ -334,11 +324,11 @@ func TestInfraRetryAgentTwoRetries(t *testing.T) {
 	if len(tus) != 2 {
 		t.Fatalf("turn_usage lines = %d, want 2 (one per failed turn)", len(tus))
 	}
-	if got := journalLineTurn(tus[0]); got != 1 {
-		t.Errorf("first turn_usage turn = %d, want 1", got)
+	if tus[0].hasTurn {
+		t.Errorf("first turn_usage line carries a raw turn field %d, want it omitted on turn 1", tus[0].Turn)
 	}
-	if got := journalLineTurn(tus[1]); got != 2 {
-		t.Errorf("second turn_usage turn = %d, want 2", got)
+	if !tus[1].hasTurn || tus[1].Turn != 2 {
+		t.Errorf("second turn_usage turn = %d (present %v), want a raw turn field 2", tus[1].Turn, tus[1].hasTurn)
 	}
 	// The second line carries the CUMULATIVE spend through turn 2.
 	if tus[1].Usage == nil || *tus[1].Usage.InputTokens != 30 {
@@ -357,16 +347,26 @@ func TestInfraRetryAgentTwoRetries(t *testing.T) {
 	}
 }
 
-// TestInfraRetryExhausted: every turn fails retryably; the bound stops the
-// loop at MaxInfraRetries and the call settles failed with the last turn's
-// cause-first error.
+// TestInfraRetryExhausted: every turn fails retryably with a distinct cause;
+// the bound stops the loop at MaxInfraRetries and the call settles failed with
+// the LAST turn's cause-first error, not an earlier turn's.
 func TestInfraRetryExhausted(t *testing.T) {
 	t.Parallel()
 
+	failTurn := func(turn int, cause string) Outcome {
+		out := Failed("", "run-a", cause).WithUsage(tokUsage(10, 0))
+		out.Turn = turn
+		out.RetryableInfra = true
+		out.ResumableSession = true
+		return out
+	}
 	fake := &infraFake{
-		runScript: map[string][]Outcome{"a": {retryableFail("a", 1, tokUsage(10, 0))}},
+		runScript: map[string][]Outcome{"a": {failTurn(1, "provider_error (HTTP 500): high demand (herder run run-a)")}},
 		retryScript: map[string][]Outcome{
-			"a": {retryableFail("a", 2, tokUsage(10, 0)), retryableFail("a", 3, tokUsage(10, 0))},
+			"a": {
+				failTurn(2, "provider_error (HTTP 500): still down (herder run run-a)"),
+				failTurn(3, "provider_error (HTTP 503): capacity gone (herder run run-a)"),
+			},
 		},
 	}
 	cfg := infraConfig(t, fake, fakeResolver{})
@@ -383,8 +383,9 @@ func TestInfraRetryExhausted(t *testing.T) {
 	if settle.Status != StatusFailed {
 		t.Errorf("settle status = %s, want failed", settle.Status)
 	}
-	if !strings.Contains(settle.Error, "provider_error (HTTP 500)") {
-		t.Errorf("settle error %q, want the last turn's cause-first text", settle.Error)
+	wantErr := "provider_error (HTTP 503): capacity gone (herder run run-a)"
+	if settle.Error != wantErr {
+		t.Errorf("settle error %q, want the last turn's distinct cause %q", settle.Error, wantErr)
 	}
 	if settle.Usage == nil || *settle.Usage.InputTokens != 30 {
 		t.Errorf("settle usage = %+v, want all three turns merged (30)", settle.Usage)
@@ -430,27 +431,40 @@ func TestInfraRetryBudgetBlocks(t *testing.T) {
 	}
 }
 
-// TestInfraRetryDeadlineFloor: with the remaining call deadline under the
-// floor, the retry never launches and the call settles failed at once.
+// TestInfraRetryDeadlineFloor: the floor knob is honored in both directions —
+// a remaining deadline under the floor blocks the retry, and a floor under
+// the remaining deadline lets it launch.
 func TestInfraRetryDeadlineFloor(t *testing.T) {
 	t.Parallel()
 
-	fake := &infraFake{
-		runScript: map[string][]Outcome{"a": {retryableFail("a", 1, tokUsage(10, 0))}},
-	}
-	cfg := infraConfig(t, fake, fakeResolver{})
-	cfg.CallDeadline = time.Second
-	cfg.InfraRetryMinDeadline = 2 * time.Minute
-	_, err := runScript(t, cfg, oneAgentLabelScript, "")
-	if err != nil {
-		t.Fatalf("run: %v", err)
-	}
-	if got := fake.numRetryCalls(); got != 0 {
-		t.Errorf("retry calls = %d, want 0 (deadline floor)", got)
-	}
-	settle := settlesOf(readJournal(t, cfg.RunDir))[0]
-	if settle.Status != StatusFailed {
-		t.Errorf("settle status = %s, want failed", settle.Status)
+	for _, tc := range []struct {
+		name        string
+		deadline    time.Duration
+		floor       time.Duration
+		wantRetries int
+		wantStatus  Status
+	}{
+		{"remaining under the floor blocks the retry", time.Second, 2 * time.Minute, 0, StatusFailed},
+		{"floor under the remaining deadline launches", 5 * time.Second, time.Second, 1, StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fake := &infraFake{runScript: map[string][]Outcome{"a": {retryableFail("a", 1, tokUsage(10, 0))}}}
+			cfg := infraConfig(t, fake, fakeResolver{})
+			cfg.CallDeadline = tc.deadline
+			cfg.InfraRetryMinDeadline = tc.floor
+			_, err := runScript(t, cfg, oneAgentLabelScript, "")
+			if err != nil {
+				t.Fatalf("run: %v", err)
+			}
+			if got := fake.numRetryCalls(); got != tc.wantRetries {
+				t.Errorf("retry calls = %d, want %d", got, tc.wantRetries)
+			}
+			settle := settlesOf(readJournal(t, cfg.RunDir))[0]
+			if settle.Status != tc.wantStatus {
+				t.Errorf("settle status = %s, want %s", settle.Status, tc.wantStatus)
+			}
+		})
 	}
 }
 
@@ -500,17 +514,24 @@ func TestInfraRetryNoResumableSession(t *testing.T) {
 	}
 }
 
-// recordingLimiter is a SlotLimiter that records every acquisition and
-// release per model alias.
-type recordingLimiter struct {
-	mu     sync.Mutex
-	events []string
+// gateLimiter is a SlotLimiter that withholds one model alias until the test
+// grants it, then grants every acquisition and records each acquire/release.
+// Withholding a sibling until the retrying call is paused in backoff makes
+// the interleaving deterministic instead of racing the cap semaphore.
+type gateLimiter struct {
+	withhold string
+	mu       sync.Mutex
+	granted  bool
+	events   []string
 }
 
-func (l *recordingLimiter) TryAcquire(alias string, route Route) (func(), time.Duration, string, bool, error) {
+func (l *gateLimiter) TryAcquire(alias string, route Route) (func(), time.Duration, string, bool, error) {
 	l.mu.Lock()
+	defer l.mu.Unlock()
+	if alias == l.withhold && !l.granted {
+		return nil, 10 * time.Millisecond, "withheld by the test", false, nil
+	}
 	l.events = append(l.events, "acquire "+alias)
-	l.mu.Unlock()
 	return func() {
 		l.mu.Lock()
 		l.events = append(l.events, "release "+alias)
@@ -518,22 +539,65 @@ func (l *recordingLimiter) TryAcquire(alias string, route Route) (func(), time.D
 	}, 0, "", true, nil
 }
 
-func (l *recordingLimiter) snapshot() []string {
+// grantAccess stops withholding the configured alias.
+func (l *gateLimiter) grantAccess() {
+	l.mu.Lock()
+	l.granted = true
+	l.mu.Unlock()
+}
+
+func (l *gateLimiter) snapshot() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return append([]string(nil), l.events...)
 }
 
+// countSettles counts settle lines in the run's journal, tolerating a
+// concurrent partial append (a torn line simply is not counted yet).
+func countSettles(runDir string) int {
+	data, err := os.ReadFile(filepath.Join(runDir, "journal.jsonl"))
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, ln := range strings.Split(string(data), "\n") {
+		if strings.Contains(ln, `"type":"settle"`) {
+			n++
+		}
+	}
+	return n
+}
+
+// waitForCondition polls cond until it holds, failing when the run finishes
+// first or the deadline passes — barrier waits never hang past the run.
+func waitForCondition(t *testing.T, finished chan struct{}, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		select {
+		case <-finished:
+			t.Fatalf("run finished while waiting for %s", what)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // TestInfraRetryReleasesSlotsDuringBackoff: with Cap 1, the retrying call
 // drops both the run semaphore and its per-model slot before the backoff, so
 // a sibling call on a healthy model dispatches and settles while the failed
-// call sleeps; the retry then re-acquires through the limiter.
+// call sleeps; the retry then re-acquires through the limiter. The limiter
+// fake withholds the sibling until the retrying call is paused in backoff,
+// which makes the interleaving deterministic.
 func TestInfraRetryReleasesSlotsDuringBackoff(t *testing.T) {
 	t.Parallel()
 
 	inBackoff := make(chan struct{})
 	releaseBackoff := make(chan struct{})
-	limiter := &recordingLimiter{}
+	limiter := &gateLimiter{withhold: "mb"}
 	fake := &infraFake{
 		runScript: map[string][]Outcome{
 			"a": {retryableFail("a", 1, tokUsage(10, 0))},
@@ -566,42 +630,25 @@ func TestInfraRetryReleasesSlotsDuringBackoff(t *testing.T) {
     ])
 `
 	done := make(chan error, 1)
+	finished := make(chan struct{})
 	go func() {
 		_, err := runScript(t, cfg, script, "")
 		done <- err
+		close(finished)
 	}()
 	<-inBackoff
-	// While A backs off with Cap 1, B must dispatch and settle: the sem and
-	// A's model slot were released before the sleep.
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		fake.mu.Lock()
-		bSettled := false
-		for _, c := range fake.runCalls {
-			if c.Options.Label == "b" {
-				bSettled = true
-			}
-		}
-		fake.mu.Unlock()
-		if bSettled {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("sibling b never dispatched during a's backoff: slots were not released")
-		}
-		time.Sleep(5 * time.Millisecond)
+	// Paused in backoff, A holds no slots: its per-model slot is released
+	// while the cap semaphore is free for the withheld sibling.
+	if events := limiter.snapshot(); !strings.Contains(strings.Join(events, "|"), "release ma") {
+		t.Errorf("limiter events %v, want a release of ma while paused in backoff", events)
 	}
-	// B must also have SETTLED (not just dispatched) before the retry launches.
-	// A cannot settle while it backs off, so any settle line must be B's.
-	for {
-		if len(settlesOf(readJournal(t, cfg.RunDir))) >= 1 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("sibling b never settled during a's backoff")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	limiter.grantAccess()
+	// B dispatches and settles while A backs off — with Cap 1 that proves the
+	// semaphore was released. A cannot settle while backing off, so the first
+	// settle line is B's.
+	waitForCondition(t, finished, "sibling b to settle during a's backoff", func() bool {
+		return countSettles(cfg.RunDir) >= 1
+	})
 	close(releaseBackoff)
 	if err := <-done; err != nil {
 		t.Fatalf("run: %v", err)
@@ -612,10 +659,6 @@ func TestInfraRetryReleasesSlotsDuringBackoff(t *testing.T) {
 	// The limiter saw a's model slot released for the backoff and re-acquired
 	// for the retry turn, after b's acquisition.
 	events := limiter.snapshot()
-	join := strings.Join(events, "|")
-	if !strings.Contains(join, "release ma") {
-		t.Errorf("limiter events %v, want a release of ma during the backoff", events)
-	}
 	idxRelease, idxRetryAcquire := -1, -1
 	for i, e := range events {
 		if e == "release ma" && idxRelease < 0 {
@@ -687,17 +730,20 @@ func TestInfraRetryDirectSucceeds(t *testing.T) {
 		t.Errorf("settle usage = %+v, want merged 30 input tokens", settle.Usage)
 	}
 	tus := turnUsageLines(t, cfg.RunDir, settle.Key)
-	if len(tus) != 1 || journalLineTurn(tus[0]) != 1 {
-		t.Errorf("turn_usage lines = %+v, want one line for failed turn 1", tus)
+	if len(tus) != 1 || tus[0].hasTurn {
+		t.Errorf("turn_usage lines = %+v, want one line for failed turn 1 with the field omitted", tus)
 	}
 }
 
 // TestInfraRetryDirectThenRepair: turn 1 fails with a 500, /retry1 succeeds
 // but herder verify fails a check, and the v4 DirectRepair (/fix) runs
-// cleanly on the same worktree, summing all three turns' usage.
+// cleanly on the same worktree, summing all three turns' usage. The repair
+// turn receives the retry turn's real RepairOutput diagnostics — the delta
+// brief content, not just a call count.
 func TestInfraRetryDirectThenRepair(t *testing.T) {
 	t.Parallel()
 
+	const repairOutput = "$ make check\nexit 1\nboom: x.go:42: undefined: widget"
 	fake := &infraFake{
 		directScript: map[string][]DirectOutcome{
 			"a": {retryableDirectFail("a", 1, tokUsage(10, 0))},
@@ -706,6 +752,7 @@ func TestInfraRetryDirectThenRepair(t *testing.T) {
 			"a": {func() DirectOutcome {
 				out := DirectVerifyFailed("writer done", "run-a", "/wt/a", failedCheckReceipt("a/x.go"), "check failed").WithUsage(tokUsage(20, 0))
 				out.Turn = 2
+				out.RepairOutput = repairOutput
 				return out
 			}()},
 		},
@@ -739,7 +786,17 @@ func TestInfraRetryDirectThenRepair(t *testing.T) {
 		t.Errorf("retry calls = %d, want 1", got)
 	}
 	if len(fake.correctCalls) != 1 {
-		t.Errorf("repair calls = %d, want 1", len(fake.correctCalls))
+		t.Fatalf("repair calls = %d, want 1", len(fake.correctCalls))
+	}
+	// The repair turn receives the retry turn's own outcome: its real
+	// RepairOutput diagnostics and the failing-check problem text that the
+	// backend renders into the delta brief.
+	prev := fake.correctPrev[0]
+	if prev.RepairOutput != repairOutput {
+		t.Errorf("repair prev RepairOutput = %q, want the retry turn's %q", prev.RepairOutput, repairOutput)
+	}
+	if prev.Status() != StatusVerifyFailed {
+		t.Errorf("repair prev status = %s, want verify_failed", prev.Status())
 	}
 	lines := readJournal(t, cfg.RunDir)
 	settle := settlesOf(lines)[0]
@@ -755,8 +812,9 @@ func TestInfraRetryDirectThenRepair(t *testing.T) {
 	if len(tus) != 2 {
 		t.Fatalf("turn_usage lines = %d, want 2", len(tus))
 	}
-	if journalLineTurn(tus[0]) != 1 || journalLineTurn(tus[1]) != 2 {
-		t.Errorf("turn_usage turns = %d, %d, want 1, 2", journalLineTurn(tus[0]), journalLineTurn(tus[1]))
+	if tus[0].hasTurn || !tus[1].hasTurn || tus[1].Turn != 2 {
+		t.Errorf("turn_usage lines = (turn present %v, %d), (turn present %v, %d), want omitted turn 1 then raw turn 2",
+			tus[0].hasTurn, tus[0].Turn, tus[1].hasTurn, tus[1].Turn)
 	}
 	if tus[1].Usage == nil || *tus[1].Usage.InputTokens != 30 {
 		t.Errorf("second placeholder = %+v, want cumulative 30 through turn 2", tus[1].Usage)
@@ -789,8 +847,10 @@ func TestInfraRetryDirectNoWorktree(t *testing.T) {
 }
 
 // TestTurnUsageMultiTurnReplay: the journal loader keys turn_usage by
-// (key, attempt, turn) and the tally counts only each attempt's highest-turn
-// (cumulative) line; a settle replaces every turn's placeholder.
+// (key, attempt, turn) — not by line position — and the tally counts only
+// each attempt's highest-turn (cumulative) line; a settle replaces every
+// turn's placeholder. The lines below are deliberately out of turn order and
+// interleaved across keys.
 func TestTurnUsageMultiTurnReplay(t *testing.T) {
 	t.Parallel()
 
@@ -798,11 +858,11 @@ func TestTurnUsageMultiTurnReplay(t *testing.T) {
 	key2 := strings.Repeat("b", 64)
 	lines := []string{
 		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"` + key + `","path":"p/a","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""}}`,
-		`{"type":"turn_usage","time":"2026-01-01T00:00:01Z","key":"` + key + `","path":"p/a","attempt":1,"usage":{"input_tokens":10,"output_tokens":5}}`,
-		`{"type":"turn_usage","time":"2026-01-01T00:00:02Z","key":"` + key + `","path":"p/a","attempt":1,"turn":2,"usage":{"input_tokens":30,"output_tokens":12}}`,
 		`{"type":"turn_usage","time":"2026-01-01T00:00:03Z","key":"` + key + `","path":"p/a","attempt":1,"turn":3,"usage":{"input_tokens":60,"output_tokens":20}}`,
 		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"` + key2 + `","path":"p/b","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""}}`,
+		`{"type":"turn_usage","time":"2026-01-01T00:00:01Z","key":"` + key + `","path":"p/a","attempt":1,"usage":{"input_tokens":10,"output_tokens":5}}`,
 		`{"type":"turn_usage","time":"2026-01-01T00:00:01Z","key":"` + key2 + `","path":"p/b","attempt":1,"usage":{"input_tokens":7,"output_tokens":3}}`,
+		`{"type":"turn_usage","time":"2026-01-01T00:00:02Z","key":"` + key + `","path":"p/a","attempt":1,"turn":2,"usage":{"input_tokens":30,"output_tokens":12}}`,
 	}
 	data := []byte(strings.Join(lines, "\n") + "\n")
 	idx, _, err := parseIndex(data)
@@ -938,5 +998,276 @@ func TestInfraRetryExecutorWithoutInterface(t *testing.T) {
 	settle := settlesOf(readJournal(t, cfg.RunDir))[0]
 	if settle.Status != StatusFailed {
 		t.Errorf("settle status = %s, want failed", settle.Status)
+	}
+}
+
+// TestInfraRetryRetryTurnOwnText: a failed turn holding a valid fenced json
+// block followed by an empty finished retry must trigger the schema
+// correction, not return the failed turn's block — the retry turn's own text
+// is the result.
+func TestInfraRetryRetryTurnOwnText(t *testing.T) {
+	t.Parallel()
+
+	failed := Failed("partial findings\n\n```json\n{\"verdict\": \"approve\"}\n```\n", "run-a", "provider_error (HTTP 500): high demand (herder run run-a)").WithUsage(tokUsage(10, 0))
+	failed.Turn = 1
+	failed.RetryableInfra = true
+	failed.ResumableSession = true
+	emptyRetry := OK("", "run-a").WithUsage(tokUsage(20, 0))
+	emptyRetry.Turn = 2
+	fake := &infraFake{
+		runScript:   map[string][]Outcome{"a": {failed}},
+		retryScript: map[string][]Outcome{"a": {emptyRetry}},
+	}
+	cfg := infraConfig(t, fake, fakeResolver{})
+	script := `def main():
+    return agent("review", model="m", label="a", schema={"type": "object", "properties": {"verdict": {"type": "string"}}})
+`
+	res, err := runScript(t, cfg, script, "")
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	// The retry turn finished empty: its own text fails the schema check, the
+	// one correction runs and also fails validation, and the call settles
+	// schema_null — the failed turn's valid block is never returned.
+	if string(res) != "null" {
+		t.Errorf("result %s, want null (schema_null), not the failed turn's block", res)
+	}
+	settle := settlesOf(readJournal(t, cfg.RunDir))[0]
+	if settle.Status != StatusSchemaNull {
+		t.Errorf("settle status = %s, want schema_null (the correction ran on the retry turn's own text)", settle.Status)
+	}
+	if strings.Contains(settle.Error, "approve") {
+		t.Errorf("settle error %q leaks the failed turn's block", settle.Error)
+	}
+}
+
+// TestInfraRetryPlainRetryTextStable: a plain retry returns the retry turn's
+// own text, identically when witnessed live and when collected after a crash
+// reattachment — the failed turn's partial text never prefixes the result.
+func TestInfraRetryPlainRetryTextStable(t *testing.T) {
+	t.Parallel()
+
+	newFake := func() *infraFake {
+		failed := Failed("partial one", "run-a", "provider_error (HTTP 500): high demand (herder run run-a)").WithUsage(tokUsage(10, 0))
+		failed.Turn = 1
+		failed.RetryableInfra = true
+		failed.ResumableSession = true
+		retried := OK("retried report", "run-a").WithUsage(tokUsage(20, 0))
+		retried.Turn = 2
+		return &infraFake{
+			runScript:   map[string][]Outcome{"a": {failed}},
+			retryScript: map[string][]Outcome{"a": {retried}},
+		}
+	}
+	// Live: the retry turn is witnessed in the same invocation.
+	live := newFake()
+	cfg := infraConfig(t, live, fakeResolver{})
+	res, err := runScript(t, cfg, oneAgentLabelScript, "")
+	if err != nil {
+		t.Fatalf("live run: %v", err)
+	}
+	if string(res) != `"retried report"` {
+		t.Errorf("live result %s, want the retry turn's own text", res)
+	}
+
+	// Crash during the retry launch, then resume: the re-attached run collects
+	// the recovered turn-2 outcome and must return the same text.
+	crashed := newFake()
+	crashed.retryErr = map[string]error{"a": errors.New("simulated crash during the retry launch")}
+	cfg2 := infraConfig(t, crashed, fakeResolver{})
+	if _, err := runScript(t, cfg2, oneAgentLabelScript, ""); err == nil {
+		t.Fatal("first run error = nil, want the simulated crash")
+	}
+	recovered := OK("retried report", "run-a").WithUsage(tokUsage(30, 0)) // turns 1..2 summed
+	recovered.Turn = 2
+	crashed.recovered = map[string]Outcome{"a": recovered}
+	crashed.retryErr = nil
+	crashed.retryScript = nil
+	res2, err := runScript(t, cfg2, oneAgentLabelScript, "")
+	if err != nil {
+		t.Fatalf("resume run: %v", err)
+	}
+	if string(res2) != string(res) {
+		t.Errorf("resumed result %s, want the same %s as the live run", res2, res)
+	}
+}
+
+// TestInfraRetryBackoffCrossesFloor: a proposed backoff that would leave less
+// than the deadline floor blocks the retry before any sleep. The backoff is
+// computed once, the floor check runs before sleeping, and the failed turn's
+// spend stays durable through the admission.
+func TestInfraRetryBackoffCrossesFloor(t *testing.T) {
+	t.Parallel()
+
+	fake := &infraFake{runScript: map[string][]Outcome{"a": {retryableFail("a", 1, tokUsage(10, 0))}}}
+	cfg := infraConfig(t, fake, fakeResolver{})
+	cfg.CallDeadline = 10 * time.Second
+	cfg.InfraRetryMinDeadline = 5 * time.Second
+	backoffCalls := 0
+	cfg.InfraRetryBackoff = func(retry int, retryAfter time.Duration) time.Duration {
+		backoffCalls++
+		return 8 * time.Second // remaining ~10s minus 8s leaves ~2s, under the 5s floor
+	}
+	start := time.Now()
+	_, err := runScript(t, cfg, oneAgentLabelScript, "")
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("run took %s, want no real backoff sleep", elapsed)
+	}
+	if backoffCalls != 1 {
+		t.Errorf("backoff calls = %d, want 1 (computed once, before the floor check)", backoffCalls)
+	}
+	if got := fake.numRetryCalls(); got != 0 {
+		t.Errorf("retry calls = %d, want 0 (the proposed backoff crosses the floor)", got)
+	}
+	settle := settlesOf(readJournal(t, cfg.RunDir))[0]
+	if settle.Status != StatusFailed {
+		t.Errorf("settle status = %s, want failed", settle.Status)
+	}
+	tus := turnUsageLines(t, cfg.RunDir, settle.Key)
+	if len(tus) != 1 || tus[0].Usage == nil || *tus[0].Usage.InputTokens != 10 {
+		t.Errorf("turn_usage lines = %+v, want the failed turn's durable 10 tokens", tus)
+	}
+}
+
+// TestInfraRetrySiblingStopDuringBackoff: with Cap 1, a sibling that settles
+// unresolved while the failed call backs off latches the workflow stop; the
+// backing-off call must never launch its retry, whichever layer catches the
+// stop (the sleep watch, the slot re-acquisition, or the post-backoff
+// re-admission).
+func TestInfraRetrySiblingStopDuringBackoff(t *testing.T) {
+	t.Parallel()
+
+	inBackoff := make(chan struct{})
+	releaseBackoff := make(chan struct{})
+	limiter := &gateLimiter{withhold: "mb"}
+	fake := &infraFake{
+		runScript: map[string][]Outcome{
+			"a": {retryableFail("a", 1, tokUsage(10, 0))},
+			"b": {Unresolved("partial b", "run-b")},
+		},
+		retryScript: map[string][]Outcome{
+			"a": {func() Outcome {
+				out := OK("a retried", "run-a").WithUsage(tokUsage(10, 0))
+				out.Turn = 2
+				return out
+			}()},
+		},
+	}
+	cfg := infraConfig(t, fake, fakeResolver{})
+	cfg.Cap = 1
+	cfg.Limiter = limiter
+	cfg.InfraRetryBackoff = func(retry int, retryAfter time.Duration) time.Duration {
+		close(inBackoff)
+		<-releaseBackoff
+		return 0
+	}
+	script := `def main():
+    return parallel([
+        lambda: agent("a task", model="ma", label="a"),
+        lambda: agent("b task", model="mb", label="b"),
+    ])
+`
+	done := make(chan error, 1)
+	finished := make(chan struct{})
+	go func() {
+		_, err := runScript(t, cfg, script, "")
+		done <- err
+		close(finished)
+	}()
+	<-inBackoff
+	// B was withheld on its model slot until now; with A's cap slot dropped
+	// for the backoff, B dispatches and settles unresolved, latching the stop.
+	limiter.grantAccess()
+	waitForCondition(t, finished, "sibling b to settle during a's backoff", func() bool {
+		return countSettles(cfg.RunDir) >= 1
+	})
+	close(releaseBackoff)
+	if err := <-done; err == nil {
+		t.Fatal("run error = nil, want the workflow stop from b's unresolved settle")
+	}
+	if got := fake.numRetryCalls(); got != 0 {
+		t.Errorf("retry calls = %d, want 0 (the latched stop blocks the retry)", got)
+	}
+}
+
+// TestInfraRetrySiblingSpendDuringBackoff: a sibling's actual settle during
+// the backoff pushes the run tally over the budget; the post-backoff
+// re-admission refuses the retry under r.mu even though the first admission
+// passed, so the retry never launches and the attempt stays open.
+func TestInfraRetrySiblingSpendDuringBackoff(t *testing.T) {
+	t.Parallel()
+
+	inBackoff := make(chan struct{})
+	releaseBackoff := make(chan struct{})
+	limiter := &gateLimiter{withhold: "mb"}
+	fake := &infraFake{
+		runScript: map[string][]Outcome{
+			"a": {retryableFail("a", 1, tokUsage(10, 0))},
+			"b": {func() Outcome {
+				out := OK("b report", "run-b").WithUsage(tokUsage(20, 0))
+				out.Turn = 1
+				return out
+			}()},
+		},
+		retryScript: map[string][]Outcome{
+			"a": {func() Outcome {
+				out := OK("a retried", "run-a").WithUsage(tokUsage(10, 0))
+				out.Turn = 2
+				return out
+			}()},
+		},
+	}
+	cfg := infraConfig(t, fake, fakeResolver{})
+	cfg.MaxTokens = 25
+	cfg.Limiter = limiter
+	cfg.InfraRetryBackoff = func(retry int, retryAfter time.Duration) time.Duration {
+		close(inBackoff)
+		<-releaseBackoff
+		return 0
+	}
+	script := `def main():
+    return parallel([
+        lambda: agent("a task", model="ma", label="a"),
+        lambda: agent("b task", model="mb", label="b"),
+    ])
+`
+	done := make(chan error, 1)
+	finished := make(chan struct{})
+	go func() {
+		_, err := runScript(t, cfg, script, "")
+		done <- err
+		close(finished)
+	}()
+	<-inBackoff
+	// B was withheld until A was admitted and paused; it now dispatches and
+	// settles 20 tokens, pushing the tally (A's durable 10 + B's 20) over the
+	// --max-tokens 25 budget while A sleeps.
+	limiter.grantAccess()
+	waitForCondition(t, finished, "sibling b to settle during a's backoff", func() bool {
+		return countSettles(cfg.RunDir) >= 1
+	})
+	close(releaseBackoff)
+	err := <-done
+	if err == nil {
+		t.Fatal("run error = nil, want the budget refusal")
+	}
+	if !strings.Contains(err.Error(), "refusing the infra retry") {
+		t.Errorf("run error %q, want it to name the refused infra retry", err)
+	}
+	if got := fake.numRetryCalls(); got != 0 {
+		t.Errorf("retry calls = %d, want 0 (the re-admission refuses)", got)
+	}
+	// The attempt stays open: only b settled, and a's failed-turn spend is
+	// durable as a turn_usage placeholder.
+	lines := readJournal(t, cfg.RunDir)
+	settles := settlesOf(lines)
+	if len(settles) != 1 || settles[0].Status != StatusOK {
+		t.Errorf("settles = %+v, want only b's ok settle (a's attempt stays open)", settles)
+	}
+	if got := len(turnUsageLines(t, cfg.RunDir, dispatchesOf(lines)[0].Key)); got < 1 {
+		t.Errorf("turn_usage lines = %d, want a's durable failed-turn spend", got)
 	}
 }

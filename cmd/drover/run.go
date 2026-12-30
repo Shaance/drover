@@ -590,9 +590,9 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 }
 
 // routeRekeyNotice warns on stderr when new --route flags changed the
-// resolved route of a model alias that already has settled ok calls: the call
-// key hashes the route (executor, model, profile, effort), so those calls
-// re-run under a new key instead of replaying. Best-effort only: an
+// resolved route of a model alias that already has terminally settled calls:
+// the call key hashes the route (executor, model, profile, effort), so those
+// calls re-run under a new key instead of replaying. Best-effort only: an
 // unreadable snapshot or journal stays silent, and aliases are visited in
 // sorted order so the output is deterministic. The caller holds the run lock
 // and m still carries the pre-override snapshot.
@@ -624,11 +624,15 @@ func routeRekeyNotice(stderr io.Writer, m *meta, table *routes.Table, runDir str
 			o.Effort == n.Effort && string(o.Efforts) == string(n.Efforts) {
 			continue
 		}
-		// Count the settled ok calls that resolved through the old route;
-		// an effort-pinned entry matches only calls at that effort.
+		// Count the terminally settled calls that resolved through the old
+		// route and would re-key under the new one. A call whose resolved
+		// route already matches the new entry — effective effort included —
+		// keeps its key and replays, so it is skipped.
 		count := 0
 		for _, cs := range states {
-			if cs.Status != engine.StatusOK {
+			switch cs.Status {
+			case engine.StatusOK, engine.StatusSchemaNull, engine.StatusVerifyFailed:
+			default:
 				continue
 			}
 			if cs.Route.Executor != o.Executor || cs.Route.Model != o.Model || cs.Route.Profile != o.Profile {
@@ -637,12 +641,69 @@ func routeRekeyNotice(stderr io.Writer, m *meta, table *routes.Table, runDir str
 			if o.Effort != "" && cs.Route.Effort != o.Effort {
 				continue
 			}
+			if !settledRouteRekeys(cs.Route, o, n) {
+				continue
+			}
 			count++
 		}
-		if count > 0 {
-			fmt.Fprintf(stderr, "drover: --route override changes key for %d settled call(s) on %s; they will re-run\n", count, alias)
+		if count == 0 {
+			continue
+		}
+		// The journal records a call's resolved route, never the requested
+		// alias: when another alias shared the old target, the count may
+		// include calls that replay under their own unchanged alias, so the
+		// warning phrases them as potential reruns.
+		verb := "will re-run"
+		if sharedRouteTarget(oldSnap, alias, o) {
+			verb = "may re-run"
+		}
+		fmt.Fprintf(stderr, "drover: --route override changes key for %d settled call(s) on %s; they %s\n", count, alias, verb)
+	}
+}
+
+// settledRouteRekeys reports whether a terminally settled call whose resolved
+// route is cs re-keys under the alias's new snapshot entry n, given the old
+// entry o it settled through. The journal records only the resolved route,
+// never the requested effort, so the effort comparison recovers it through
+// the old entry's rule: a new @effort pin re-keys unless it equals the
+// resolved effort; an unpinned new entry passes the requested effort through,
+// which equals the resolved effort exactly when the old rule did too (no pin
+// and no efforts map). An old efforts map may have remapped the request, so
+// the call is counted and the best-effort warning fires.
+func settledRouteRekeys(cs engine.Route, o, n routes.SnapshotEntry) bool {
+	if cs.Executor == n.Executor && cs.Model == n.Model && cs.Profile == n.Profile {
+		if n.Effort != "" {
+			return cs.Effort != n.Effort
+		}
+		if o.Effort == "" && passThroughEfforts(o.Efforts) {
+			return false
 		}
 	}
+	return true
+}
+
+// passThroughEfforts reports whether a snapshot entry's efforts rule passes
+// the requested effort through unchanged: absent (flag entries, routes
+// without a map) or a presets list. An efforts map (a JSON object) may remap
+// the request to a different executor effort.
+func passThroughEfforts(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	return trimmed == "" || strings.HasPrefix(trimmed, "[")
+}
+
+// sharedRouteTarget reports whether another alias in the old snapshot resolved
+// to the same executor/model/profile target as o, making the settled-call
+// count for this alias ambiguous.
+func sharedRouteTarget(snap map[string]routes.SnapshotEntry, alias string, o routes.SnapshotEntry) bool {
+	for other, e := range snap {
+		if other == alias {
+			continue
+		}
+		if e.Executor == o.Executor && e.Model == o.Model && e.Profile == o.Profile {
+			return true
+		}
+	}
+	return false
 }
 
 // engineFor builds the herder backend and the engine config. startAndExecute

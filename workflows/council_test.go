@@ -1198,8 +1198,8 @@ func TestCouncilCheckMode(t *testing.T) {
 func councilIncompleteArgs() string {
 	return argsJSON("src/a.go", `, "check": true`,
 		memberJSON("opus", "max", "Reviewer", "anthropic"),
-		memberJSON("astra", "high", "Reviewer", "openai"),
-		memberJSON("neon", "medium", "Reviewer", "google"))
+		memberJSON("model-a", "high", "Reviewer", "openai"),
+		memberJSON("model-b", "medium", "Reviewer", "google"))
 }
 
 // councilIncompleteReports answers all three members and every check batch
@@ -1207,13 +1207,13 @@ func councilIncompleteArgs() string {
 // the smallest-queue picker).
 func councilIncompleteReports() map[string]string {
 	return map[string]string{
-		"opus":  reviewReport("changes_requested", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:1", "Blocking P1", true)),
-		"astra": reviewReport("block", 1, 0, 0, findingJSON("F1", "P0", "src/a.go:2", "Critical P0", true)),
-		"neon":  reviewReport("changes_requested", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:3", "Blocking P1", true)),
-		// C1 (opus P1) -> astra; C2 (astra P0) -> opus + neon; C3 (neon P1) -> opus.
-		"check:opus:b1":  checkReport(checkResultJSON("C2", "upheld", true, "evC2"), checkResultJSON("C3", "upheld", true, "evC3")),
-		"check:astra:b1": checkReport(checkResultJSON("C1", "upheld", true, "evC1")),
-		"check:neon:b1":  checkReport(checkResultJSON("C2", "upheld", true, "evC2")),
+		"opus":    reviewReport("changes_requested", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:1", "Blocking P1", true)),
+		"model-a": reviewReport("block", 1, 0, 0, findingJSON("F1", "P0", "src/a.go:2", "Critical P0", true)),
+		"model-b": reviewReport("changes_requested", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:3", "Blocking P1", true)),
+		// C1 (opus P1) -> model-a; C2 (model-a P0) -> opus + model-b; C3 (model-b P1) -> opus.
+		"check:opus:b1":    checkReport(checkResultJSON("C2", "upheld", true, "evC2"), checkResultJSON("C3", "upheld", true, "evC3")),
+		"check:model-a:b1": checkReport(checkResultJSON("C1", "upheld", true, "evC1")),
+		"check:model-b:b1": checkReport(checkResultJSON("C2", "upheld", true, "evC2")),
 	}
 }
 
@@ -1221,7 +1221,7 @@ func councilIncompleteReports() map[string]string {
 // reviewers returns None, the check phase is skipped entirely — zero checker
 // calls against a half-finished roster — and the gate stays incomplete.
 func TestCouncilIncompleteReviewSkipsCheck(t *testing.T) {
-	statuses := map[string]engine.Status{"neon": engine.StatusFailed}
+	statuses := map[string]engine.Status{"model-b": engine.StatusFailed}
 	h := newHarness(t, councilIncompleteArgs(), councilIncompleteReports(), nil, statuses)
 	res := decodeResult(t, h.run())
 
@@ -1235,7 +1235,7 @@ func TestCouncilIncompleteReviewSkipsCheck(t *testing.T) {
 		t.Errorf("gate status %q, want incomplete", res.Gate.Status)
 	}
 	for i, m := range res.Members {
-		if m.Model == "neon" {
+		if m.Model == "model-b" {
 			if m.Status != "review_incomplete" || m.Verdict != "" {
 				t.Errorf("member %d = %+v, want review_incomplete without verdict", i, m)
 			}
@@ -1274,8 +1274,8 @@ func TestCouncilResumeAfterReviewerRecovers(t *testing.T) {
 		t.Fatalf("baseline check calls = %v, want 3 batches", wantCheckPaths)
 	}
 
-	// Run 1: neon fails; the check phase never runs.
-	statuses := map[string]engine.Status{"neon": engine.StatusFailed}
+	// Run 1: model-b fails; the check phase never runs.
+	statuses := map[string]engine.Status{"model-b": engine.StatusFailed}
 	h := newHarness(t, councilIncompleteArgs(), councilIncompleteReports(), nil, statuses)
 	res1 := decodeResult(t, h.run())
 	if n := h.checkCallCount(); n != 0 {
@@ -1285,8 +1285,8 @@ func TestCouncilResumeAfterReviewerRecovers(t *testing.T) {
 		t.Fatalf("run 1 gate status %q, want incomplete", res1.Gate.Status)
 	}
 
-	// neon recovers: check calls now clear the journal-less check slots.
-	delete(h.fake.statuses, "neon")
+	// model-b recovers: check calls now clear the journal-less check slots.
+	delete(h.fake.statuses, "model-b")
 	reviewCallsBefore := len(h.fake.calls)
 	res2 := decodeResult(t, h.resume())
 	if n := h.checkCallCount(); n != 3 {
@@ -1294,7 +1294,7 @@ func TestCouncilResumeAfterReviewerRecovers(t *testing.T) {
 	}
 	var resumeReview, resumeCheck []engine.Call
 	for _, c := range h.fake.calls {
-		if c.Options.Label == "neon" {
+		if c.Options.Label == "model-b" {
 			resumeReview = append(resumeReview, c)
 		}
 		if strings.HasPrefix(c.Options.Label, "check:") {
@@ -1302,7 +1302,7 @@ func TestCouncilResumeAfterReviewerRecovers(t *testing.T) {
 		}
 	}
 	if len(resumeReview) != 1 {
-		t.Fatalf("resume re-dispatched %d review calls (%v), want only neon's retry", len(resumeReview), h.fake.calls[reviewCallsBefore:])
+		t.Fatalf("resume re-dispatched %d review calls (%v), want only model-b's retry", len(resumeReview), h.fake.calls[reviewCallsBefore:])
 	}
 	// The recovered reviewer fills its own fixed review slot, not a shifted one.
 	if resumeReview[0].Path != "main/parallel0[2]/agent0" {
@@ -1336,10 +1336,10 @@ func TestCouncilResumeAfterReviewerRecovers(t *testing.T) {
 // runs on the answers that arrived and the gate still stays incomplete.
 func TestCouncilTerminalIncompleteKeepsCheck(t *testing.T) {
 	reports := map[string]string{
-		"opus":           reviewReport("changes_requested", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:1", "Blocking P1", true)),
-		"astra":          reviewReport("review_incomplete", 0, 0, 0),
-		"neon":           reviewReport("approve", 0, 0, 0),
-		"check:astra:b1": checkReport(checkResultJSON("C1", "upheld", true, "evC1")),
+		"opus":             reviewReport("changes_requested", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:1", "Blocking P1", true)),
+		"model-a":          reviewReport("review_incomplete", 0, 0, 0),
+		"model-b":          reviewReport("approve", 0, 0, 0),
+		"check:model-a:b1": checkReport(checkResultJSON("C1", "upheld", true, "evC1")),
 	}
 	h := newHarness(t, councilIncompleteArgs(), reports, nil, nil)
 	res := decodeResult(t, h.run())

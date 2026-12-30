@@ -35,6 +35,7 @@
 #          "synthesis": <value or None>}
 # status is "ok", or "incomplete" when the task returned no value; artifact
 # is null when no artifact was configured.
+load("@drover/lib", "check_name")
 
 def task_prompt(t):
     prompt = t["prompt"]
@@ -113,6 +114,8 @@ def _flat_tasks():
     model = args.get("model")
     models = args.get("models")
     effort = args.get("effort")
+    if effort != None and type(effort) != "string":
+        fail("swarm: args.effort must be a string")
     if model != None and models != None:
         fail("swarm: specify either model or models, not both")
     if models != None:
@@ -141,8 +144,6 @@ def _flat_tasks():
         return out
     if model != None and (type(model) != "string" or not model):
         fail("swarm: args.model must be a non-empty model name string")
-    if effort != None and type(effort) != "string":
-        fail("swarm: args.effort must be a string")
     t = {"id": label, "prompt": prompt}
     if model != None:
         t["model"] = model
@@ -199,6 +200,7 @@ def main():
     for t in tasks:
         if not t.get("id") or not t.get("prompt"):
             fail("swarm: every task needs id and prompt")
+        check_name("swarm", "task id", t["id"])
         if t.get("model"):
             model = t["model"]
             effort = t.get("effort") or default_effort

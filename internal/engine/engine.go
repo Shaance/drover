@@ -315,13 +315,16 @@ type Config struct {
 	MaxInfraRetries int
 	// CallDeadline is the per-call deadline counted from the attempt's
 	// journaled dispatch time, the same value the backend counts its waits
-	// from. The infra retry launches only when the remaining deadline still
-	// covers InfraRetryMinDeadline. 0 means no deadline is configured and
-	// the floor check is skipped.
+	// from. The infra retry launches only when the remaining deadline covers
+	// InfraRetryMinDeadline both before and after the proposed backoff, and
+	// re-checks the floor after the backoff sleep. 0 means no deadline is
+	// configured and the floor check is skipped.
 	CallDeadline time.Duration
 	// InfraRetryMinDeadline is the minimum remaining call deadline required
-	// to launch an infra retry; <= 0 defaults to 2 minutes. Tests override it
-	// for fast deterministic runs.
+	// to launch an infra retry, checked before the backoff sleep (remaining
+	// minus the proposed backoff must still cover it) and again after the
+	// sleep before the retry turn launches; <= 0 defaults to 2 minutes.
+	// Tests override it for fast deterministic runs.
 	InfraRetryMinDeadline time.Duration
 	// InfraRetryBackoff returns the backoff to sleep before retry number
 	// retry (1-based) after an outcome whose RetryAfter was retryAfter. Nil

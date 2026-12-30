@@ -263,8 +263,10 @@ func (b *Backend) verifyDirect(ctx context.Context, call engine.DirectCall, laun
 		if v, ok := reusableVerification(st.Run.Verifications, turn, call.Direct.Checks(), worktree); ok {
 			// Prefer the status reply's own attempt usage (PR B), matching
 			// the fresh-verify path; fall back to the writer's report-time
-			// spend when the reply carries none (Herder 0.14.0).
-			usage := usageForTurn(st.Run.AttemptUsage, turn)
+			// spend when the reply carries none (Herder 0.14.0). A launch
+			// recovering a /retry<k> turn reads the summed spend so prior
+			// turns are never overwritten by the recovered turn's delta.
+			usage := attemptUsageFor(launch, st.Run.AttemptUsage, turn)
 			if usage == nil {
 				usage = writerUsage
 			}
@@ -347,8 +349,9 @@ func (b *Backend) verifyDirect(ctx context.Context, call engine.DirectCall, laun
 		return engine.DirectOutcome{}, fmt.Errorf("herder verify %s recorded different check commands than this call requested; the attempt stays open", runID)
 	}
 	// The verify reply's own attempt_usage (PR B) wins over the writer
-	// turn's report-time spend; either may be absent (Herder 0.14.0).
-	usage := usageForTurn(reply.Run.AttemptUsage, turn)
+	// turn's report-time spend; either may be absent (Herder 0.14.0). A
+	// launch recovering a /retry<k> turn reads the summed spend.
+	usage := attemptUsageFor(launch, reply.Run.AttemptUsage, turn)
 	if usage == nil {
 		usage = writerUsage
 	}

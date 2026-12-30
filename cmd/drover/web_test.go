@@ -1561,3 +1561,95 @@ func TestWebTailLinesFallbackHTTP(t *testing.T) {
 		t.Errorf("lines = %v, want the raw lines kept alongside events", tr.Lines)
 	}
 }
+
+// TestWebTailEmptyEventsAuthoritative: a modern herder that answers an
+// explicit "events": [] with hooks_hidden > 0 is authoritative: the raw
+// lines are NOT re-parsed into events and hooks_hidden is not overwritten.
+func TestWebTailEmptyEventsAuthoritative(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	sc := herdertest.Scenario{Rules: []herdertest.Rule{{
+		Cmd:   "status",
+		Match: map[string]string{"run": "h-empty-events"},
+		Envelope: json.RawMessage(`{"ok":true,"data":{"tail":{"lines":[` +
+			`"{\"type\":\"effect\",\"title\":\"file_system.bash\",\"detail\":{\"display\":{\"summary\":\"bash: make\"}}}"` +
+			`],"events":[],"hooks_hidden":2}},"error":null}`),
+	}}}
+	t.Setenv("DROVER_STUB_SCENARIO", herdertest.WriteScenario(t, t.TempDir(), sc))
+	webCraftRun(t, e, "run-empty-ev", &meta{Status: "running", ScriptName: "w.star", Repo: e.repo},
+		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k1","path":"main/a0","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"r1"}`,
+		obsSettle("k1", "main/a0", "2026-01-01T00:01:00Z", 1, "ok", "h-empty-events", ""),
+	)
+	srv := webTestServer(t, e)
+	code, _, body := webGet(t, srv, "/api/runs/run-empty-ev/calls/h-empty-events/tail?lines=120")
+	if code != 200 {
+		t.Fatalf("tail: status %d\n%s", code, body)
+	}
+	var tr tailResponse
+	if err := json.Unmarshal(body, &tr); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if tr.NoStream {
+		t.Fatalf("authoritative empty events reported no_stream: %+v", tr)
+	}
+	if len(tr.Events) != 0 {
+		t.Errorf("events = %+v, want none: the explicit empty list is authoritative, lines must not be re-parsed", tr.Events)
+	}
+	if tr.HooksHidden != 2 {
+		t.Errorf("hooks_hidden = %d, want the herder-reported 2 (not overwritten by a lines fallback)", tr.HooksHidden)
+	}
+	if len(tr.Lines) != 1 {
+		t.Errorf("lines = %v, want the raw line preserved for the Raw JSONL view", tr.Lines)
+	}
+}
+
+// TestWebTailMessageContentLines: a full legacy message line carrying its
+// text in content parts keeps that text (the kind-word passthrough must not
+// drop it), and its truncated twin recovers the same text via quoted-field
+// extraction.
+func TestWebTailMessageContentLines(t *testing.T) {
+	lines := []string{
+		// Complete legacy message line: valid JSON, text in content parts.
+		`{"id":"assistant-1","createdAt":1796738451320,"generationStatus":"completed","type":"message","role":"assistant","content":[{"type":"text","text":"Full message text."}]}`,
+		// The same shape cut mid-value by herder's 500-character tail cap.
+		`{"id":"assistant-1","createdAt":1796738451320,"generationStatus":"completed","type":"message","role":"assistant","content":[{"type":"text","text":"Truncated message text`,
+	}
+	events, hooksHidden := parseTailLines(lines)
+	if hooksHidden != 0 {
+		t.Errorf("hooks_hidden = %d, want 0", hooksHidden)
+	}
+	if len(events) != 2 {
+		t.Fatalf("got %d events, want one per line", len(events))
+	}
+	for i, want := range []string{"Full message text.", "Truncated message text"} {
+		if ev := events[i]; ev.Kind != "message" || ev.Summary != want {
+			t.Errorf("event %d = %+v, want kind=message summary=%q", i, ev, want)
+		}
+	}
+	if ev := events[0]; ev.Status != "ok" {
+		t.Errorf("complete message status = %q, want ok from generationStatus completed", ev.Status)
+	}
+}
+
+// TestWebTailTruncatedNumericExitCode: a truncated item.completed line whose
+// exit_code is a bare JSON number (not a quoted string) still marks the step
+// failed, while a zero code stays a clean tool step.
+func TestWebTailTruncatedNumericExitCode(t *testing.T) {
+	lines := []string{
+		`{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"go test ./...","exit_code":1`,
+		`{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"go build ./...","exit_code":0`,
+		`{"type":"item.completed","item":{"id":"item_3","type":"command_execution","command":"make lint","exit_code":"2"}`,
+	}
+	events, _ := parseTailLines(lines)
+	if len(events) != 3 {
+		t.Fatalf("got %d events, want one per line", len(events))
+	}
+	if ev := events[0]; ev.Kind != "error" || ev.Status != "error" {
+		t.Errorf("numeric exit_code 1 = %+v, want kind=error status=error", ev)
+	}
+	if ev := events[1]; ev.Kind == "error" || ev.Status == "error" {
+		t.Errorf("numeric exit_code 0 = %+v, want a clean tool step", ev)
+	}
+	if ev := events[2]; ev.Kind != "error" || ev.Status != "error" {
+		t.Errorf("string exit_code 2 = %+v, want kind=error status=error", ev)
+	}
+}

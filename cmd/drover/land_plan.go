@@ -379,8 +379,11 @@ func composeLand(ctx context.Context, m *meta, base string, target *checkout.Tar
 
 // readPacketCommitMessages reads the optional per-packet commit_message values
 // from the run's args.json (packets[].commit_message, matched by packet id).
-// Like shipResultSupersession, an absent or unreadable args.json yields an
-// empty map: the message is display-only and never gates the landing.
+// A flat single-packet one-liner saves no packets list, so its top-level
+// commit_message is keyed by the flat id (default "packet"), matching the
+// workflow's own normalization. Like shipResultSupersession, an absent or
+// unreadable args.json yields an empty map: the message is display-only and
+// never gates the landing.
 func readPacketCommitMessages(runDir string) map[string]string {
 	out := map[string]string{}
 	data, err := os.ReadFile(filepath.Join(runDir, "args.json"))
@@ -392,6 +395,8 @@ func readPacketCommitMessages(runDir string) map[string]string {
 			ID            string `json:"id"`
 			CommitMessage string `json:"commit_message"`
 		} `json:"packets"`
+		ID            string `json:"id"`
+		CommitMessage string `json:"commit_message"`
 	}
 	if json.Unmarshal(data, &args) != nil {
 		return out
@@ -400,6 +405,13 @@ func readPacketCommitMessages(runDir string) map[string]string {
 		if p.ID != "" && strings.TrimSpace(p.CommitMessage) != "" {
 			out[p.ID] = p.CommitMessage
 		}
+	}
+	if args.Packets == nil && strings.TrimSpace(args.CommitMessage) != "" {
+		id := args.ID
+		if id == "" {
+			id = "packet"
+		}
+		out[id] = args.CommitMessage
 	}
 	return out
 }

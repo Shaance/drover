@@ -531,11 +531,11 @@ func TestSwarmFlatPrompt(t *testing.T) {
 
 	// An explicit id/model/effort overrides every default.
 	h = newScriptRun(t, "swarm.star",
-		`{"default_model": "opus", "default_effort": "high", "prompt": "Audit.", "id": "auth", "model": "astra", "effort": "max"}`,
+		`{"default_model": "opus", "default_effort": "high", "prompt": "Audit.", "id": "auth", "model": "model-a", "effort": "max"}`,
 		map[string]string{"auth": "Auth audit.\n"}, nil, nil)
 	h.run()
-	if c := callByLabel(h.fake.calls)["auth"].Options; c.Model != "astra" || c.Effort != "max" {
-		t.Errorf("explicit flat overrides: model %q effort %q, want astra max", c.Model, c.Effort)
+	if c := callByLabel(h.fake.calls)["auth"].Options; c.Model != "model-a" || c.Effort != "max" {
+		t.Errorf("explicit flat overrides: model %q effort %q, want model-a max", c.Model, c.Effort)
 	}
 }
 
@@ -617,6 +617,7 @@ func TestSwarmFlatValidation(t *testing.T) {
 		{"non-string model", `{"prompt": "A.", "model": 2}`, "swarm: args.model must be a non-empty model name string"},
 		{"empty model", `{"prompt": "A.", "model": ""}`, "swarm: args.model must be a non-empty model name string"},
 		{"non-string effort", `{"prompt": "A.", "model": "m", "effort": 2}`, "swarm: args.effort must be a string"},
+		{"non-string effort with models", `{"prompt": "A.", "models": ["m"], "effort": 2}`, "swarm: args.effort must be a string"},
 		{"model and models", `{"prompt": "A.", "model": "m", "models": ["n"]}`, "swarm: specify either model or models, not both"},
 		{"empty models", `{"prompt": "A.", "models": []}`, "swarm: models must be a non-empty list of model names"},
 		{"non-list models", `{"prompt": "A.", "models": "m"}`, "swarm: models must be a non-empty list of model names"},
@@ -637,6 +638,27 @@ func TestSwarmFlatValidation(t *testing.T) {
 			}
 			if n := len(h.fake.calls); n != 0 {
 				t.Errorf("invalid flat args dispatched %d calls, want 0", n)
+			}
+		})
+	}
+}
+
+// TestSwarmTaskIDPathEscape: a task id that could escape the artifact dir is
+// rejected upfront in both the manifest and the flat one-liner shapes, before
+// any dispatch.
+func TestSwarmTaskIDPathEscape(t *testing.T) {
+	for _, tc := range []struct{ name, argsJSON string }{
+		{"manifest task id", `{"default_model": "opus", "tasks": [{"id": "../escape", "prompt": "A."}]}`},
+		{"flat id", `{"default_model": "opus", "prompt": "A.", "id": "../escape"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newScriptRun(t, "swarm.star", tc.argsJSON, nil, nil, nil)
+			err := h.runErr()
+			if err == nil || !strings.Contains(err.Error(), "forbidden path character") {
+				t.Errorf("err = %v, want the check_name rejection", err)
+			}
+			if n := len(h.fake.calls); n != 0 {
+				t.Errorf("path-escape id dispatched %d calls, want 0", n)
 			}
 		})
 	}

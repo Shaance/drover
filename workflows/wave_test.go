@@ -252,6 +252,12 @@ func TestWaveUpfrontValidation(t *testing.T) {
 		{"duplicate review models", `{"default_model": "opus", "packets": [
 			{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["c"]}
 		], "review": {"members": [{"model": "astra"}, {"model": "astra"}]}}`, "duplicate review member model astra"},
+		{"packet id path escape", `{"default_model": "opus", "packets": [
+			{"id": "../escape", "prompt": "A.", "paths": ["a"], "checks": ["c"]}
+		]}`, "forbidden path character"},
+		{"review member model path escape", `{"default_model": "opus", "packets": [
+			{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["c"]}
+		], "review": {"members": [{"model": "a/b"}]}}`, "forbidden path character"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newWaveRun(t, tc.argsJSON, nil, nil)
@@ -702,7 +708,7 @@ func TestWaveFlatPacket(t *testing.T) {
 		"default_checks": ["make default"],
 		"prompt": "Implement the fee change.",
 		"paths": ["a"],
-		"model": "astra",
+		"model": "model-a",
 		"effort": "max",
 		"ignore_globs": ["*.log"]
 	}`
@@ -728,6 +734,12 @@ func TestWaveFlatPacket(t *testing.T) {
 	}
 	if got := d.Direct.IgnoreGlobs(); len(got) != 1 || got[0] != "*.log" {
 		t.Errorf("ignore_globs %v, want the flat ignore_globs", got)
+	}
+	if d.Route.Model != "model-a" || d.Route.Effort != "max" {
+		t.Errorf("model %q effort %q, want the flat overrides model-a max", d.Route.Model, d.Route.Effort)
+	}
+	if got := d.Direct.Paths(); len(got) != 1 || got[0] != "a" {
+		t.Errorf("paths %v, want the flat paths [a]", got)
 	}
 	// The packet's own checks/id still win over the defaults.
 	argsJSON2 := `{
@@ -765,6 +777,8 @@ func TestWaveFlatValidation(t *testing.T) {
 		{"flat checks with packets", `{"default_model": "opus", "checks": ["c"], "packets": [{"id": "p1", "prompt": "B.", "paths": ["a"], "checks": ["c"]}]}`, "cannot be mixed with packets"},
 		{"flat paths with packets", `{"default_model": "opus", "paths": ["a"], "packets": [{"id": "p1", "prompt": "B.", "paths": ["b"], "checks": ["c"]}]}`, "cannot be mixed with packets"},
 		{"flat commit_message with packets", `{"default_model": "opus", "commit_message": "m", "packets": [{"id": "p1", "prompt": "B.", "paths": ["a"], "checks": ["c"]}]}`, "cannot be mixed with packets"},
+		{"flat ignore_globs with packets", `{"default_model": "opus", "ignore_globs": ["*.log"], "packets": [{"id": "p1", "prompt": "B.", "paths": ["a"], "checks": ["c"]}]}`, "cannot be mixed with packets"},
+		{"flat id path escape", `{"default_model": "opus", "prompt": "A.", "paths": ["a"], "checks": ["c"], "id": "../escape"}`, "forbidden path character"},
 		{"flat prompt with empty packets", `{"default_model": "opus", "prompt": "A.", "paths": ["a"], "checks": ["c"], "packets": []}`, "cannot be mixed with packets"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

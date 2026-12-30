@@ -127,10 +127,44 @@ type reportData struct {
 		// AttemptUsage is Herder PR B's per-turn spend list; absent on
 		// Herder 0.14.0, where every decode stays nil.
 		AttemptUsage []attemptUsage `json:"attempt_usage,omitempty"`
+		// Launch is herder's Launch enum (domain.rs), serde-tagged by
+		// "state": "launched" carries the native session/thread identity an
+		// in-session resume continues, while "failed" carries only a target
+		// and an error — Launch::Failed still names a run ID, so a run ref
+		// alone proves no resumable session.
+		Launch runLaunch `json:"launch,omitempty"`
 	} `json:"run"`
 	Report struct {
 		Content string `json:"content"`
 	} `json:"report"`
+}
+
+// runLaunch decodes data.run.launch (herder's Launch enum, domain.rs,
+// serde-tagged by "state"). Only the "launched" variant carries a native
+// identity; "starting", "accepted", "pending_resume" and "failed" carry none.
+type runLaunch struct {
+	State  string          `json:"state"`
+	Native *nativeIdentity `json:"native,omitempty"`
+}
+
+// nativeIdentity is herder's NativeRecord (domain.rs), serde-tagged by
+// "executor": the session or thread ID an in-session resume continues
+// (claude --resume <session_id>, vibe session_id, codex thread_id). Agy's
+// conversation_id is deliberately not a session/thread identity, keeping agy
+// runs non-resumable as before.
+type nativeIdentity struct {
+	Executor  string `json:"executor"`
+	SessionID string `json:"session_id,omitempty"`
+	ThreadID  string `json:"thread_id,omitempty"`
+}
+
+// resumableSession reports whether the launch confirms a launched run with a
+// native session/thread identity an in-session resume can continue.
+func (l runLaunch) resumableSession() bool {
+	if l.State != "launched" || l.Native == nil {
+		return false
+	}
+	return l.Native.SessionID != "" || l.Native.ThreadID != ""
 }
 
 // attemptUsage is one data.run.attempt_usage entry (Herder PR B): the turn
@@ -140,6 +174,18 @@ type reportData struct {
 type attemptUsage struct {
 	Attempt int `json:"attempt"`
 	engine.Usage
+}
+
+// attemptUsageFor reads a reply's per-turn spend for one attempt turn: the
+// cumulative sum over turns 1..=turn when the launch is recovering a turn
+// this invocation did not witness (launch.sumUsage), the turn's own delta
+// otherwise. Nil when the reply carries no attempt_usage at all, so the
+// caller's report-time fallback still applies.
+func attemptUsageFor(launch launchReply, entries []attemptUsage, turn int) *engine.Usage {
+	if launch.sumUsage {
+		return sumAttemptUsage(entries, turn)
+	}
+	return usageForTurn(entries, turn)
 }
 
 // usageForTurn returns the entry naming turn as an engine.Usage, nil when

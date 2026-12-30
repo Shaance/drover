@@ -783,12 +783,12 @@ func TestShipFlatPacket(t *testing.T) {
 		"prompt": "Implement the fee change.",
 		"paths": ["a"],
 		"checks": ["make a"],
-		"model": "astra",
+		"model": "model-a",
 		"id": "flatpkt",
-		"review": {"members": [{"model": "neon", "role": "Reviewer"}]}
+		"review": {"members": [{"model": "model-b", "role": "Reviewer"}]}
 	}`
 	outcomes := map[string]engine.DirectOutcome{"flatpkt": shipOk("run-p1", "/wt/p1", "a/x.go")}
-	reports := map[string]string{"review-flatpkt-neon": shipReviewReport("approve")}
+	reports := map[string]string{"review-flatpkt-model-b": shipReviewReport("approve")}
 	h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
 	res := decodeShip(t, h.run())
 	if strings.Join(res.Ready, ",") != "flatpkt" || len(res.Blocked) != 0 {
@@ -801,16 +801,23 @@ func TestShipFlatPacket(t *testing.T) {
 	if got := d.Direct.Checks(); len(got) != 1 || got[0] != "make a" {
 		t.Errorf("checks %v, want the flat checks", got)
 	}
+	if d.Route.Model != "model-a" || d.Route.Effort != "high" {
+		t.Errorf("model %q effort %q, want the flat model override model-a and the default effort high", d.Route.Model, d.Route.Effort)
+	}
+	if got := d.Direct.Paths(); len(got) != 1 || got[0] != "a" {
+		t.Errorf("paths %v, want the flat paths [a]", got)
+	}
 	// Flat keys mixed with packets fail before any dispatch.
 	for _, tc := range []struct{ name, argsJSON, want string }{
-		{"prompt mixes", `{"default_model": "opus", "prompt": "A.", "packets": [{"id": "p1", "prompt": "B.", "paths": ["a"], "checks": ["c"]}], "review": {"members": [{"model": "neon"}]}}`, "cannot be mixed with packets"},
-		{"paths mixes", `{"default_model": "opus", "paths": ["a"], "packets": [{"id": "p1", "prompt": "B.", "paths": ["a"], "checks": ["c"]}], "review": {"members": [{"model": "neon"}]}}`, "cannot be mixed with packets"},
-		{"id mixes", `{"default_model": "opus", "id": "x", "packets": [{"id": "p1", "prompt": "B.", "paths": ["a"], "checks": ["c"]}], "review": {"members": [{"model": "neon"}]}}`, "cannot be mixed with packets"},
-		{"flat without paths", `{"default_model": "opus", "prompt": "A.", "checks": ["c"], "review": {"members": [{"model": "neon"}]}}`, "needs a non-empty paths list"},
-		{"flat without checks", `{"default_model": "opus", "prompt": "A.", "paths": ["a"], "review": {"members": [{"model": "neon"}]}}`, "needs a non-empty checks list"},
-		{"flat empty prompt", `{"default_model": "opus", "prompt": "", "paths": ["a"], "checks": ["c"], "review": {"members": [{"model": "neon"}]}}`, "args needs a non-empty packets list or a flat prompt"},
-		{"flat empty id", `{"default_model": "opus", "prompt": "A.", "paths": ["a"], "checks": ["c"], "id": "", "review": {"members": [{"model": "neon"}]}}`, "args.id must be a non-empty string"},
-		{"flat without model", `{"prompt": "A.", "paths": ["a"], "checks": ["c"], "review": {"members": [{"model": "neon"}]}}`, "has no model and no default_model"},
+		{"ignore_globs mixes", `{"default_model": "opus", "ignore_globs": ["*.log"], "packets": [{"id": "p1", "prompt": "B.", "paths": ["a"], "checks": ["c"]}], "review": {"members": [{"model": "model-b"}]}}`, "cannot be mixed with packets"},
+		{"prompt mixes", `{"default_model": "opus", "prompt": "A.", "packets": [{"id": "p1", "prompt": "B.", "paths": ["a"], "checks": ["c"]}], "review": {"members": [{"model": "model-b"}]}}`, "cannot be mixed with packets"},
+		{"paths mixes", `{"default_model": "opus", "paths": ["a"], "packets": [{"id": "p1", "prompt": "B.", "paths": ["a"], "checks": ["c"]}], "review": {"members": [{"model": "model-b"}]}}`, "cannot be mixed with packets"},
+		{"id mixes", `{"default_model": "opus", "id": "x", "packets": [{"id": "p1", "prompt": "B.", "paths": ["a"], "checks": ["c"]}], "review": {"members": [{"model": "model-b"}]}}`, "cannot be mixed with packets"},
+		{"flat without paths", `{"default_model": "opus", "prompt": "A.", "checks": ["c"], "review": {"members": [{"model": "model-b"}]}}`, "needs a non-empty paths list"},
+		{"flat without checks", `{"default_model": "opus", "prompt": "A.", "paths": ["a"], "review": {"members": [{"model": "model-b"}]}}`, "needs a non-empty checks list"},
+		{"flat empty prompt", `{"default_model": "opus", "prompt": "", "paths": ["a"], "checks": ["c"], "review": {"members": [{"model": "model-b"}]}}`, "args needs a non-empty packets list or a flat prompt"},
+		{"flat empty id", `{"default_model": "opus", "prompt": "A.", "paths": ["a"], "checks": ["c"], "id": "", "review": {"members": [{"model": "model-b"}]}}`, "args.id must be a non-empty string"},
+		{"flat without model", `{"prompt": "A.", "paths": ["a"], "checks": ["c"], "review": {"members": [{"model": "model-b"}]}}`, "has no model and no default_model"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newDirectRun(t, "ship.star", tc.argsJSON, nil, nil, nil)

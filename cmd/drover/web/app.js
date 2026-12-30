@@ -1474,6 +1474,7 @@
     positionIndicator(tabsEl, '.tab-indicator', '.tab-btn.active', !!opts.instantTab);
 
     if (state.drawer.tab !== 'diff') state.drawer.diffRenderKey = null;
+    if (state.drawer.tab !== 'tail') state.drawer.activityRenderKey = null;
     if (state.drawer.tab === 'tail') {
       // An SSE tick that changes nothing about the stream must not rebuild the
       // Activity body: a rebuild would drop the user's scroll position and
@@ -1555,13 +1556,21 @@
     return '';
   }
 
-  // activityPlanItems parses a todo event's checklist (one "status content"
-  // line per item) into rows for the Agent plan card.
+  // activityPlanItems parses a todo event's checklist (one item per line)
+  // into rows for the Agent plan card. Herder's bracket markers ([x] done,
+  // [~] in progress, [ ] pending) and the legacy "status content" word
+  // prefixes both parse; anything else reads as pending.
   function activityPlanItems(ev) {
     const rows = [];
     String(ev.detail || ev.summary || '').split('\n').forEach((ln) => {
       const trimmed = ln.trim();
       if (!trimmed) return;
+      const bracket = trimmed.match(/^\[([x~ ])\]\s*(.*)$/i);
+      if (bracket) {
+        const mark = bracket[1].toLowerCase();
+        rows.push({ status: mark === 'x' ? 'completed' : mark === '~' ? 'in_progress' : 'pending', text: bracket[2] });
+        return;
+      }
       const m = trimmed.match(/^(completed|done|in_progress|pending|failed|cancelled)\s+(.*)$/i);
       if (m) rows.push({ status: m[1].toLowerCase(), text: m[2] });
       else rows.push({ status: 'pending', text: trimmed });
@@ -1576,19 +1585,21 @@
     return '○';
   }
 
-  // activityRenderKey fingerprints everything the Activity tab draws, so an
-  // SSE tick that changed none of it leaves the DOM (and the user's scroll)
-  // alone.
+  // activityRenderKey fingerprints everything the Activity tab draws: the
+  // whole bounded tail payload plus the displayed call state, so an SSE tick
+  // that changed none of it leaves the DOM (and the user's scroll) alone,
+  // while any event change (a running row settling, a mid-stream summary
+  // edit) re-renders instead of hiding behind a length-and-last-row check.
   function activityRenderKey(run, c) {
     const api = state.liveCache.get(tabCacheKey(run.meta.run_id, c, 'tail'));
-    const evs = !DEMO_MODE && api ? api.events || [] : c._tail || [];
-    return [
-      run.meta.run_id, c.key, c.state, c.error || '',
-      state.drawer.activityFilter, state.drawer.tailRaw ? '1' : '0',
-      state.drawer.planOpen ? '1' : '0', [...state.drawer.activityOpen].sort().join(','),
-      api ? `${api.hooks_hidden || 0}:${api.no_stream ? 1 : 0}:${api.message || ''}` : 'demo',
-      evs.length, evs.length ? evs[evs.length - 1].ts || '' : '', evs.length ? evs[evs.length - 1].summary || '' : ''
-    ].join('|');
+    const tail = !DEMO_MODE && api ? api : { events: c._tail || [] };
+    return JSON.stringify({
+      run: run.meta.run_id, call: c.key, tab: state.drawer.tab,
+      callStatus: `${c.state}:${c.error || ''}`,
+      filter: state.drawer.activityFilter, rawMode: !!state.drawer.tailRaw,
+      planOpen: !!state.drawer.planOpen, open: [...state.drawer.activityOpen].sort(),
+      tail
+    });
   }
 
   function renderTabTail(body, run, c) {
@@ -1601,13 +1612,19 @@
       hooksHidden = apiData.hooks_hidden || 0;
       evs = (apiData.events || []).map(normalizeTailEvent);
     }
-    const hooksInEvents = evs.filter((e) => e.kind === 'hook').length;
-    const hookTotal = Math.max(hooksHidden, hooksInEvents);
+    const hookEvents = evs.filter((e) => e.kind === 'hook').length;
     const errCount = evs.filter((e) => e.kind === 'error' || e.status === 'error').length;
     const raw = activityRawJsonl(evs, apiData);
 
     // Filter pills persist in state.drawer.activityFilter across SSE ticks.
-    const filter = state.drawer.activityFilter;
+    // The All pill is offered only when hook rows are actually in the
+    // payload, so a persisted 'all' clamps back to 'activity' when there
+    // are none (herder's hooks_hidden rows are counted, never listed).
+    let filter = state.drawer.activityFilter;
+    if (filter === 'all' && hookEvents === 0) {
+      filter = 'activity';
+      state.drawer.activityFilter = filter;
+    }
     const shown = evs.filter((e) => {
       if (filter === 'all') return true;
       if (filter === 'errors') return e.kind === 'error' || e.status === 'error';
@@ -1621,9 +1638,10 @@
             ? '<span class="dot dot-live"></span><span>Live</span>'
             : '<span class="dot dot-muted"></span><span>Settled</span>'}
           <span class="act-count num">${shown.length}${shown.length !== evs.length ? ` / ${evs.length}` : ''}</span>
+          ${hooksHidden > 0 ? `<span class="act-count num" title="Hook plumbing events herder counted but hid from the timeline">+${hooksHidden} hooks hidden</span>` : ''}
         </div>
         <div class="act-bar-right">
-          ${activityFiltersHTML(filter, errCount, hookTotal)}
+          ${activityFiltersHTML(filter, errCount, hookEvents)}
           <button class="btn act-btn" id="toggleRaw" type="button" title="Raw JSONL">${state.drawer.tailRaw ? 'Activity' : 'Raw JSONL'}</button>
           <button class="btn act-btn" id="copyTail" type="button" title="Copy stream">Copy</button>
         </div>
@@ -1643,9 +1661,9 @@
     bindActivityChrome(body, raw);
   }
 
-  function activityFiltersHTML(filter, errCount, hookTotal) {
+  function activityFiltersHTML(filter, errCount, hookEvents) {
     const pills = [['activity', 'Activity'], ['errors', `Errors${errCount ? ` (${errCount})` : ''}`]];
-    if (hookTotal > 0) pills.push(['all', `All (+${hookTotal} hooks)`]);
+    if (hookEvents > 0) pills.push(['all', `All (+${hookEvents} hooks)`]);
     return `<div class="act-filters" role="group" aria-label="Activity filter">${pills.map(([k, l]) =>
       `<button class="act-filter ${filter === k ? 'active' : ''}" type="button" data-act-filter="${k}" aria-pressed="${filter === k}">${esc(l)}</button>`
     ).join('')}</div>`;
@@ -1674,11 +1692,12 @@
     return parts.join('');
   }
 
-  // activityActiveEvent is the newest non-hook step that is running, else the
-  // newest non-hook step: what the worker is doing right now.
+  // activityActiveEvent is the latest non-hook step: what the worker did or
+  // is doing right now. Only that latest step can read as running; an older
+  // row's stale running marker is never searched past a completed or errored
+  // latest step.
   function activityActiveEvent(evs) {
     const steps = evs.filter((e) => e.kind !== 'hook');
-    for (let i = steps.length - 1; i >= 0; i--) if (steps[i].status === 'running') return steps[i];
     return steps.length ? steps[steps.length - 1] : null;
   }
 

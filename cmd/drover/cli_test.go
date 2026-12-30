@@ -1794,6 +1794,91 @@ func TestResumeRouteRekeyNotice(t *testing.T) {
 	}
 }
 
+// TestRouteRekeyNoticeAccuracy: the notice counts every terminal settled
+// state (ok, schema_null, verify_failed), skips calls whose resolved route
+// already matches the new entry — effective effort included — and phrases
+// shared-target multi-alias matches as potential reruns.
+func TestRouteRekeyNoticeAccuracy(t *testing.T) {
+	t.Parallel()
+
+	dispatch := func(key, route string) string {
+		return fmt.Sprintf(`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":%q,"path":"main/agent0","attempt":1,"route":%s}`, key, route)
+	}
+	settle := func(key, status string) string {
+		return fmt.Sprintf(`{"type":"settle","time":"2026-01-01T00:01:00Z","key":%q,"path":"main/agent0","attempt":1,"status":%q,"run_ref":"run-1","value":null,"report":"","error":""}`, key, status)
+	}
+	vibeM1High := `{"executor":"vibe","model":"m1","effort":"high","profile":""}`
+	vibeM1 := `{"executor":"vibe","model":"m1","effort":"","profile":""}`
+	vibeShared := `{"executor":"vibe","model":"shared","effort":"","profile":""}`
+
+	notice := func(t *testing.T, oldSnap string, flags []string, journal ...string) string {
+		t.Helper()
+		runDir := t.TempDir()
+		writeJournalLines(t, runDir, journal...)
+		table, err := routes.Load(routes.Sources{Flags: flags})
+		if err != nil {
+			t.Fatalf("routes.Load: %v", err)
+		}
+		var buf bytes.Buffer
+		routeRekeyNotice(&buf, &meta{Routes: json.RawMessage(oldSnap)}, table, runDir)
+		return buf.String()
+	}
+
+	t.Run("equal effective effort warns for nothing", func(t *testing.T) {
+		// The old presets entry allowed effort high and the call resolved at
+		// high; the new --route pin resolves to the same route, so the call
+		// keeps its key and replays — no warning.
+		oldSnap := `{"models":{"m":{"source":"presets","executor":"vibe","model":"m1","efforts":["high"]}}}`
+		journal := []string{dispatch("k1", vibeM1High), settle("k1", "ok")}
+		if out := notice(t, oldSnap, []string{"m=vibe:m1@high"}, journal...); out != "" {
+			t.Errorf("notice %q, want none (the resolved route is unchanged)", out)
+		}
+		// A pin that actually changes the resolved effort still warns.
+		out := notice(t, oldSnap, []string{"m=vibe:m1@max"}, journal...)
+		want := "drover: --route override changes key for 1 settled call(s) on m; they will re-run"
+		if !strings.Contains(out, want) {
+			t.Errorf("notice %q, want it to contain %q", out, want)
+		}
+	})
+
+	t.Run("all terminal settled states count", func(t *testing.T) {
+		oldSnap := `{"models":{"m":{"source":"flag","executor":"vibe","model":"m1"}}}`
+		journal := []string{
+			dispatch("k1", vibeM1), settle("k1", "ok"),
+			dispatch("k2", vibeM1), settle("k2", "schema_null"),
+			dispatch("k3", vibeM1), settle("k3", "verify_failed"),
+			dispatch("k4", vibeM1), settle("k4", "failed"), // not terminal: retried, not replayed
+			dispatch("k5", vibeM1), // open attempt: not settled
+		}
+		out := notice(t, oldSnap, []string{"m=codex:c1"}, journal...)
+		want := "drover: --route override changes key for 3 settled call(s) on m; they will re-run"
+		if !strings.Contains(out, want) {
+			t.Errorf("notice %q, want it to contain %q", out, want)
+		}
+	})
+
+	t.Run("shared target aliases phrase potential reruns", func(t *testing.T) {
+		// Two aliases resolved to the same target; the journal records only
+		// the resolved route, so the count may include calls that replay
+		// under their own unchanged alias.
+		oldSnap := `{"models":{"m1":{"source":"flag","executor":"vibe","model":"shared"},"m2":{"source":"flag","executor":"vibe","model":"shared"}}}`
+		journal := []string{dispatch("k1", vibeShared), settle("k1", "ok")}
+		out := notice(t, oldSnap, []string{"m1=codex:c1", "m2=vibe:shared"}, journal...)
+		if !strings.Contains(out, "on m1; they may re-run") {
+			t.Errorf("notice %q, want the shared-target match phrased as may re-run", out)
+		}
+		if strings.Contains(out, "will re-run") {
+			t.Errorf("notice %q, want no definite will re-run for a shared target", out)
+		}
+		// A single alias on the target keeps the definite phrasing.
+		soloSnap := `{"models":{"m1":{"source":"flag","executor":"vibe","model":"shared"}}}`
+		out = notice(t, soloSnap, []string{"m1=codex:c1"}, journal...)
+		if !strings.Contains(out, "on m1; they will re-run") {
+			t.Errorf("notice %q, want the definite will re-run for an unambiguous target", out)
+		}
+	})
+}
+
 // TestEngineForInfraRetryGate: the engine config gates the bounded infra
 // retry on the run's metaVersion (v5+ only) and the per-invocation --no-retry
 // flag, keeps the v4 repair threshold independent, and passes the call
@@ -1870,10 +1955,15 @@ func TestCLIInfraRetryEndToEnd(t *testing.T) {
 	t.Parallel()
 
 	failOnce := json.RawMessage(`{"ok":false,"data":{"runs":[{"id":"{{run_id}}","state":"failed","attempt":1,"failure":{"class":"rate_limited","retryable":true,"http_status":429,"retry_after_seconds":1,"summary":"rate limit exceeded"}}],"timed_out":false},"error":null}`)
+	// The failed turn's report reply carries herder's launch evidence (a
+	// launched vibe session) and its per-turn spend, so the engine's retry
+	// gate sees a confirmed resumable session.
+	reportLaunched := json.RawMessage(`{"ok":false,"data":{"observed_attempt":1,"run":{"id":"{{run_id}}","attempt":1,"attempt_usage":[{"attempt":1,"input_tokens":10,"output_tokens":5}],"launch":{"state":"launched","native":{"executor":"vibe","session_id":"sess-1","pid":4242}}},"report":{"path":"/tmp/report.md","message":"no report yet"}},"error":null}`)
 	inTok, outTok := int64(10), int64(5)
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "wait", Limit: 1, Envelope: failOnce,
 			AttemptUsage: []herdertest.AttemptUsage{{Attempt: 1, InputTokens: &inTok, OutputTokens: &outTok}}},
+		{Cmd: "report", Limit: 1, Envelope: reportLaunched},
 		{Cmd: "resume", SetReport: "Recovered report.\n\n```json\n{\"verdict\":\"approve\"}\n```\n"},
 	}})
 	script := e.writeScript("one.star", oneAgentScript)

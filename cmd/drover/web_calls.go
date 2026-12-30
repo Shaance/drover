@@ -111,19 +111,27 @@ func (s *webServer) buildTail(wr *webRun, c *callView, lines int) tailResponse {
 	var d struct {
 		Tail *struct {
 			Lines       []string
-			Events      []tailEvent
+			Events      *[]tailEvent
 			HooksHidden int `json:"hooks_hidden"`
 		}
 	}
-	if json.Unmarshal(data, &d) != nil || d.Tail == nil || (len(d.Tail.Lines) == 0 && len(d.Tail.Events) == 0) {
+	if json.Unmarshal(data, &d) != nil || d.Tail == nil {
 		resp.NoStream, resp.Message = true, "no output recorded yet"
 		return resp
 	}
 	resp.Lines = append(resp.Lines, d.Tail.Lines...)
-	resp.Events = append(resp.Events, d.Tail.Events...)
 	resp.HooksHidden = d.Tail.HooksHidden
-	if len(d.Tail.Events) == 0 {
+	if d.Tail.Events != nil {
+		// Modern herder: tail.events is authoritative, even when explicitly
+		// empty (every row was hook plumbing counted in hooks_hidden), so the
+		// raw lines are never re-parsed over it and hooks_hidden stands.
+		resp.Events = append(resp.Events, (*d.Tail.Events)...)
+	} else if len(d.Tail.Lines) > 0 {
+		// Legacy herder emitted no events key: parse the raw lines here.
 		resp.Events, resp.HooksHidden = parseTailLines(d.Tail.Lines)
+	}
+	if len(resp.Events) == 0 && len(resp.Lines) == 0 && resp.HooksHidden == 0 {
+		resp.NoStream, resp.Message = true, "no output recorded yet"
 	}
 	return resp
 }
@@ -196,19 +204,7 @@ type rawTailEvent struct {
 func parseTailLine(ln string) tailEvent {
 	var raw rawTailEvent
 	if json.Unmarshal([]byte(ln), &raw) == nil && (raw.Type != "" || raw.Title != "" || raw.Summary != "") {
-		ev := raw.event()
-		// The detail key is an object on real producer lines; on an
-		// already-normalized line it can be a plain string, which the object
-		// decode above would reject.
-		if ev.Detail == "" {
-			var scalar struct {
-				Detail string `json:"detail"`
-			}
-			if json.Unmarshal([]byte(ln), &scalar) == nil {
-				ev.Detail = scalar.Detail
-			}
-		}
-		return ev
+		return raw.event()
 	}
 	return parseTruncatedTailLine(ln)
 }
@@ -229,7 +225,10 @@ func tailKindWord(typ string) (string, bool) {
 func (raw *rawTailEvent) event() tailEvent {
 	ev := tailEvent{TS: raw.timestamp(), Name: raw.Title, Status: raw.status(), DurationMs: raw.durationMs()}
 	summary, detail := first(raw.displayText(), raw.Summary), ""
-	if kind, known := tailKindWord(raw.Type); known {
+	// A full legacy message line carries its text in content parts, which the
+	// kind-word passthrough (summary fields only) would drop, so it falls
+	// through to the switch's message case instead.
+	if kind, known := tailKindWord(raw.Type); known && !(raw.Type == "message" && raw.contentText() != "") {
 		ev.Kind, ev.Summary = kind, summary
 		if ev.Name == "" {
 			ev.Name = first(raw.Title, kind)
@@ -415,13 +414,54 @@ func parseTruncatedTailLine(ln string) tailEvent {
 		ev.Summary = quotedField(ln, "command")
 		if typ == "item.started" {
 			ev.Status = "running"
-		} else if code := quotedField(ln, "exit_code"); code != "" && code != "0" {
+		} else if truncatedExitCode(ln) != 0 {
 			ev.Status, ev.Kind = "error", "error"
 		}
 	}
 	ev.Summary = first(ev.Summary, quotedField(ln, "summary"))
 	ev.Name = first(ev.Name, ev.Kind)
 	return ev
+}
+
+// truncatedExitCode reads a command's exit code from a line herder cut
+// mid-JSON, whether the producer encoded "exit_code" as a JSON string or a
+// bare number. It reports 0 when the key is absent, not an integer, or cut
+// off before the value ended.
+func truncatedExitCode(ln string) int64 {
+	if s := quotedField(ln, "exit_code"); s != "" {
+		n, _ := strconv.ParseInt(s, 10, 64)
+		return n
+	}
+	needle := `"exit_code"`
+	for from := 0; ; {
+		i := strings.Index(ln[from:], needle)
+		if i < 0 {
+			return 0
+		}
+		i += from
+		from = i + len(needle)
+		rest := strings.TrimLeft(ln[from:], " \t")
+		if !strings.HasPrefix(rest, ":") {
+			continue
+		}
+		rest = strings.TrimLeft(rest[1:], " \t")
+		end := 0
+		if end < len(rest) && rest[end] == '-' {
+			end++
+		}
+		digits := end
+		for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+			end++
+		}
+		if end == digits {
+			continue
+		}
+		n, err := strconv.ParseInt(rest[:end], 10, 64)
+		if err != nil {
+			continue
+		}
+		return n
+	}
 }
 
 // truncatedStatus reads a status marker out of a truncated line.

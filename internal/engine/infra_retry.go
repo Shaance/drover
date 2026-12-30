@@ -60,16 +60,28 @@ func (s *attemptSlots) reacquire() error {
 // acquireTurnSlots takes the run-level cap slot and, when a limiter is
 // configured, the per-model slot together. A re-attached attempt's FIRST turn
 // skips the model wait (its worker is already running and must be harvested
-// promptly); a retry turn (forRetry) always waits on the model pool.
+// promptly); a retry turn (forRetry) always waits on the model pool. Without a
+// limiter the cap slot is polled through sleepSlotWait with stop-latch checks,
+// so a stopped run never blocks or launches after the stop latches.
 func (r *runner) acquireTurnSlots(h *attemptHeader, forRetry bool) (func(), error) {
 	if r.cfg.Limiter != nil && (forRetry || !h.Reattached) {
 		return r.acquireSlots(h)
 	}
-	select {
-	case r.sem <- struct{}{}:
-		return nil, nil
-	case <-r.ctx.Done():
-		return nil, r.ctx.Err()
+	for {
+		if err := r.ctx.Err(); err != nil {
+			return nil, err
+		}
+		if r.isStopped() {
+			return nil, stoppedError{"workflow already stopping"}
+		}
+		select {
+		case r.sem <- struct{}{}:
+			return nil, nil
+		default:
+			if err := r.sleepSlotWait(slotPollMin + jitterDuration(slotPollJitterRange)); err != nil {
+				return nil, err
+			}
+		}
 	}
 }
 
@@ -129,6 +141,22 @@ func (r *runner) infraBackoff(retry int, retryAfter time.Duration) time.Duration
 	return defaultInfraBackoff(retry, retryAfter)
 }
 
+// infraFloor returns the minimum remaining call deadline an infra retry
+// requires, defaulting to defaultInfraRetryMinDeadline.
+func (r *runner) infraFloor() time.Duration {
+	floor := r.cfg.InfraRetryMinDeadline
+	if floor <= 0 {
+		floor = defaultInfraRetryMinDeadline
+	}
+	return floor
+}
+
+// deadlineRemaining is the attempt's remaining call deadline, negative once
+// expired. CallDeadline <= 0 means no deadline is configured.
+func (r *runner) deadlineRemaining(h *attemptHeader) time.Duration {
+	return r.cfg.CallDeadline - time.Since(h.DispatchedAt)
+}
+
 // infraDeadlineRemaining reports whether the attempt's remaining call
 // deadline still covers the configured floor, so a retry never launches
 // without enough budget left to finish.
@@ -136,11 +164,7 @@ func (r *runner) infraDeadlineRemaining(h *attemptHeader) bool {
 	if r.cfg.CallDeadline <= 0 {
 		return true // no call deadline configured: no floor to check
 	}
-	floor := r.cfg.InfraRetryMinDeadline
-	if floor <= 0 {
-		floor = defaultInfraRetryMinDeadline
-	}
-	return r.cfg.CallDeadline-time.Since(h.DispatchedAt) >= floor
+	return r.deadlineRemaining(h) >= r.infraFloor()
 }
 
 // infraRetryReview runs the bounded in-session infra retry loop for one
@@ -149,10 +173,12 @@ func (r *runner) infraDeadlineRemaining(h *attemptHeader) bool {
 // deadline still covers the floor, it journals the failed turn's cumulative
 // spend, admits the retry turn under the same budget/stop gate as a
 // corrective turn, drops the cap and model slots, sleeps the backoff
-// (interruptible like any slot wait), re-acquires the slots, and resumes the
-// herder run under the keyed /retry<k> request ID. The retry turns' spend
-// merges cumulatively into the returned outcome, so the settle line carries
-// every turn's total. Any error leaves the attempt open (no settle line).
+// (interruptible like any slot wait), re-acquires the slots, re-gates the
+// deadline and the admission, and resumes the herder run under the keyed
+// /retry<k> request ID. The retry turn's own outcome is the result — the
+// failed turn's text never leaks into it — with only the spend merged
+// cumulatively, so the settle line carries every turn's total. Any error
+// leaves the attempt open (no settle line).
 func (r *runner) infraRetryReview(h *attemptHeader, call *Call, out Outcome, slots *attemptSlots) (Outcome, error) {
 	retrier, ok := r.cfg.Exec.(InfraRetrier)
 	if !ok || r.cfg.MaxInfraRetries <= 0 {
@@ -169,10 +195,27 @@ func (r *runner) infraRetryReview(h *attemptHeader, call *Call, out Outcome, slo
 			return out, err
 		}
 		slots.drop()
-		if err := r.sleepSlotWait(r.infraBackoff(k, out.RetryAfter)); err != nil {
+		backoff := r.infraBackoff(k, out.RetryAfter)
+		if r.cfg.CallDeadline > 0 && r.deadlineRemaining(h)-backoff < r.infraFloor() {
+			// The proposed backoff would leave less than the floor: never
+			// sleep or retry without enough deadline left to finish.
+			break
+		}
+		if err := r.sleepSlotWait(backoff); err != nil {
 			return out, err
 		}
 		if err := slots.reacquire(); err != nil {
+			return out, err
+		}
+		// Re-gate after the backoff: the remaining deadline may have shrunk
+		// below the floor, and a sibling may have latched a stop or spent the
+		// budget while this attempt slept. The re-admission is idempotent —
+		// the reservation is already held and the turn's spend durable.
+		if !r.infraDeadlineRemaining(h) {
+			break
+		}
+		h.reserved, err = r.admitCorrection("agent", call.Key, call.Path, call.Attempt, turn, out.Usage, h.reserved, "infra retry")
+		if err != nil {
 			return out, err
 		}
 		prev := out
@@ -186,12 +229,17 @@ func (r *runner) infraRetryReview(h *attemptHeader, call *Call, out Outcome, slo
 		if next.Status() == "" {
 			return out, fmt.Errorf("agent %s: infra retry %d returned unknown status %q", call.Path, k, next.Status())
 		}
-		out = mergeOutcome(prev, next)
+		// The retry turn's own outcome is the result: the failed turn's text
+		// (which may hold a valid fenced json block) never leaks into the
+		// retry's report. Only the spend merges, cumulatively over all turns.
+		next.Usage = MergeUsage(prev.Usage, next.Usage)
 		if next.Turn > 0 {
 			turn = next.Turn
 		} else {
 			turn++
+			next.Turn = turn
 		}
+		out = next
 	}
 	return out, nil
 }
@@ -213,10 +261,24 @@ func (r *runner) infraRetryDirect(h *attemptHeader, call *DirectCall, out Direct
 			return out, err
 		}
 		slots.drop()
-		if err := r.sleepSlotWait(r.infraBackoff(k, out.RetryAfter)); err != nil {
+		backoff := r.infraBackoff(k, out.RetryAfter)
+		if r.cfg.CallDeadline > 0 && r.deadlineRemaining(h)-backoff < r.infraFloor() {
+			break
+		}
+		if err := r.sleepSlotWait(backoff); err != nil {
 			return out, err
 		}
 		if err := slots.reacquire(); err != nil {
+			return out, err
+		}
+		// Re-gate after the backoff, exactly like the review loop: the
+		// deadline may have shrunk below the floor, and a sibling may have
+		// latched a stop or spent the budget during the sleep.
+		if !r.infraDeadlineRemaining(h) {
+			break
+		}
+		h.reserved, err = r.admitCorrection("implement", h.Key, h.Path, h.Attempt, turn, out.Usage, h.reserved, "infra retry")
+		if err != nil {
 			return out, err
 		}
 		prev := out
@@ -230,12 +292,18 @@ func (r *runner) infraRetryDirect(h *attemptHeader, call *DirectCall, out Direct
 		if next.Status() == "" {
 			return out, fmt.Errorf("implement %s: infra retry %d returned unknown status %q", call.Path, k, next.Status())
 		}
-		out = mergeDirectOutcome(prev, next)
+		// The retry turn's own outcome is the result — its verify receipt and
+		// RepairOutput diagnostics included, so a retried writer whose checks
+		// failed passes its real failure output to the repair turn. Only the
+		// spend merges, cumulatively over all turns.
+		next.Usage = MergeUsage(prev.Usage, next.Usage)
 		if next.Turn > 0 {
 			turn = next.Turn
 		} else {
 			turn++
+			next.Turn = turn
 		}
+		out = next
 	}
 	return out, nil
 }

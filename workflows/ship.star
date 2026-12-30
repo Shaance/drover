@@ -6,9 +6,9 @@
 # else lands in "blocked" (fail closed). review.artifact_dir must be git-ignored or excluded
 # (drover's checkout pin counts untracked files that are not ignored); reviews save as
 # <dir>/<packet>-<label>.md.
-# args: packets: non-empty [{id, prompt, model?, effort?, paths, checks, ignore_globs?}] with unique
+# args: packets: non-empty [{id, prompt, model?, effort?, paths, checks (required), ignore_globs?}] with unique
 # ids and pairwise-disjoint paths; a flat single-packet one-liner may omit packets:
-# prompt (required), paths (required), checks, ignore_globs, model, effort, commit_message and id
+# prompt (required), paths (required), checks (required), ignore_globs, model, effort, commit_message and id
 # (default "packet") are normalized into one packets entry before any dispatch, and flat keys never
 # mix with packets. default_model, default_effort: optional defaults for packets and
 # the fix pass; review: required {members: [{model, effort?, role?, label?}], contract?, artifact_dir?}
@@ -62,7 +62,7 @@ def _consistent(r):
 def _ctx(title, r, wt_label):
     return "\n".join([title, wt_label + ": " + r["worktree"], "Base SHA: " + r["base_sha"],
         "Changed files: " + ", ".join(r["changed_files"]), "Checks: " + str(r["checks"])])
-FLAT_KEYS = ["prompt", "paths", "checks", "id", "model", "effort", "commit_message"]
+FLAT_KEYS = ["prompt", "paths", "checks", "ignore_globs", "id", "model", "effort", "commit_message"]
 # _resolve_packets normalizes ship's flat single-packet one-liner (Friction #2)
 # into the 1-element packets list the manifest form takes, before any
 # dispatch. prompt and paths are required; id defaults to "packet".

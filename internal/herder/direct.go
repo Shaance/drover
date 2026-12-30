@@ -3,6 +3,7 @@ package herder
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/Shaance/drover/internal/engine"
 )
@@ -30,7 +31,13 @@ func (b *Backend) RunDirect(ctx context.Context, call engine.DirectCall) (engine
 	}
 	if ok {
 		already := true
-		turn := 1
+		// The record names the last finished turn before the repair resume;
+		// a legacy record without one falls back to the /fix reservation's
+		// turn minus one, else turn 1.
+		turn := rec.Turn
+		if turn <= 0 {
+			turn = 1
+		}
 		if call.Reattached {
 			id, err := b.requestID(call.Key, call.Attempt, "/fix")
 			if err != nil {
@@ -51,7 +58,7 @@ func (b *Backend) RunDirect(ctx context.Context, call engine.DirectCall) (engine
 			// under another request ID) must not bypass budget admission.
 			fixTurn, reserved := st.Run.RequestAttempts[id]
 			already = reserved
-			if reserved && fixTurn > 1 {
+			if reserved && rec.Turn == 0 && fixTurn > 1 {
 				turn = fixTurn - 1
 			}
 		}
@@ -116,13 +123,20 @@ func (b *Backend) runDirectReattached(ctx context.Context, call engine.DirectCal
 		if err := b.observe(ctx, opStatus, launch.runID, &st); err != nil {
 			return engine.DirectOutcome{}, err
 		}
-		if t, _ := latestCallTurn(st.Run.RequestAttempts, RequestID(b.cfg.RunID, call.Key, call.Attempt)); t > turn {
+		// A /retry<k> turn this invocation did not witness is collected with
+		// the authoritative usage summed over every turn so far. A /fix turn
+		// never reaches here: its saved turn-1 record returns early in
+		// RunDirect, and a retry or correction newly launched after
+		// reattachment answers its own turn's delta.
+		if t, phase := latestCallTurn(st.Run.RequestAttempts, RequestID(b.cfg.RunID, call.Key, call.Attempt)); t > turn && isRetryPhase(strings.TrimPrefix(phase, "/")) {
 			turn, sumUsage = t, true
 		}
 	}
 	// The recovered turn replaces the dispatch reply's turn everywhere downstream
-	// (the wait, the report read and the verify all name it).
+	// (the wait, the report read and the verify all name it), and the verify
+	// stage reads the summed usage the same way the wait did.
 	launch.turn = turn
+	launch.sumUsage = sumUsage
 	out, err := b.waitSettledRoute(ctx, launch.runID, b.remaining(call.DispatchedAt), launch.replayed, turn, true, call.Model, call.Route, sumUsage)
 	if err != nil {
 		return engine.DirectOutcome{}, err
@@ -280,7 +294,7 @@ func (b *Backend) failedDirectOutcome(ctx context.Context, call engine.DirectCal
 			}
 		}
 		if usage == nil {
-			usage = usageForTurn(st.Run.AttemptUsage, launch.turn)
+			usage = attemptUsageFor(launch, st.Run.AttemptUsage, launch.turn)
 		}
 	}
 	failed := engine.DirectFailed(out.Text, out.RunRef, worktree, out.Error).WithUsage(usage)

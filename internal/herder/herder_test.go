@@ -830,14 +830,17 @@ func TestCorrectSavesTurn1BeforeResume(t *testing.T) {
 	if corr.Status() != engine.StatusOK || corr.Text != validReport {
 		t.Fatalf("correction %+v", corr)
 	}
-	// The turn-1 record holds the first turn's text and run ref.
+	// The turn-1 record holds the first turn's text, run ref and turn number.
 	data := mustRead(t, filepath.Join(runDir, "briefs", testKey+"-1-turn1.json"))
-	var rec map[string]string
+	var rec map[string]any
 	if err := json.Unmarshal(data, &rec); err != nil {
 		t.Fatal(err)
 	}
 	if rec["text"] != "turn one without a json block" || rec["run_ref"] != first.RunRef {
 		t.Errorf("turn-1 record %v", rec)
+	}
+	if rec["turn"] != float64(1) {
+		t.Errorf("turn-1 record turn = %v, want 1 (the first turn)", rec["turn"])
 	}
 	delta := mustRead(t, filepath.Join(runDir, "briefs", testKey+"-1-fix.md"))
 	if string(delta) != wantDelta {
@@ -1717,7 +1720,7 @@ func TestCorrectTurn1WriteFailure(t *testing.T) {
 	restore()
 	mustCorrect(t, b, call, first, "problem")
 	data := mustRead(t, filepath.Join(briefs, testKey+"-1-turn1.json"))
-	want := fmt.Sprintf(`{"text":%s,"run_ref":%s}`, strconv.Quote(first.Text), strconv.Quote(first.RunRef))
+	want := fmt.Sprintf(`{"text":%s,"run_ref":%s,"turn":1}`, strconv.Quote(first.Text), strconv.Quote(first.RunRef))
 	if string(data) != want {
 		t.Errorf("turn-1 record %s, want %s", data, want)
 	}
@@ -1738,7 +1741,7 @@ func TestCorrectDeltaWriteFailure(t *testing.T) {
 	call := testCall(1)
 	first := mustRun(t, b, call)
 	briefs := filepath.Join(runDir, "briefs")
-	record := fmt.Sprintf(`{"text":%s,"run_ref":%s}`, strconv.Quote(first.Text), strconv.Quote(first.RunRef))
+	record := fmt.Sprintf(`{"text":%s,"run_ref":%s,"turn":1}`, strconv.Quote(first.Text), strconv.Quote(first.RunRef))
 	mustWrite(t, filepath.Join(briefs, testKey+"-1-turn1.json"), []byte(record), 0o644)
 	restore := makeReadOnly(t, briefs)
 	if _, err := b.Correct(context.Background(), call, first, "missing fenced json block"); err == nil || !errors.Is(err, fs.ErrPermission) ||

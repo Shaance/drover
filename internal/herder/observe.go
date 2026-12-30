@@ -194,7 +194,7 @@ func (b *Backend) settledReport(ctx context.Context, runID, state string, turn i
 	if err := b.checkPin(ctx); err != nil {
 		return engine.Outcome{}, fmt.Errorf("checkout pin: %w", err)
 	}
-	text, has, usage, err := b.readReport(ctx, runID, turn, sumUsage)
+	text, has, usage, resumable, err := b.readReport(ctx, runID, turn, sumUsage)
 	if err != nil {
 		return engine.Outcome{}, err
 	}
@@ -215,23 +215,30 @@ func (b *Backend) settledReport(ctx context.Context, runID, state string, turn i
 		} else if sig.limited {
 			errText = "rate_limited (HTTP 429): " + errText
 		}
-		if sig.rateLimited() && b.cfg.OnRateLimit != nil {
-			after := sig.retryAfter
-			if after <= 0 {
-				if f := sig.effectiveFailure(); f != nil && f.RetryAfterSeconds > 0 {
-					after = time.Duration(f.RetryAfterSeconds) * time.Second
-				}
+		// One retry-after duration serves both the cooldown callback and the
+		// outcome's hint: the legacy structured flag first, then the failure
+		// object's own retry_after_seconds, so the two never disagree.
+		after := sig.retryAfter
+		if after <= 0 {
+			if f := sig.effectiveFailure(); f != nil && f.RetryAfterSeconds > 0 {
+				after = time.Duration(f.RetryAfterSeconds) * time.Second
 			}
+		}
+		if sig.rateLimited() && b.cfg.OnRateLimit != nil {
 			b.cfg.OnRateLimit(alias, route, after)
 		}
 		out := engine.Failed(text, runID, errText).WithUsage(usage)
 		out.Turn = turn
-		out.ResumableSession = runID != "" && route.Executor != "agy"
+		// ResumableSession rests on the report run's own launch evidence — a
+		// launched run with a native session/thread identity — never on the
+		// run ref alone, which a failed launch also carries. It stays
+		// independent of the failure cause and the cooldown above.
+		out.ResumableSession = resumable
 		if f := sig.effectiveFailure(); f != nil {
 			out.RetryableInfra = f.Retryable
-			if f.RetryAfterSeconds > 0 {
-				out.RetryAfter = time.Duration(f.RetryAfterSeconds) * time.Second
-			}
+		}
+		if after > 0 {
+			out.RetryAfter = after
 		}
 		return out, nil
 	}
@@ -263,21 +270,23 @@ func causeFirstError(f *FailureDetail, runID string) string {
 // text still returned either way. usage is the turn's reported spend from the
 // reply's attempt_usage (Herder PR B), nil on Herder 0.14.0; with sumUsage it
 // is the authoritative sum over turns 1..=turn instead, for a re-attached
-// attempt recovering a turn this invocation did not witness.
-func (b *Backend) readReport(ctx context.Context, runID string, turn int, sumUsage bool) (text string, has bool, usage *engine.Usage, err error) {
+// attempt recovering a turn this invocation did not witness. resumable reports
+// whether the report run's launch confirms a launched native session/thread
+// an in-session resume can continue.
+func (b *Backend) readReport(ctx context.Context, runID string, turn int, sumUsage bool) (text string, has bool, usage *engine.Usage, resumable bool, err error) {
 	var r reportData
 	if err := b.observe(ctx, opReport, runID, &r); err != nil {
-		return "", false, nil, err
+		return "", false, nil, false, err
 	}
 	if r.Outcome == "not_found" {
-		return "", false, nil, fmt.Errorf("herder report %s: not_found", runID)
+		return "", false, nil, false, fmt.Errorf("herder report %s: not_found", runID)
 	}
 	if r.ObservedAttempt != turn || r.Run.Attempt != turn {
-		return "", false, nil, fmt.Errorf("herder report %s observed turn %d (run attempt %d), want this attempt's turn %d; the attempt stays open", runID, r.ObservedAttempt, r.Run.Attempt, turn)
+		return "", false, nil, false, fmt.Errorf("herder report %s observed turn %d (run attempt %d), want this attempt's turn %d; the attempt stays open", runID, r.ObservedAttempt, r.Run.Attempt, turn)
 	}
 	usage = usageForTurn(r.Run.AttemptUsage, turn)
 	if sumUsage {
 		usage = sumAttemptUsage(r.Run.AttemptUsage, turn)
 	}
-	return r.Report.Content, strings.TrimSpace(r.Report.Content) != "", usage, nil
+	return r.Report.Content, strings.TrimSpace(r.Report.Content) != "", usage, r.Run.Launch.resumableSession(), nil
 }

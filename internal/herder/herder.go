@@ -159,7 +159,14 @@ func (b *Backend) Run(ctx context.Context, call engine.Call) (engine.Outcome, er
 	}
 	if ok {
 		already := true
-		turn := 1
+		// The record names the last finished turn before the corrective
+		// resume — an infra retry may have advanced it past turn 1. A legacy
+		// record without a turn falls back to the /fix reservation's turn
+		// minus one, else turn 1.
+		turn := rec.Turn
+		if turn <= 0 {
+			turn = 1
+		}
 		if call.Reattached {
 			id, err := b.requestID(call.Key, call.Attempt, "/fix")
 			if err != nil {
@@ -175,9 +182,9 @@ func (b *Backend) Run(ctx context.Context, call engine.Call) (engine.Outcome, er
 			// AlreadyCorrecting and bypass budget admission.
 			fixTurn, reserved := st.Run.RequestAttempts[id]
 			already = reserved
-			if reserved && fixTurn > 1 {
-				// The last finished turn before /fix is the one whose
-				// cumulative spend the record carries.
+			if reserved && rec.Turn == 0 && fixTurn > 1 {
+				// Legacy record without a turn: the last finished turn
+				// before /fix is the one whose cumulative spend it carries.
 				turn = fixTurn - 1
 			}
 		}
@@ -468,6 +475,13 @@ type launchReply struct {
 	runID    string
 	replayed bool
 	turn     int
+	// sumUsage marks a launch recovering a /retry<k> turn this invocation
+	// did not witness: every later usage read (the wait, the report read and
+	// the verify) sums the authoritative per-turn spend over all turns so far
+	// instead of reading only the recovered turn's delta, so prior turns'
+	// spend is never overwritten. A retry or correction newly launched after
+	// reattachment returns its own turn's delta and leaves this false.
+	sumUsage bool
 	failed   *engine.Outcome
 }
 
