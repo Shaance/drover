@@ -464,14 +464,13 @@ func (r *runner) persistSettle(h *attemptHeader, out settleOutcome, line func(*s
 	return s.Value, nil
 }
 
-// mergeOutcome applies a later turn's outcome (a corrective turn or an infra
-// retry) over the previous one: the reply is appended to the earlier report
-// (a blank line between), text and run ref stay the earlier turn's when the
-// later turn left them empty, and the later turn's status, error, turn number
-// and infra-retry hints win. The settle line carries the merged spend of all
-// turns; a side that reported nothing makes the total unknown (fail closed),
-// and two absent sides merge to nil so usage-free runs keep their journal
-// bytes.
+// mergeOutcome applies a corrective turn's outcome over the previous one: the
+// reply is appended to the earlier report (a blank line between), text and run
+// ref stay the earlier turn's when the later turn left them empty, and the
+// later turn's status, error, turn number and infra-retry hints win. The settle
+// line carries the merged spend of all turns; a side that reported nothing
+// makes the total unknown (fail closed), and two absent sides merge to nil so
+// usage-free runs keep their journal bytes.
 func mergeOutcome(prev, corr Outcome) Outcome {
 	if corr.Text != "" {
 		if prev.Text == "" {

@@ -1631,6 +1631,7 @@
       return e.kind !== 'hook';
     });
 
+    const hiddenBadge = Math.max(0, hooksHidden - (filter === 'all' ? hookEvents : 0));
     const header = `
       <div class="act-bar">
         <div class="act-bar-left">
@@ -1638,7 +1639,7 @@
             ? '<span class="dot dot-live"></span><span>Live</span>'
             : '<span class="dot dot-muted"></span><span>Settled</span>'}
           <span class="act-count num">${shown.length}${shown.length !== evs.length ? ` / ${evs.length}` : ''}</span>
-          ${hooksHidden > 0 ? `<span class="act-count num" title="Hook plumbing events herder counted but hid from the timeline">+${hooksHidden} hooks hidden</span>` : ''}
+          ${hiddenBadge > 0 ? `<span class="act-count num" title="Hook plumbing events herder counted but hid from the timeline">+${hiddenBadge} hooks hidden</span>` : ''}
         </div>
         <div class="act-bar-right">
           ${activityFiltersHTML(filter, errCount, hookEvents)}

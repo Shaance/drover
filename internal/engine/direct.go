@@ -246,14 +246,13 @@ func checkExitText(code *int) string {
 	return fmt.Sprintf("exit %d", *code)
 }
 
-// mergeDirectOutcome applies a later turn's outcome (a verify repair or an
-// infra retry) over the previous one: the reply text is appended (a blank
-// line between), spend merges fail-closed on unknown, and the settled status
-// is the later turn's own, with its turn number and infra-retry hints. A
-// later verify failure settles terminal verify_failed with the later turn's
-// receipt (no third turn); a failed later writer settles failed and NEVER
-// reuses the earlier receipt, because the worktree may hold mutated content;
-// unresolved keeps rule 4.
+// mergeDirectOutcome applies a verify-repair turn's outcome over the previous
+// one: the reply text is appended (a blank line between), spend merges
+// fail-closed on unknown, and the settled status is the later turn's own, with
+// its turn number and infra-retry hints. A later verify failure settles
+// terminal verify_failed with the later turn's receipt (no third turn); a
+// failed later writer settles failed and NEVER reuses the earlier receipt,
+// because the worktree may hold mutated content; unresolved keeps rule 4.
 func mergeDirectOutcome(prev, corr DirectOutcome) DirectOutcome {
 	merged := DirectOutcome{status: corr.status, Text: prev.Text, RunRef: corr.RunRef, Error: corr.Error}
 	if corr.Text != "" {

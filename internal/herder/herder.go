@@ -244,7 +244,7 @@ func (b *Backend) runReattached(ctx context.Context, call engine.Call, id string
 		if err := b.observe(ctx, opStatus, launch.runID, &st); err != nil {
 			return engine.Outcome{}, err
 		}
-		if t, _ := latestCallTurn(st.Run.RequestAttempts, RequestID(b.cfg.RunID, call.Key, call.Attempt)); t > turn {
+		if t, phase := latestCallTurn(st.Run.RequestAttempts, RequestID(b.cfg.RunID, call.Key, call.Attempt)); t > turn && isRetryPhase(strings.TrimPrefix(phase, "/")) {
 			turn, sumUsage = t, true
 		}
 	}

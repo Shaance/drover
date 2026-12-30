@@ -349,12 +349,22 @@ func (b *Backend) writeDelta(call engine.Call, problem string) (string, error) {
 	return path, nil
 }
 
+// writeTurn1 saves the review turn-1 record before the corrective resume;
+// saved bytes win, matching writeDirectTurn1 and writeDelta so resuming a
+// pre-v5 legacy record (which omitted "turn") never fails with a determinism
+// mismatch in Backend.Correct.
 func (b *Backend) writeTurn1(call engine.Call, prev engine.Outcome) error {
+	path := briefFile(b.cfg.RunDir, call.Key, call.Attempt, "-turn1.json")
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("turn-1 record: %w", err)
+	}
 	data, err := json.Marshal(turn1Record{Text: prev.Text, RunRef: prev.RunRef, Turn: prev.Turn, Usage: prev.Usage})
 	if err != nil {
 		return err
 	}
-	if err := writeOnce(briefFile(b.cfg.RunDir, call.Key, call.Attempt, "-turn1.json"), data); err != nil {
+	if err := writeOnce(path, data); err != nil {
 		return fmt.Errorf("turn-1 record: %w", err)
 	}
 	return nil

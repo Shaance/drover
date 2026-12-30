@@ -1741,7 +1741,9 @@ func TestCorrectDeltaWriteFailure(t *testing.T) {
 	call := testCall(1)
 	first := mustRun(t, b, call)
 	briefs := filepath.Join(runDir, "briefs")
-	record := fmt.Sprintf(`{"text":%s,"run_ref":%s,"turn":1}`, strconv.Quote(first.Text), strconv.Quote(first.RunRef))
+	// Legacy pre-v5 turn-1 record (no "turn" key): writeTurn1 must preserve
+	// saved bytes rather than failing with a determinism mismatch on resume.
+	record := fmt.Sprintf(`{"text":%s,"run_ref":%s}`, strconv.Quote(first.Text), strconv.Quote(first.RunRef))
 	mustWrite(t, filepath.Join(briefs, testKey+"-1-turn1.json"), []byte(record), 0o644)
 	restore := makeReadOnly(t, briefs)
 	if _, err := b.Correct(context.Background(), call, first, "missing fenced json block"); err == nil || !errors.Is(err, fs.ErrPermission) ||

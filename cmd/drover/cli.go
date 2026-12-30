@@ -33,7 +33,7 @@ type runCLI struct {
 	ArgJSON        []string `name:"arg-json" sep:"none" help:"JSON argument k=<json> (repeatable)."`
 	Title          string   `name:"title" help:"Human run title (default: derived from the args)."`
 	Repo           string   `name:"repo" help:"Repository directory."`
-	Route          []string `name:"route" sep:"none" help:"Route model=executor:model (repeatable)."`
+	Route          []string `name:"route" sep:"none" help:"Route model=executor:model[@effort] (repeatable)."`
 	MaxCalls       string   `name:"max-calls" help:"Maximum dispatches across resumes (default 200; 0 means unlimited)."`
 	MaxTokens      string   `name:"max-tokens" help:"Maximum tokens across resumes (0: unlimited)."`
 	MaxUSD         string   `name:"max-usd" help:"Maximum USD spend across resumes (0: unlimited)."`
