@@ -17,6 +17,8 @@ import (
 var processStart = time.Now()
 
 func TestBootID(t *testing.T) {
+	t.Parallel()
+
 	id, err := BootID()
 	if err != nil {
 		t.Fatalf("BootID: %v", err)
@@ -38,6 +40,8 @@ func TestBootID(t *testing.T) {
 }
 
 func TestStartTime(t *testing.T) {
+	t.Parallel()
+
 	st, err := StartTime(os.Getpid())
 	if err != nil {
 		t.Fatalf("StartTime: %v", err)
@@ -51,6 +55,8 @@ func TestStartTime(t *testing.T) {
 }
 
 func TestGroup(t *testing.T) {
+	t.Parallel()
+
 	start := time.Now()
 	cmd := exec.Command("/bin/sleep", "30")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -101,6 +107,8 @@ func TestGroup(t *testing.T) {
 }
 
 func TestGroupSkipsZombies(t *testing.T) {
+	t.Parallel()
+
 	cmd := exec.Command("/bin/sleep", "30")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	c := startChild(t, cmd)

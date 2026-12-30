@@ -97,6 +97,8 @@ func TestDirectRepairRecoveryBoundaries(t *testing.T) {
 	t.Parallel()
 
 	t.Run("after turn-1 record before resume", func(t *testing.T) {
+		t.Parallel()
+
 		repo, head := newDirectRepo(t)
 		stateDir, runDir := t.TempDir(), t.TempDir()
 		two := 2
@@ -133,6 +135,8 @@ func TestDirectRepairRecoveryBoundaries(t *testing.T) {
 	})
 
 	t.Run("after resume reserved collects via AlreadyCorrecting", func(t *testing.T) {
+		t.Parallel()
+
 		repo, head := newDirectRepo(t)
 		stateDir, runDir := t.TempDir(), t.TempDir()
 		one := 1
@@ -166,6 +170,8 @@ func TestDirectRepairRecoveryBoundaries(t *testing.T) {
 	})
 
 	t.Run("after turn-2 verify reuses it with empty TreeOID", func(t *testing.T) {
+		t.Parallel()
+
 		repo, head := newDirectRepo(t)
 		stateDir, runDir := t.TempDir(), t.TempDir()
 		sc := repairScenario(t, herdertest.Rule{

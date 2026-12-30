@@ -221,6 +221,12 @@ var (
 	stubErr  error
 )
 
+// buildEnv is the environment captured at package init, before any test can
+// call t.Setenv("HOME", t.TempDir()) in a shuffled order. A build inheriting
+// that HOME with GOPATH unset downloads the whole read-only module cache into
+// the temp dir, then fails t.TempDir() cleanup with "permission denied".
+var buildEnv = os.Environ()
+
 // BuildStub builds the stub herder binary once per test process and returns
 // its path. The stub's main package lives under testdata so the go tool's
 // ./... patterns neither install nor vet it; every build here still compiles
@@ -235,6 +241,7 @@ func BuildStub(tb TB) string {
 		}
 		stubPath = filepath.Join(dir, "herder")
 		cmd := exec.Command("go", "build", "-o", stubPath, "github.com/Shaance/drover/testdata/herder/stub")
+		cmd.Env = buildEnv
 		if out, err := cmd.CombinedOutput(); err != nil {
 			stubErr = fmt.Errorf("building stub herder: %v\n%s", err, out)
 		}
@@ -245,11 +252,18 @@ func BuildStub(tb TB) string {
 	return stubPath
 }
 
-// RemoveBuildDirs removes the process-scoped stub build directory; call it
-// from TestMain after m.Run() so the suite's binaries do not leak.
+// RemoveBuildDirs removes the process-scoped stub build directory and the
+// template repositories; call it from TestMain after m.Run() so the suite's
+// directories do not leak.
 func RemoveBuildDirs() {
 	if stubPath != "" {
 		os.RemoveAll(filepath.Dir(stubPath))
+	}
+	templateMu.Lock()
+	defer templateMu.Unlock()
+	for key, dir := range templateRepos {
+		os.RemoveAll(dir)
+		delete(templateRepos, key)
 	}
 }
 

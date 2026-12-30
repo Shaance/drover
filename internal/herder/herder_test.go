@@ -1304,6 +1304,8 @@ func TestCancelDuringDispatchMutator(t *testing.T) {
 	t.Parallel()
 
 	t.Run("finishes within the bound", func(t *testing.T) {
+		t.Parallel()
+
 		fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 		b, stateDir, _ := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{
 			{Cmd: "dispatch", Fifo: fifo},
@@ -1325,6 +1327,8 @@ func TestCancelDuringDispatchMutator(t *testing.T) {
 	})
 
 	t.Run("left running past the bound", func(t *testing.T) {
+		t.Parallel()
+
 		// A direct run call: the bound is a parameter of the step that owns the timer, so a short timer is passed here, not set globally.
 		fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 		b, stateDir, _ := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{

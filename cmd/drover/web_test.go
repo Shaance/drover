@@ -55,6 +55,8 @@ func webCraftRun(t *testing.T, e *cliEnv, id string, m *meta, journal ...string)
 
 // TestWebReadOnlyMethodGuard: anything but GET/HEAD gets 405 with Allow.
 func TestWebReadOnlyMethodGuard(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	srv := webTestServer(t, e)
 	for _, method := range []string{"POST", "PUT", "DELETE", "PATCH"} {
@@ -92,6 +94,8 @@ func TestWebReadOnlyMethodGuard(t *testing.T) {
 // TestWebRejectsForeignHost: a non-loopback Host (DNS rebinding) gets 403
 // before any route, API or stream, is served.
 func TestWebRejectsForeignHost(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	srv := webTestServer(t, e)
 	for _, host := range []string{"evil.example.com", "evil.example.com:8080", "192.168.1.10", "127.0.0.1.evil.example.com"} {
@@ -129,6 +133,8 @@ func TestWebRejectsForeignHost(t *testing.T) {
 // TestWebSecurityHeaders: every response carries the CSP, nosniff and
 // referrer headers, on success and error alike.
 func TestWebSecurityHeaders(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	srv := webTestServer(t, e)
 	for _, path := range []string{"/", "/style.css", "/app.js", "/api/runs", "/api/runs/nope", "/nope"} {
@@ -148,6 +154,8 @@ func TestWebSecurityHeaders(t *testing.T) {
 // TestWebRejectsTraversalAndSymlink: run IDs that escape or alias the runs
 // directory get 400; a missing run gets 404.
 func TestWebRejectsTraversalAndSymlink(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	srv := webTestServer(t, e)
 	// Encoded traversal reaches the handler as one segment and is refused.
@@ -190,6 +198,8 @@ func TestWebRejectsTraversalAndSymlink(t *testing.T) {
 // run — never while running, never for a non-ok status, even when a stale
 // result.json sits in the directory.
 func TestWebResultConflictOnNonOK(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	srv := webTestServer(t, e)
 	stale := []byte(`{"ready":["p1"]}`)
@@ -233,6 +243,8 @@ func TestWebResultConflictOnNonOK(t *testing.T) {
 // ---- static assets and SPA ----
 
 func TestWebStaticAndSPA(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	srv := webTestServer(t, e)
 	for _, tc := range []struct{ path, wantCT, wantBody string }{
@@ -302,6 +314,8 @@ func cssRuleDecls(t *testing.T, css, selector string) map[string]string {
 // that produces each fixed behavior, not the rule's exact text, so a cosmetic
 // restyle cannot break them.
 func TestWebAssetsWaveCUxFixes(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	srv := webTestServer(t, e)
 	code, _, appJS := webGet(t, srv, "/app.js")
@@ -368,6 +382,8 @@ func webLiveRun(t *testing.T, e *cliEnv, id string) string {
 // TestWebRunsAPI: /api/runs returns populated rows whose field names match
 // app.js's normalizeRunSummary verbatim.
 func TestWebRunsAPI(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	liveID := webLiveRun(t, e, "run-live1")
 	okDir := webCraftRun(t, e, "run-ok1", &meta{
@@ -460,6 +476,8 @@ func TestWebRunsAPI(t *testing.T) {
 // TestWebRunDetailAPI: /api/runs/{id} returns the meta/snapshot/plan/landed
 // shape app.js's loadRunDetailFromAPI stores directly.
 func TestWebRunDetailAPI(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	liveID := webLiveRun(t, e, "run-live2")
 	srv := webTestServer(t, e)
@@ -563,6 +581,8 @@ func TestWebRunDetailAPI(t *testing.T) {
 // TestWebCallDiff: tracked diff plus untracked text, binary, big and symlink
 // files; the symlink is reported as its target, never followed.
 func TestWebCallDiff(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	head := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
 	// Tracked modification plus untracked files of every kind.
@@ -638,6 +658,8 @@ func TestWebCallDiff(t *testing.T) {
 // TestWebCallReport: the settled report file wins, with the settle line's
 // value and verify; a call with no herder run yet reports cleanly.
 func TestWebCallReport(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	dir := webCraftRun(t, e, "run-rep", &meta{Status: "ok", ScriptName: "council.star", Repo: e.repo},
 		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k1","path":"main/a0","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"r1","phase":"review"}`,
@@ -767,6 +789,8 @@ func TestWebCallTail(t *testing.T) {
 // TestWebEventsSSE: the stream carries event: runs (plus snapshot and tail
 // when scoped) and exits cleanly when the client disconnects.
 func TestWebEventsSSE(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	liveID := webLiveRun(t, e, "run-sse")
 	srv := webTestServer(t, e)
@@ -850,6 +874,8 @@ func TestWebEventsSSE(t *testing.T) {
 // TestWebResultSymlinkRefused: a symlinked result.json inside a finished ok
 // run directory is refused (os.OpenInRoot never follows it), not served.
 func TestWebResultSymlinkRefused(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	srv := webTestServer(t, e)
 	okDir := webCraftRun(t, e, "run-symlink", &meta{Status: "ok", ScriptName: "w.star"})
@@ -876,6 +902,8 @@ func TestWebResultSymlinkRefused(t *testing.T) {
 // (a live process that stamped ok but has not exited) gets 409, never the
 // result.json bytes.
 func TestWebResultConflictOnHeldLock(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	srv := webTestServer(t, e)
 	dir := webCraftRun(t, e, "run-ok-locked", &meta{Status: "ok", ScriptName: "w.star"})
@@ -893,6 +921,8 @@ func TestWebResultConflictOnHeldLock(t *testing.T) {
 // TestWebSPAAbsoluteAssetLinks: the index.html served at /runs/<id> references
 // /style.css and /app.js by absolute root path, so a deep link loads assets.
 func TestWebSPAAbsoluteAssetLinks(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	srv := webTestServer(t, e)
 	for _, path := range []string{"/", "/runs/20261228-234851-60c0"} {
@@ -916,6 +946,8 @@ func TestWebSPAAbsoluteAssetLinks(t *testing.T) {
 // TestWebReportValueVerifyWithoutMarkdown: a settled call with no report file
 // still returns the settle line's value and verify payload.
 func TestWebReportValueVerifyWithoutMarkdown(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	// Settle line has value and verify but report:"" (no Markdown file).
 	dir := webCraftRun(t, e, "run-nomd", &meta{Status: "ok", ScriptName: "council.star", Repo: e.repo},
@@ -957,6 +989,8 @@ func TestWebReportValueVerifyWithoutMarkdown(t *testing.T) {
 // status=="pending" crash intents, and a landed record with commit==""
 // (uncommitted mode) serializes without error.
 func TestWebLandedFiltersPendingAndEmptyCommit(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	dir := webCraftRun(t, e, "run-landed", &meta{Status: "ok", ScriptName: "ship.star", Repo: e.repo})
 	recs := []landedRecord{
@@ -1007,6 +1041,8 @@ func TestWebLandedFiltersPendingAndEmptyCommit(t *testing.T) {
 // cancelling the BaseContext triggers a shutdown that completes in <500ms
 // (no 5s hang). This proves BaseContext is wired to the signal context.
 func TestWebShutdownWithActiveSSE(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	webLiveRun(t, e, "run-shutdown")
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1058,6 +1094,8 @@ func TestWebShutdownWithActiveSSE(t *testing.T) {
 // TestWebCLIArgs: the web subcommand validates --port before binding anything.
 // Port 0 (ephemeral) is accepted — proven live, since a valid port blocks.
 func TestWebCLIArgs(t *testing.T) {
+	t.Parallel()
+
 	for _, args := range [][]string{{"--port", "abc"}, {"--port", "65536"}, {"--port", "-1"}} {
 		var stdout, stderr strings.Builder
 		if code := cmdWeb(args, &stdout, &stderr); code != 2 {
@@ -1096,6 +1134,8 @@ func webRunsByID(t *testing.T, srv *httptest.Server) map[string]map[string]any {
 // meta.Phases projects those phases with zero journal reads, so a run whose
 // journal.jsonl is corrupt/unreadable still shows its phases.
 func TestWebRunsPhasesFromMetaNoJournalRead(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	dir := webCraftRun(t, e, "run-meta-phases", &meta{
 		Status: "ok", ScriptName: "ship.star", Repo: e.repo, Cap: 4,
@@ -1127,6 +1167,8 @@ func TestWebRunsPhasesFromMetaNoJournalRead(t *testing.T) {
 // meta.Phases rolls phases up from engine.ReadState once behind the bounded
 // cache, and any journal rewrite invalidates the entry.
 func TestWebRunsPhasesLegacyCacheAndInvalidation(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	dir := webCraftRun(t, e, "run-legacy", &meta{
 		Status: "ok", ScriptName: "ship.star", Repo: e.repo, Cap: 4,
@@ -1178,6 +1220,8 @@ func TestWebRunsPhasesLegacyCacheAndInvalidation(t *testing.T) {
 // with correcting preferred over running, the oldest running call otherwise,
 // and no invented activity_target field.
 func TestWebRunsActiveCallPreference(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	now := time.Now().UTC()
 	at := func(d time.Duration) string { return now.Add(-d).UTC().Format(time.RFC3339Nano) }
@@ -1221,6 +1265,8 @@ func TestWebRunsActiveCallPreference(t *testing.T) {
 // (the time since the last settle), distinct from elapsed_s, so the overview
 // heartbeat can render the stall duration before any detail snapshot loads.
 func TestWebRunsStallAgeS(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	now := time.Now().UTC()
 	at := func(d time.Duration) string { return now.Add(-d).UTC().Format(time.RFC3339Nano) }
@@ -1290,6 +1336,8 @@ func TestWebRunsPhasesCacheCapKeepsWarm(t *testing.T) {
 // TestWebVendorAssets: the vendored highlight.js and jsdiff bundle serve 200
 // with a JS content type under the same security boundaries as every asset.
 func TestWebVendorAssets(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	srv := webTestServer(t, e)
 	for _, tc := range []struct{ path, wantBody string }{
@@ -1328,6 +1376,8 @@ func TestWebVendorAssets(t *testing.T) {
 // TestWebConcurrentRunsAndEvents: concurrent /api/runs and /api/events hits
 // exercise the phase cache under -race with no data race.
 func TestWebConcurrentRunsAndEvents(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	webLiveRun(t, e, "run-race")
 	webCraftRun(t, e, "run-race-finished", &meta{Status: "ok", ScriptName: "ship.star", Repo: e.repo},
@@ -1545,6 +1595,8 @@ func TestWebTailEventsStructured(t *testing.T) {
 // gets them parsed on the Go side — full JSON lines, a truncated Codex item
 // line, hook plumbing counted in hooks_hidden, and the todo checklist.
 func TestWebTailLinesFallback(t *testing.T) {
+	t.Parallel()
+
 	lines := []string{
 		// A full Vibe bash effect (last 500 chars of a real line shape).
 		`{"type":"effect","title":"file_system.bash","createdAt":1796826656327,"generationStatus":"completed","detail":{"display":{"summary":"bash: go test ./...","content":null,"verb":"Running","message":"go test ./..."}},"state":{"status":"completed","outputText":"ok\tgithub.com/x/y\t0.4s","durationMs":41.5}}`,
@@ -1689,6 +1741,8 @@ func TestWebTailEmptyEventsAuthoritative(t *testing.T) {
 // drop it), and its truncated twin recovers the same text via quoted-field
 // extraction.
 func TestWebTailMessageContentLines(t *testing.T) {
+	t.Parallel()
+
 	lines := []string{
 		// Complete legacy message line: valid JSON, text in content parts.
 		`{"id":"assistant-1","createdAt":1796738451320,"generationStatus":"completed","type":"message","role":"assistant","content":[{"type":"text","text":"Full message text."}]}`,
@@ -1716,6 +1770,8 @@ func TestWebTailMessageContentLines(t *testing.T) {
 // exit_code is a bare JSON number (not a quoted string) still marks the step
 // failed, while a zero code stays a clean tool step.
 func TestWebTailTruncatedNumericExitCode(t *testing.T) {
+	t.Parallel()
+
 	lines := []string{
 		`{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"go test ./...","exit_code":1`,
 		`{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"go build ./...","exit_code":0`,

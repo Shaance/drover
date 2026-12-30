@@ -59,6 +59,8 @@ func TestCLIUSDZeroLiteralAccepted(t *testing.T) {
 
 	for _, lit := range []string{"0", "0.0", "0e5", ".0"} {
 		t.Run(lit, func(t *testing.T) {
+			t.Parallel()
+
 			e := newCLIEnv(t, herdertest.Scenario{})
 			script := e.writeScript("one.star", `def main():
     return 1
@@ -152,6 +154,8 @@ func TestCLIResumeBadBudgetMeta(t *testing.T) {
 		{"negative max_usd", "max_usd", -2.5, "bad max_usd"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			e := newCLIEnv(t, herdertest.Scenario{})
 			script := e.writeScript("one.star", `def main():
     return 1
@@ -238,6 +242,8 @@ func TestStatusUsageTotals(t *testing.T) {
 		return fmt.Sprintf(`,"usage":{"effective_model":"m","input_tokens":%d,"output_tokens":0,"cost_usd":%v}`, tokens, cost)
 	}
 	t.Run("totals include superseded attempts", func(t *testing.T) {
+		t.Parallel()
+
 		runDir := t.TempDir()
 		const runID = "20260102-030405-aa11"
 		rulesMeta(t, runDir, runID, "ok", at, "")
@@ -269,6 +275,8 @@ func TestStatusUsageTotals(t *testing.T) {
 		}
 	})
 	t.Run("partial totals carry a plus suffix", func(t *testing.T) {
+		t.Parallel()
+
 		runDir := t.TempDir()
 		const runID = "20260102-030405-bb22"
 		rulesMeta(t, runDir, runID, "ok", at, "")
@@ -295,6 +303,8 @@ func TestStatusUsageTotals(t *testing.T) {
 		}
 	})
 	t.Run("mixed executors mark only the partial dimension", func(t *testing.T) {
+		t.Parallel()
+
 		runDir := t.TempDir()
 		const runID = "20260102-030405-dd44"
 		rulesMeta(t, runDir, runID, "ok", at, "")
@@ -328,6 +338,8 @@ func TestStatusUsageTotals(t *testing.T) {
 		}
 	})
 	t.Run("no usage renders byte-identical", func(t *testing.T) {
+		t.Parallel()
+
 		runDir := t.TempDir()
 		const runID = "20260102-030405-cc33"
 		rulesMeta(t, runDir, runID, "ok", at, "")

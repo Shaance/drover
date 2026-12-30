@@ -25,29 +25,18 @@ import (
 func newDirectRepo(t *testing.T) (string, string) {
 	t.Helper()
 	repo := t.TempDir()
-	git := func(args ...string) string {
-		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
-		cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
-		}
-		return strings.TrimSpace(string(out))
+	herdertest.CopyRepo(t, repo, herdertest.RepoTemplate{
+		UserName:  "direct",
+		UserEmail: "direct@example.com",
+		Files:     map[string]string{"src/app.txt": "v1\n"},
+	})
+	cmd := exec.Command("git", "-C", repo, "rev-parse", "HEAD")
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git rev-parse HEAD: %v\n%s", err, out)
 	}
-	git("init", "-q")
-	git("config", "user.email", "direct@example.com")
-	git("config", "user.name", "direct")
-	git("config", "commit.gpgsign", "false")
-	if err := os.MkdirAll(filepath.Join(repo, "src"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(repo, "src", "app.txt"), []byte("v1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	git("add", "src/app.txt")
-	git("commit", "-qm", "init")
-	return repo, git("rev-parse", "HEAD")
+	return repo, strings.TrimSpace(string(out))
 }
 
 // newDirectBackendAt wires a Backend to the stub herder against a real source

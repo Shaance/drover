@@ -95,6 +95,8 @@ func envelopeData(t *testing.T, out string) map[string]any {
 }
 
 func TestStubDispatchReceiptReplayAndConflict(t *testing.T) {
+	t.Parallel()
+
 	stateDir := t.TempDir()
 	brief := writeBrief(t, t.TempDir(), "b.md", "brief one")
 	args := []string{"--json", "dispatch", "--mode", "review", "--repo", "/repo", "--brief", brief,
@@ -125,6 +127,8 @@ func TestStubDispatchReceiptReplayAndConflict(t *testing.T) {
 }
 
 func TestStubWaitReportStatusLifecycle(t *testing.T) {
+	t.Parallel()
+
 	stateDir := t.TempDir()
 	brief := writeBrief(t, t.TempDir(), "b.md", "brief")
 	out, _ := runStub(t, stateDir, "", "--json", "dispatch", "--repo", "/repo", "--brief", brief,
@@ -159,6 +163,8 @@ func TestStubWaitReportStatusLifecycle(t *testing.T) {
 // TestStubStop: stop is accepted only in running or blocked (herder refuses
 // any other state) and a missing run is an error.
 func TestStubStop(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name     string
 		state    string // "" means no such run
@@ -172,6 +178,8 @@ func TestStubStop(t *testing.T) {
 		{"missing run", "", 1, "unknown run"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			stateDir := t.TempDir()
 			brief := writeBrief(t, t.TempDir(), "b.md", "brief")
 			out, _ := runStub(t, stateDir, "", "--json", "dispatch", "--repo", "/repo", "--brief", brief,
@@ -191,6 +199,8 @@ func TestStubStop(t *testing.T) {
 }
 
 func TestStubResumeAdvancesReportAndReplays(t *testing.T) {
+	t.Parallel()
+
 	stateDir := t.TempDir()
 	brief := writeBrief(t, t.TempDir(), "b.md", "brief")
 	out, _ := runStub(t, stateDir, "", "--json", "dispatch", "--repo", "/repo", "--brief", brief,
@@ -246,6 +256,8 @@ func TestStubResumeAdvancesReportAndReplays(t *testing.T) {
 // filter), and verify without --repo appends a real-herder-shaped entry to
 // data.run.verifications.
 func TestStubDirectDispatchAndVerify(t *testing.T) {
+	t.Parallel()
+
 	stateDir := t.TempDir()
 	brief := writeBrief(t, t.TempDir(), "b.md", "brief")
 	out, code := runStub(t, stateDir, "", "--json", "dispatch", "--mode", "direct", "--repo", "/repo",
@@ -327,6 +339,60 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+// TestCopyRepoDisablesGpgSign: a machine whose global git config sets
+// commit.gpgsign = true must not turn every commit in a copied template repo
+// into a signing failure, so the template's own config disables it.
+func TestCopyRepoDisablesGpgSign(t *testing.T) {
+	home := t.TempDir()
+	cfgPath := filepath.Join(home, ".gitconfig")
+	if err := os.WriteFile(cfgPath, []byte("[commit]\n\tgpgsign = true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", home)
+	t.Setenv("GIT_CONFIG_GLOBAL", cfgPath)
+	dir := t.TempDir()
+	herdertest.CopyRepo(t, dir, herdertest.RepoTemplate{
+		Branch:    "main",
+		UserName:  "Test",
+		UserEmail: "test@example.com",
+		Files:     map[string]string{"tracked.txt": "hello\n"},
+	})
+	// Strip inherited GIT_* repository/index selectors so git commands target
+	// dir alone even when go test runs inside a git hook, while keeping the
+	// simulated global gpgsign=true config active.
+	env := make([]string, 0, len(os.Environ())+4)
+	for _, kv := range os.Environ() {
+		if key, _, _ := strings.Cut(kv, "="); strings.HasPrefix(key, "GIT_") || key == "HOME" || key == "XDG_CONFIG_HOME" {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env,
+		"HOME="+home,
+		"XDG_CONFIG_HOME="+home,
+		"GIT_CONFIG_GLOBAL="+cfgPath,
+		"GIT_CONFIG_NOSYSTEM=1",
+	)
+	cmd := exec.Command("git", "-C", dir, "config", "--local", "commit.gpgsign")
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git config --local commit.gpgsign: %v\n%s", err, out)
+	}
+	if got := strings.TrimSpace(string(out)); got != "false" {
+		t.Errorf("local commit.gpgsign = %q, want false", got)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("edited\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd = exec.Command("git", "-C", dir, "commit", "-qam", "second")
+	cmd.Env = env
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("commit in a copied repo with global gpgsign: %v\n%s", err, out)
+	}
+}
+
 // TestStubWaitScopeFidelity pins the stub's wait to real herder 0.14.0: the
 // attempt and timed_out fields exist only on a --repo-scoped wait, and a
 // missing run answers the structured not_found only when scoped — unscoped,
@@ -334,6 +400,8 @@ func TestMain(m *testing.M) {
 // that drops --repo from a direct wait therefore fails loudly instead of
 // settling on stub-only fields.
 func TestStubWaitScopeFidelity(t *testing.T) {
+	t.Parallel()
+
 	stateDir := t.TempDir()
 	brief := writeBrief(t, t.TempDir(), "b.md", "brief")
 	out, _ := runStub(t, stateDir, "", "--json", "dispatch", "--repo", "/repo", "--brief", brief,

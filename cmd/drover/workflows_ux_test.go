@@ -518,6 +518,8 @@ func TestBuildArgsPromptFileRefusedInDefaultsToml(t *testing.T) {
 // TestBuildArgsPromptFileRefusals: every malformed prompt_file reference fails
 // closed, naming the offending reference.
 func TestBuildArgsPromptFileRefusals(t *testing.T) {
+	t.Parallel()
+
 	repo := t.TempDir()
 	dir := t.TempDir()
 	mustWrite(t, filepath.Join(dir, "good.md"), []byte("ok."))

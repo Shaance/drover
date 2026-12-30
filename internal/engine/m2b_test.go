@@ -454,6 +454,8 @@ func TestReadStateRejectsImpossibleJournal(t *testing.T) {
 	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
+			t.Parallel()
+
 			dir := t.TempDir()
 			if err := os.WriteFile(filepath.Join(dir, "journal.jsonl"), []byte(row.lines), 0o644); err != nil {
 				t.Fatal(err)

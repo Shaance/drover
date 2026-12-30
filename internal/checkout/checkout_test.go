@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Shaance/drover/internal/herdertest"
 )
 
 // TestMain strips every ambient GIT_* variable and pins a clean git
@@ -26,31 +28,38 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "checkout TestMain:", err)
 		os.Exit(1)
 	}
-	for _, kv := range os.Environ() {
-		key, _, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(key, "GIT_") {
-			os.Unsetenv(key)
-		}
-	}
+	stripGitVars()
 	os.Setenv("HOME", home)
 	os.Setenv("XDG_CONFIG_HOME", home)
 	os.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
 	os.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	code := m.Run()
 	_ = os.RemoveAll(home)
+	herdertest.RemoveBuildDirs()
 	os.Exit(code)
 }
 
-// isolateEnv keeps the user's git config, HOME and any inherited GIT_*
-// overrides (GIT_DIR, GIT_INDEX_FILE, GIT_CONFIG_COUNT, …) out of every git
-// command, including the ones Read makes itself. TestMain already pins a
-// clean environment process-wide; this helper remains only for the serial
-// tests that deliberately set GIT_* or PATH and must restore them.
+// stripGitVars removes every inherited GIT_* override (GIT_DIR,
+// GIT_INDEX_FILE, GIT_CONFIG_COUNT, …) so no git command of the process can
+// observe the caller's overrides. TestMain runs it once per test process,
+// before it pins the clean git config.
+func stripGitVars() {
+	for _, kv := range os.Environ() {
+		key, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(key, "GIT_") {
+			os.Unsetenv(key)
+		}
+	}
+}
+
+// isolateEnv drops every inherited GIT_* override so a git command cannot
+// observe the caller's GIT_DIR, GIT_INDEX_FILE or GIT_CONFIG_COUNT, and pins
+// the clean git config for the test. Everything it touches is restored on
+// cleanup: TestMain's process-wide pinning must survive for the tests that run
+// after this one. It mutates the process environment, so its callers stay
+// serial.
 func isolateEnv(t *testing.T) {
 	t.Helper()
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("XDG_CONFIG_HOME", home)
 	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	for _, kv := range os.Environ() {
@@ -81,15 +90,17 @@ func writeFile(t *testing.T, path, content string) {
 	}
 }
 
+// newRepo returns a copy of the boilerplate repository (one committed
+// tracked.txt), the checkout suite's common starting point.
 func newRepo(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	git(t, dir, "init", "-q", "-b", "main")
-	git(t, dir, "config", "user.name", "Test")
-	git(t, dir, "config", "user.email", "test@example.com")
-	writeFile(t, filepath.Join(dir, "tracked.txt"), "hello\n")
-	git(t, dir, "add", "tracked.txt")
-	git(t, dir, "commit", "-q", "-m", "initial")
+	herdertest.CopyRepo(t, dir, herdertest.RepoTemplate{
+		Branch:    "main",
+		UserName:  "Test",
+		UserEmail: "test@example.com",
+		Files:     map[string]string{"tracked.txt": "hello\n"},
+	})
 	return dir
 }
 
@@ -346,6 +357,8 @@ func TestReadFilteredPath(t *testing.T) {
 		required bool
 	}{{"non-required", false}, {"required", true}} {
 		t.Run(row.name, func(t *testing.T) {
+			t.Parallel()
+
 			dir := newRepo(t)
 			// A second tracked path sorting before tracked.txt, to pin which
 			// path the error names.
@@ -675,6 +688,15 @@ func TestIsolateEnvDropsInheritedGitOverrides(t *testing.T) {
 		if got := os.Getenv(key); got != "" {
 			t.Errorf("%s still set to %q after isolateEnv", key, got)
 		}
+	}
+	// TestMain's clean git config must survive isolation: stripping every
+	// GIT_* variable would drop it and expose later tests to the machine's
+	// system and global gitconfig.
+	if got := os.Getenv("GIT_CONFIG_GLOBAL"); got != "/dev/null" {
+		t.Errorf("GIT_CONFIG_GLOBAL = %q after isolateEnv, want /dev/null (TestMain's pinning)", got)
+	}
+	if got := os.Getenv("GIT_CONFIG_NOSYSTEM"); got != "1" {
+		t.Errorf("GIT_CONFIG_NOSYSTEM = %q after isolateEnv, want 1 (TestMain's pinning)", got)
 	}
 	// Every git command, including Read's own, must work with the overrides gone.
 	dir := newRepo(t)

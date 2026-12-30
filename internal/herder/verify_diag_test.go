@@ -169,6 +169,8 @@ func TestRunDirectScopeDiagnostics(t *testing.T) {
 	t.Parallel()
 
 	t.Run("empty diff reports no changes", func(t *testing.T) {
+		t.Parallel()
+
 		repo, head := newDirectRepo(t)
 		empty := []string{}
 		sc := herdertest.Scenario{Rules: []herdertest.Rule{
@@ -190,6 +192,8 @@ func TestRunDirectScopeDiagnostics(t *testing.T) {
 	})
 
 	t.Run("historical fallback omits out_of_scope", func(t *testing.T) {
+		t.Parallel()
+
 		repo, head := newDirectRepo(t)
 		sc := herdertest.Scenario{Rules: []herdertest.Rule{
 			{Cmd: "dispatch", WorktreeEdits: []herdertest.FileEdit{{Path: "other/evil.txt", Content: "no\n"}}},
@@ -212,6 +216,8 @@ func TestRunDirectScopeDiagnostics(t *testing.T) {
 	})
 
 	t.Run("untracked ignored artifact never reaches out_of_scope", func(t *testing.T) {
+		t.Parallel()
+
 		repo, head := newDirectRepo(t)
 		spec, err := engine.NewDirectSpec(head, []string{"src"}, []string{"true"}, []string{"*.tmp"}, false)
 		if err != nil {
@@ -322,6 +328,8 @@ func TestCorrectDirectRejections(t *testing.T) {
 	t.Parallel()
 
 	t.Run("permanent resume rejection fast-fails", func(t *testing.T) {
+		t.Parallel()
+
 		repo, head := newDirectRepo(t)
 		two := 2
 		sc := herdertest.Scenario{Rules: []herdertest.Rule{
@@ -350,6 +358,8 @@ func TestCorrectDirectRejections(t *testing.T) {
 	})
 
 	t.Run("failed turn-2 writer drops the receipt", func(t *testing.T) {
+		t.Parallel()
+
 		repo, head := newDirectRepo(t)
 		sc := herdertest.Scenario{Rules: []herdertest.Rule{
 			{Cmd: "dispatch", WorktreeEdits: []herdertest.FileEdit{{Path: "src/new.txt", Content: "hello\n"}}},
@@ -390,6 +400,8 @@ func TestRunDirectReattachedAfterTurn1Record(t *testing.T) {
 	t.Parallel()
 
 	t.Run("resume accepted marks AlreadyCorrecting", func(t *testing.T) {
+		t.Parallel()
+
 		repo, head := newDirectRepo(t)
 		stateDir, runDir := t.TempDir(), t.TempDir()
 		one := 1
@@ -435,6 +447,8 @@ func TestRunDirectReattachedAfterTurn1Record(t *testing.T) {
 	})
 
 	t.Run("resume never accepted keeps admission", func(t *testing.T) {
+		t.Parallel()
+
 		repo, head := newDirectRepo(t)
 		sc := herdertest.Scenario{Rules: []herdertest.Rule{
 			{Cmd: "dispatch", WorktreeEdits: []herdertest.FileEdit{{Path: "src/new.txt", Content: "hello\n"}}},

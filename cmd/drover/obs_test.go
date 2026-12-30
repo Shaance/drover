@@ -66,6 +66,8 @@ func obsSettle(key, path, tm string, attempt int, status, runRef, extra string) 
 // ---- validRunID ----
 
 func TestValidRunID(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	for _, id := range []string{"", ".", "..", "a/b", `a\b`, "a..b", "x/../y"} {
 		if err := validateRunDir(dir, id); err == nil {
@@ -89,6 +91,8 @@ func TestValidRunID(t *testing.T) {
 // ---- drover ls ----
 
 func TestLSListsRuns(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	now := time.Now().UTC()
 	at := func(d time.Duration) string { return now.Add(-d).UTC().Format(time.RFC3339Nano) }
@@ -205,6 +209,8 @@ func lsRow(stdout, runID string) string {
 }
 
 func TestLSCompletedRunSummarySurvivesJournalRemoval(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	script := e.writeScript("one.star", `def main():
     return agent("review", model="m")
@@ -266,6 +272,8 @@ func TestLSCompletedRunSummarySurvivesJournalRemoval(t *testing.T) {
 }
 
 func TestLSResumeClearsTerminalSummary(t *testing.T) {
+	t.Parallel()
+
 	fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "wait", SetState: "finished", SetReport: stubReport, Limit: 1},
@@ -311,6 +319,8 @@ func TestLSResumeClearsTerminalSummary(t *testing.T) {
 }
 
 func TestLSPreUpgradeMetaShowsDash(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	now := time.Now().UTC()
 	at := func(d time.Duration) string { return now.Add(-d).UTC().Format(time.RFC3339Nano) }
@@ -354,6 +364,8 @@ func TestLSPreUpgradeMetaShowsDash(t *testing.T) {
 // ---- resolveRun matrix ----
 
 func TestStatusExplicitEmptyRunArgExits2(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	now := time.Now().UTC()
 	craftRun(t, e, "run-d", &meta{Status: "ok", Repo: "/other/repo", Started: now.Add(-time.Minute).UTC().Format(time.RFC3339Nano)})
@@ -372,10 +384,14 @@ func TestStatusExplicitEmptyRunArgExits2(t *testing.T) {
 }
 
 func TestResolveRunMatrix(t *testing.T) {
+	t.Parallel()
+
 	now := time.Now().UTC()
 	at := func(d time.Duration) string { return now.Add(-d).UTC().Format(time.RFC3339Nano) }
 
 	t.Run("one live run in cwd repo is selected", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		canon, err := canonicalRepo(e.repo)
 		if err != nil {
@@ -399,6 +415,8 @@ func TestResolveRunMatrix(t *testing.T) {
 	})
 
 	t.Run("one live run globally is selected and its repo shown", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		other := t.TempDir()
 		otherCanon, err := canonicalRepo(other)
@@ -418,6 +436,8 @@ func TestResolveRunMatrix(t *testing.T) {
 	})
 
 	t.Run("multiple live runs render stacked", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		canon, err := canonicalRepo(e.repo)
 		if err != nil {
@@ -450,6 +470,8 @@ func TestResolveRunMatrix(t *testing.T) {
 	})
 
 	t.Run("no live runs anywhere", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		craftRun(t, e, "run-d", &meta{Status: "ok", Repo: "/other/repo", Started: at(time.Minute)})
 		stdout, _, code := runInDir(e, e.repo, "status")
@@ -492,6 +514,8 @@ func compactFixture() (*snapshot, time.Time) {
 }
 
 func TestCompactRenderWaveLabels(t *testing.T) {
+	t.Parallel()
+
 	s, now := compactFixture()
 	out := renderText(s, renderOpts{Compact: true}, now)
 	if strings.Contains(out, "routes:") {
@@ -528,6 +552,8 @@ func TestCompactRenderWaveLabels(t *testing.T) {
 }
 
 func TestCompactRenderNarrowWidth(t *testing.T) {
+	t.Parallel()
+
 	s, now := compactFixture()
 	out := renderText(s, renderOpts{Compact: true, Width: 40}, now)
 	for _, ln := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
@@ -538,6 +564,8 @@ func TestCompactRenderNarrowWidth(t *testing.T) {
 }
 
 func TestCompactRenderUnresolvedPreservesReqID(t *testing.T) {
+	t.Parallel()
+
 	s, now := compactFixture()
 	out := renderText(s, renderOpts{Compact: true}, now)
 	// The unresolved row and the superseded row always keep their request ID:
@@ -617,6 +645,8 @@ func TestRenderCallLabelGlossNonTTY(t *testing.T) {
 // ---- drover result ----
 
 func TestResultPrintsStored(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	script := e.writeScript("one.star", `def main():
     return agent("review", model="m")
@@ -641,6 +671,8 @@ func TestResultPrintsStored(t *testing.T) {
 }
 
 func TestResultRefusesInFlightResume(t *testing.T) {
+	t.Parallel()
+
 	fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 	exit1 := 1
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
@@ -688,6 +720,8 @@ func TestResultRefusesInFlightResume(t *testing.T) {
 // ---- drover logs ----
 
 func TestResultRefusesErrorStatusWithLeftoverResult(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	runDir := craftRun(t, e, "run-err", &meta{Status: "error"})
 	mustWrite(t, filepath.Join(runDir, "result.json"), []byte("STALE RESULT\n"))
@@ -704,6 +738,8 @@ func TestResultRefusesErrorStatusWithLeftoverResult(t *testing.T) {
 }
 
 func TestLogsRefusesAmbiguousLabel(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	craftRun(t, e, "run-amb", &meta{Status: "ok"},
@@ -729,6 +765,8 @@ func TestLogsRefusesAmbiguousLabel(t *testing.T) {
 }
 
 func TestLogsTail(t *testing.T) {
+	t.Parallel()
+
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	tailEnv := json.RawMessage(`{"ok":true,"data":{"tail":{"lines":["line one","line two"]}},"error":null}`)
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{{Cmd: "status", Envelope: tailEnv}}})
@@ -761,8 +799,12 @@ func TestLogsTail(t *testing.T) {
 }
 
 func TestLogsTailEmptyAndQueued(t *testing.T) {
+	t.Parallel()
+
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	t.Run("empty tail gets a plain-English message", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 			{Cmd: "status", Envelope: json.RawMessage(`{"ok":true,"data":{},"error":null}`)},
 		}})
@@ -776,6 +818,8 @@ func TestLogsTailEmptyAndQueued(t *testing.T) {
 		}
 	})
 	t.Run("call with no herder run yet", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		craftRun(t, e, "run-q", &meta{Status: "running"},
 			obsDispatch("k1", "main/agent0", "rev", now, 1),
@@ -788,8 +832,12 @@ func TestLogsTailEmptyAndQueued(t *testing.T) {
 }
 
 func TestLogsReport(t *testing.T) {
+	t.Parallel()
+
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	t.Run("settled report file preferred", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		runDir := craftRun(t, e, "run-r", &meta{Status: "ok"},
 			obsDispatch("k1", "main/agent0", "rev", now, 1),
@@ -806,6 +854,8 @@ func TestLogsReport(t *testing.T) {
 		}
 	})
 	t.Run("herder report fallback", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 			{Cmd: "report", Envelope: json.RawMessage(`{"ok":true,"data":{"report":{"content":"HERDER BODY"}},"error":null}`)},
 		}})
@@ -819,6 +869,8 @@ func TestLogsReport(t *testing.T) {
 		}
 	})
 	t.Run("ok:false no report yet surfaces the herder message", func(t *testing.T) {
+		t.Parallel()
+
 		exit1 := 1
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
 			{Cmd: "report", Envelope: json.RawMessage(`{"ok":false,"data":{"report":{"message":"no report yet"}},"error":null}`), Exit: &exit1},
@@ -835,6 +887,8 @@ func TestLogsReport(t *testing.T) {
 }
 
 func TestLogsDiffUntracked(t *testing.T) {
+	t.Parallel()
+
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	// A worktree with a tracked edit and a new untracked file.
 	wt := filepath.Join(t.TempDir(), "wt")
@@ -863,6 +917,8 @@ func TestLogsDiffUntracked(t *testing.T) {
 	}
 
 	t.Run("in-flight worktree from run.json only when managed", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{})
 		canon, err := canonicalRepo(e.repo)
 		if err != nil {
@@ -898,6 +954,8 @@ func TestLogsDiffUntracked(t *testing.T) {
 // ---- drover logs --diff untracked symlink ----
 
 func TestLogsDiffUntrackedSymlink(t *testing.T) {
+	t.Parallel()
+
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	wt := filepath.Join(t.TempDir(), "wt")
 	mustMkdir(t, wt)
@@ -929,6 +987,8 @@ func TestLogsDiffUntrackedSymlink(t *testing.T) {
 // ---- status --json request_id ----
 
 func TestStatusJSONRequestID(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	craftRun(t, e, "run-j", &meta{Status: "running"},
@@ -973,6 +1033,8 @@ func TestStatusJSONRequestID(t *testing.T) {
 // ---- help ----
 
 func TestObsHelp(t *testing.T) {
+	t.Parallel()
+
 	e := newCLIEnv(t, herdertest.Scenario{})
 	for _, args := range [][]string{{"ls", "--help"}, {"result", "--help"}, {"logs", "--help"}, {"status", "--help"}} {
 		stdout, stderr, code := e.run(args...)
@@ -1654,6 +1716,8 @@ func TestDeriveRunTitle(t *testing.T) {
 func TestRunAutoTitleFromArgs(t *testing.T) {
 	t.Parallel()
 	t.Run("target", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 		script := e.writeScript("one.star", `def main():
     return 1
@@ -1668,6 +1732,8 @@ func TestRunAutoTitleFromArgs(t *testing.T) {
 		}
 	})
 	t.Run("packets", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 		script := e.writeScript("ship.star", `def main():
     return 1
@@ -1701,6 +1767,8 @@ func TestRunAutoTitleFromArgs(t *testing.T) {
 	})
 	// A run with no title-ish args records no title key at all (omitempty).
 	t.Run("no args means no title key", func(t *testing.T) {
+		t.Parallel()
+
 		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 		script := e.writeScript("one.star", `def main():
     return 1

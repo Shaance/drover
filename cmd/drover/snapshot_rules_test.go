@@ -820,6 +820,8 @@ func TestCallStateExhaustive(t *testing.T) {
 // including out_of_scope — and omits both for a review call so review
 // snapshots keep their exact bytes.
 func TestCallViewProjectsKindAndVerify(t *testing.T) {
+	t.Parallel()
+
 	now := time.Now()
 	at := now.Add(-time.Minute)
 	runDir := t.TempDir()
@@ -882,6 +884,8 @@ func TestCallViewProjectsKindAndVerify(t *testing.T) {
 // counts in that phase's Failed column (and a dynaically-counted phase is
 // incomplete), matching the plan stage rule that unresolved is a failure.
 func TestRollupPhaseCountsUnresolvedAsFailed(t *testing.T) {
+	t.Parallel()
+
 	now := time.Now()
 	runDir := t.TempDir()
 	rulesMeta(t, runDir, "r1", "ok", now.Add(-2*time.Minute), "")
@@ -903,6 +907,8 @@ func TestRollupPhaseCountsUnresolvedAsFailed(t *testing.T) {
 // TestRenderCorrectingDirectVsReview: the correcting row names a direct
 // call's repair ("repairing verification") and a review call's schema fix.
 func TestRenderCorrectingDirectVsReview(t *testing.T) {
+	t.Parallel()
+
 	now := time.Now()
 	base := callView{Path: "main/implement0", Key: "k", Attempt: 1, State: stCorrecting, startedAt: now.Add(-time.Second), reqID: "req-1"}
 	direct := base

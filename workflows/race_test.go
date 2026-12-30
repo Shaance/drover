@@ -198,6 +198,8 @@ func decodeRace(t *testing.T, result json.RawMessage) raceResult {
 // TestRaceHappyPath: two passing arms, one blind judge call that sees both
 // worktrees and picks a winner; arms inherit or override every default.
 func TestRaceHappyPath(t *testing.T) {
+	t.Parallel()
+
 	outcomes := map[string]engine.DirectOutcome{
 		"a1": raceOkOutcome("run-a1", "/wt/a1", "x/a.go"),
 		"a2": raceOkOutcome("run-a2", "/wt/a2", "y/b.go"),
@@ -278,6 +280,8 @@ func TestRaceHappyPath(t *testing.T) {
 
 // TestRaceOneArmFails: the judge sees only the passing arm's worktree.
 func TestRaceOneArmFails(t *testing.T) {
+	t.Parallel()
+
 	outcomes := map[string]engine.DirectOutcome{
 		"a1": raceOkOutcome("run-a1", "/wt/a1", "x/a.go"),
 		"a2": engine.DirectVerifyFailed("", "run-a2", "/wt/a2", engine.VerifyReceipt{Verdict: "fail", ScopeOK: true, ChangedFiles: []string{"y/b.go"}}, "check failed"),
@@ -303,6 +307,8 @@ func TestRaceOneArmFails(t *testing.T) {
 // TestRaceAllArmsFail: no passing arm means no judge call at all and a null
 // winner, so downstream landing fails closed.
 func TestRaceAllArmsFail(t *testing.T) {
+	t.Parallel()
+
 	outcomes := map[string]engine.DirectOutcome{
 		"a1": engine.DirectVerifyFailed("", "run-a1", "/wt/a1", engine.VerifyReceipt{Verdict: "fail", ScopeOK: true}, "check failed"),
 		"a2": engine.DirectFailed("", "run-a2", "/wt/a2", "writer crashed"),
@@ -323,6 +329,8 @@ func TestRaceAllArmsFail(t *testing.T) {
 // TestRaceJudgeFailClosed: a judge that picks an unknown or failed arm, or
 // returns no value, yields a null winner so downstream landing fails closed.
 func TestRaceJudgeFailClosed(t *testing.T) {
+	t.Parallel()
+
 	passing := func() map[string]engine.DirectOutcome {
 		return map[string]engine.DirectOutcome{
 			"a1": raceOkOutcome("run-a1", "/wt/a1", "x/a.go"),
@@ -359,6 +367,8 @@ func TestRaceJudgeFailClosed(t *testing.T) {
 
 // TestRaceUpfrontValidation: every manifest error fails before any dispatch.
 func TestRaceUpfrontValidation(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct{ name, argsJSON, want string }{
 		{"no prompt", `{"arms": [{"id": "a1"}], "judge": {"model": "neon"}}`, "non-empty prompt"},
 		{"no arms", `{"prompt": "P.", "judge": {"model": "neon"}}`, "non-empty arms list"},
@@ -394,6 +404,8 @@ func TestRaceUpfrontValidation(t *testing.T) {
 // settled race replays the journal with zero executor calls and identical
 // bytes.
 func TestRaceReplay(t *testing.T) {
+	t.Parallel()
+
 	outcomes := map[string]engine.DirectOutcome{
 		"a1": raceOkOutcome("run-a1", "/wt/a1", "x/a.go"),
 		"a2": raceOkOutcome("run-a2", "/wt/a2", "y/b.go"),

@@ -34,7 +34,8 @@ func cpIndex(t *testing.T, repo, dst string) {
 // returns repo, worktree and base.
 func landFixture(t *testing.T) (repo, wt, base string) {
 	t.Helper()
-	isolateEnv(t)
+	// TestMain pins the clean git environment for the whole process, so these
+	// tests need no per-test environment round trip (and stay parallel).
 	repo = newRepo(t)
 	base = strings.TrimSpace(git(t, repo, "rev-parse", "HEAD"))
 	wt = filepath.Join(t.TempDir(), "wt")
@@ -47,6 +48,8 @@ func landFixture(t *testing.T) (repo, wt, base string) {
 // symlink, binary bytes) and never opens the worktree's real index for
 // writing.
 func TestLandSnapshotFidelity(t *testing.T) {
+	t.Parallel()
+
 	repo, wt, base := landFixture(t)
 	writeFile(t, filepath.Join(wt, "tracked.txt"), "changed\n")
 	writeFile(t, filepath.Join(wt, "new.txt"), "new\n")
@@ -106,6 +109,8 @@ func TestLandSnapshotFidelity(t *testing.T) {
 // TestLandMergeOnto: a clean composition returns the merged tree; a
 // conflicting one returns *LandConflict naming the paths and touches no ref.
 func TestLandMergeOnto(t *testing.T) {
+	t.Parallel()
+
 	repo, wt, base := landFixture(t)
 	writeFile(t, filepath.Join(wt, "tracked.txt"), "packet\n")
 	_, snap, err := Snapshot(context.Background(), LandPacket{ID: "p1", Worktree: wt, BaseSHA: base, ChangedFiles: []string{"tracked.txt"}})
@@ -145,6 +150,8 @@ func TestLandMergeOnto(t *testing.T) {
 // refuses to clobber an untracked file, UpdateRefCAS compares and swaps, and
 // MergeFFOnly fast-forwards.
 func TestLandMaterialize(t *testing.T) {
+	t.Parallel()
+
 	repo, wt, base := landFixture(t)
 	writeFile(t, filepath.Join(wt, "new.txt"), "landed\n")
 	tree, _, err := Snapshot(context.Background(), LandPacket{ID: "p1", Worktree: wt, BaseSHA: base, ChangedFiles: []string{"new.txt"}})
@@ -213,6 +220,8 @@ func TestLandCommitTreeIdentFallback(t *testing.T) {
 // TestLandTargetHelpers: HeadRev, CurrentBranch, RefOID, IsAncestor and
 // BranchCheckedElsewhere answer the target-resolution questions.
 func TestLandTargetHelpers(t *testing.T) {
+	t.Parallel()
+
 	repo, _, base := landFixture(t)
 	ctx := context.Background()
 	if got, err := HeadRev(ctx, repo); err != nil || got != base {
@@ -245,6 +254,8 @@ func TestLandTargetHelpers(t *testing.T) {
 // interpret as pathspec magic or globs — a leading ':', bracket expressions,
 // wildcards — stage exactly themselves and no sibling file.
 func TestLandSnapshotLiteralPathspecs(t *testing.T) {
+	t.Parallel()
+
 	repo, wt, base := landFixture(t)
 	// Sibling files that a non-literal pathspec would wrongly match.
 	writeFile(t, filepath.Join(wt, "DESIGN.md"), "decoy\n")
@@ -284,6 +295,8 @@ func TestLandSnapshotLiteralPathspecs(t *testing.T) {
 // TestLandSnapshotEmptyFiles: an empty ChangedFiles skips the git add and
 // still returns the base tree, instead of failing on an empty pathspec.
 func TestLandSnapshotEmptyFiles(t *testing.T) {
+	t.Parallel()
+
 	_, wt, base := landFixture(t)
 	tree, _, err := Snapshot(context.Background(), LandPacket{ID: "empty", Worktree: wt, BaseSHA: base, ChangedFiles: nil})
 	if err != nil {
@@ -298,6 +311,8 @@ func TestLandSnapshotEmptyFiles(t *testing.T) {
 // TestLandHooksDisabled: repo-configured post-index-change and post-checkout
 // hooks do not run during Snapshot, AddDetached or MergeFFOnly.
 func TestLandHooksDisabled(t *testing.T) {
+	t.Parallel()
+
 	repo, wt, base := landFixture(t)
 	marker := filepath.Join(t.TempDir(), "hook-fired")
 	hooksDir := filepath.Join(repo, ".git", "hooks")
@@ -330,8 +345,16 @@ func TestLandHooksDisabled(t *testing.T) {
 // LandChangedFiles, HeadRev or MergeFFOnly away from the real repo.
 func TestLandEnvIsolation(t *testing.T) {
 	repo, wt, base := landFixture(t)
-	// Build a foreign repo + index to redirect toward.
+	// Build a foreign repo + index to redirect toward. newRepo copies the same
+	// template as the real repo, so give the foreign one its own commit: a
+	// HeadRev that read it would then answer a different SHA than base.
 	foreign := newRepo(t)
+	writeFile(t, filepath.Join(foreign, "foreign.txt"), "foreign\n")
+	git(t, foreign, "add", "foreign.txt")
+	git(t, foreign, "commit", "-q", "-m", "foreign")
+	if foreignHead := strings.TrimSpace(git(t, foreign, "rev-parse", "HEAD")); foreignHead == base {
+		t.Fatalf("foreign HEAD = %s, want a commit distinct from base %s", foreignHead, base)
+	}
 	foreignIndex := filepath.Join(t.TempDir(), "foreign-index")
 	git(t, foreign, "read-tree", "HEAD")
 	cpIndex(t, foreign, foreignIndex)
@@ -388,6 +411,8 @@ func TestLandEnvIsolation(t *testing.T) {
 // TestLandMergeOntoZPaths: conflict reporting with -z survives quoted, UTF-8
 // and newline-bearing filenames verbatim.
 func TestLandMergeOntoZPaths(t *testing.T) {
+	t.Parallel()
+
 	repo, wt, base := landFixture(t)
 	name := "dir/file with \"quote\" and é.txt"
 	mkdirAll(t, filepath.Join(wt, "dir"))
@@ -416,6 +441,8 @@ func TestLandMergeOntoZPaths(t *testing.T) {
 // file, overrides a branch mergeOptions=--squash default, and verifies HEAD
 // actually moved to the target commit.
 func TestLandMergeFFOnlyGuards(t *testing.T) {
+	t.Parallel()
+
 	repo, wt, base := landFixture(t)
 	ctx := context.Background()
 
@@ -470,6 +497,8 @@ func TestLandMergeFFOnlyGuards(t *testing.T) {
 // TestLandMergeFFOnlyNoSquash: a branch.<name>.mergeOptions=--squash default
 // must not silently leave HEAD unmoved while the landing records success.
 func TestLandMergeFFOnlyNoSquash(t *testing.T) {
+	t.Parallel()
+
 	repo, wt, base := landFixture(t)
 	ctx := context.Background()
 	branch := strings.TrimSpace(git(t, repo, "symbolic-ref", "-q", "--short", "HEAD"))
@@ -495,6 +524,8 @@ func TestLandMergeFFOnlyNoSquash(t *testing.T) {
 // TestLandCurrentBranchSymbolicRef: CurrentBranch resolves the exact
 // refs/heads/... identity via symbolic-ref and reports "" when detached.
 func TestLandCurrentBranchSymbolicRef(t *testing.T) {
+	t.Parallel()
+
 	repo, _, base := landFixture(t)
 	ctx := context.Background()
 	if got, err := CurrentBranch(ctx, repo); err != nil || got != "main" {
@@ -510,6 +541,8 @@ func TestLandCurrentBranchSymbolicRef(t *testing.T) {
 // TestLandRefIsSymbolicAlias: a branch that is itself a symbolic ref alias
 // is detected, so landing onto it can be refused.
 func TestLandRefIsSymbolicAlias(t *testing.T) {
+	t.Parallel()
+
 	repo, _, _ := landFixture(t)
 	ctx := context.Background()
 	git(t, repo, "symbolic-ref", "refs/heads/alias", "refs/heads/main")
@@ -523,6 +556,8 @@ func TestLandRefIsSymbolicAlias(t *testing.T) {
 
 // TestLandCheckRefFormat: invalid branch names are refused upfront.
 func TestLandCheckRefFormat(t *testing.T) {
+	t.Parallel()
+
 	repo, _, _ := landFixture(t)
 	ctx := context.Background()
 	for _, bad := range []string{"main@{0}", "../evil", "foo..bar", ""} {
@@ -540,6 +575,8 @@ func TestLandCheckRefFormat(t *testing.T) {
 // TestLandTreeDeltaAndUntrackedIgnored: TreeDeltaNames lists the composed
 // delta; UntrackedAndIgnored lists untracked AND ignored files.
 func TestLandTreeDeltaAndUntrackedIgnored(t *testing.T) {
+	t.Parallel()
+
 	repo, wt, base := landFixture(t)
 	ctx := context.Background()
 	writeFile(t, filepath.Join(wt, "delta.txt"), "d\n")

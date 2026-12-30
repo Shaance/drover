@@ -58,6 +58,8 @@ func writeFile(t *testing.T, name, content string) string {
 // fixture's other top-level keys (schema, routes) are ignored, which Load
 // succeeding at all proves.
 func TestPresetsLayer(t *testing.T) {
+	t.Parallel()
+
 	table := load(t, Sources{PresetsPath: presetsFixture})
 	if r := mustResolve(t, table, "alpha-model", "low"); r != (engine.Route{Executor: "vibe", Model: "alpha-model", Effort: "low"}) {
 		t.Errorf("alpha-model/low: got %+v", r)
@@ -70,6 +72,8 @@ func TestPresetsLayer(t *testing.T) {
 // Rule 1 effort rules: a listed effort resolves, an unlisted one fails naming
 // the model and the allowed efforts, an empty effort resolves empty.
 func TestPresetsEffortRules(t *testing.T) {
+	t.Parallel()
+
 	table := load(t, Sources{PresetsPath: presetsFixture})
 	if r := mustResolve(t, table, "alpha-model", ""); r.Effort != "" || r.Executor != "vibe" {
 		t.Errorf("empty effort: got %+v", r)
@@ -84,6 +88,8 @@ func TestPresetsEffortRules(t *testing.T) {
 // Rule 2: a routes.toml entry sets executor, executor-side model and profile;
 // without an efforts table the requested effort passes through unchanged.
 func TestRoutesLayer(t *testing.T) {
+	t.Parallel()
+
 	table := load(t, Sources{RoutesPath: routesFixture})
 	if r := mustResolve(t, table, "alpha-model", "xhigh"); r != (engine.Route{Executor: "codex", Model: "codex-alpha", Effort: "xhigh"}) {
 		t.Errorf("alpha-model: got %+v", r)
@@ -99,6 +105,8 @@ func TestRoutesLayer(t *testing.T) {
 // Rule 2 effort rules: with an efforts table only its keys resolve, mapped to
 // the executor effort; an empty requested effort resolves empty in every layer.
 func TestRoutesEffortsMap(t *testing.T) {
+	t.Parallel()
+
 	table := load(t, Sources{RoutesPath: routesFixture})
 	if r := mustResolve(t, table, "beta-model", "max"); r.Effort != "xhigh" {
 		t.Errorf("beta-model/max: got effort %q, want xhigh", r.Effort)
@@ -120,6 +128,8 @@ func TestRoutesEffortsMap(t *testing.T) {
 // Rule 2: an entry replaces the layer-1 route for that model entirely,
 // effort rule included.
 func TestEntryReplacesPresets(t *testing.T) {
+	t.Parallel()
+
 	table := load(t, Sources{PresetsPath: presetsFixture, RoutesPath: routesFixture})
 	// presets allowed only low/high for alpha-model; the routes entry drops
 	// that list, so xhigh passes through on codex.
@@ -136,6 +146,8 @@ func TestEntryReplacesPresets(t *testing.T) {
 // Rule 3: a flag maps model to executor and executor-side model; the
 // requested effort passes through unchanged and there is no profile.
 func TestFlagLayer(t *testing.T) {
+	t.Parallel()
+
 	table := load(t, Sources{Flags: []string{"alpha-model=codex:codex-alpha", "delta-model=vibe:delta-v1"}})
 	if r := mustResolve(t, table, "alpha-model", "max"); r != (engine.Route{Executor: "codex", Model: "codex-alpha", Effort: "max"}) {
 		t.Errorf("alpha-model: got %+v", r)
@@ -147,6 +159,8 @@ func TestFlagLayer(t *testing.T) {
 
 // Rule 3: a later flag for the same model wins.
 func TestFlagLaterWins(t *testing.T) {
+	t.Parallel()
+
 	table := load(t, Sources{Flags: []string{"delta-model=vibe:delta-v1", "delta-model=codex:delta-c1"}})
 	if r := mustResolve(t, table, "delta-model", "high"); r != (engine.Route{Executor: "codex", Model: "delta-c1", Effort: "high"}) {
 		t.Errorf("got %+v", r)
@@ -155,6 +169,8 @@ func TestFlagLaterWins(t *testing.T) {
 
 // Precedence: flags over routes.toml over presets.json.
 func TestPrecedence(t *testing.T) {
+	t.Parallel()
+
 	table := load(t, fullStack)
 	cases := []struct {
 		model, effort string
@@ -175,6 +191,8 @@ func TestPrecedence(t *testing.T) {
 
 // Rule 2 profile rules: profile is a FileError for any executor but claude (accepted case: TestRoutesLayer).
 func TestProfileRules(t *testing.T) {
+	t.Parallel()
+
 	for _, executor := range []string{"codex", "vibe"} {
 		path := writeFile(t, executor+".toml", "[models.\"m\"]\nexecutor = \""+executor+"\"\nmodel = \"x\"\nprofile = \"/p\"\n")
 		_, err := Load(Sources{RoutesPath: path})
@@ -206,6 +224,8 @@ func TestRelativeProfileResolvesAtLoad(t *testing.T) {
 // joining it against the routes.toml directory would silently select a
 // literal "~" or "~user" directory.
 func TestProfileTildeRejected(t *testing.T) {
+	t.Parallel()
+
 	for _, profile := range []string{"~", "~/prof", "~alice/prof"} {
 		path := writeFile(t, "routes.toml", "[models.\"m\"]\nexecutor = \"claude\"\nmodel = \"x\"\nprofile = \""+profile+"\"\n")
 		_, err := Load(Sources{RoutesPath: path})
@@ -225,6 +245,8 @@ func TestProfileTildeRejected(t *testing.T) {
 // parent filepath.Join would clean to. A profile that does not exist yet
 // keeps the non-cleaned join so the kernel still resolves it at use time.
 func TestRelativeProfileSymlinkParent(t *testing.T) {
+	t.Parallel()
+
 	base := t.TempDir()
 	cfg := filepath.Join(base, "cfg")
 	deep := filepath.Join(base, "elsewhere", "deep")
@@ -272,6 +294,8 @@ func TestRelativeProfileSymlinkParent(t *testing.T) {
 // /private/var on macOS) and change every recorded call key, while the
 // kernel resolves the lexical path to the same directory.
 func TestRelativeProfileKeepsLexicalSpelling(t *testing.T) {
+	t.Parallel()
+
 	base := t.TempDir()
 	real := filepath.Join(base, "real")
 	if err := os.MkdirAll(filepath.Join(real, "prof"), 0o755); err != nil {
@@ -302,6 +326,8 @@ func TestRelativeProfileKeepsLexicalSpelling(t *testing.T) {
 // Rule 2: unknown keys anywhere in routes.toml are a FileError; extra
 // top-level keys in presets.json are ignored.
 func TestUnknownKeys(t *testing.T) {
+	t.Parallel()
+
 	cases := map[string]string{
 		"key in model entry": "[models.\"m\"]\nexecutor = \"vibe\"\nmodel = \"x\"\nbogus = 1\n",
 		"top-level key":      "bogus = 1\n[models.\"m\"]\nexecutor = \"vibe\"\nmodel = \"x\"\n",
@@ -326,6 +352,8 @@ func TestUnknownKeys(t *testing.T) {
 
 // Rule 3: a malformed --route value is a *FlagError carrying the value.
 func TestFlagError(t *testing.T) {
+	t.Parallel()
+
 	bad := []string{"noequal", "=vibe:x", "m=vibe", "m=vibe:", "m=bogus:x", "m="}
 	for _, flag := range bad {
 		_, err := Load(Sources{Flags: []string{flag}})
@@ -346,6 +374,8 @@ func TestFlagError(t *testing.T) {
 // Rule 1/2: an unreadable or malformed presets.json or routes.toml is a
 // *FileError carrying the path.
 func TestFileError(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	cases := map[string]Sources{
 		"presets is a directory":    {PresetsPath: dir},
@@ -378,6 +408,8 @@ func TestFileError(t *testing.T) {
 
 // A missing file is an empty layer: Load succeeds and the table stays empty.
 func TestMissingFiles(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	table := load(t, Sources{
 		PresetsPath: filepath.Join(dir, "no-presets.json"),
@@ -395,6 +427,8 @@ func TestMissingFiles(t *testing.T) {
 
 // Rule 6: Snapshot is exact bytes, sorted, with efforts per layer shape.
 func TestSnapshot(t *testing.T) {
+	t.Parallel()
+
 	full := load(t, fullStack)
 	wantFull := `{"models":{"alpha-model":{"source":"flag","executor":"claude","model":"claude-alpha"},"beta-model":{"source":"routes","executor":"claude","model":"claude-beta","profile":"/profiles/beta","efforts":{"high":"high","max":"xhigh"}},"delta-model":{"source":"flag","executor":"vibe","model":"delta-v1"},"epsilon-model":{"source":"presets","executor":"vibe","model":"epsilon-model","efforts":["low"]},"gamma-model":{"source":"routes","executor":"vibe","model":"vibe-gamma"}}}`
 	if got := string(full.Snapshot()); got != wantFull {
@@ -426,6 +460,8 @@ func TestSnapshot(t *testing.T) {
 // optional fields are allowed and populated ones survive the decode, so
 // status reads snapshots written by any drover version.
 func TestReadSnapshotLenient(t *testing.T) {
+	t.Parallel()
+
 	data := []byte(`{"models":{"m":{"source":"flag","executor":"vibe","model":"m1","future":42},"n":{"executor":"codex","model":"c1"},"p":{"source":"routes","executor":"claude","model":"c2","profile":"/profiles/beta","efforts":{"high":"high","max":"xhigh"}},"q":{"source":"presets","executor":"vibe","model":"v2","efforts":["low","high"]}}}`)
 	models, err := ReadSnapshot(data)
 	if err != nil {
@@ -452,6 +488,8 @@ func TestReadSnapshotLenient(t *testing.T) {
 
 // Rule 5: Resolve is pure over the loaded table and safe for concurrent use.
 func TestConcurrentResolve(t *testing.T) {
+	t.Parallel()
+
 	table := load(t, fullStack)
 	cases := []struct {
 		model, effort string
@@ -492,6 +530,8 @@ func TestConcurrentResolve(t *testing.T) {
 // flag pins the effort for that model, overriding both an empty and a
 // non-empty requested effort, and reading back through Resolve.
 func TestFlagEffortOverride(t *testing.T) {
+	t.Parallel()
+
 	table := load(t, Sources{Flags: []string{"m=vibe:ex-model@high"}})
 	for _, requested := range []string{"", "xhigh", "low"} {
 		r := mustResolve(t, table, "m", requested)
@@ -523,6 +563,8 @@ func TestFlagEffortOverride(t *testing.T) {
 // Rule 3 syntax: a malformed @effort suffix fails as a *FlagError before any
 // route is applied, alongside the other flag syntax errors.
 func TestFlagEffortSyntaxRejected(t *testing.T) {
+	t.Parallel()
+
 	for _, flag := range []string{
 		"m=vibe:@high",      // no executor model before @
 		"m=vibe:ex-model@",  // no effort after @
@@ -552,6 +594,8 @@ func TestFlagEffortSyntaxRejected(t *testing.T) {
 // status -v and meta.Routes carry it, while entries without one stay
 // byte-identical to earlier snapshots.
 func TestSnapshotEffortOverride(t *testing.T) {
+	t.Parallel()
+
 	table := load(t, Sources{Flags: []string{"m=codex:ex-model@high", "plain=vibe:ex-plain"}})
 	want := `{"models":{"m":{"source":"flag","executor":"codex","model":"ex-model","effort":"high"},"plain":{"source":"flag","executor":"vibe","model":"ex-plain"}}}`
 	if got := string(table.Snapshot()); got != want {

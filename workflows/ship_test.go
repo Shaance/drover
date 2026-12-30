@@ -157,6 +157,8 @@ func shipFixScenario() (string, map[string]engine.DirectOutcome, map[string]stri
 // P2 and non-blocking P1 findings are recorded as backlog and the packets
 // land in ready.
 func TestShipCleanPass(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"default_model": "opus",
 		"default_effort": "high",
@@ -242,6 +244,8 @@ func TestShipCleanPass(t *testing.T) {
 // exactly one fix round on the packet, then a scoped recheck by only the
 // raising reviewers; all approvals land the packet in ready.
 func TestShipBlockingFixRecheck(t *testing.T) {
+	t.Parallel()
+
 	argsJSON, outcomes, reports := shipFixScenario()
 	h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
 	res := decodeShip(t, h.run())
@@ -314,6 +318,8 @@ func TestShipBlockingFixRecheck(t *testing.T) {
 // TestShipNonBlockingP1NoFix: a P1 with blocking=false is backlog, never a
 // fix trigger; the packet lands in ready without any fix call.
 func TestShipNonBlockingP1NoFix(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"default_model": "opus",
 		"packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}],
@@ -352,6 +358,8 @@ func TestShipNonBlockingP1NoFix(t *testing.T) {
 // a failed fix verify, a recheck rejection, a raising reviewer returning no
 // recheck value, and max_fix_rounds=0 leaving blocking findings unresolved.
 func TestShipBlocked(t *testing.T) {
+	t.Parallel()
+
 	t.Run("fix verify failed", func(t *testing.T) {
 		argsJSON, outcomes, reports := shipFixScenario()
 		outcomes["fix-p1"] = engine.DirectVerifyFailed("", "run-fix-p1", "/wt/p1-fix",
@@ -409,6 +417,8 @@ func TestShipBlocked(t *testing.T) {
 // TestShipAllReviewersNone: when every reviewer returns no value the packet
 // fails closed into blocked even with zero findings on record.
 func TestShipAllReviewersNone(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"default_model": "opus",
 		"packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}],
@@ -432,6 +442,8 @@ func TestShipAllReviewersNone(t *testing.T) {
 
 // TestShipUpfrontValidation: every manifest error fails before any dispatch.
 func TestShipUpfrontValidation(t *testing.T) {
+	t.Parallel()
+
 	valid := `"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}], "review": {"members": [{"model": "astra"}]}`
 	for _, tc := range []struct{ name, argsJSON, want string }{
 		{"no packets", `{}`, "non-empty packets list"},
@@ -476,6 +488,8 @@ func TestShipUpfrontValidation(t *testing.T) {
 // TestShipReplay: two fresh runs of the full fix scenario return identical
 // bytes, and a resume replays the journal with zero executor calls.
 func TestShipReplay(t *testing.T) {
+	t.Parallel()
+
 	argsJSON, outcomes, reports := shipFixScenario()
 	run := func() (json.RawMessage, *directRun) {
 		h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
@@ -499,6 +513,8 @@ func TestShipReplay(t *testing.T) {
 // verdict must never mark a packet ready, even with empty findings, and an
 // approving recheck with non-empty unresolved must keep the packet blocked.
 func TestShipContradictoryClearance(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"default_model": "opus",
 		"packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}],
@@ -547,6 +563,8 @@ func TestShipContradictoryClearance(t *testing.T) {
 // recover must replay packet 1's settled calls from the journal with zero
 // extra executor calls for packet 1: every stage keeps fixed per-packet slots.
 func TestShipResumeStableCallPaths(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"default_model": "opus",
 		"packets": [
@@ -606,6 +624,8 @@ func TestShipResumeStableCallPaths(t *testing.T) {
 // receipts, so files introduced by a fix round are reported even when the
 // initial receipts shared nothing.
 func TestShipFinalReceiptOverlaps(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"default_model": "opus",
 		"packets": [
@@ -641,6 +661,8 @@ func TestShipFinalReceiptOverlaps(t *testing.T) {
 // required. One of two reviewers returning None on an otherwise clean pass
 // must block the packet, not mark it ready (the old fail-open bug).
 func TestShipMissingReviewerFailClosed(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"default_model": "opus",
 		"packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}],
@@ -682,6 +704,8 @@ func TestShipMissingReviewerFailClosed(t *testing.T) {
 // verdict-vs-findings replies, and a panel where every member answered
 // consistently with zero blocking findings clears as ready (no deadlock).
 func TestShipConsistentClearance(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"default_model": "opus",
 		"packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}],
@@ -743,6 +767,8 @@ func TestShipConsistentClearance(t *testing.T) {
 // files (not a commit range), lists both file sets explicitly, and scopes
 // the audit to modified hunks plus their enclosing functions.
 func TestShipRecheckPromptDelta(t *testing.T) {
+	t.Parallel()
+
 	argsJSON, outcomes, reports := shipFixScenario()
 	h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
 	res := decodeShip(t, h.run())
@@ -778,6 +804,8 @@ func TestShipRecheckPromptDelta(t *testing.T) {
 // inherit nothing and its optional model/effort/id apply, while flat keys
 // mixed with packets fail closed.
 func TestShipFlatPacket(t *testing.T) {
+	t.Parallel()
+
 	argsJSON := `{
 		"default_model": "opus",
 		"default_effort": "high",

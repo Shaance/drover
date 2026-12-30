@@ -16,6 +16,8 @@ import (
 )
 
 func TestTryLockExclusive(t *testing.T) {
+	t.Parallel()
+
 	path := filepath.Join(t.TempDir(), "run.lock")
 	l1, err := TryLock(path)
 	if err != nil {
@@ -54,6 +56,8 @@ func TestTryLockExclusive(t *testing.T) {
 }
 
 func TestTryLockWritesPidInPlace(t *testing.T) {
+	t.Parallel()
+
 	path := filepath.Join(t.TempDir(), "run.lock")
 	if err := os.WriteFile(path, []byte("999999"), 0644); err != nil {
 		t.Fatal(err)
@@ -84,6 +88,8 @@ func TestTryLockWritesPidInPlace(t *testing.T) {
 }
 
 func TestProbe(t *testing.T) {
+	t.Parallel()
+
 	path := filepath.Join(t.TempDir(), "run.lock")
 	held, pid, err := Probe(path)
 	if err != nil || held || pid != 0 {

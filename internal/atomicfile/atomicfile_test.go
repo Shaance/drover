@@ -9,6 +9,8 @@ import (
 )
 
 func TestWrite(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	path := filepath.Join(dir, "out.txt")
 	data := []byte("hello world\n")
@@ -33,6 +35,8 @@ func TestWrite(t *testing.T) {
 }
 
 func TestWriteReplacesExisting(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	path := filepath.Join(dir, "out.txt")
 	if err := os.WriteFile(path, []byte("old content, longer than the new"), 0600); err != nil {
@@ -66,6 +70,8 @@ func TestWriteReplacesExisting(t *testing.T) {
 }
 
 func TestWriteFailureLeavesNoTemp(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target")
 	if err := os.Mkdir(target, 0755); err != nil {
@@ -82,6 +88,8 @@ func TestWriteFailureLeavesNoTemp(t *testing.T) {
 // fsync must follow the kernel: with the lexical parent read-only and the
 // physical one writable, only the physical resolution lets the write succeed.
 func TestWriteSymlinkParent(t *testing.T) {
+	t.Parallel()
+
 	root := t.TempDir()
 	t.Cleanup(func() { os.Chmod(root, 0o755) })
 	phys := filepath.Join(root, "phys")
@@ -127,6 +135,8 @@ func TestWriteSymlinkParent(t *testing.T) {
 // 0644) and then sync fails with EINVAL, so checking the updated mode proves
 // chmod ran before sync on both OSes.
 func TestSyncWriteChmodBeforeSync(t *testing.T) {
+	t.Parallel()
+
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
