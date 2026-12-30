@@ -206,8 +206,17 @@ func releaseModel(release func()) {
 // try while holding it; a refusal drops the semaphore before sleeping. Both
 // r.ctx.Done() and r.isStopped() are checked on every iteration so a stopped
 // workflow wakes queued waiters promptly instead of parking until launch.
-func (r *runner) acquireSlots(h *attemptHeader) (func(), error) {
+// When forRetry is true and CallDeadline is set, waiting also stops as soon
+// as the remaining call deadline crosses InfraRetryMinDeadline, returning
+// errRetryDeadlineFloor so the retry loop settles the original failure.
+func (r *runner) acquireSlots(h *attemptHeader, forRetry bool) (func(), error) {
 	lastReason := ""
+	sleep := func(d time.Duration) error {
+		if forRetry {
+			return r.retryWaitSleep(h, d)
+		}
+		return r.sleepSlotWait(d)
+	}
 	for {
 		if err := r.ctx.Err(); err != nil {
 			return nil, err
@@ -215,11 +224,14 @@ func (r *runner) acquireSlots(h *attemptHeader) (func(), error) {
 		if r.isStopped() {
 			return nil, stoppedError{"workflow already stopping"}
 		}
+		if forRetry && !r.infraDeadlineRemaining(h) {
+			return nil, errRetryDeadlineFloor
+		}
 		select {
 		case r.sem <- struct{}{}:
 		default:
 			// Cap slot busy: hold nothing and wait a short jittered beat.
-			if err := r.sleepSlotWait(slotPollMin + jitterDuration(slotPollJitterRange)); err != nil {
+			if err := sleep(slotPollMin + jitterDuration(slotPollJitterRange)); err != nil {
 				return nil, err
 			}
 			continue
@@ -243,7 +255,7 @@ func (r *runner) acquireSlots(h *attemptHeader) (func(), error) {
 		if d <= 0 || d > slotPollMax {
 			d = slotPollMax
 		}
-		if err := r.sleepSlotWait(d + jitterDuration(slotPollJitterRange)); err != nil {
+		if err := sleep(d + jitterDuration(slotPollJitterRange)); err != nil {
 			return nil, err
 		}
 	}

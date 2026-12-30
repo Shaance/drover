@@ -875,4 +875,13 @@ func TestRetryInfraIsolatedRefusalSetsNoLaunch(t *testing.T) {
 	if dout.Status() != engine.StatusFailed || !dout.NoLaunch {
 		t.Errorf("RetryInfraDirect = (status=%s noLaunch=%v), want (failed, true)", dout.Status(), dout.NoLaunch)
 	}
+	// CorrectDirect shares the same refusal path and must propagate NoLaunch too.
+	dcPrev := engine.DirectVerifyFailed("draft", "run-d1", "/wt/d1", engine.VerifyReceipt{Verdict: "fail", ScopeOK: true}, "check failed")
+	dcOut, err := bd.CorrectDirect(context.Background(), dcall, dcPrev, "check failed")
+	if err != nil {
+		t.Fatalf("CorrectDirect: %v", err)
+	}
+	if dcOut.Status() != engine.StatusFailed || !dcOut.NoLaunch {
+		t.Errorf("CorrectDirect = (status=%s noLaunch=%v), want (failed, true)", dcOut.Status(), dcOut.NoLaunch)
+	}
 }

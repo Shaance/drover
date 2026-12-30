@@ -1,9 +1,15 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"time"
 )
+
+// errRetryDeadlineFloor signals that a retry turn's slot wait hit the
+// remaining-deadline floor before reacquiring slots, so the retry loop stops
+// waiting and settles the original failed outcome.
+var errRetryDeadlineFloor = errors.New("infra retry deadline floor reached")
 
 // attemptSlots owns the run-level cap slot and the per-model slot for one
 // attempt of a call, separate from the attempt's in-flight budget reservation
@@ -65,7 +71,7 @@ func (s *attemptSlots) reacquire() error {
 // so a stopped run never blocks or launches after the stop latches.
 func (r *runner) acquireTurnSlots(h *attemptHeader, forRetry bool) (func(), error) {
 	if r.cfg.Limiter != nil && (forRetry || !h.Reattached) {
-		return r.acquireSlots(h)
+		return r.acquireSlots(h, forRetry)
 	}
 	for {
 		if err := r.ctx.Err(); err != nil {
@@ -74,15 +80,42 @@ func (r *runner) acquireTurnSlots(h *attemptHeader, forRetry bool) (func(), erro
 		if r.isStopped() {
 			return nil, stoppedError{"workflow already stopping"}
 		}
+		if forRetry && !r.infraDeadlineRemaining(h) {
+			return nil, errRetryDeadlineFloor
+		}
 		select {
 		case r.sem <- struct{}{}:
 			return nil, nil
 		default:
-			if err := r.sleepSlotWait(slotPollMin + jitterDuration(slotPollJitterRange)); err != nil {
+			d := slotPollMin + jitterDuration(slotPollJitterRange)
+			var err error
+			if forRetry {
+				err = r.retryWaitSleep(h, d)
+			} else {
+				err = r.sleepSlotWait(d)
+			}
+			if err != nil {
 				return nil, err
 			}
 		}
 	}
+}
+
+// retryWaitSleep sleeps up to d while honoring r.ctx, r.isStopped, and the
+// attempt's infra-retry deadline floor: if the floor is already reached it
+// returns errRetryDeadlineFloor immediately, and otherwise clamps the sleep so
+// a retry wait never outlasts the floor.
+func (r *runner) retryWaitSleep(h *attemptHeader, d time.Duration) error {
+	if r.cfg.CallDeadline > 0 {
+		budget := r.deadlineRemaining(h) - r.infraFloor()
+		if budget <= 0 {
+			return errRetryDeadlineFloor
+		}
+		if d > budget {
+			d = budget
+		}
+	}
+	return r.sleepSlotWait(d)
 }
 
 // outcomeTurn returns the backend turn an outcome settled on, reading an
@@ -205,6 +238,9 @@ func (r *runner) infraRetryReview(h *attemptHeader, call *Call, out Outcome, slo
 			return out, err
 		}
 		if err := slots.reacquire(); err != nil {
+			if errors.Is(err, errRetryDeadlineFloor) {
+				break
+			}
 			return out, err
 		}
 		// Re-gate after the backoff: the remaining deadline may have shrunk
@@ -279,6 +315,9 @@ func (r *runner) infraRetryDirect(h *attemptHeader, call *DirectCall, out Direct
 			return out, err
 		}
 		if err := slots.reacquire(); err != nil {
+			if errors.Is(err, errRetryDeadlineFloor) {
+				break
+			}
 			return out, err
 		}
 		// Re-gate after the backoff, exactly like the review loop: the

@@ -1398,3 +1398,53 @@ func TestInfraRetryNoLaunchRefusalPreservesKnownSpendAndRunRef(t *testing.T) {
 		}
 	})
 }
+
+// TestInfraRetrySlotReacquireStopsAtDeadlineFloor: when slot reacquisition
+// encounters a long cooldown/contention wait, the retry stops waiting as soon
+// as the remaining call deadline hits InfraRetryMinDeadline and settles the
+// original failure rather than parking past the deadline.
+func TestInfraRetrySlotReacquireStopsAtDeadlineFloor(t *testing.T) {
+	t.Parallel()
+
+	var tries int
+	lim := &refuseAfterFirstLimiter{refuseWait: time.Hour, tries: &tries}
+	fake := &infraFake{
+		runScript: map[string][]Outcome{
+			"a": {retryableFail("a", 1, tokUsage(10, 5))},
+		},
+	}
+	cfg := infraConfig(t, fake, fakeResolver{})
+	cfg.Limiter = lim
+	cfg.CallDeadline = 120 * time.Millisecond
+	cfg.InfraRetryMinDeadline = 80 * time.Millisecond
+	start := time.Now()
+	if _, err := runScript(t, cfg, oneAgentLabelScript, ""); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("reacquire waited %v past the 40ms floor budget", elapsed)
+	}
+	if got := fake.numRetryCalls(); got != 0 {
+		t.Errorf("retry calls = %d, want 0 (deadline floor hit during slot wait)", got)
+	}
+	settles := settlesOf(readJournal(t, cfg.RunDir))
+	if len(settles) != 1 || settles[0].Status != StatusFailed {
+		t.Errorf("settles = %+v, want original failure settled", settles)
+	}
+}
+
+type refuseAfterFirstLimiter struct {
+	mu         sync.Mutex
+	refuseWait time.Duration
+	tries      *int
+}
+
+func (l *refuseAfterFirstLimiter) TryAcquire(_ string, _ Route) (func(), time.Duration, string, bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	*l.tries++
+	if *l.tries == 1 {
+		return func() {}, 0, "", true, nil
+	}
+	return nil, l.refuseWait, "cooldown", false, nil
+}
