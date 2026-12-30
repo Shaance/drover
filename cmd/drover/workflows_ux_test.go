@@ -1352,6 +1352,66 @@ func TestBuiltinValidateHookCatchesInvalidArgs(t *testing.T) {
 		}`, "nonexistent-model", routes...)
 	})
 
+	// The fix pass is only collected when max_fix_rounds allows one: an
+	// unroutable fix_model is never dispatched at 0 rounds, so --check must
+	// pass, while an effort-only fix_effort override is paired with each
+	// packet's model and a bogus effort still fails.
+	shipFixArgs := func(t *testing.T, extra string) []string {
+		t.Helper()
+		argsPath := filepath.Join(t.TempDir(), "args.json")
+		mustWrite(t, argsPath, []byte(`{
+			"default_model": "model-a",
+			"packets": [{"id": "p1", "prompt": "A.", "paths": ["src/"], "checks": ["make a"]}],
+			"review": {"members": [{"model": "model-b"}]}`+extra+`
+		}`))
+		return []string{"--args", argsPath}
+	}
+	t.Run("ship: max_fix_rounds 0 ignores an unroutable fix_model", func(t *testing.T) {
+		t.Parallel()
+		e := newCLIEnv(t, herdertest.Scenario{})
+		argv := []string{"run", "ship", "--repo", e.repo, "--check"}
+		argv = append(argv, shipFixArgs(t, `, "max_fix_rounds": 0, "fix_model": "nonexistent-model"`)...)
+		argv = append(argv, routes...)
+		stdout, stderr, code := e.run(argv...)
+		if code != 0 {
+			t.Errorf("ship --check with max_fix_rounds 0 and an unroutable fix_model exit %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+		}
+		if runs := e.runs(); len(runs) != 0 {
+			t.Errorf("ship --check created %d run directories, want 0", len(runs))
+		}
+	})
+	t.Run("ship: max_fix_rounds 1 validates an effort-only fix_effort", func(t *testing.T) {
+		t.Parallel()
+		// The synthetic --route flags pass any effort through, so the
+		// rejection needs a routes.toml effort table, the shape an operator
+		// writes in practice.
+		e := newCLIEnv(t, herdertest.Scenario{})
+		e.writeRoutesTOML(t, `
+[models."model-a"]
+executor = "vibe"
+model = "m1"
+
+[models."model-a".efforts]
+high = "high"
+
+[models."model-b"]
+executor = "vibe"
+model = "m2"
+`)
+		argv := []string{"run", "ship", "--repo", e.repo, "--check"}
+		argv = append(argv, shipFixArgs(t, `, "max_fix_rounds": 1, "fix_effort": "bogus"`)...)
+		_, stderr, code := e.run(argv...)
+		if code == 0 {
+			t.Fatal("ship --check exit 0, want a failure for an unfixable fix_effort")
+		}
+		if !strings.Contains(stderr, "bogus") {
+			t.Errorf("stderr %q, want it to name the bad fix_effort", stderr)
+		}
+		if runs := e.runs(); len(runs) != 0 {
+			t.Errorf("ship --check created %d run directories, want 0", len(runs))
+		}
+	})
+
 	t.Run("swarm: missing tasks and prompt", func(t *testing.T) {
 		t.Parallel()
 		checkFail(t, "swarm", `{}`, "swarm: args needs a non-empty tasks list or a flat prompt", routes...)

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // fakeDirect is a fakeExec that also implements DirectExecutor: RunDirect
@@ -648,48 +649,68 @@ func TestImplementTrailingSlashPath(t *testing.T) {
 }
 
 // TestPathScopeNestedChain pins the reservation chain directly: a nested
-// parallel() frame's scope checks and registers across all enclosing scopes,
-// so an overlap is refused in either reservation order.
+// frame's binding checks and registers across every enclosing scope, so an
+// overlap with a DIFFERENT owner is refused in either reservation order while
+// the branch it nests under keeps its own reservation. One owner's
+// reservations accumulate, so a later call never drops an earlier one's
+// paths.
 func TestPathScopeNestedChain(t *testing.T) {
 	t.Parallel()
 
-	root := newPathScope(nil)
-	child := newPathScope(root)
-	grandchild := newPathScope(child)
-	// Outer reserves first, nested second: the nested reserve sees the root.
-	if err := root.reserve("a", []string{"src"}, false); err != nil {
-		t.Fatalf("root reserve: %v", err)
+	// A parallel() frame nested in a pipeline() item: the item thread holds
+	// pipeScope under its own owner, its children a fresh scope of their own.
+	pipeScope := newPathScope()
+	item := &scopeBinding{scope: pipeScope, owner: "item-a"}
+	child := &scopeBinding{parent: item, scope: newPathScope(), owner: "branch-b"}
+	if err := item.reserve([]string{"src"}, false); err != nil {
+		t.Fatalf("item reserve: %v", err)
 	}
-	if err := child.reserve("b", []string{"src/a"}, false); err == nil {
-		t.Error("nested reserve after outer: overlap accepted, want refused")
+	// The item's own branch may reuse its paths: its stages run one after
+	// another, a nested frame included.
+	if err := child.reserve([]string{"src/a"}, false); err != nil {
+		t.Errorf("nested reserve under its own item: %v, want allowed", err)
 	}
-	if err := grandchild.reserve("c", []string{"src"}, false); err == nil {
-		t.Error("grandchild reserve after outer: overlap accepted, want refused")
+	// A concurrent sibling item — a different owner in the same scope — is
+	// refused, at the depth it reserved.
+	if err := (&scopeBinding{scope: pipeScope, owner: "item-b"}).reserve([]string{"src"}, false); err == nil {
+		t.Error("concurrent item reserve after the item's: overlap accepted, want refused")
+	}
+	if err := (&scopeBinding{scope: pipeScope, owner: "item-c"}).reserve([]string{"src/a/b"}, false); err == nil {
+		t.Error("concurrent item reserve under a nested reservation: overlap accepted, want refused")
+	}
+	// Two siblings inside the nested frame still conflict with each other.
+	if err := (&scopeBinding{parent: item, scope: child.scope, owner: "branch-d"}).reserve([]string{"src/a"}, false); err == nil {
+		t.Error("sibling branch reserve: overlap accepted, want refused")
 	}
 	// Nested reserves first, outer second: the outer reserve sees the chain.
-	root2 := newPathScope(nil)
-	child2 := newPathScope(root2)
-	if err := child2.reserve("b", []string{"src/a"}, false); err != nil {
+	pipeScope2 := newPathScope()
+	item2 := &scopeBinding{scope: pipeScope2, owner: "item-a"}
+	child2 := &scopeBinding{parent: item2, scope: newPathScope(), owner: "branch-b"}
+	if err := child2.reserve([]string{"src/a"}, false); err != nil {
 		t.Fatalf("child reserve: %v", err)
 	}
-	if err := root2.reserve("a", []string{"src"}, false); err == nil {
+	if err := (&scopeBinding{scope: pipeScope2, owner: "item-b"}).reserve([]string{"src"}, false); err == nil {
 		t.Error("outer reserve after nested: overlap accepted, want refused")
 	}
-	// Disjoint paths across the chain still pass, and allow_overlap opts out.
-	root3 := newPathScope(nil)
-	child3 := newPathScope(root3)
-	if err := root3.reserve("a", []string{"src"}, false); err != nil {
-		t.Fatalf("root reserve: %v", err)
-	}
-	if err := child3.reserve("b", []string{"docs"}, false); err != nil {
+	// Disjoint paths across the chain still pass, and allow_overlap opts out
+	// of both checking and reserving.
+	if err := (&scopeBinding{parent: item2, scope: child2.scope, owner: "branch-e"}).reserve([]string{"docs"}, false); err != nil {
 		t.Errorf("disjoint nested reserve: %v", err)
 	}
-	if err := child3.reserve("c", []string{"src"}, true); err != nil {
+	if err := (&scopeBinding{scope: pipeScope2, owner: "item-b"}).reserve([]string{"src"}, true); err != nil {
 		t.Errorf("allow_overlap reserve: %v", err)
 	}
-	// The same key re-reserving keeps its own reservation.
-	if err := root3.reserve("a", []string{"src"}, false); err != nil {
-		t.Errorf("same-key re-reserve: %v", err)
+	// One owner's reservations ACCUMULATE: a second reserve under one owner
+	// leaves the first one blocking every other owner, and the owner's own
+	// re-reserve is a no-op.
+	if err := item2.reserve([]string{"src"}, false); err != nil {
+		t.Fatalf("item reserve: %v", err)
+	}
+	if err := item2.reserve([]string{"y/a"}, false); err != nil {
+		t.Fatalf("second item reserve: %v", err)
+	}
+	if err := (&scopeBinding{scope: pipeScope2, owner: "item-b"}).reserve([]string{"src/x.go"}, false); err == nil {
+		t.Error("overlap with the owner's earlier reservation accepted, want refused (reserve must accumulate, not overwrite)")
 	}
 }
 
@@ -704,9 +725,9 @@ func TestDirectSpecMutationCannotBypassOverlap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewDirectSpec: %v", err)
 	}
-	root := newPathScope(nil)
+	frame := &scopeBinding{scope: newPathScope(), owner: "a"}
 	// Call A reserves through the accessor, exactly as dispatchDirect does.
-	if err := root.reserve("a", spec.Paths(), spec.AllowOverlap()); err != nil {
+	if err := frame.reserve(spec.Paths(), spec.AllowOverlap()); err != nil {
 		t.Fatalf("reserve a: %v", err)
 	}
 	// The executor mutates the path slice handed to its own call.
@@ -714,9 +735,137 @@ func TestDirectSpecMutationCannotBypassOverlap(t *testing.T) {
 	call.Direct.Paths()[0] = "other"
 	// Sibling B reserving a path overlapping A's original reservation must
 	// still be refused.
-	if err := root.reserve("b", []string{"src/file.go"}, false); err == nil {
+	if err := (&scopeBinding{scope: frame.scope, owner: "b"}).reserve([]string{"src/file.go"}, false); err == nil {
 		t.Error("overlap accepted after the executor mutated its Paths() result, want refused")
 	}
+}
+
+// hookedDirect runs hook before delegating to fakeDirect, so a test can
+// sequence two concurrent pipeline items deterministically.
+type hookedDirect struct {
+	fakeDirect
+	hook func(call DirectCall)
+}
+
+func (f *hookedDirect) RunDirect(ctx context.Context, call DirectCall) (DirectOutcome, error) {
+	f.hook(call)
+	return f.fakeDirect.RunDirect(ctx, call)
+}
+
+// TestPipelineItemPathsAccumulateAcrossStages: a pipeline() item's stage 0
+// reservation holds for the rest of the frame, so a concurrent item cannot
+// touch stage 0's path after the item's stage 1 reserved a different one.
+func TestPipelineItemPathsAccumulateAcrossStages(t *testing.T) {
+	t.Parallel()
+
+	// p1 reserves x/a in stage 0 and y/a in stage 1; p2 blocks in the
+	// executor until p1's stage 1 has reserved, then its stage 1 touches x/a.
+	// Reserving must ACCUMULATE: under an overwrite p1's x/a reservation
+	// would be gone by then and p2's stage 1 would launch.
+	script := `def main():
+    def stage0(item, idx):
+        return implement("do " + item, model="m", paths=["x/a" if item == "p1" else "z/w"], checks=["c"], label=item + "-0")
+    def stage1(prev, item, idx):
+        return implement("redo " + item, model="m", paths=["y/a" if item == "p1" else "x/a"], checks=["c"], label=item + "-1")
+    return pipeline(["p1", "p2"], stage0, stage1)
+`
+	fake := &hookedDirect{}
+	p1Stage1 := make(chan struct{})
+	fake.hook = func(call DirectCall) {
+		switch call.Label {
+		case "p1-1":
+			close(p1Stage1)
+		case "p2-0":
+			select {
+			case <-p1Stage1:
+			case <-time.After(10 * time.Second):
+				t.Error("p1's stage 1 never launched, so p2 was never released")
+			}
+		}
+	}
+	cfg := directConfig(t, fake, fakeResolver{})
+	_, err := runScript(t, cfg, script, "")
+	if err == nil || !strings.Contains(err.Error(), "overlap") {
+		t.Fatalf("err = %v, want an overlap refusal: p2's stage 1 must conflict with p1's stage-0 reservation", err)
+	}
+	launched := map[string]bool{}
+	for _, c := range fake.directs {
+		launched[c.Label] = true
+	}
+	for _, want := range []string{"p1-0", "p1-1", "p2-0"} {
+		if !launched[want] {
+			t.Errorf("call %s never launched; launched = %v", want, launched)
+		}
+	}
+	if launched["p2-1"] {
+		t.Error("p2-1 launched on p1's stage-0 path after p1's stage 1 reserved another path")
+	}
+}
+
+// TestParallelInPipelineStageSharesItemOwner: a parallel() frame nested in a
+// pipeline() item's stage carries the item's owner at the enclosing level, so
+// it does not self-conflict with the item's own earlier stage, while two
+// concurrent siblings inside it still conflict with each other and a
+// concurrent pipeline item still conflicts with the item.
+func TestParallelInPipelineStageSharesItemOwner(t *testing.T) {
+	t.Parallel()
+
+	t.Run("a nested thunk does not self-conflict with the item's own stage", func(t *testing.T) {
+		script := `def main():
+    def stage0(item, idx):
+        return implement("do " + item, model="m", paths=["x/a"], checks=["c"], label=item + "-0")
+    def stage1(prev, item, idx):
+        return parallel([
+            lambda: implement("redo " + item, model="m", paths=["x/a"], checks=["c"], label=item + "-1"),
+        ])[0]
+    return pipeline(["a"], stage0, stage1)
+`
+		fake := &fakeDirect{}
+		cfg := directConfig(t, fake, fakeResolver{})
+		if _, err := runScript(t, cfg, script, ""); err != nil {
+			t.Fatalf("run: %v (a stage 0 and a nested parallel() thunk of one item share its reservation)", err)
+		}
+		if n := fake.numDirects(); n != 2 {
+			t.Errorf("direct calls = %d, want 2", n)
+		}
+	})
+
+	t.Run("two siblings inside the stage still conflict", func(t *testing.T) {
+		script := `def main():
+    def stage0(item, idx):
+        return implement("do " + item, model="m", paths=["x/a"], checks=["c"], label=item + "-0")
+    def stage1(prev, item, idx):
+        return parallel([
+            lambda: implement("redo a " + item, model="m", paths=["x/a"], checks=["c"], label=item + "-1a"),
+            lambda: implement("redo b " + item, model="m", paths=["x/a"], checks=["c"], label=item + "-1b"),
+        ])
+    return pipeline(["a"], stage0, stage1)
+`
+		fake := &fakeDirect{}
+		cfg := directConfig(t, fake, fakeResolver{})
+		_, err := runScript(t, cfg, script, "")
+		if err == nil || !strings.Contains(err.Error(), "overlap") {
+			t.Fatalf("err = %v, want an overlap refusal between the parallel siblings", err)
+		}
+	})
+
+	t.Run("a concurrent pipeline item still conflicts", func(t *testing.T) {
+		script := `def main():
+    def stage0(item, idx):
+        return implement("do " + item, model="m", paths=["x/a"], checks=["c"], label=item + "-0")
+    def stage1(prev, item, idx):
+        return parallel([
+            lambda: implement("redo " + item, model="m", paths=["x/a"], checks=["c"], label=item + "-1"),
+        ])[0]
+    return pipeline(["a", "b"], stage0, stage1)
+`
+		fake := &fakeDirect{}
+		cfg := directConfig(t, fake, fakeResolver{})
+		_, err := runScript(t, cfg, script, "")
+		if err == nil || !strings.Contains(err.Error(), "overlap") {
+			t.Fatalf("err = %v, want an overlap refusal between the two items", err)
+		}
+	})
 }
 
 // TestCheckRelPathRejectsGlobs: implement() paths are literal file or

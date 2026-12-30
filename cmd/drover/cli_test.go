@@ -2128,6 +2128,12 @@ func TestRunMetaVersion6AllowFallback(t *testing.T) {
     fn = agent
     return fn("hello", model="m", allow_fallback=True)
 `},
+		// A ** splat can carry allow_fallback invisibly: the static gate
+		// counts the splat itself, so the run still stamps v6.
+		{"splatted kwargs", `def main():
+    fn = agent
+    return fn("hello", model="m", **{"allow_fallback": True})
+`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
@@ -2166,6 +2172,37 @@ func TestRunMetaVersion6AllowFallback(t *testing.T) {
 		_, cfg := engineFor(m, e.runDir(), table, 30*time.Minute, 10*time.Minute, nil, "", nil, false)
 		if cfg.MaxInfraRetries != 0 || cfg.DirectRepair {
 			t.Errorf("engineFor = (retries=%d repair=%v), want (0, false)", cfg.MaxInfraRetries, cfg.DirectRepair)
+		}
+		// A v6 run may spill, so the runtime fallback gate is open.
+		if cfg.DisableFallbacks {
+			t.Error("engineFor disabled fallbacks for a v6 run, want enabled")
+		}
+	})
+
+	// (b2) a pre-v6 run never gets fallback spillover at runtime: an older
+	// binary cannot read a chosen_alias dispatch line, so engineFor gates it
+	// even when a call reaches allow_fallback through an indirect **kwargs
+	// splat the static scan cannot see.
+	t.Run("pre-v6 run disables fallbacks at runtime", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+		script := e.writeScript("one.star", oneAgentScript)
+		if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--no-retry"); code != 0 {
+			t.Fatalf("run exit %d\n%s", code, stderr)
+		}
+		m, err := readMeta(e.runDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.Version >= metaVersionFallback {
+			t.Fatalf("legacy run version = %d, want below %d", m.Version, metaVersionFallback)
+		}
+		table, err := routes.Load(routes.Sources{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, cfg := engineFor(m, e.runDir(), table, 30*time.Minute, 10*time.Minute, nil, "", nil, false)
+		if !cfg.DisableFallbacks {
+			t.Errorf("engineFor DisableFallbacks = false for a v%d run, want true", m.Version)
 		}
 	})
 
@@ -2651,6 +2688,57 @@ func TestRunCheckJSONFailuresAreStructured(t *testing.T) {
 		}
 		if !strings.Contains(doc["error"].(string), "m") {
 			t.Errorf("error %q, want it to name the unresolvable model", doc["error"])
+		}
+	})
+	// Early usage and repo failures route through the same runner, so
+	// --check --json always answers with a structured document.
+	t.Run("bad repo path", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		code, _ := checkJSON(t, e, "run", "ship", "--repo", "/nonexistent/path/xyz", "--check", "--json")
+		if code != 1 {
+			t.Errorf("exit %d, want 1", code)
+		}
+	})
+	t.Run("cap out of range", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		code, doc := checkJSON(t, e, "run", "ship", "--repo", e.repo, "--cap", "99", "--check", "--json")
+		if code != 1 {
+			t.Errorf("exit %d, want 1", code)
+		}
+		if !strings.Contains(doc["error"].(string), "cap 99 out of range") {
+			t.Errorf("error %q, want it to name the out-of-range cap", doc["error"])
+		}
+	})
+	t.Run("bad numeric flag", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		code, doc := checkJSON(t, e, "run", "ship", "--repo", e.repo, "--max-calls", "lots", "--check", "--json")
+		if code != 1 {
+			t.Errorf("exit %d, want 1", code)
+		}
+		if !strings.Contains(doc["error"].(string), "max-calls") {
+			t.Errorf("error %q, want it to name the flag", doc["error"])
+		}
+	})
+	t.Run("bad deadline", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		code, _ := checkJSON(t, e, "run", "ship", "--repo", e.repo, "--deadline", "soon", "--check", "--json")
+		if code != 1 {
+			t.Errorf("exit %d, want 1", code)
+		}
+	})
+	// The non---check path keeps its legacy contract: the usage error goes to
+	// stderr and the exit code stays 2, with nothing on stdout.
+	t.Run("usage errors without --check still exit 2", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		stdout, stderr, code := e.run("run", "ship", "--repo", e.repo, "--cap", "99")
+		if code != 2 {
+			t.Errorf("exit %d, want 2", code)
+		}
+		if stdout != "" {
+			t.Errorf("stdout = %q, want empty", stdout)
+		}
+		if !strings.Contains(stderr, "cap 99 out of range") {
+			t.Errorf("stderr = %q, want it to name the out-of-range cap", stderr)
 		}
 	})
 	t.Run("workflow resolution failure", func(t *testing.T) {

@@ -138,10 +138,14 @@ def _validate():
     return resolved, members, review, mfr
 
 # _collect_models returns every (model, effort) pair the validated args will
-# dispatch: each packet's resolved model/effort, every review member's, and
-# the fix pass's pair per packet (fix_model or the packet model, fix_effort
-# or the packet effort), deduplicated in first-seen order.
-def _collect_models(packets, members):
+# dispatch: each packet's resolved model/effort, every review member's, and —
+# only when max_fix_rounds allows a fix pass — the fix pass's pair per packet
+# (fix_model or the packet model, fix_effort or the packet effort),
+# deduplicated in first-seen order. An unused fix_model (max_fix_rounds == 0)
+# is never dispatched, so it is never resolved; an effort-only fix_effort
+# override IS paired with each packet's model, so a bad effort still fails
+# the check.
+def _collect_models(packets, members, mfr):
     pairs = []
     def add(m, e):
         if [m, e] not in pairs:
@@ -152,9 +156,9 @@ def _collect_models(packets, members):
         add(m["model"], m["effort"])
     fix_model = args.get("fix_model") or ""
     fix_effort = args.get("fix_effort") or ""
-    if fix_model:
+    if mfr > 0 and (fix_model or fix_effort):
         for p in packets:
-            add(fix_model, fix_effort or p["effort"])
+            add(fix_model or p["model"], fix_effort or p["effort"])
     return pairs
 
 # validate is the pure preflight hook for drover run --check: it runs the
@@ -162,7 +166,7 @@ def _collect_models(packets, members):
 # (model, effort) pairs to resolve plus a one-line summary. No flow builtins.
 def validate():
     packets, members, review, mfr = _validate()
-    return {"models": [{"model": m, "effort": e} if e else m for m, e in _collect_models(packets, members)], "summary": "ship: " + str(len(packets)) + " packet(s), " + str(len(members)) + " reviewer(s) valid"}
+    return {"models": [{"model": m, "effort": e} if e else m for m, e in _collect_models(packets, members, mfr)], "summary": "ship: " + str(len(packets)) + " packet(s), " + str(len(members)) + " reviewer(s) valid"}
 # _impl_slot and _agent_slot build one fixed parallel slot per packet and stage: a packet with no
 # call in the stage gets a no-op thunk, so every packet keeps its call-tree position (and its
 # journaled keys) when a sibling recovers on resume. Captured inputs are built fresh and never

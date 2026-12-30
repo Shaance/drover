@@ -67,7 +67,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 			}
 		}
 		if watch {
-			return watchStatusV(res.dir, res.id, interval, all, jsonOut, verbose, stdout, stderr)
+			return watchStatusV(res.dir, res.id, interval, all, jsonOut, verbose, compact, stdout, stderr)
 		}
 		return renderOneRun(res.dir, res.id, res.repo, all, jsonOut, verbose, compact, stdout, stderr)
 	}
@@ -85,7 +85,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 			if res.repo != "" {
 				fmt.Fprintf(stderr, "repo: %s\n", res.repo)
 			}
-			return watchStatusV(res.dir, res.id, interval, all, true, verbose, stdout, stderr)
+			return watchStatusV(res.dir, res.id, interval, all, true, verbose, compact, stdout, stderr)
 		}
 		return renderOneRun(res.dir, res.id, res.repo, all, true, verbose, compact, stdout, stderr)
 	}
@@ -99,7 +99,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	switch len(live) {
 	case 0:
 		if watch {
-			return watchWaitForRun(stateDir, cli.Repo, interval, all, verbose, stdout, stderr)
+			return watchWaitForRun(stateDir, cli.Repo, interval, all, verbose, compact, stdout, stderr)
 		}
 		return showRecentRuns(stateDir, cli.Repo, verbose, compact, stdout, stderr)
 	case 1:
@@ -115,12 +115,12 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 			repo = row.Repo
 		}
 		if watch {
-			return watchMultiRun(stateDir, cli.Repo, live, interval, all, verbose, stdout, stderr)
+			return watchMultiRun(stateDir, cli.Repo, live, interval, all, verbose, compact, stdout, stderr)
 		}
 		return renderOneRun(dir, row.RunID, repo, all, false, verbose, compact, stdout, stderr)
 	default:
 		if watch {
-			return watchMultiRun(stateDir, cli.Repo, live, interval, all, verbose, stdout, stderr)
+			return watchMultiRun(stateDir, cli.Repo, live, interval, all, verbose, compact, stdout, stderr)
 		}
 		return renderMultiRun(stateDir, live, all, verbose, compact, stdout, stderr)
 	}

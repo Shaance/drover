@@ -11,10 +11,10 @@ import (
 )
 
 func watchStatus(runDir, runID string, interval time.Duration, all, jsonOut bool, stdout, stderr io.Writer) int {
-	return watchStatusV(runDir, runID, interval, all, jsonOut, false, stdout, stderr)
+	return watchStatusV(runDir, runID, interval, all, jsonOut, false, false, stdout, stderr)
 }
 
-func watchStatusV(runDir, runID string, interval time.Duration, all, jsonOut, verbose bool, stdout, stderr io.Writer) int {
+func watchStatusV(runDir, runID string, interval time.Duration, all, jsonOut, verbose, compact bool, stdout, stderr io.Writer) int {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT)
 	defer signal.Stop(sig)
@@ -55,7 +55,9 @@ func watchStatusV(runDir, runID string, interval time.Duration, all, jsonOut, ve
 			}
 			repaint(stdout, &prevLines, out)
 		} else {
-			out := renderText(s, renderOpts{All: all, Watch: true, Interval: interval}, now)
+			// Piped stdout keeps the legacy lossless view unless --compact
+			// asked for the compact one; --verbose always wins over it.
+			out := renderText(s, renderOpts{All: all, Watch: true, Compact: compact && !verbose, Interval: interval}, now)
 			if !first {
 				fmt.Fprintf(stdout, "--- %s ---\n", now.Format("15:04:05"))
 			}
@@ -105,7 +107,7 @@ func watchFinished(s *snapshot) bool {
 // watchWaitForRun handles "drover status -w" with zero live runs: it prints a
 // waiting line and polls every interval until a run starts, then transitions
 // into the multi-run watch. Ctrl-C exits cleanly with code 0.
-func watchWaitForRun(stateDir, repoFilter string, interval time.Duration, all, verbose bool, stdout, stderr io.Writer) int {
+func watchWaitForRun(stateDir, repoFilter string, interval time.Duration, all, verbose, compact bool, stdout, stderr io.Writer) int {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT)
 	defer signal.Stop(sig)
@@ -123,7 +125,7 @@ func watchWaitForRun(stateDir, repoFilter string, interval time.Duration, all, v
 				return 2
 			}
 			if len(live) > 0 {
-				return watchMultiRun(stateDir, repoFilter, live, interval, all, verbose, stdout, stderr)
+				return watchMultiRun(stateDir, repoFilter, live, interval, all, verbose, compact, stdout, stderr)
 			}
 		}
 	}
@@ -134,7 +136,7 @@ func watchWaitForRun(stateDir, repoFilter string, interval time.Duration, all, v
 // watch stay visible with their final status until all settle or Ctrl-C.
 // initial seeds the tracked set with the caller's discovered live runs, so
 // a run finishing before the first tick still settles on terminal metadata.
-func watchMultiRun(stateDir, repoFilter string, initial []runRow, interval time.Duration, all, verbose bool, stdout, stderr io.Writer) int {
+func watchMultiRun(stateDir, repoFilter string, initial []runRow, interval time.Duration, all, verbose, compact bool, stdout, stderr io.Writer) int {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT)
 	defer signal.Stop(sig)
@@ -186,7 +188,9 @@ func watchMultiRun(stateDir, repoFilter string, initial []runRow, interval time.
 			if !settled[id] {
 				active++
 			}
-			block := renderText(s, renderOpts{All: all, Watch: true, Compact: tty && !verbose, Interval: interval}, now)
+			// A TTY defaults to the compact view; --compact forces it on a
+			// pipe too, and --verbose always wins.
+			block := renderText(s, renderOpts{All: all, Watch: true, Compact: (tty || compact) && !verbose, Interval: interval}, now)
 			b = append(b, fmt.Sprintf("── %s (%s) ──\n%s", id, filepath.Base(repoOf[id]), block))
 		}
 		var out string

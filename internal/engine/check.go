@@ -226,14 +226,31 @@ func runValidateHook(cfg Config, prog *starlark.Program, filename string, script
 			return nil, err
 		}
 		// Freeze every exported global before caching: module globals are
-		// shared with the script, and validate() must not mutate them.
-		globals.Freeze()
+		// shared with the script, and validate() must not mutate them. The
+		// bounded walk matches host.loadModule, so a cyclic or oversized
+		// global fails the check cleanly instead of bypassing the bound.
+		for _, v := range globals {
+			if err := freezeForSharing(v); err != nil {
+				err = fmt.Errorf("module %s: %w", canonID, err)
+				cache[canonID] = &moduleEntry{err: err}
+				return nil, err
+			}
+		}
 		cache[canonID] = &moduleEntry{globals: globals}
 		return globals, nil
 	}
 	globals, err := prog.Init(thread, pre)
 	if err != nil {
 		return "", nil, fmt.Errorf("%s", errText(err))
+	}
+	// Freeze every global with the same bounded walk host.run uses: the
+	// globals are shared with every thread validate() may start, and a
+	// cyclic or oversized one must fail the check cleanly rather than
+	// bypassing the sharing bound.
+	for _, v := range globals {
+		if err := freezeForSharing(v); err != nil {
+			return "", nil, err
+		}
 	}
 	validate, ok := globals["validate"]
 	if !ok {

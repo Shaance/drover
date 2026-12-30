@@ -252,8 +252,11 @@ func (r *runner) acquireSlots(h *attemptHeader, forRetry bool) (func(), error) {
 		return r.sleepSlotWait(d)
 	}
 	// spillEligible reports whether this attempt may spill to a fallback:
-	// only a fresh, pre-launch, non-retry attempt that opted in.
-	spillEligible := h.AllowFallback && !forRetry && !h.Reattached && h.ChosenAlias == ""
+	// only a fresh, pre-launch, non-retry attempt that opted in, and only
+	// when the run permits fallbacks at all. cfg.DisableFallbacks gates the
+	// pre-v6 runs, whose chosen_alias dispatch line an older binary could
+	// not read.
+	spillEligible := !r.cfg.DisableFallbacks && h.AllowFallback && !forRetry && !h.Reattached && h.ChosenAlias == ""
 	var fallbacks []string
 	if spillEligible {
 		if fr, ok := r.cfg.Routes.(FallbackResolver); ok {

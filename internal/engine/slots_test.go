@@ -632,6 +632,53 @@ func TestFallbackSpillover(t *testing.T) {
 	})
 }
 
+// TestDisableFallbacks: cfg.DisableFallbacks turns spillover off at runtime
+// even when the call passes allow_fallback=True, so a pre-v6 run can never
+// write a chosen_alias dispatch line. The attempt waits on its primary pool
+// and launches there once a slot frees, exactly as if it had not opted in.
+func TestDisableFallbacks(t *testing.T) {
+	t.Parallel()
+
+	lim := newFakeLimiter(map[string]int{"primary": 1, "fallback": 4})
+	blocker := lim.occupy("primary")
+	fake := &fakeExec{}
+	cfg := testConfig(t, fake, fallbackResolver{fallbacks: map[string][]string{"primary": {"fallback"}}})
+	cfg.Limiter = lim
+	cfg.DisableFallbacks = true
+	script := `def main():
+    return agent("hello", model="primary", allow_fallback=True)
+`
+	done := make(chan error, 1)
+	go func() { _, err := runScript(t, cfg, script, ""); done <- err }()
+	// The primary is full and a fallback is free: without the gate the
+	// attempt would spill immediately. Release the primary after a short
+	// wait and the call must launch there instead.
+	time.Sleep(200 * time.Millisecond)
+	blocker()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("run: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not finish after releasing the primary slot")
+	}
+	if n := lim.acquires("fallback"); n != 0 {
+		t.Errorf("fallback acquires = %d, want 0 (DisableFallbacks gates spillover)", n)
+	}
+	if n := lim.acquires("primary"); n != 1 {
+		t.Errorf("primary acquires = %d, want 1 (the attempt waited on its primary)", n)
+	}
+	// The journal carries no chosen_alias dispatch line.
+	data, err := os.ReadFile(filepath.Join(cfg.RunDir, "journal.jsonl"))
+	if err != nil {
+		t.Fatalf("read journal: %v", err)
+	}
+	if strings.Contains(string(data), "chosen_alias") {
+		t.Errorf("journal carries a chosen_alias dispatch line under DisableFallbacks:\n%s", data)
+	}
+}
+
 // TestFallbackChosenAliasJournaled: a spilled attempt's dispatch line carries
 // chosen_alias and the chosen route; a re-attached attempt reuses them.
 func TestFallbackChosenAliasJournaled(t *testing.T) {

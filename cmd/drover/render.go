@@ -447,12 +447,16 @@ func renderRows(b *strings.Builder, s *snapshot, calls []*callView, diags map[st
 // callLabelGloss renders the call's human label as an additive row suffix,
 // " · <label>", when the label identifies the call beyond its path. Empty for
 // a label-less call or a label that just repeats the path, so those rows keep
-// their legacy bytes; the legacy row text always stays an exact prefix.
+// their legacy bytes; the legacy row text always stays an exact prefix. The
+// label is script- and journal-controlled text, so it is neutralized and
+// flattened to one capped line first: an escape sequence, control byte or
+// newline in a label can neither reach the terminal nor split the row.
 func callLabelGloss(c *callView) string {
-	if c.Label == "" || c.Label == c.Path {
+	label := oneLine(stripTerminalEscapes(strings.Join(strings.Fields(c.Label), " ")), 80)
+	if label == "" || label == c.Path {
 		return ""
 	}
-	return " · " + c.Label
+	return " · " + label
 }
 
 // failingCheckExcerpt returns the bounded excerpt lines of the first failing

@@ -224,55 +224,69 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if code := parseCommandArgs("run", args, &cli, stdout, stderr, runHelpAppender); code >= 0 {
 		return code
 	}
+	// preflightFail routes one preflight error through the --check output
+	// contract when --check is set — a structured CheckSummary on stdout
+	// under --json, never plain stderr text with empty stdout — and through
+	// the legacy fail path otherwise. scriptName names the script being
+	// checked (the raw argument until resolution succeeds). It is defined
+	// first so EVERY early failure below it, up to the run directory, emits
+	// the same structured document: drover run --check --json never answers
+	// a usage or repo error with bare stderr text and empty stdout.
+	preflightFail := func(scriptName string, code int, err error) int {
+		if !cli.Check {
+			return fail(stderr, code, "%v", err)
+		}
+		return emitCheckSummary(cli.JSON, stdout, stderr, engine.CheckSummary{Script: scriptName, Error: err.Error()})
+	}
 	maxCalls, err := intFlag(cli.MaxCalls, "max-calls", 200)
 	if err != nil {
-		return fail(stderr, 2, "%v", err)
+		return preflightFail(cli.Script, 2, err)
 	}
 	maxTokens, err := int64Flag(cli.MaxTokens, "max-tokens", 0)
 	if err != nil {
-		return fail(stderr, 2, "%v", err)
+		return preflightFail(cli.Script, 2, err)
 	}
 	maxUSD, err := usdFlag(cli.MaxUSD, "max-usd", 0)
 	if err != nil {
-		return fail(stderr, 2, "%v", err)
+		return preflightFail(cli.Script, 2, err)
 	}
 	capN, err := intFlag(cli.Cap, "cap", 8)
 	if err != nil {
-		return fail(stderr, 2, "%v", err)
+		return preflightFail(cli.Script, 2, err)
 	}
 	if capN < 1 || capN > 32 {
 		// Usage error before any setup: no checkout read, no run directory.
-		return fail(stderr, 2, "cap %d out of range 1..32", capN)
+		return preflightFail(cli.Script, 2, fmt.Errorf("cap %d out of range 1..32", capN))
 	}
 	deadline, err := positiveDuration(cli.Deadline, "--deadline", 30*time.Minute, false)
 	if err != nil {
-		return fail(stderr, 2, "%v", err)
+		return preflightFail(cli.Script, 2, err)
 	}
 	verifyCap, err := intFlag(cli.VerifyCap, "verify-cap", 1)
 	if err != nil {
-		return fail(stderr, 2, "%v", err)
+		return preflightFail(cli.Script, 2, err)
 	}
 	if verifyCap < 1 {
-		return fail(stderr, 2, "verify-cap %d out of range (must be at least 1)", verifyCap)
+		return preflightFail(cli.Script, 2, fmt.Errorf("verify-cap %d out of range (must be at least 1)", verifyCap))
 	}
 	verifyDeadline, err := positiveDuration(cli.VerifyDeadline, "--verify-deadline", 10*time.Minute, false)
 	if err != nil {
-		return fail(stderr, 2, "%v", err)
+		return preflightFail(cli.Script, 2, err)
 	}
 	repo := cli.Repo
 	if repo == "" {
 		if repo, err = os.Getwd(); err != nil {
-			return fail(stderr, 2, "cwd: %v", err)
+			return preflightFail(cli.Script, 2, fmt.Errorf("cwd: %v", err))
 		}
 	}
 	// The canonical checkout (absolute, symlinks resolved) is what every
 	// herder call and the pin use, so a resume from another directory cannot
 	// silently accept a different clone.
 	if repo, err = absNoClean(repo); err != nil {
-		return fail(stderr, 2, "cwd: %v", err)
+		return preflightFail(cli.Script, 2, fmt.Errorf("cwd: %v", err))
 	}
 	if repo, err = filepath.EvalSymlinks(repo); err != nil {
-		return fail(stderr, 2, "repo: %v", err)
+		return preflightFail(cli.Script, 2, fmt.Errorf("repo: %v", err))
 	}
 	// The script resolves after the repo so a bare name can find the repo's
 	// .drover/workflows override; all usage validation above stays I/O-free.
@@ -280,17 +294,6 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	notice := stderr
 	if cli.Quiet {
 		notice = io.Discard
-	}
-	// preflightFail routes one preflight error through the --check output
-	// contract when --check is set — a structured CheckSummary on stdout
-	// under --json, never plain stderr text with empty stdout — and through
-	// the legacy fail path otherwise. scriptName names the script being
-	// checked (the raw argument until resolution succeeds).
-	preflightFail := func(scriptName string, code int, err error) int {
-		if !cli.Check {
-			return fail(stderr, code, "%v", err)
-		}
-		return emitCheckSummary(cli.JSON, stdout, stderr, engine.CheckSummary{Script: scriptName, Error: err.Error()})
 	}
 	script, scriptName, sourceLabel, err := resolveWorkflow(repo, cli.Script, notice)
 	if err != nil {
@@ -913,6 +916,11 @@ func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDead
 		// repair a failed verification, so legacy v1/v2/v3 resumes keep
 		// settling verify_failed the way they always did.
 		DirectRepair: m.Version >= metaVersionDirectRepair && !m.NoDirectRepair,
+		// Fallback spillover is v6 semantics: a pre-v6 run must never write a
+		// chosen_alias dispatch line into its journal, even when a call
+		// reaches allow_fallback through an indirect **kwargs splat the
+		// static gate cannot see.
+		DisableFallbacks: m.Version < metaVersionFallback,
 		// CallDeadline lets the engine check the remaining-deadline floor
 		// before launching an infra retry; it is the same value the backend
 		// counts its waits from.

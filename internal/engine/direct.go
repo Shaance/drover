@@ -50,10 +50,9 @@ func receiptOf(call DirectCall, out DirectOutcome, report string) receipt {
 // ok and verify_failed are terminal: a replay returns the stored receipt
 // with zero executor calls. failed returns its receipt in the current run
 // and is retried at attempt+1 on the next run. unresolved aborts the
-// workflow via unresolvedError (rule 4, never returns to Starlark). owner is
-// the path-reservation owner (the call key, or the enclosing pipeline()
-// item's owner on one of its stage threads).
-func (r *runner) answerDirect(call DirectCall, scope *pathScope, owner string) (json.RawMessage, error) {
+// workflow via unresolvedError (rule 4, never returns to Starlark). scope is
+// the enclosing frame's path-reservation binding, nil outside every frame.
+func (r *runner) answerDirect(call DirectCall, scope *scopeBinding) (json.RawMessage, error) {
 	h := &attemptHeader{Key: call.Key, Path: call.Path, Label: call.Label, Phase: call.Phase, Model: call.Model, Route: call.Route, Kind: CallKindDirect, AllowFallback: call.AllowFallback, RequestedEffort: call.RequestedEffort}
 	value, _, err := r.answerCall(h, []Status{StatusOK, StatusVerifyFailed}, func(s *settleLine) error {
 		r.markResolved(call.Path)
@@ -61,12 +60,12 @@ func (r *runner) answerDirect(call DirectCall, scope *pathScope, owner string) (
 		// a replayed sibling must keep blocking an overlapping new sibling,
 		// so a resume validates the frame exactly like the first invocation
 		// did.
-		if err := scope.reserve(owner, call.Direct.Paths(), call.Direct.AllowOverlap()); err != nil {
+		if err := scope.reserve(call.Direct.Paths(), call.Direct.AllowOverlap()); err != nil {
 			return r.fail(fmt.Errorf("implement %s: %w", call.Path, err))
 		}
 		return nil
 	}, func() (json.RawMessage, bool, error) {
-		return r.dispatchDirect(h, call.Prompt, call.Direct, scope, owner)
+		return r.dispatchDirect(h, call.Prompt, call.Direct, scope)
 	})
 	return value, err
 }
@@ -74,10 +73,10 @@ func (r *runner) answerDirect(call DirectCall, scope *pathScope, owner string) (
 // dispatchDirect runs one direct attempt under the concurrency cap. The
 // executor must implement DirectExecutor (checked before any journal write),
 // the clean-tracked check runs once per invocation before the first direct
-// launch, and the parallel()-frame path reservation is taken before the
-// launch so an overlapping sibling is refused upfront. owner is the
-// reservation owner passed through from answerDirect.
-func (r *runner) dispatchDirect(h *attemptHeader, prompt string, spec DirectSpec, scope *pathScope, owner string) (json.RawMessage, bool, error) {
+// launch, and the frame's path reservation is taken before the launch so an
+// overlapping sibling is refused upfront. scope is the enclosing frame's
+// binding passed through from answerDirect.
+func (r *runner) dispatchDirect(h *attemptHeader, prompt string, spec DirectSpec, scope *scopeBinding) (json.RawMessage, bool, error) {
 	de, ok := r.cfg.Exec.(DirectExecutor)
 	if !ok {
 		return nil, false, r.fail(fmt.Errorf("implement %s: executor %T does not support direct calls (no RunDirect)", h.Path, r.cfg.Exec))
@@ -88,7 +87,7 @@ func (r *runner) dispatchDirect(h *attemptHeader, prompt string, spec DirectSpec
 			return nil, false, r.fail(fmt.Errorf("implement %s: %w", h.Path, r.cleanErr))
 		}
 	}
-	if err := scope.reserve(owner, spec.Paths(), spec.AllowOverlap()); err != nil {
+	if err := scope.reserve(spec.Paths(), spec.AllowOverlap()); err != nil {
 		return nil, false, r.fail(fmt.Errorf("implement %s: %w", h.Path, err))
 	}
 	slots, err := r.startAttempt(h)

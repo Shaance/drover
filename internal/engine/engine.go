@@ -321,6 +321,12 @@ type Config struct {
 	// per-model slots and cooldowns entirely: the engine then only honours
 	// the run-level Cap. Re-attached attempts never wait on it.
 	Limiter SlotLimiter
+	// DisableFallbacks turns fallback spillover off at runtime even when a
+	// call passes allow_fallback=True. cmd/drover sets it for pre-v6 runs (a
+	// resumed run whose metaVersion predates the fallback lifecycle), so an
+	// indirect **kwargs call can never write a v6 chosen_alias dispatch line
+	// into a run that an older binary would then read.
+	DisableFallbacks bool
 	// DirectRepair enables the one-turn verify-repair of a failed direct
 	// call: a verify_failed outcome whose scope row passed on a runnable
 	// worktree gets one corrective turn through the executor's
