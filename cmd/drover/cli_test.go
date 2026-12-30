@@ -1877,6 +1877,91 @@ func TestRouteRekeyNoticeAccuracy(t *testing.T) {
 			t.Errorf("notice %q, want the definite will re-run for an unambiguous target", out)
 		}
 	})
+
+	t.Run("removing effort pin phrases potential reruns", func(t *testing.T) {
+		oldSnap := `{"models":{"m":{"source":"flag","executor":"vibe","model":"m1","effort":"high"}}}`
+		vibeM1High := `{"executor":"vibe","model":"m1","effort":"high"}`
+		out := notice(t, oldSnap, []string{"m=vibe:m1"}, dispatch("k1", vibeM1High), settle("k1", "ok"))
+		if !strings.Contains(out, "on m; they may re-run") {
+			t.Errorf("notice %q, want unpinning effort phrased as may re-run", out)
+		}
+		if strings.Contains(out, "will re-run") {
+			t.Errorf("notice %q, want no definite will re-run when effort is unpinned", out)
+		}
+	})
+}
+
+// TestResumePreV5LiteralAtRoutePreserved: a pre-v5 run whose saved --route
+// flag carries a literal '@' in its model name replays under its original
+// literal route on plain resume without bumping to v5, and refuses combining
+// that legacy grammar with new v5 @<effort> overrides.
+func TestResumePreV5LiteralAtRoutePreserved(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	script := e.writeScript("one.star", oneAgentScript)
+	// Create a v1 run (--no-retry) then rewrite its meta + journal to simulate
+	// a pre-v5 run that saved a literal '@' inside its executor model name.
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--no-retry"); code != 0 {
+		t.Fatalf("seed run exit %d\n%s", code, stderr)
+	}
+	runDir := e.runDir()
+	runID := filepath.Base(runDir)
+	m, err := readMeta(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Version = 1
+	m.RouteFlags = []string{"m=vibe:org/model@v2"}
+	m.Routes = json.RawMessage(`{"models":{"m":{"source":"flag","executor":"vibe","model":"org/model@v2"}}}`)
+	if err := writeMeta(runDir, m); err != nil {
+		t.Fatal(err)
+	}
+	// Replace journal with empty so resume dispatches once under the legacy
+	// route, proving LegacyFlags keeps "org/model@v2" intact and version stays 1.
+	if err := os.WriteFile(filepath.Join(runDir, "journal.jsonl"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := e.run("resume", runID); code != 0 {
+		t.Fatalf("plain resume exit %d\n%s", code, stderr)
+	}
+	mAfter, err := readMeta(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mAfter.Version != 1 {
+		t.Errorf("plain resume bumped pre-v5 literal-@ run to version %d, want 1", mAfter.Version)
+	}
+	snap, err := routes.ReadSnapshot(mAfter.Routes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := snap["m"]; got.Model != "org/model@v2" || got.Effort != "" {
+		t.Errorf("plain resume corrupted literal-@ model in routes snapshot: %+v", got)
+	}
+	dispatchesBefore := 0
+	for _, entry := range herdertest.ReadLog(t, e.herderDir) {
+		if entry.Command() == "dispatch" {
+			dispatchesBefore++
+		}
+	}
+	// A second plain resume replays the settled call with zero new dispatches.
+	if _, stderr, code := e.run("resume", runID); code != 0 {
+		t.Fatalf("second plain resume exit %d\n%s", code, stderr)
+	}
+	dispatchesAfter := 0
+	for _, entry := range herdertest.ReadLog(t, e.herderDir) {
+		if entry.Command() == "dispatch" {
+			dispatchesAfter++
+		}
+	}
+	if dispatchesAfter != dispatchesBefore {
+		t.Errorf("second plain resume dispatched %d new call(s), want 0 (replayed)", dispatchesAfter-dispatchesBefore)
+	}
+	// Combining the pre-v5 literal-@ flag with a new @effort override fails closed.
+	if _, stderr, code := e.run("resume", runID, "--route", "other=vibe:m2@high"); code != 2 {
+		t.Fatalf("mixed legacy-@ and @effort resume exit %d, want 2\n%s", code, stderr)
+	}
 }
 
 // TestEngineForInfraRetryGate: the engine config gates the bounded infra

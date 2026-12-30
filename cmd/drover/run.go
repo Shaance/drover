@@ -495,8 +495,21 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	}
 	// Resume rebuilds the flag layer from the run's recorded flag routes,
 	// then applies new --route flags last; the file layers reload fresh.
+	// Pre-v5 saved flags treated '@' as a literal model character: keep that
+	// grammar via LegacyFlags, and refuse combining legacy literal-'@' flags
+	// with new v5 @<effort> overrides (RouteFlags cannot store both grammars).
 	flags := append(append([]string{}, m.RouteFlags...), cli.Route...)
-	src, err := routeSources(flags)
+	legacyRouteGrammar := m.Version < metaVersion
+	if legacyRouteGrammar && routes.HasPinnedEffort(m.RouteFlags) && routes.HasPinnedEffort(cli.Route) {
+		return fail(stderr, 2, "resume refused: pre-v5 run has saved --route flags containing '@'; cannot combine with @<effort> overrides")
+	}
+	var src routes.Sources
+	if legacyRouteGrammar {
+		src, err = routeSources(cli.Route)
+		src.LegacyFlags = m.RouteFlags
+	} else {
+		src, err = routeSources(flags)
+	}
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
@@ -569,7 +582,7 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if v := metaVersionFor(maxTokens, maxUSD, len(m.ModuleHashes) > 0, m.Version >= metaVersionDirectRepair && !m.NoDirectRepair, false); v > m.Version {
 		m.Version = v
 	}
-	if routes.HasPinnedEffort(flags) && m.Version < metaVersion {
+	if routes.HasPinnedEffort(cli.Route) && m.Version < metaVersion {
 		if m.Version < metaVersionDirectRepair {
 			m.NoDirectRepair = true
 		}
@@ -662,15 +675,23 @@ func routeRekeyNotice(stderr io.Writer, m *meta, table *routes.Table, runDir str
 			continue
 		}
 		// The journal records a call's resolved route, never the requested
-		// alias: when another alias shared the old target, the count may
-		// include calls that replay under their own unchanged alias, so the
-		// warning phrases them as potential reruns.
+		// alias or requested effort: when another alias shared the old target,
+		// or when removing a pin/efforts map could still match the script's
+		// requested effort, phrase the warning as potential reruns.
 		verb := "will re-run"
-		if sharedRouteTarget(oldSnap, alias, o) {
+		if sharedRouteTarget(oldSnap, alias, o) || ambiguousEffortChange(o, n) {
 			verb = "may re-run"
 		}
 		fmt.Fprintf(stderr, "drover: --route override changes key for %d settled call(s) on %s; they %s\n", count, alias, verb)
 	}
+}
+
+// ambiguousEffortChange reports whether the target stays identical while
+// unpinning or changing an effort rule in a way that preserves the replay key
+// whenever the workflow's unrecorded requested effort already matched.
+func ambiguousEffortChange(o, n routes.SnapshotEntry) bool {
+	return o.Executor == n.Executor && o.Model == n.Model && o.Profile == n.Profile &&
+		n.Effort == "" && (o.Effort != "" || !passThroughEfforts(o.Efforts))
 }
 
 // settledRouteRekeys reports whether a terminally settled call whose resolved

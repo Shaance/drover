@@ -23,6 +23,7 @@ import (
 type Sources struct {
 	PresetsPath string   // ai-skills presets.json; a missing file is an empty layer
 	RoutesPath  string   // the user's routes.toml; a missing file is an empty layer
+	LegacyFlags []string // pre-v5 saved --route flags where '@' is literal in model names
 	Flags       []string // values of repeated --route flags, in command-line order
 }
 
@@ -99,8 +100,13 @@ func Load(src Sources) (*Table, error) {
 	if err := t.loadRoutes(src.RoutesPath); err != nil {
 		return nil, err
 	}
+	for _, flag := range src.LegacyFlags {
+		if err := t.applyFlag(flag, false); err != nil {
+			return nil, err
+		}
+	}
 	for _, flag := range src.Flags {
-		if err := t.applyFlag(flag); err != nil {
+		if err := t.applyFlag(flag, true); err != nil {
 			return nil, err
 		}
 	}
@@ -275,23 +281,26 @@ func resolveProfile(routesPath, profile string) (string, error) {
 }
 
 // applyFlag applies layer 3: <model>=<executor>:<executor model>[@<effort>].
-// Without @effort the requested effort passes through unchanged; with it the
-// effort is pinned for that model and overrides the requested one. No
-// profile; a later flag wins.
-func (t *Table) applyFlag(flag string) error {
+// When parseEffort is true (v5+ grammar), an @<effort> suffix pins the effort
+// for that model and overrides the requested one; when false (pre-v5 saved
+// flags), '@' stays a literal character of the executor model so legacy runs
+// replay under their original call keys. No profile; a later flag wins.
+func (t *Table) applyFlag(flag string, parseEffort bool) error {
 	model, rest, ok1 := strings.Cut(flag, "=")
 	executor, exModel, ok2 := strings.Cut(rest, ":")
 	if !ok1 || !ok2 || model == "" || exModel == "" {
 		return &FlagError{Flag: flag, Err: errors.New("want <model>=<executor>:<executor model>[@<effort>]")}
 	}
 	effortOverride := ""
-	if i := strings.LastIndexByte(exModel, '@'); i >= 0 {
-		exModel, effortOverride = exModel[:i], exModel[i+1:]
-		if exModel == "" {
-			return &FlagError{Flag: flag, Err: errors.New("@<effort> needs a model before it")}
-		}
-		if err := checkEffort(effortOverride); err != nil {
-			return &FlagError{Flag: flag, Err: err}
+	if parseEffort {
+		if i := strings.LastIndexByte(exModel, '@'); i >= 0 {
+			exModel, effortOverride = exModel[:i], exModel[i+1:]
+			if exModel == "" {
+				return &FlagError{Flag: flag, Err: errors.New("@<effort> needs a model before it")}
+			}
+			if err := checkEffort(effortOverride); err != nil {
+				return &FlagError{Flag: flag, Err: err}
+			}
 		}
 	}
 	e := entry{source: "flag", executor: executor, model: exModel, effortOverride: effortOverride}
