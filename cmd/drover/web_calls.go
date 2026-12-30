@@ -613,9 +613,10 @@ func settlePayload(runDir string, c *callView) (value, verify json.RawMessage) {
 	return value, verify
 }
 
-// handleDiff answers the call's worktree diff against the run's pinned HEAD:
-// tracked diff plus untracked files, read through os.OpenRoot so symlinks are
-// never followed and reads stay inside the worktree (64 KiB cap).
+// handleDiff answers the call's worktree diff against the call's own base
+// commit (the run's pinned HEAD for a legacy journal): tracked diff plus
+// untracked files, read through os.OpenRoot so symlinks are never followed
+// and reads stay inside the worktree (64 KiB cap).
 func (s *webServer) handleDiff(w http.ResponseWriter, r *http.Request) {
 	wr, c, ok := s.resolveCallHTTP(w, r)
 	if !ok {
@@ -644,12 +645,13 @@ func (s *webServer) handleDiff(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusNotFound, fmt.Sprintf("call %s has no worktree; nothing to diff", c.Path))
 		return
 	}
-	diff, err := checkout.DiffTracked(r.Context(), wt, m.Pin.Head)
+	base := callBaseSHA(callStateOf(wr.dir, c), m.Pin.Head)
+	diff, err := checkout.DiffTracked(r.Context(), wt, base)
 	if err != nil {
 		respondErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	resp := diffResponse{CallPath: c.Path, Worktree: wt, WorktreeSource: source, BaseHead: m.Pin.Head, TrackedDiff: string(diff), Untracked: []untrackedFile{}}
+	resp := diffResponse{CallPath: c.Path, Worktree: wt, WorktreeSource: source, BaseHead: base, TrackedDiff: string(diff), Untracked: []untrackedFile{}}
 	out, err := gitReadOnly(wt, "ls-files", "--others", "--exclude-standard", "-z")
 	if err != nil {
 		respondErr(w, http.StatusBadGateway, err.Error())

@@ -45,6 +45,14 @@ func receiptOf(call DirectCall, out DirectOutcome, report string) receipt {
 	return r
 }
 
+// directSpecJSON projects a DirectSpec onto its additive journal form: the
+// base commit the worktree is cut from, the allowed paths, the verify
+// commands and the ignore globs. Paths, Checks and IgnoreGlobs are the spec's
+// own copies, so the journaled line cannot alias the frozen contract.
+func directSpecJSON(spec DirectSpec) *DirectSpecJSON {
+	return &DirectSpecJSON{BaseSHA: spec.BaseSHA(), Paths: spec.Paths(), Checks: spec.Checks(), IgnoreGlobs: spec.IgnoreGlobs()}
+}
+
 // answerDirect answers one implement() invocation: from the journal when the
 // key has settled lines, otherwise by dispatching to the DirectExecutor.
 // ok and verify_failed are terminal: a replay returns the stored receipt
@@ -53,7 +61,7 @@ func receiptOf(call DirectCall, out DirectOutcome, report string) receipt {
 // workflow via unresolvedError (rule 4, never returns to Starlark). scope is
 // the enclosing frame's path-reservation binding, nil outside every frame.
 func (r *runner) answerDirect(call DirectCall, scope *scopeBinding) (json.RawMessage, error) {
-	h := &attemptHeader{Key: call.Key, Path: call.Path, Label: call.Label, Phase: call.Phase, Model: call.Model, Route: call.Route, Kind: CallKindDirect, AllowFallback: call.AllowFallback, RequestedEffort: call.RequestedEffort}
+	h := &attemptHeader{Key: call.Key, Path: call.Path, Label: call.Label, Phase: call.Phase, Model: call.Model, Route: call.Route, Kind: CallKindDirect, AllowFallback: call.AllowFallback, RequestedEffort: call.RequestedEffort, Direct: directSpecJSON(call.Direct)}
 	value, _, err := r.answerCall(h, []Status{StatusOK, StatusVerifyFailed}, func(s *settleLine) error {
 		r.markResolved(call.Path)
 		// A terminal replay still holds its paths: inside a parallel() frame

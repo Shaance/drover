@@ -114,7 +114,6 @@ func cmdLand(args []string, stdout, stderr io.Writer) int {
 // packets. Everything up to materialization happens in the object database,
 // so every refusal leaves the target untouched.
 func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, stdout, stderr io.Writer) int {
-	base := m.Pin.Head
 	states, err := engine.ReadState(runDir)
 	if err != nil {
 		return fail(stderr, 1, "%v", err)
@@ -126,7 +125,7 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	if landed, err = reconcilePending(ctx, m, runDir, landed, o.dryRun, stderr); err != nil {
 		return fail(stderr, 1, "%v", err)
 	}
-	sel, err := selectPackets(runDir, m.Status, states, landed, o.packets)
+	sel, err := selectPackets(runDir, m.Status, states, landed, o.packets, m.Pin.Head)
 	if err != nil {
 		return fail(stderr, 1, "land: %v", err)
 	}
@@ -145,8 +144,13 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 		return fail(stderr, 2, "land: --message with --commit is ambiguous for %d packets; use --squash or a per-packet commit_message in args.json", len(todo))
 	}
 	o.packetMsg = readPacketCommitMessages(runDir)
+	// Every diff, snapshot and merge-base below uses the packet's own base
+	// commit, and the base the target resolution reports is the commit the
+	// selection actually started from: the one shared base when all packets
+	// agree, else the run's pinned HEAD.
+	base := sharedPacketBase(todo, m.Pin.Head)
 	for _, p := range todo {
-		if err := checkout.PreflightWorktree(ctx, p.id, p.worktree, base, p.files); err != nil {
+		if err := checkout.PreflightWorktree(ctx, p.id, p.worktree, p.baseSHA, p.files); err != nil {
 			return fail(stderr, 1, "land: %v", err)
 		}
 	}
@@ -154,11 +158,27 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	if err != nil {
 		return fail(stderr, 1, "land: %v", err)
 	}
+	// ResolveTarget checked the reported base's ancestry; a packet cut from a
+	// different commit gets the same fail-closed rule, so no packet composes a
+	// 3-way from a base outside the target's history.
+	for _, p := range todo {
+		if p.baseSHA == base {
+			continue
+		}
+		anc, err := checkout.IsAncestor(ctx, m.Repo, p.baseSHA, target.Head)
+		if err != nil {
+			return fail(stderr, 1, "land: %v", err)
+		}
+		if !anc && !o.allowDrift {
+			return fail(stderr, 1, "land: packet %s base %s diverged from target %s (pass --allow-drift to compose anyway)",
+				p.id, shortSHA(p.baseSHA), shortSHA(target.Head))
+		}
+	}
 	if target.Drift == "fast-forward" {
 		fmt.Fprintf(stderr, "drover: target advanced from base %s; composing 3-way\n", shortSHA(base))
 	}
 	o.progressf("planning %d packet(s) onto %s...", len(todo), target.Ref)
-	plan, err := composeLand(ctx, m, base, target, todo, o, runID)
+	plan, err := composeLand(ctx, m, target, todo, o, runID)
 	if err != nil {
 		return fail(stderr, 1, "land: %v", err)
 	}
@@ -168,7 +188,8 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 		}
 	}
 	lacksTreeOID := slices.ContainsFunc(todo, func(p landPacket) bool { return p.verify == nil || p.verify.TreeOID == "" })
-	runVerify := o.verify || (!o.noVerify && (len(todo) > 1 || target.Head != base || lacksTreeOID))
+	anyBaseDiffers := slices.ContainsFunc(todo, func(p landPacket) bool { return p.baseSHA != target.Head })
+	runVerify := o.verify || (!o.noVerify && (len(todo) > 1 || anyBaseDiffers || lacksTreeOID))
 	mode := "uncommitted"
 	if o.squash {
 		mode = "squash"
@@ -223,7 +244,7 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	}
 	var cleaned []string
 	if o.clean {
-		cleaned = cleanLanded(ctx, m, base, todo, o)
+		cleaned = cleanLanded(ctx, m, todo, o)
 	}
 	return printLandResult(stdout, runID, target.Ref, target.Head, base, target.Drift, mode, runVerify, false, todo, plan.perPacket, cleaned, o.jsonOut)
 }

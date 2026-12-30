@@ -26,8 +26,12 @@ type CallState struct {
 	// spillover fired; empty when the primary alias was used. Additive:
 	// replay never reads it, and old journals decode "".
 	ChosenAlias string
-	Worktree    string
-	Verify      *VerifyReceipt
+	// Direct is the implement() call's direct contract as journaled on its
+	// dispatch line, a defensive copy. Additive: replay never reads it, and
+	// old journals (and review calls) decode it nil.
+	Direct   *DirectSpecJSON
+	Worktree string
+	Verify   *VerifyReceipt
 	// Usage is the latest settle line's reported spend, nil when it carried
 	// none. Additive: replay never reads it, and old journals decode nil.
 	Usage *Usage

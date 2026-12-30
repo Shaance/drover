@@ -7,9 +7,37 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 )
+
+// DirectSpecJSON is the additive journal projection of an implement()
+// call's direct contract (base commit, allowed paths, verify commands, and
+// ignore globs). It is omitempty on dispatchLine so review calls and legacy
+// journals stay byte-identical; replay never reads it.
+type DirectSpecJSON struct {
+	BaseSHA     string   `json:"base_sha"`
+	Paths       []string `json:"paths"`
+	Checks      []string `json:"checks"`
+	IgnoreGlobs []string `json:"ignore_globs,omitempty"`
+}
+
+// clone returns a defensively deep-copied projection: the slices are cloned
+// so a reader mutating its own copy can neither corrupt the loaded journal
+// index nor another reader's projection. A nil receiver clones to nil, which
+// keeps legacy journals (no direct field) projecting CallState.Direct == nil.
+func (d *DirectSpecJSON) clone() *DirectSpecJSON {
+	if d == nil {
+		return nil
+	}
+	return &DirectSpecJSON{
+		BaseSHA:     d.BaseSHA,
+		Paths:       slices.Clone(d.Paths),
+		Checks:      slices.Clone(d.Checks),
+		IgnoreGlobs: slices.Clone(d.IgnoreGlobs),
+	}
+}
 
 // Journal lines, one JSON object per line in <RunDir>/journal.jsonl.
 // Field names are snake_case; time is wall-clock and never exposed to scripts.
@@ -34,6 +62,10 @@ type dispatchLine struct {
 	// chosen route; ChosenAlias names the alias it was resolved from, so a
 	// re-attached attempt cools the fallback pool that actually 429'd.
 	ChosenAlias string `json:"chosen_alias,omitempty"`
+	// Direct is the implement() call's direct contract, omitempty so review
+	// calls keep their exact dispatch bytes and legacy journals decode nil.
+	// Additive: replay never reads it.
+	Direct *DirectSpecJSON `json:"direct,omitempty"`
 }
 
 type settleLine struct {
@@ -146,7 +178,10 @@ func (ks keyState) settled() bool {
 func (ks keyState) callState(key string) CallState {
 	cs := CallState{Key: key, Dispatched: ks.dispAt, Settled: ks.settAt,
 		Label: ks.disp.Label, Phase: ks.disp.Phase, Route: routeFromJSON(ks.disp.Route),
-		Kind: ks.disp.Kind, ChosenAlias: ks.disp.ChosenAlias}
+		Kind: ks.disp.Kind, ChosenAlias: ks.disp.ChosenAlias,
+		// A defensive deep copy: a reader mutating its projection can
+		// neither corrupt the loaded index nor another reading of it.
+		Direct: ks.disp.Direct.clone()}
 	if ks.settled() {
 		cs.Path, cs.Attempt = ks.sett.Path, ks.sett.Attempt
 		cs.Status, cs.RunRef = ks.sett.Status, ks.sett.RunRef

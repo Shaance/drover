@@ -36,6 +36,10 @@ type fakePacket struct {
 	checks    []string
 	runRef    string
 	noTreeOID bool
+	// base, when set, is an ancestor commit the packet's worktree is cut from
+	// and that its dispatch line journals as "direct".base_sha. empty means
+	// the run's pinned HEAD and a dispatch line with no direct key.
+	base string
 }
 
 // fakeAgentCall is one fabricated non-direct call — a ship review or
@@ -76,10 +80,14 @@ func fabricateRun(t *testing.T, e *cliEnv, runID string, packets []fakePacket, a
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	for i, p := range packets {
 		wt := filepath.Join(t.TempDir(), "wt")
-		git(t, e.repo, "worktree", "add", "--detach", wt, base)
+		pbase := p.base
+		if pbase == "" {
+			pbase = base
+		}
+		git(t, e.repo, "worktree", "add", "--detach", wt, pbase)
 		p.setup(t, wt)
 		wts[p.id] = wt
-		files, err := checkout.LandChangedFiles(context.Background(), wt, base)
+		files, err := checkout.LandChangedFiles(context.Background(), wt, pbase)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -89,7 +97,7 @@ func fabricateRun(t *testing.T, e *cliEnv, runID string, packets []fakePacket, a
 		}
 		verify := map[string]any{"verdict": verdict, "scope_ok": true, "changed_files": files}
 		if !p.noTreeOID && len(files) > 0 {
-			tree, _, err := checkout.Snapshot(context.Background(), checkout.LandPacket{ID: p.id, Worktree: wt, BaseSHA: base, ChangedFiles: files})
+			tree, _, err := checkout.Snapshot(context.Background(), checkout.LandPacket{ID: p.id, Worktree: wt, BaseSHA: pbase, ChangedFiles: files})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -104,7 +112,11 @@ func fabricateRun(t *testing.T, e *cliEnv, runID string, packets []fakePacket, a
 		if p.phase != "" {
 			phaseJSON = fmt.Sprintf(`,"phase":%q`, p.phase)
 		}
-		fmt.Fprintf(&journal, `{"type":"dispatch","time":%q,"key":%q,"path":%q,"attempt":1,"label":%q,"kind":"direct"`+phaseJSON+"}\n", now, key, path, p.id)
+		directJSON := ""
+		if p.base != "" {
+			directJSON = fmt.Sprintf(`,"direct":{"base_sha":%q,"paths":["."],"checks":[]}`, p.base)
+		}
+		fmt.Fprintf(&journal, `{"type":"dispatch","time":%q,"key":%q,"path":%q,"attempt":1,"label":%q,"kind":"direct"`+phaseJSON+directJSON+"}\n", now, key, path, p.id)
 		var checks []map[string]any
 		for _, c := range p.checks {
 			checks = append(checks, map[string]any{"cmd": c, "exit_code": 0, "passed": true})
