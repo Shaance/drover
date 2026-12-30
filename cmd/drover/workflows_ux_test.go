@@ -1305,6 +1305,13 @@ func TestBuiltinValidateHookCatchesInvalidArgs(t *testing.T) {
 			"packets": [{"id": "../evil", "prompt": "A.", "paths": ["src/"], "checks": ["make a"]}]
 		}`, "wave: packet id ../evil contains a forbidden path character", routes...)
 	})
+	t.Run("wave: .git metadata path refused", func(t *testing.T) {
+		t.Parallel()
+		checkFail(t, "wave", `{
+			"default_model": "model-a",
+			"packets": [{"id": "p1", "prompt": "A.", "paths": [".git/hooks"], "checks": ["make a"]}]
+		}`, "wave: packet p1 path .git/hooks addresses git metadata (.git); refusing", routes...)
+	})
 	t.Run("wave: unresolvable model", func(t *testing.T) {
 		t.Parallel()
 		checkFail(t, "wave", `{
@@ -1336,6 +1343,14 @@ func TestBuiltinValidateHookCatchesInvalidArgs(t *testing.T) {
 			],
 			"review": {"members": [{"model": "model-b"}]}
 		}`, "overlaps packet p1 path src/", routes...)
+	})
+	t.Run("ship: .git metadata path refused", func(t *testing.T) {
+		t.Parallel()
+		checkFail(t, "ship", `{
+			"default_model": "model-a",
+			"packets": [{"id": "p1", "prompt": "A.", "paths": [".git/hooks"], "checks": ["make a"]}],
+			"review": {"members": [{"model": "model-b"}]}
+		}`, "ship: packet p1 path .git/hooks addresses git metadata (.git); refusing", routes...)
 	})
 	t.Run("ship: invalid packet id with ..", func(t *testing.T) {
 		t.Parallel()

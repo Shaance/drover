@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -90,6 +89,18 @@ func cmdReverify(args []string, stdout, stderr io.Writer) int {
 	if m.HerderStateDir == "" {
 		return fail(stderr, 1, "meta.json: missing herder_state_dir")
 	}
+	// A prior reverify killed mid-verify leaves its herder verify process
+	// group recorded under the run dir; reap those before starting another,
+	// exactly as resume does, so two verifies can never share a worktree.
+	if err := reapOrphanVerifies(runDir, stderr); err != nil {
+		return fail(stderr, 1, "reverify refused: %v", err)
+	}
+	// The current boot ID, not the one a possibly long-finished run recorded:
+	// a PGID record minted on this boot is what a later reap can prove dead.
+	bootID, err := proc.BootID()
+	if err != nil {
+		return fail(stderr, 1, "reverify: reading boot ID: %v", err)
+	}
 	bin := m.HerderBin
 	if bin == "" {
 		if bin, err = resolveHerder(); err != nil {
@@ -102,6 +113,15 @@ func cmdReverify(args []string, stdout, stderr io.Writer) int {
 	}
 	landed, err := readLanded(runDir)
 	if err != nil {
+		return fail(stderr, 1, "%v", err)
+	}
+	// Resolve a crashed landing before target selection, exactly as land
+	// does: if the pending record's planned commit already published to the
+	// target ref, reconciliation marks the packet landed so it can never be
+	// re-verified (or re-landed) as if it were still pending.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if landed, err = reconcilePending(ctx, m, runDir, landed, false, stderr); err != nil {
 		return fail(stderr, 1, "%v", err)
 	}
 	cs, err := selectReverifyTarget(states, landed, cli.Packet)
@@ -128,16 +148,30 @@ func cmdReverify(args []string, stdout, stderr io.Writer) int {
 	}
 	backend := herder.New(herder.Config{
 		Bin: bin, Repo: m.Repo, StateDir: m.HerderStateDir, RunID: m.RunID, RunDir: runDir,
-		ExpectedHead: m.Pin.Head, VerifyCap: 1, VerifyDeadline: verifyDeadline, BootID: m.BootID,
+		ExpectedHead: m.Pin.Head, VerifyCap: 1, VerifyDeadline: verifyDeadline, BootID: bootID,
 	}, func(ctx context.Context) error { return checkout.Verify(ctx, m.Repo, m.Pin) })
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	worktree, receipt, passed, err := backend.Reverify(ctx, cs.RunRef, spec)
 	if err != nil {
 		return fail(stderr, 1, "reverify: %v", err)
 	}
 	if !passed {
-		return printReverifyFailure(stdout, stderr, cli.JSON, cs, worktree, receipt)
+		// A fresh failure must not leave an older passing receipt for this
+		// exact call eligible for drover land, so drop it atomically. With no
+		// prior record the sidecar is never created by a failed reverify.
+		key := reverifyKey{CallPath: cs.Path, CallKey: cs.Key, Attempt: cs.Attempt, HerderRunID: cs.RunRef}
+		recs, err := readReverify(runDir)
+		if err != nil {
+			return fail(stderr, 1, "%v", err)
+		}
+		if dropped, found := dropReverify(recs, key); found {
+			if err := writeReverify(runDir, dropped); err != nil {
+				return fail(stderr, 1, "reverify: clearing stale reverify.json record: %v", err)
+			}
+		}
+		return printReverifyFailure(stdout, stderr, cli.JSON, cs, reverifyReport{
+			BaseSHA: baseSHA, Worktree: worktree, AddedPaths: addPaths, ChecksOverride: cli.Check,
+			Verify: receipt,
+		})
 	}
 	rec := reverifyRecord{
 		CallPath: cs.Path, CallKey: cs.Key, Attempt: cs.Attempt, HerderRunID: cs.RunRef,
@@ -153,27 +187,20 @@ func cmdReverify(args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, 1, "reverify: writing reverify.json: %v", err)
 	}
 	if cli.JSON {
-		out, err := json.Marshal(map[string]any{
-			"call_path": cs.Path, "call_key": cs.Key, "attempt": cs.Attempt,
-			"herder_run_id": cs.RunRef, "base_sha": baseSHA, "worktree": worktree,
-			"added_paths": rec.AddedPaths, "checks_override": rec.ChecksOverride,
-			"verify": receipt, "passed": true,
+		return printReverifyJSON(stdout, stderr, cs, reverifyReport{
+			BaseSHA: baseSHA, Worktree: worktree, AddedPaths: addPaths, ChecksOverride: cli.Check,
+			Verify: receipt, Passed: true,
 		})
-		if err != nil {
-			return fail(stderr, 1, "%v", err)
-		}
-		fmt.Fprintln(stdout, string(out))
-		return 0
 	}
 	fmt.Fprintf(stdout, "reverified %s (herder run %s)\n", packetID(cs), cs.RunRef)
 	fmt.Fprintf(stdout, "  worktree: %s\n", worktree)
 	fmt.Fprintf(stdout, "  tree: %s\n", receipt.TreeOID)
 	fmt.Fprintf(stdout, "  changed files: %d\n", len(receipt.ChangedFiles))
-	if len(rec.AddedPaths) > 0 {
-		fmt.Fprintf(stdout, "  added paths: %s\n", strings.Join(rec.AddedPaths, ", "))
+	if len(addPaths) > 0 {
+		fmt.Fprintf(stdout, "  added paths: %s\n", strings.Join(addPaths, ", "))
 	}
-	if len(rec.ChecksOverride) > 0 {
-		fmt.Fprintf(stdout, "  checks override: %s\n", strings.Join(rec.ChecksOverride, ", "))
+	if len(cli.Check) > 0 {
+		fmt.Fprintf(stdout, "  checks override: %s\n", strings.Join(cli.Check, ", "))
 	}
 	return 0
 }

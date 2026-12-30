@@ -198,7 +198,12 @@ func landableErr(cs engine.CallState) error {
 // --packet filters, a cleared ship fix recorded in result.json supersedes its
 // original (shipResultSupersession). Call-path and legacy-label identities live
 // in separate maps so a label can never collide with a path across namespaces.
-func selectPackets(runDir, metaStatus string, states []engine.CallState, landed []landedRecord, want []string, fallbackBase string) ([]landPacket, error) {
+//
+// scriptName is the run's recorded script (meta.json script_name): it decides
+// whether this run is a ship run when result.json is itself missing, so a run
+// that never published its review verdicts still refuses to auto-land a
+// reverified packet.
+func selectPackets(runDir, metaStatus, scriptName string, states []engine.CallState, landed []landedRecord, want []string, fallbackBase string) ([]landPacket, error) {
 	doneCallPaths := map[string]bool{}
 	doneLegacyLabels := map[string]bool{}
 	for _, r := range landed {
@@ -274,11 +279,13 @@ func selectPackets(runDir, metaStatus string, states []engine.CallState, landed 
 		// unfixed original. The relationship is structural, never name
 		// inference alone: unrelated packets that merely share a "fix-"
 		// prefix keep the pairwise overlap refusal below.
-		superseded, shipOrig, err := shipResultSupersession(runDir, metaStatus, heads, doneCallPaths, doneLegacyLabels)
+		ship := readShipResult(runDir)
+		superseded, shipOrig, err := shipResultSupersession(ship, metaStatus, heads, doneCallPaths, doneLegacyLabels)
 		if err != nil {
 			return nil, err
 		}
 		origOf = shipOrig
+		shipRun := isShipRun(scriptName, ship, states)
 		var skipped []string
 		for _, cs := range heads {
 			if doneCallPaths[cs.Path] || doneLegacyLabels[packetID(cs)] || landableErr(cs) != nil {
@@ -289,10 +296,11 @@ func selectPackets(runDir, metaStatus string, states []engine.CallState, landed 
 				continue
 			}
 			// A reverified packet is never auto-landed while ship's own
-			// result.json still says blocked (e.g. implement_failed was never
-			// reviewed by the council): the operator must pass --packet.
+			// review results are missing or say it is blocked (e.g.
+			// implement_failed was never reviewed by the council): the
+			// operator must pass --packet.
 			if reverified[cs.Path] {
-				if err := reverifyShipGate(runDir, metaStatus, cs); err != nil {
+				if err := reverifyShipGate(ship, shipRun, metaStatus, cs); err != nil {
 					return nil, err
 				}
 			}
@@ -339,27 +347,30 @@ func selectPackets(runDir, metaStatus string, states []engine.CallState, landed 
 	return out, nil
 }
 
-// shipResultSupersession reads the run's authoritative ship.star result.json
-// (only when metaStatus == "ok") to determine which initial receipts were
-// superseded by a cleared fix (status == "ready" && fixed == true). Any
-// blocked ship packet with a fix refuses automatic landing of BOTH the
-// unfixed initial packet and the blocked fix packet. Non-ship runs or runs
-// without a matching result.json return empty maps so normal pairwise
-// overlap rules apply unchanged. Explicit --packet selection never calls this.
-//
-// Alongside the superseded set it returns origOf: the fix call's path to the
-// superseded packet's id, from the final_receipt mapping in result.json, so a
-// fix-round land keeps the original packet's args.json commit_message without
-// guessing from names.
-func shipResultSupersession(runDir, metaStatus string, heads []engine.CallState, doneCallPaths, doneLegacyLabels map[string]bool) (map[string]bool, map[string]string, error) {
-	superseded := map[string]bool{}
-	origOf := map[string]string{}
-	if runDir == "" || metaStatus != "ok" {
-		return superseded, origOf, nil
+// shipResultPacket is one packet's ship review verdict as the run's
+// result.json records it, with the herder run IDs of its initial and final
+// receipts so a journaled direct call can be matched to its verdict by
+// identity.
+type shipResultPacket struct {
+	ID, Status               string
+	Fixed                    bool
+	InitialRunID, FinalRunID string
+}
+
+// readShipResult decodes result.json once for every land rule that needs the
+// ship review verdicts (supersession and the reverified-packet gate). It
+// returns nil when the file is absent, unparseable, or carries neither a
+// ready nor a blocked list plus at least one packet, so a non-ship run reads
+// as no verdict at all rather than as an empty one. The callers fail closed
+// on a missing verdict where one is needed, and every other landing keeps the
+// pairwise overlap rules unchanged.
+func readShipResult(runDir string) []shipResultPacket {
+	if runDir == "" {
+		return nil
 	}
 	data, err := os.ReadFile(filepath.Join(runDir, "result.json"))
 	if err != nil {
-		return superseded, origOf, nil
+		return nil
 	}
 	var res struct {
 		Ready   []string `json:"ready"`
@@ -377,6 +388,34 @@ func shipResultSupersession(runDir, metaStatus string, heads []engine.CallState,
 		} `json:"packets"`
 	}
 	if json.Unmarshal(data, &res) != nil || (res.Ready == nil && res.Blocked == nil) || len(res.Packets) == 0 {
+		return nil
+	}
+	out := make([]shipResultPacket, 0, len(res.Packets))
+	for _, p := range res.Packets {
+		out = append(out, shipResultPacket{
+			ID: p.ID, Status: p.Status, Fixed: p.Fixed,
+			InitialRunID: p.InitialReceipt.RunID, FinalRunID: p.FinalReceipt.RunID,
+		})
+	}
+	return out
+}
+
+// shipResultSupersession reads the run's authoritative ship.star result.json
+// (only when metaStatus == "ok") to determine which initial receipts were
+// superseded by a cleared fix (status == "ready" && fixed == true). Any
+// blocked ship packet with a fix refuses automatic landing of BOTH the
+// unfixed initial packet and the blocked fix packet. Non-ship runs or runs
+// without a matching result.json return empty maps so normal pairwise
+// overlap rules apply unchanged. Explicit --packet selection never calls this.
+//
+// Alongside the superseded set it returns origOf: the fix call's path to the
+// superseded packet's id, from the final_receipt mapping in result.json, so a
+// fix-round land keeps the original packet's args.json commit_message without
+// guessing from names.
+func shipResultSupersession(ship []shipResultPacket, metaStatus string, heads []engine.CallState, doneCallPaths, doneLegacyLabels map[string]bool) (map[string]bool, map[string]string, error) {
+	superseded := map[string]bool{}
+	origOf := map[string]string{}
+	if ship == nil || metaStatus != "ok" {
 		return superseded, origOf, nil
 	}
 	byRun := make(map[string]engine.CallState, len(heads))
@@ -385,8 +424,8 @@ func shipResultSupersession(runDir, metaStatus string, heads []engine.CallState,
 			byRun[cs.RunRef] = cs
 		}
 	}
-	for _, p := range res.Packets {
-		initID, finalID := p.InitialReceipt.RunID, p.FinalReceipt.RunID
+	for _, p := range ship {
+		initID, finalID := p.InitialRunID, p.FinalRunID
 		if !p.Fixed || initID == "" || finalID == "" || initID == finalID {
 			continue
 		}
@@ -411,45 +450,62 @@ func shipResultSupersession(runDir, metaStatus string, heads []engine.CallState,
 	return superseded, origOf, nil
 }
 
-// reverifyShipGate refuses to AUTO-select a reverified packet that ship's
-// authoritative result.json still records as blocked (status != "ready", e.g.
-// implement_failed was never reviewed by the council). The reverify receipt
-// proves the worktree verifies; it does not substitute for the review gate.
-// Explicit --packet selection is the operator's override and skips this check.
-func reverifyShipGate(runDir, metaStatus string, cs engine.CallState) error {
-	if runDir == "" || metaStatus != "ok" || cs.RunRef == "" {
+// reverifyShipGate is the fail-closed review gate on an AUTO-selected
+// reverified packet. A fresh reverify receipt proves the worktree verifies; it
+// never substitutes for ship's review verdict, so the packet may auto-land
+// only when this run is not a ship run at all, or when ship's authoritative
+// result.json records status "ready" for the packet's exact receipt. A
+// missing, unreadable or unmatched verdict refuses auto-land instead of
+// silently standing in for a review. Explicit --packet selection is the
+// operator's override and never reaches this check.
+//
+// shipRun is the last resort for a ship run whose result.json is gone: it is
+// decided from the run's recorded script and the phases its calls carry, so a
+// lost verdict can never pass as a clean one.
+func reverifyShipGate(ship []shipResultPacket, shipRun bool, metaStatus string, cs engine.CallState) error {
+	if cs.RunRef == "" {
 		return nil
 	}
-	data, err := os.ReadFile(filepath.Join(runDir, "result.json"))
-	if err != nil {
+	// result.json is only authoritative on an ok run, and it must exist: a
+	// missing or non-ok verdict on a ship run refuses instead of passing as a
+	// clean one.
+	if ship == nil || metaStatus != "ok" {
+		if shipRun {
+			return fmt.Errorf("ship review results are unavailable; pass --packet explicitly to land a reverified packet")
+		}
 		return nil
 	}
-	var res struct {
-		Ready   []string `json:"ready"`
-		Blocked []string `json:"blocked"`
-		Packets []struct {
-			ID             string `json:"id"`
-			Status         string `json:"status"`
-			InitialReceipt struct {
-				RunID string `json:"run_id"`
-			} `json:"initial_receipt"`
-			FinalReceipt struct {
-				RunID string `json:"run_id"`
-			} `json:"final_receipt"`
-		} `json:"packets"`
-	}
-	if json.Unmarshal(data, &res) != nil || (res.Ready == nil && res.Blocked == nil) || len(res.Packets) == 0 {
-		return nil
-	}
-	for _, p := range res.Packets {
-		if p.Status == "ready" {
+	for _, p := range ship {
+		if p.InitialRunID != cs.RunRef && p.FinalRunID != cs.RunRef {
 			continue
 		}
-		if p.InitialReceipt.RunID == cs.RunRef || p.FinalReceipt.RunID == cs.RunRef {
-			return fmt.Errorf("packet %s is blocked in ship (status %q); pass --packet explicitly to land it", p.ID, p.Status)
+		if p.Status == "ready" {
+			return nil
+		}
+		return fmt.Errorf("packet %s is blocked in ship (status %q); pass --packet explicitly to land it", p.ID, p.Status)
+	}
+	return fmt.Errorf("ship review results name no packet for herder run %s; pass --packet explicitly to land a reverified packet", cs.RunRef)
+}
+
+// isShipRun reports whether this run ships packets under review. Three
+// independent signals count, because a lost result.json must not let a
+// reviewed run pass the review gate off as a plain implementation run: a
+// decodable result.json (only ship writes one), the run's recorded script
+// name, and the journaled phases (ship is the only workflow whose calls sit
+// under a "review" or "recheck" phase).
+func isShipRun(scriptName string, ship []shipResultPacket, states []engine.CallState) bool {
+	if ship != nil {
+		return true
+	}
+	if filepath.Base(scriptName) == "ship.star" {
+		return true
+	}
+	for _, cs := range states {
+		if cs.Phase == "review" || cs.Phase == "recheck" {
+			return true
 		}
 	}
-	return nil
+	return false
 }
 
 // landPlan is the immutable composition result.

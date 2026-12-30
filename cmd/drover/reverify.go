@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/Shaance/drover/internal/atomicfile"
 	"github.com/Shaance/drover/internal/engine"
@@ -80,6 +82,23 @@ func upsertReverify(recs []reverifyRecord, rec reverifyRecord) []reverifyRecord 
 	return append(out, rec)
 }
 
+// dropReverify removes the record with the same 4-tuple identity, reporting
+// whether one was there. A failed reverify calls it so an older passing
+// receipt for the same 4-tuple can never stay eligible for drover land after
+// the same packet has just failed to verify.
+func dropReverify(recs []reverifyRecord, key reverifyKey) ([]reverifyRecord, bool) {
+	out := make([]reverifyRecord, 0, len(recs))
+	found := false
+	for _, r := range recs {
+		if (reverifyKey{CallPath: r.CallPath, CallKey: r.CallKey, Attempt: r.Attempt, HerderRunID: r.HerderRunID}) == key {
+			found = true
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, found
+}
+
 // reverifyIndex builds the 4-tuple lookup drover land reads.
 func reverifyIndex(recs []reverifyRecord) map[reverifyKey]reverifyRecord {
 	idx := make(map[reverifyKey]reverifyRecord, len(recs))
@@ -89,9 +108,13 @@ func reverifyIndex(recs []reverifyRecord) map[reverifyKey]reverifyRecord {
 	return idx
 }
 
-// allChecksPassed reports whether every user check on v passed (an empty list
-// passes vacuously: it records a verify with no user checks).
+// allChecksPassed reports whether a receipt carries at least one user check and
+// every one passed. An empty check list is not a pass: a receipt that records
+// no check at all cannot certify the work ran anything.
 func allChecksPassed(checks []engine.CheckResult) bool {
+	if len(checks) == 0 {
+		return false
+	}
 	for _, c := range checks {
 		if !c.Passed {
 			return false
@@ -136,32 +159,26 @@ func effectiveDirectState(cs engine.CallState, fallbackBase string, rev map[reve
 func selectReverifyTarget(states []engine.CallState, landed []landedRecord, sel string) (engine.CallState, error) {
 	heads := headlineDirect(states)
 	var matches []engine.CallState
+	seenPath := map[string]bool{}
 	for _, cs := range heads {
 		if packetID(cs) == sel || cs.Path == sel {
+			// A single call matching both its label and its path is one match.
+			if seenPath[cs.Path] {
+				continue
+			}
+			seenPath[cs.Path] = true
 			matches = append(matches, cs)
 		}
 	}
 	if len(matches) == 0 {
 		return engine.CallState{}, fmt.Errorf("packet %s: no such direct call in run", sel)
 	}
-	// A label may match several direct calls (a duplicate label); an exact
-	// path match is unique by construction.
+	// Any more than one distinct direct call is an ambiguity, never a
+	// preference for the path over the label: a label that happens to equal
+	// another call's path would otherwise silently re-verify the wrong one.
 	if len(matches) > 1 {
-		matchingPath := false
-		for _, cs := range matches {
-			if cs.Path == sel {
-				matchingPath = true
-			}
-		}
-		if !matchingPath {
-			return engine.CallState{}, fmt.Errorf("packet %s: ambiguous: %d direct calls carry this label", sel, len(matches))
-		}
-		for _, cs := range matches {
-			if cs.Path == sel {
-				matches = []engine.CallState{cs}
-				break
-			}
-		}
+		return engine.CallState{}, fmt.Errorf("packet %s: ambiguous: matches %d direct calls (%s); pass an exact path",
+			sel, len(matches), matchingPaths(matches))
 	}
 	cs := matches[0]
 	id := packetID(cs)
@@ -182,4 +199,15 @@ func selectReverifyTarget(states []engine.CallState, landed []landedRecord, sel 
 		}
 	}
 	return cs, nil
+}
+
+// matchingPaths renders the candidate call paths of an ambiguous selector for
+// the error message.
+func matchingPaths(matches []engine.CallState) string {
+	paths := make([]string, len(matches))
+	for i, cs := range matches {
+		paths[i] = cs.Path
+	}
+	slices.Sort(paths)
+	return strings.Join(paths, ", ")
 }

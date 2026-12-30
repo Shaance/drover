@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -133,6 +135,63 @@ func TestReverifyFailClosed(t *testing.T) {
 		}
 		return b, stateDir, out.RunRef, head
 	}
+
+	t.Run("symlink worktree", func(t *testing.T) {
+		t.Parallel()
+
+		// The status reply names a symlink that resolves to the source
+		// checkout: a post-run verify must never run checks there.
+		repo, head := newDirectRepo(t)
+		stateDir, runDir := t.TempDir(), t.TempDir()
+		link := filepath.Join(t.TempDir(), "wt-link")
+		if err := os.Symlink(repo, link); err != nil {
+			t.Fatal(err)
+		}
+		envelope := fmt.Sprintf(`{"ok":true,"data":{"run":{"id":"stub-9999","attempt":1,"repo":%q,"source_repo":%q,"worktree_managed":true,"verifications":[]},"observation":{"state":"finished"}}}`, link, repo)
+		sc := herdertest.Scenario{Rules: []herdertest.Rule{
+			{Cmd: "status", Envelope: json.RawMessage(envelope)},
+		}}
+		b := newDirectBackendAt(t, repo, head, runDir, stateDir, sc, nil, 0)
+		_, _, _, err := b.Reverify(context.Background(), "stub-9999", reverifySpec(t, head, "true"))
+		if err == nil || !contains(err.Error(), "symlink") {
+			t.Fatalf("Reverify with a symlinked worktree: err = %v, want the symlink refusal", err)
+		}
+	})
+
+	t.Run("worktree is the source repo", func(t *testing.T) {
+		t.Parallel()
+
+		repo, head := newDirectRepo(t)
+		stateDir, runDir := t.TempDir(), t.TempDir()
+		envelope := fmt.Sprintf(`{"ok":true,"data":{"run":{"id":"stub-9999","attempt":1,"repo":%q,"source_repo":%q,"worktree_managed":true,"verifications":[]},"observation":{"state":"finished"}}}`, repo, repo)
+		sc := herdertest.Scenario{Rules: []herdertest.Rule{
+			{Cmd: "status", Envelope: json.RawMessage(envelope)},
+		}}
+		b := newDirectBackendAt(t, repo, head, runDir, stateDir, sc, nil, 0)
+		_, _, _, err := b.Reverify(context.Background(), "stub-9999", reverifySpec(t, head, "true"))
+		if err == nil || !contains(err.Error(), "source checkout") {
+			t.Fatalf("Reverify with the source checkout as worktree: err = %v, want the source-checkout refusal", err)
+		}
+	})
+
+	t.Run("worktree outside the managed root", func(t *testing.T) {
+		t.Parallel()
+
+		// A directory that exists and is no symlink, but sits outside the
+		// herder state directory, is not a managed worktree.
+		repo, head := newDirectRepo(t)
+		stateDir, runDir := t.TempDir(), t.TempDir()
+		wt := t.TempDir()
+		envelope := fmt.Sprintf(`{"ok":true,"data":{"run":{"id":"stub-9999","attempt":1,"repo":%q,"source_repo":%q,"worktree_managed":true,"verifications":[]},"observation":{"state":"finished"}}}`, wt, repo)
+		sc := herdertest.Scenario{Rules: []herdertest.Rule{
+			{Cmd: "status", Envelope: json.RawMessage(envelope)},
+		}}
+		b := newDirectBackendAt(t, repo, head, runDir, stateDir, sc, nil, 0)
+		_, _, _, err := b.Reverify(context.Background(), "stub-9999", reverifySpec(t, head, "true"))
+		if err == nil || !contains(err.Error(), "outside the managed worktree root") {
+			t.Fatalf("Reverify with an unmanaged worktree: err = %v, want the managed-root refusal", err)
+		}
+	})
 
 	t.Run("running worker", func(t *testing.T) {
 		t.Parallel()

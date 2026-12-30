@@ -115,11 +115,17 @@ func TestReverifyChecksOverrideOnFailedWorktree(t *testing.T) {
 	}
 	runID := runIDFrom(t, stderr)
 	// The override both proves itself in the reverify worktree and leaves a
-	// marker when combinedVerify runs it in the composed worktree.
+	// marker when combinedVerify runs it in the composed worktree. The marker
+	// is removed after reverify and before land, so its presence afterwards
+	// proves combinedVerify itself ran the overridden check instead of the
+	// reverify pass having left it behind.
 	marker := filepath.Join(t.TempDir(), "combined-ran")
 	check := fmt.Sprintf("test -f b/two.txt && touch %s", marker)
 	if _, stderr, code := e.run("reverify", runID, "--packet", "p2", "--check", check); code != 0 {
 		t.Fatalf("reverify exit %d\n%s", code, stderr)
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatalf("reverify did not run the overridden check in its own worktree: %v", err)
 	}
 	if _, stderr, code := e.run("land", runID, "--verify"); code != 0 {
 		t.Fatalf("land exit %d\n%s", code, stderr)
@@ -332,5 +338,380 @@ func TestLandShipGateSurvivesReverify(t *testing.T) {
 	}
 	if data, _ := os.ReadFile(filepath.Join(e.repo, "file.txt")); string(data) != "p1\n" {
 		t.Errorf("file.txt = %q after explicit land", data)
+	}
+}
+
+// TestLandShipGateNoReviewResults: a ship run that lost its result.json — the
+// review verdicts are simply gone — must still refuse to auto-land a
+// reverified packet, while the operator's explicit --packet lands it. The run
+// is recognized as a ship run from its recorded script name and from the
+// journaled review phase, so neither signal alone can be lost.
+func TestLandShipGateNoReviewResults(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		scriptName string
+		agents     []fakeAgentCall
+	}{
+		{"no script name, journaled review phase", "", []fakeAgentCall{{label: "review-p1-astra", phase: "review", status: "ok"}}},
+		{"ship script name, no review call", "ship.star", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			e := newCLIEnv(t, herdertest.Scenario{})
+			packets := []fakePacket{{id: "p1", status: "verify_failed", checks: []string{"true"},
+				setup: func(t *testing.T, wt string) {
+					writeFile(t, filepath.Join(wt, "file.txt"), "p1\n")
+				}}}
+			runID := "reverify-ship-noresults-" + strings.ReplaceAll(tc.name, " ", "-")
+			runDir, base, _ := fabricateRun(t, e, runID, packets, tc.agents)
+			m, err := readMeta(runDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.Status, m.ScriptName = "ok", tc.scriptName
+			if err := writeMeta(runDir, m); err != nil {
+				t.Fatal(err)
+			}
+			states, err := engine.ReadState(runDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cs engine.CallState
+			for _, s := range states {
+				if s.Kind == engine.CallKindDirect {
+					cs = s
+				}
+			}
+			if err := writeReverify(runDir, []reverifyRecord{reverifyRecordFor(t, cs, base, []string{"file.txt"})}); err != nil {
+				t.Fatal(err)
+			}
+			_, stderr, code := e.run("land", runID)
+			if code != 1 || !strings.Contains(stderr, "ship review results are unavailable; pass --packet explicitly to land a reverified packet") {
+				t.Fatalf("auto land exit %d stderr %q, want the missing-review-results refusal", code, stderr)
+			}
+			if got := git(t, e.repo, "status", "--porcelain"); got != "" {
+				t.Errorf("checkout dirty after refused auto land: %q", got)
+			}
+			if _, stderr, code := e.run("land", runID, "--packet", "p1", "--commit"); code != 0 {
+				t.Fatalf("explicit --packet land exit %d\n%s", code, stderr)
+			}
+			if data, _ := os.ReadFile(filepath.Join(e.repo, "file.txt")); string(data) != "p1\n" {
+				t.Errorf("file.txt = %q after explicit land", data)
+			}
+		})
+	}
+}
+
+// TestLandShipGateReadyAutoLands: the same reverified ship packet auto-lands
+// once ship's own result.json records status "ready" for its exact receipt,
+// so the gate permits the verdict it trusts and refuses only the ones it does
+// not.
+func TestLandShipGateReadyAutoLands(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	packets := []fakePacket{{id: "p1", phase: "implement", status: "verify_failed", checks: []string{"true"},
+		setup: func(t *testing.T, wt string) {
+			writeFile(t, filepath.Join(wt, "file.txt"), "p1\n")
+		}}}
+	runDir, base, _ := fabricateRun(t, e, "reverify-ship-ready", packets,
+		[]fakeAgentCall{{label: "review-p1-astra", phase: "review", status: "ok"}})
+	m, err := readMeta(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Status = "ok"
+	if err := writeMeta(runDir, m); err != nil {
+		t.Fatal(err)
+	}
+	states, err := engine.ReadState(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cs engine.CallState
+	for _, s := range states {
+		if s.Kind == engine.CallKindDirect {
+			cs = s
+		}
+	}
+	payload := map[string]any{
+		"ready": []string{"p1"}, "blocked": []string{}, "overlaps": []any{},
+		"packets": []map[string]any{{
+			"id": "p1", "status": "ready", "fixed": false,
+			"initial_receipt": map[string]any{"run_id": cs.RunRef},
+			"final_receipt":   map[string]any{"run_id": cs.RunRef},
+		}},
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(runDir, "result.json"), string(data))
+	if err := writeReverify(runDir, []reverifyRecord{reverifyRecordFor(t, cs, base, []string{"file.txt"})}); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := e.run("land", "reverify-ship-ready", "--commit"); code != 0 {
+		t.Fatalf("auto land exit %d, want the ready packet to auto-land\n%s", code, stderr)
+	}
+	if data, _ := os.ReadFile(filepath.Join(e.repo, "file.txt")); string(data) != "p1\n" {
+		t.Errorf("file.txt = %q after land", data)
+	}
+}
+
+// TestReverifyReconcilesPendingLanding: a crashed landing that already
+// published its planned commit must be reconciled before target selection, so
+// reverify refuses the already-landed packet instead of minting a fresh
+// receipt for it. A pending record that never published is dropped and the
+// packet stays reverifiable.
+func TestReverifyReconcilesPendingLanding(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		published bool
+	}{
+		{"published pending record blocks reverify", true},
+		{"unpublished pending record is dropped", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			e := newCLIEnv(t, herdertest.Scenario{})
+			packets := []fakePacket{{id: "p1", status: "verify_failed", checks: []string{"true"},
+				setup: func(t *testing.T, wt string) {
+					writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
+				}}}
+			runID := "reverify-pending-" + map[bool]string{true: "published", false: "dropped"}[tc.published]
+			runDir := runDirPath(e.stateDir, runID)
+			fabricateLandRun(t, e, runID, packets)
+			// Land the incurable packet with an explicit reverify first: that
+			// is what leaves a committed landing record to simulate the crash
+			// from.
+			states, err := engine.ReadState(runDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			base := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
+			if err := writeReverify(runDir, []reverifyRecord{reverifyRecordFor(t, states[0], base, []string{"a.txt"})}); err != nil {
+				t.Fatal(err)
+			}
+			if _, stderr, code := e.run("land", runID, "--packet", "p1", "--commit"); code != 0 {
+				t.Fatalf("setup land exit %d\n%s", code, stderr)
+			}
+			recs := readLandedFile(t, e, runID)
+			if len(recs) != 1 || recs[0].Commit == "" {
+				t.Fatalf("setup landed.json = %+v, want one committed packet", recs)
+			}
+			// The sidecar must be gone: reverify below is the operation under
+			// test, not a replayed receipt from the setup landing.
+			if err := os.Remove(reverifyPath(runDir)); err != nil {
+				t.Fatal(err)
+			}
+			pending := landedRecord{Status: "pending", TargetRef: recs[0].TargetRef, PlannedCommit: recs[0].Commit,
+				PendingPackets: []pendingPacket{{PacketID: "p1", CallPath: recs[0].CallPath, HerderRunID: recs[0].HerderRunID}},
+				CommitMode:     true, TreeOID: recs[0].TreeOID, LandedAt: recs[0].LandedAt}
+			if !tc.published {
+				// Never published: a real commit object unrelated to the
+				// target ref's history, so neither the ref comparison nor the
+				// ancestry check can resolve the pending landing.
+				pending.PlannedCommit = strings.TrimSpace(git(t, e.repo, "commit-tree", "HEAD^{tree}", "-m", "never published"))
+			}
+			if err := writeLanded(runDir, []landedRecord{pending}); err != nil {
+				t.Fatal(err)
+			}
+			_, stderr, code := e.run("reverify", runID, "--packet", "p1")
+			if tc.published {
+				if code != 1 || !strings.Contains(stderr, "already landed") {
+					t.Fatalf("reverify exit %d stderr %q, want exit 1 refusing the already-landed packet", code, stderr)
+				}
+				// The reconciled record must be persisted immediately, not left
+				// pending for the next land.
+				if recs := readLandedFile(t, e, runID); len(recs) != 1 || recs[0].Status != "landed" {
+					t.Errorf("landed.json after reconcile = %+v, want one landed record", recs)
+				}
+				return
+			}
+			// The unpublished pending record is resolved and dropped before
+			// target selection, so the stale intent is persisted away and the
+			// packet is no longer treated as landed.
+			if !strings.Contains(stderr, "dropping stale pending landing") {
+				t.Errorf("reverify stderr %q, want the stale pending landing dropped", stderr)
+			}
+			if strings.Contains(stderr, "already landed") {
+				t.Errorf("reverify stderr %q, want the unpublished pending record not to read as landed", stderr)
+			}
+			if recs := readLandedFile(t, e, runID); len(recs) != 0 {
+				t.Errorf("landed.json after reconcile = %+v, want the stale pending record dropped", recs)
+			}
+		})
+	}
+}
+
+// TestReverifyAmbiguousPacketRefused: a --packet selector matching one call's
+// label and another call's path is an ambiguity, not a preference. Neither is
+// re-verified, and the error names both candidate paths.
+func TestReverifyAmbiguousPacketRefused(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	// Call p1's label is its own path "main/implement-p2", which is also p2's
+	// path: one selector, two distinct direct calls.
+	packets := []fakePacket{
+		{id: "p1", status: "verify_failed", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+			writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
+		}},
+		{id: "p2", status: "verify_failed", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+			writeFile(t, filepath.Join(wt, "b.txt"), "B\n")
+		}},
+	}
+	runID := "reverify-ambiguous"
+	fabricateLandRun(t, e, runID, packets)
+	// Rewrite the journal's first dispatch label to the second call's path.
+	journalPath := filepath.Join(runDirPath(e.stateDir, runID), "journal.jsonl")
+	data, err := os.ReadFile(journalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patched := strings.Replace(string(data), `"label":"p1"`, `"label":"main/implement-p2"`, 1)
+	if patched == string(data) {
+		t.Fatalf("journal patch changed nothing:\n%s", data)
+	}
+	if err := os.WriteFile(journalPath, []byte(patched), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, code := e.run("reverify", runID, "--packet", "main/implement-p2")
+	if code != 1 || !strings.Contains(stderr, "ambiguous: matches 2 direct calls") ||
+		!strings.Contains(stderr, "main/implement-p2") {
+		t.Fatalf("reverify exit %d stderr %q, want the ambiguity refusal naming both candidates", code, stderr)
+	}
+	if n := e.logCount("verify"); n != 0 {
+		t.Errorf("herder verify ran %d time(s) for an ambiguous selector, want 0", n)
+	}
+}
+
+// TestReverifyFailureClearsStaleReceipt: a passing receipt for one call must
+// not survive a later failing reverify of that same call, or drover land could
+// still act on the receipt the operator just superseded. The sidecar loses
+// exactly that 4-tuple entry and keeps every other call's record.
+func TestReverifyFailureClearsStaleReceipt(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	runID := reverifyScopeFailedRun(t, e)
+	runDir := runDirPath(e.stateDir, runID)
+	// A first reverify that passes by allowing the out-of-scope prefix.
+	if _, stderr, code := e.run("reverify", runID, "--packet", "p1", "--add-path", "extra/"); code != 0 {
+		t.Fatalf("passing reverify exit %d\n%s", code, stderr)
+	}
+	recs, err := readReverify(runDir)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("reverify.json = %v (err %v), want the one passing record", recs, err)
+	}
+	// An unrelated call's record must survive the cleanup untouched.
+	other := reverifyRecord{CallPath: "main/implement-other", CallKey: "k-other", Attempt: 1, HerderRunID: "herder-other",
+		BaseSHA: strings.Repeat("b", 40), Worktree: "/wt/other", VerifiedAt: "2026-01-01T00:00:00Z"}
+	if err := writeReverify(runDir, append(recs, other)); err != nil {
+		t.Fatal(err)
+	}
+	// A second reverify without the added path fails: the stale passing
+	// receipt for this exact 4-tuple must be dropped.
+	_, stderr, code := e.run("reverify", runID, "--packet", "p1")
+	if code != 1 || !strings.Contains(stderr, "out of scope: extra/x.txt") {
+		t.Fatalf("failing reverify exit %d stderr %q, want exit 1 naming the out-of-scope file", code, stderr)
+	}
+	recs, err = readReverify(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 1 || recs[0].CallPath != other.CallPath {
+		t.Fatalf("reverify.json after the failing reverify = %+v, want only the unrelated call's record", recs)
+	}
+}
+
+// TestLandRejectsEmptyChecksReceipt: a reverify receipt whose Checks list is
+// empty records no check at all, which certifies nothing — drover land must
+// refuse it rather than treat an empty list as a vacuous pass.
+func TestLandRejectsEmptyChecksReceipt(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	packets := []fakePacket{{id: "p1", status: "verify_failed", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+		writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
+	}}}
+	runDir, base, _ := fabricateLandRun(t, e, "reverify-empty-checks", packets)
+	states, err := engine.ReadState(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := reverifyRecordFor(t, states[0], base, []string{"a.txt"})
+	rec.Verify.Checks = nil
+	if err := writeReverify(runDir, []reverifyRecord{rec}); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, code := e.run("land", "reverify-empty-checks", "--packet", "p1")
+	if code != 1 || !strings.Contains(stderr, `status "verify_failed", want ok`) {
+		t.Fatalf("land exit %d stderr %q, want exit 1 ignoring the empty-checks receipt", code, stderr)
+	}
+}
+
+// TestReverifyReapsStaleVerifyRecords: a killed prior reverify leaves a herder
+// verify process-group record under the run directory. reverify reaps those
+// records first, exactly as resume does, so a stale record from an earlier
+// boot/process can neither block the reverify nor let two verifies share the
+// worktree.
+func TestReverifyReapsStaleVerifyRecords(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	runID := reverifyScopeFailedRun(t, e)
+	runDir := runDirPath(e.stateDir, runID)
+	dir := filepath.Join(runDir, "verify-pgids")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A PGID that is long gone (an impossible PID) recorded on an earlier
+	// boot: the reaper drops it without signalling anything.
+	stale := filepath.Join(dir, "stale-1-t1.json")
+	record := `{"pgid":999999,"boot_id":"another-boot","started":"2026-01-01T00:00:00Z","run_id":"x","herder_run_id":"stub-0001"}`
+	if err := os.WriteFile(stale, []byte(record), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := e.run("reverify", runID, "--packet", "p1", "--add-path", "extra/"); code != 0 {
+		t.Fatalf("reverify exit %d\n%s", code, stderr)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Errorf("stale verify PGID record survived reverify: %v", err)
+	}
+}
+
+// TestReverifyRefusesUnreapableVerifyRecords: a reaper error refuses the
+// reverify before any herder invocation, exactly as resume refuses to start
+// over a verify state it cannot prove is dead — never a silent skip.
+func TestReverifyRefusesUnreapableVerifyRecords(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	runID := reverifyScopeFailedRun(t, e)
+	runDir := runDirPath(e.stateDir, runID)
+	// A regular file where the record directory belongs makes the reaper's
+	// ReadDir fail with something other than IsNotExist: it cannot list the
+	// records, so it cannot prove no verify survived.
+	blocker := filepath.Join(runDir, "verify-pgids")
+	if err := os.RemoveAll(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(blocker, []byte("not a directory\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := e.logCount("verify")
+	_, stderr, code := e.run("reverify", runID, "--packet", "p1", "--add-path", "extra/")
+	if code != 1 || !strings.Contains(stderr, "reverify refused") {
+		t.Fatalf("reverify exit %d stderr %q, want exit 1 refusing over unreapable verify records", code, stderr)
+	}
+	if n := e.logCount("verify") - before; n != 0 {
+		t.Errorf("herder verify ran %d time(s) past a reap refusal, want 0", n)
 	}
 }

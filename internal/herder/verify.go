@@ -463,21 +463,54 @@ func verifiedReceipt(ctx context.Context, spec engine.DirectSpec, runID, worktre
 }
 
 // checkWorktreePath fails closed unless wt is the absolute path of an
-// existing directory: the post-run verify target must be a real managed
-// worktree the operator can inspect.
-func checkWorktreePath(wt string) error {
+// existing, real directory that is a managed herder worktree: herder verify
+// runs checks inside it, so the post-run target must be a real worktree the
+// operator can inspect and never a symlink (whose resolution could redirect a
+// verification, and whose checks, into the source checkout or anywhere else).
+//
+// The final component is checked with Lstat — a symlink there is refused even
+// when it points at a directory — and the resolved path is then compared
+// against the configured source repo: verifying inside the source checkout is
+// never legitimate. When the configured state directory has the herder layout
+// the resolved path must also sit under <stateDir>/worktrees, so a path
+// outside the managed root cannot be reached through an intermediate symlink.
+func (b *Backend) checkWorktreePath(wt string) error {
 	if wt == "" {
 		return fmt.Errorf("run records no worktree path; refusing (fail closed)")
 	}
 	if !filepath.IsAbs(wt) {
 		return fmt.Errorf("worktree path %q is not absolute; refusing (fail closed)", wt)
 	}
-	fi, err := os.Stat(wt)
+	fi, err := os.Lstat(wt)
 	if err != nil {
 		return fmt.Errorf("worktree %s: %w", wt, err)
 	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("worktree %s is a symlink; refusing (fail closed)", wt)
+	}
 	if !fi.IsDir() {
 		return fmt.Errorf("worktree %s is not a directory", wt)
+	}
+	evalWT, err := filepath.EvalSymlinks(wt)
+	if err != nil {
+		return fmt.Errorf("worktree %s: %w", wt, err)
+	}
+	evalRepo, err := filepath.EvalSymlinks(b.cfg.Repo)
+	if err != nil {
+		return fmt.Errorf("source repo %s: %w", b.cfg.Repo, err)
+	}
+	if evalWT == evalRepo {
+		return fmt.Errorf("worktree %s resolves to the source checkout %s; refusing to verify inside it (fail closed)", wt, evalRepo)
+	}
+	if b.cfg.StateDir != "" {
+		evalState, err := filepath.EvalSymlinks(b.cfg.StateDir)
+		if err != nil {
+			return fmt.Errorf("herder state dir %s: %w", b.cfg.StateDir, err)
+		}
+		root := filepath.Join(evalState, "worktrees")
+		if rel, err := filepath.Rel(root, evalWT); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("worktree %s is outside the managed worktree root %s; refusing (fail closed)", evalWT, root)
+		}
 	}
 	return nil
 }
@@ -520,7 +553,7 @@ func (b *Backend) Reverify(ctx context.Context, runID string, spec engine.Direct
 		return "", engine.VerifyReceipt{}, false, fmt.Errorf("herder run %s records no managed worktree; cannot reverify", runID)
 	}
 	worktree = st.Run.Repo
-	if err := checkWorktreePath(worktree); err != nil {
+	if err := b.checkWorktreePath(worktree); err != nil {
 		return "", engine.VerifyReceipt{}, false, fmt.Errorf("herder run %s: %w", runID, err)
 	}
 	turn := st.Run.Attempt
@@ -560,7 +593,11 @@ func (b *Backend) Reverify(ctx context.Context, runID string, spec engine.Direct
 	if derr := observerData(env, verr, "verify", runID, &reply); derr != nil {
 		return "", engine.VerifyReceipt{}, false, derr
 	}
-	if err := b.checkDirectRun(opVerify, runID, "", turn, reply.Run, reply.Message); err != nil {
+	msg := reply.Message
+	if msg == "" {
+		msg = env.Error
+	}
+	if err := b.checkDirectRun(opVerify, runID, "", turn, reply.Run, msg); err != nil {
 		return "", engine.VerifyReceipt{}, false, err
 	}
 	// The verify reply must still name the same worktree the status reply did

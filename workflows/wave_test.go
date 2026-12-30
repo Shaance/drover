@@ -222,6 +222,9 @@ func TestWaveUpfrontValidation(t *testing.T) {
 		{"doubled trailing slash", `{"default_model": "opus", "packets": [
 			{"id": "p1", "prompt": "A.", "paths": ["a//"], "checks": ["c"]}
 		]}`, "has a bad segment"},
+		{"git metadata path", `{"default_model": "opus", "packets": [
+			{"id": "p1", "prompt": "A.", "paths": [".git/hooks"], "checks": ["c"]}
+		]}`, "addresses git metadata (.git)"},
 		{"star glob path", `{"default_model": "opus", "packets": [
 			{"id": "p1", "prompt": "A.", "paths": ["cmd/*.go"], "checks": ["c"]}
 		]}`, "is a glob pattern"},
