@@ -15,22 +15,28 @@ import (
 // turn1Record is the first turn's saved outcome, written before the
 // corrective resume so a crash cannot lose it. Usage rides along so a
 // replayed first turn still charges its spend; old records decode it nil.
+// Turn is the backend turn whose cumulative spend the record carries — the
+// last finished turn before the corrective resume, which an infra retry may
+// have advanced past turn 1. Records written before the field existed decode
+// it 0 and readers fall back to the /fix reservation's turn minus one.
 type turn1Record struct {
 	Text   string        `json:"text"`
 	RunRef string        `json:"run_ref"`
+	Turn   int           `json:"turn,omitempty"`
 	Usage  *engine.Usage `json:"usage,omitempty"`
 }
 
 // directTurn1Record is the direct-mode counterpart: the verify_failed
 // outcome saved before the repair resume, so a crash (or a resume after the
 // repair was already sent) re-derives the exact same verify_failed outcome
-// without re-verifying.
+// without re-verifying. Turn means exactly what it means on turn1Record.
 type directTurn1Record struct {
 	Text     string               `json:"text"`
 	RunRef   string               `json:"run_ref"`
 	Worktree string               `json:"worktree"`
 	Verify   engine.VerifyReceipt `json:"verify"`
 	Error    string               `json:"error,omitempty"`
+	Turn     int                  `json:"turn,omitempty"`
 	Usage    *engine.Usage        `json:"usage,omitempty"`
 }
 
@@ -168,9 +174,13 @@ func (b *Backend) writeDirectTurn1(call engine.DirectCall, prev engine.DirectOut
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("direct turn-1 record: %w", err)
 	}
+	turn := prev.Turn
+	if turn <= 1 {
+		turn = 0
+	}
 	rec := directTurn1Record{
 		Text: prev.Text, RunRef: prev.RunRef, Worktree: prev.Worktree,
-		Error: prev.Error, Usage: prev.Usage,
+		Error: prev.Error, Turn: turn, Usage: prev.Usage,
 	}
 	if v := prev.Verify(); v != nil {
 		rec.Verify = *v
@@ -281,6 +291,53 @@ func (b *Backend) writeBrief(call engine.Call) (string, error) {
 	return path, nil
 }
 
+// renderRetryBrief renders the short continuation brief for one infra retry
+// turn of a review call: the worker's previous provider call hit a transient
+// infrastructure error, and it resumes cleanly from where it left off to
+// finish the original task. The continuation explanation is prefixed onto the
+// prompt of a by-value copy of the call and the existing review renderer
+// produces the rest, so the block set satisfies check_brief.sh review like
+// the original brief and the bytes stay a pure function of the call and the
+// retry index.
+func renderRetryBrief(call engine.Call, retry int) []byte {
+	retryCall := call
+	retryCall.Prompt = fmt.Sprintf("Your previous provider call (resume %d) hit a transient infrastructure error — a rate limit or a server error — before completing. Resume cleanly from where you left off and finish the original task:\n%s", retry, call.Prompt)
+	return renderBrief(retryCall)
+}
+
+// writeRetryBrief writes the infra retry continuation brief idempotently,
+// one file per retry index: a replay reuses the existing bytes, and a
+// mismatch is a determinism bug and a Go error.
+func (b *Backend) writeRetryBrief(call engine.Call, retry int) (string, error) {
+	path := briefFile(b.cfg.RunDir, key16(call.Key), call.Attempt, fmt.Sprintf("-retry%d.md", retry))
+	if err := writeOnce(path, renderRetryBrief(call, retry)); err != nil {
+		return "", fmt.Errorf("retry brief: %w", err)
+	}
+	return path, nil
+}
+
+// renderDirectRetryBrief renders the infra retry continuation brief for a
+// direct implement() call: the writer resumes on the same managed worktree
+// and re-runs the checks. Like renderRetryBrief it prefixes the continuation
+// explanation onto a by-value copy of the call and delegates to the existing
+// direct renderer, so the block set satisfies check_brief.sh direct like the
+// original direct brief.
+func renderDirectRetryBrief(call engine.DirectCall, retry int) []byte {
+	retryCall := call
+	retryCall.Prompt = fmt.Sprintf("Your previous provider call (resume %d) hit a transient infrastructure error — a rate limit or a server error — before completing. Resume cleanly from where you left off in the existing worktree and finish the original task:\n%s", retry, call.Prompt)
+	return renderDirectBrief(retryCall)
+}
+
+// writeDirectRetryBrief writes the direct infra retry continuation brief
+// idempotently, one file per retry index.
+func (b *Backend) writeDirectRetryBrief(call engine.DirectCall, retry int) (string, error) {
+	path := briefFile(b.cfg.RunDir, key16(call.Key), call.Attempt, fmt.Sprintf("-retry%d.md", retry))
+	if err := writeOnce(path, renderDirectRetryBrief(call, retry)); err != nil {
+		return "", fmt.Errorf("direct retry brief: %w", err)
+	}
+	return path, nil
+}
+
 // writeDelta returns the delta's path; saved bytes win — an existing delta is
 // sent unchanged whatever problem text the re-validation produced.
 func (b *Backend) writeDelta(call engine.Call, problem string) (string, error) {
@@ -296,12 +353,26 @@ func (b *Backend) writeDelta(call engine.Call, problem string) (string, error) {
 	return path, nil
 }
 
+// writeTurn1 saves the review turn-1 record before the corrective resume;
+// saved bytes win, matching writeDirectTurn1 and writeDelta so resuming a
+// pre-v5 legacy record (which omitted "turn") never fails with a determinism
+// mismatch in Backend.Correct.
 func (b *Backend) writeTurn1(call engine.Call, prev engine.Outcome) error {
-	data, err := json.Marshal(turn1Record{Text: prev.Text, RunRef: prev.RunRef, Usage: prev.Usage})
+	path := briefFile(b.cfg.RunDir, call.Key, call.Attempt, "-turn1.json")
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("turn-1 record: %w", err)
+	}
+	turn := prev.Turn
+	if turn <= 1 {
+		turn = 0
+	}
+	data, err := json.Marshal(turn1Record{Text: prev.Text, RunRef: prev.RunRef, Turn: turn, Usage: prev.Usage})
 	if err != nil {
 		return err
 	}
-	if err := writeOnce(briefFile(b.cfg.RunDir, call.Key, call.Attempt, "-turn1.json"), data); err != nil {
+	if err := writeOnce(path, data); err != nil {
 		return fmt.Errorf("turn-1 record: %w", err)
 	}
 	return nil

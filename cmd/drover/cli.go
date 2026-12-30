@@ -33,7 +33,7 @@ type runCLI struct {
 	ArgJSON        []string `name:"arg-json" sep:"none" help:"JSON argument k=<json> (repeatable)."`
 	Title          string   `name:"title" help:"Human run title (default: derived from the args)."`
 	Repo           string   `name:"repo" help:"Repository directory."`
-	Route          []string `name:"route" sep:"none" help:"Route model=executor:model (repeatable)."`
+	Route          []string `name:"route" sep:"none" help:"Route model=executor:model[@effort] (repeatable)."`
 	MaxCalls       string   `name:"max-calls" help:"Maximum dispatches across resumes (default 200; 0 means unlimited)."`
 	MaxTokens      string   `name:"max-tokens" help:"Maximum tokens across resumes (0: unlimited)."`
 	MaxUSD         string   `name:"max-usd" help:"Maximum USD spend across resumes (0: unlimited)."`
@@ -44,6 +44,7 @@ type runCLI struct {
 	Plain          bool     `name:"plain" help:"Disable ANSI TUI redraws and emit plain line-oriented progress."`
 	Quiet          bool     `name:"quiet" short:"q" help:"Suppress progress output on stderr (errors still print)."`
 	NoGlobalCap    bool     `name:"no-global-cap" help:"Ignore the per-model cross-run slot pool for this invocation."`
+	NoRetry        bool     `name:"no-retry" help:"Disable the bounded in-session infra retry for this run."`
 }
 
 type workflowsCLI struct {
@@ -71,6 +72,9 @@ type resumeCLI struct {
 	// NoGlobalCap is per-invocation only and never persisted in meta.json:
 	// it disables the cross-run per-model slot pool for this resume.
 	NoGlobalCap bool `name:"no-global-cap" help:"Ignore the per-model cross-run slot pool for this invocation."`
+	// NoRetry is per-invocation only and never persisted in meta.json: it
+	// disables the bounded in-session infra retry for this resume.
+	NoRetry bool `name:"no-retry" help:"Disable the bounded in-session infra retry for this resume."`
 }
 
 type limitsCLI struct {

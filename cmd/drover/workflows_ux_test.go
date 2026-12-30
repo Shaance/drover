@@ -630,7 +630,8 @@ const councilReviewReport = "Review done.\n\n```json\n" +
 // TestCLIRunBuiltinCouncilModules: drover run council executes the embedded
 // built-in end to end through the CLI binary. The thin entrypoint loads
 // @drover/council (the pure library), which loads @drover/lib; the run
-// snapshots every resolved module under metaVersion 3 with ModuleHashes.
+// snapshots every resolved module under metaVersion 3 with ModuleHashes
+// (--no-retry keeps the legacy module tier).
 func TestCLIRunBuiltinCouncilModules(t *testing.T) {
 	t.Parallel()
 
@@ -643,7 +644,7 @@ func TestCLIRunBuiltinCouncilModules(t *testing.T) {
 		"--arg", "identity=0123456789abcdef0123456789abcdef01234567",
 		"--arg-json", `members=[{"model":"rev1","effort":"high","role":"Reviewer"}]`,
 		"--arg-json", `check=false`,
-		"--route", "rev1=vibe:m1")
+		"--route", "rev1=vibe:m1", "--no-retry")
 	if code != 0 {
 		t.Fatalf("exit %d, stderr:\n%s", code, stderr)
 	}
@@ -689,7 +690,7 @@ const abJudgeReportX = "Judgment.\n\n```json\n" +
 
 // TestCLIRunBuiltinABEvalModules: drover run ab_eval executes the embedded
 // built-in end to end through the CLI binary, resolving load("@drover/lib")
-// and snapshotting modules under metaVersion 3.
+// and snapshotting modules under metaVersion 3 (--no-retry keeps the legacy tier).
 func TestCLIRunBuiltinABEvalModules(t *testing.T) {
 	t.Parallel()
 
@@ -706,7 +707,7 @@ func TestCLIRunBuiltinABEvalModules(t *testing.T) {
 		"judge": {"model": "judge"}
 	}`))
 	stdout, stderr, code := e.run("run", "ab_eval", "--repo", e.repo, "--args", argsPath,
-		"--route", "ctrl=vibe:m1", "--route", "treat=codex:m2", "--route", "judge=claude:m3")
+		"--route", "ctrl=vibe:m1", "--route", "treat=codex:m2", "--route", "judge=claude:m3", "--no-retry")
 	if code != 0 {
 		t.Fatalf("exit %d, stderr:\n%s", code, stderr)
 	}
@@ -724,7 +725,8 @@ func TestCLIRunBuiltinABEvalModules(t *testing.T) {
 }
 
 // TestCLIRunRelativeModuleSnapshotAndTamper: drover run on a script using
-// ./helper.star snapshots the module under metaVersion 3; drover resume
+// ./helper.star snapshots the module under metaVersion 3 (--no-retry keeps the
+// legacy tier); drover resume
 // fails closed when the snapshot is tampered with.
 func TestCLIRunRelativeModuleSnapshotAndTamper(t *testing.T) {
 	t.Parallel()
@@ -738,7 +740,7 @@ func TestCLIRunRelativeModuleSnapshotAndTamper(t *testing.T) {
 def main():
     return triple(7)
 `))
-	stdout, stderr, code := e.run("run", scriptPath, "--repo", e.repo)
+	stdout, stderr, code := e.run("run", scriptPath, "--repo", e.repo, "--no-retry")
 	if code != 0 {
 		t.Fatalf("exit %d, stderr:\n%s", code, stderr)
 	}
@@ -973,6 +975,29 @@ func TestCmdWorkflowsDescribe(t *testing.T) {
 	stderr.Reset()
 	if code := cmdWorkflows([]string{"nope", "--repo", repo}, &stdout, &stderr); code != 2 || !strings.Contains(stderr.String(), "unknown workflow") {
 		t.Errorf("unknown workflow: exit %d stderr %q, want exit 2 naming it", code, stderr.String())
+	}
+}
+
+// TestWorkflowsDescribeFlatOneLiner: `drover workflows <name>` documents the
+// flat single-task / single-packet one-liner on every workflow that accepts
+// one, so a user can discover the shorthand from the CLI.
+func TestWorkflowsDescribeFlatOneLiner(t *testing.T) {
+	repo := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	for _, tc := range []struct{ name, want string }{
+		{"swarm", "Flat one-liner"},
+		{"wave", "Flat single-packet one-liner"},
+		{"ship", "flat single-packet one-liner"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if code := cmdWorkflows([]string{tc.name, "--repo", repo}, &stdout, &stderr); code != 0 {
+				t.Fatalf("%s describe exit %d, stderr %q", tc.name, code, stderr.String())
+			}
+			if desc := stdout.String(); !strings.Contains(desc, tc.want) {
+				t.Errorf("%s description does not document the flat one-liner (%q):\n%s", tc.name, tc.want, desc)
+			}
+		})
 	}
 }
 

@@ -1,5 +1,7 @@
 package engine
 
+import "time"
+
 // Status is the settle status of a call.
 type Status string
 
@@ -28,6 +30,29 @@ type Outcome struct {
 	// turn-1 record). The engine then collects the corrective turn without a
 	// fresh budget admission: the turn-2 spend is already incurred.
 	AlreadyCorrecting bool
+	// Turn is the backend turn (1-based) this outcome settled on within the
+	// attempt: 1 for the initial dispatch, k+1 for the /retry<k> resume, and
+	// so on. 0 means unknown (legacy backends) and reads as turn 1. The
+	// engine keys durable turn_usage lines by it; it is never part of a
+	// journal call key.
+	Turn int
+	// RetryableInfra reports that the failure was a transient infrastructure
+	// error (provider 429/5xx) the engine's bounded in-session retry may act
+	// on. It is an executor-reported hint only: never stored in journal.jsonl
+	// call keys or settle lines.
+	RetryableInfra bool
+	// RetryAfter is the backend's requested backoff before a retry (a 429
+	// retry-after), zero when none was given.
+	RetryAfter time.Duration
+	// ResumableSession reports that the backend confirmed a resumable native
+	// session behind RunRef (a launched non-agy run with a confirmed
+	// session), so an in-session resume can continue the attempt.
+	ResumableSession bool
+	// NoLaunch reports that the backend confirmed no worker launched for this
+	// turn (for example, an isolated_repo refusal before launch), so zero new
+	// spend occurred and an infra retry preserves prior turns' known usage
+	// and run identity rather than merging nil into unknown spend.
+	NoLaunch bool
 }
 
 // Status is the outcome's settle status; "" on the zero Outcome.
@@ -72,6 +97,14 @@ type DirectOutcome struct {
 	// without a fresh budget admission: the turn-2 spend is already
 	// incurred.
 	AlreadyCorrecting bool
+	// Turn, RetryableInfra, RetryAfter and ResumableSession mean exactly what
+	// they mean on Outcome; for a direct call the engine's infra retry
+	// additionally requires a managed Worktree.
+	Turn             int
+	RetryableInfra   bool
+	RetryAfter       time.Duration
+	ResumableSession bool
+	NoLaunch         bool
 	// RepairOutput is the bounded failing-check output carried to the repair
 	// brief. It is display/build input for the delta, never persisted in
 	// journal.jsonl.

@@ -507,3 +507,166 @@ func TestSwarmCustomPhaseMatchesPlan(t *testing.T) {
 		t.Errorf("progress %q misses the custom phase", h.progress.String())
 	}
 }
+
+// TestSwarmFlatPrompt: the flat one-liner (Friction #2) runs one task from
+// prompt alone, with id defaulting to "task" and an optional model/effort.
+func TestSwarmFlatPrompt(t *testing.T) {
+	argsJSON := `{"default_model": "opus", "default_effort": "high", "prompt": "Audit the auth module."}`
+	reports := map[string]string{"task": "Auth audit.\n"}
+	h := newScriptRun(t, "swarm.star", argsJSON, reports, nil, nil)
+	tasks, synthesis := decodeSwarm(t, h.run())
+	if len(tasks) != 1 || tasks[0].ID != "task" || tasks[0].Status != "ok" {
+		t.Fatalf("tasks = %+v, want one ok task with default id", tasks)
+	}
+	if string(synthesis) != "null" {
+		t.Errorf("synthesis = %s, want null", synthesis)
+	}
+	if n := len(h.fake.calls); n != 1 {
+		t.Fatalf("want 1 executor call, got %d", n)
+	}
+	c := h.fake.calls[0].Options
+	if c.Label != "task" || c.Model != "opus" || c.Effort != "high" || !strings.Contains(h.fake.calls[0].Prompt, "Audit the auth module.") {
+		t.Errorf("flat call: label %q model %q effort %q prompt %q", c.Label, c.Model, c.Effort, h.fake.calls[0].Prompt)
+	}
+
+	// An explicit id/model/effort overrides every default.
+	h = newScriptRun(t, "swarm.star",
+		`{"default_model": "opus", "default_effort": "high", "prompt": "Audit.", "id": "auth", "model": "model-a", "effort": "max"}`,
+		map[string]string{"auth": "Auth audit.\n"}, nil, nil)
+	h.run()
+	if c := callByLabel(h.fake.calls)["auth"].Options; c.Model != "model-a" || c.Effort != "max" {
+		t.Errorf("explicit flat overrides: model %q effort %q, want model-a max", c.Model, c.Effort)
+	}
+}
+
+// TestSwarmFlatModelsBroadcast: a flat prompt with a models list fans out one
+// task per model with deterministic slug ids, so duplicate or punctuation-
+// bearing model names still get unique artifact destinations.
+func TestSwarmFlatModelsBroadcast(t *testing.T) {
+	argsJSON := `{
+		"default_effort": "high",
+		"artifact_dir": "swarm-out",
+		"prompt": "Audit the auth module.",
+		"models": ["vendor/alpha:1", "vendor/alpha:1", "beta-2"]
+	}`
+	reports := map[string]string{
+		"vendor-alpha-1":   "A.\n",
+		"vendor-alpha-1-2": "B.\n",
+		"beta-2":           "C.\n",
+	}
+	h := newScriptRun(t, "swarm.star", argsJSON, reports, nil, nil)
+	tasks, _ := decodeSwarm(t, h.run())
+	if len(tasks) != 3 {
+		t.Fatalf("tasks = %+v, want 3 broadcast tasks", tasks)
+	}
+	wantIDs := []string{"vendor-alpha-1", "vendor-alpha-1-2", "beta-2"}
+	for i, id := range wantIDs {
+		if tasks[i].ID != id || tasks[i].Status != "ok" {
+			t.Errorf("task %d = %+v, want id %q ok", i, tasks[i], id)
+		}
+	}
+	by := callByLabel(h.fake.calls)
+	for i, w := range []struct{ label, model, artifact string }{
+		{"vendor-alpha-1", "vendor/alpha:1", "swarm-out/vendor-alpha-1.md"},
+		{"vendor-alpha-1-2", "vendor/alpha:1", "swarm-out/vendor-alpha-1-2.md"},
+		{"beta-2", "beta-2", "swarm-out/beta-2.md"},
+	} {
+		c, ok := by[w.label]
+		if !ok {
+			t.Fatalf("no call for label %q (want %s)", w.label, wantIDs[i])
+		}
+		if c.Options.Model != w.model || c.Options.Effort != "high" || c.Options.Artifact != w.artifact {
+			t.Errorf("call %s: model %q effort %q artifact %q", w.label, c.Options.Model, c.Options.Effort, c.Options.Artifact)
+		}
+		if !strings.Contains(c.Prompt, "Audit the auth module.") {
+			t.Errorf("call %s: prompt %q misses the flat prompt", w.label, c.Prompt)
+		}
+	}
+}
+
+// TestSwarmFlatDefaultModelsPool: default_models stays a pure SWRR pool for
+// one flat prompt — the task has no model, so the pool picks it one model
+// exactly as if it had arrived in a tasks list.
+func TestSwarmFlatDefaultModelsPool(t *testing.T) {
+	argsJSON := `{
+		"default_models": [{"model": "alpha-model", "effort": "max"}, "beta-model"],
+		"default_effort": "high",
+		"prompt": "Audit the auth module."
+	}`
+	h := newScriptRun(t, "swarm.star", argsJSON, map[string]string{"task": "A.\n"}, nil, nil)
+	tasks, _ := decodeSwarm(t, h.run())
+	if len(tasks) != 1 || tasks[0].ID != "task" {
+		t.Fatalf("tasks = %+v, want one task", tasks)
+	}
+	c := callByLabel(h.fake.calls)["task"].Options
+	// A single unpinned task always lands on the pool's first smooth slot.
+	if c.Model != "alpha-model" || c.Effort != "max" {
+		t.Errorf("flat prompt under default_models: model %q effort %q, want alpha-model max", c.Model, c.Effort)
+	}
+}
+
+// TestSwarmFlatValidation: every malformed flat one-liner fails before any
+// dispatch, and flat keys never mix with tasks or with each other.
+func TestSwarmFlatValidation(t *testing.T) {
+	for _, tc := range []struct{ name, argsJSON, want string }{
+		{"empty args", `{}`, "swarm: args needs a non-empty tasks list or a flat prompt"},
+		{"empty prompt", `{"prompt": ""}`, "swarm: args needs a non-empty tasks list or a flat prompt"},
+		{"non-string prompt", `{"prompt": 3}`, "swarm: args needs a non-empty tasks list or a flat prompt"},
+		{"empty id", `{"prompt": "A.", "id": "", "model": "m"}`, "swarm: args.id must be a non-empty string"},
+		{"non-string id", `{"prompt": "A.", "id": 2, "model": "m"}`, "swarm: args.id must be a non-empty string"},
+		{"non-string model", `{"prompt": "A.", "model": 2}`, "swarm: args.model must be a non-empty model name string"},
+		{"empty model", `{"prompt": "A.", "model": ""}`, "swarm: args.model must be a non-empty model name string"},
+		{"non-string effort", `{"prompt": "A.", "model": "m", "effort": 2}`, "swarm: args.effort must be a string"},
+		{"non-string effort with models", `{"prompt": "A.", "models": ["m"], "effort": 2}`, "swarm: args.effort must be a string"},
+		{"model and models", `{"prompt": "A.", "model": "m", "models": ["n"]}`, "swarm: specify either model or models, not both"},
+		{"empty models", `{"prompt": "A.", "models": []}`, "swarm: models must be a non-empty list of model names"},
+		{"non-list models", `{"prompt": "A.", "models": "m"}`, "swarm: models must be a non-empty list of model names"},
+		{"empty model entry", `{"prompt": "A.", "models": [""]}`, "swarm: models[0] must be a non-empty model name string"},
+		{"non-string model entry", `{"prompt": "A.", "models": ["m", 3]}`, "swarm: models[1] must be a non-empty model name string"},
+		{"id with models", `{"prompt": "A.", "id": "x", "models": ["m"]}`, "swarm: args.id cannot be used with models"},
+		{"flat prompt with tasks", `{"default_model": "opus", "prompt": "A.", "tasks": [{"id": "t1", "prompt": "B."}]}`, "cannot be mixed with tasks"},
+		{"flat effort with tasks", `{"default_model": "opus", "effort": "high", "tasks": [{"id": "t1", "prompt": "B."}]}`, "cannot be mixed with tasks"},
+		{"flat models with tasks", `{"default_model": "opus", "models": ["m"], "tasks": [{"id": "t1", "prompt": "B."}]}`, "cannot be mixed with tasks"},
+		{"flat prompt with empty tasks", `{"default_model": "opus", "prompt": "A.", "tasks": []}`, "cannot be mixed with tasks"},
+		{"empty tasks list", `{"default_model": "opus", "tasks": []}`, "swarm: args needs a non-empty tasks list"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newScriptRun(t, "swarm.star", tc.argsJSON, nil, nil, nil)
+			err := h.runErr()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err = %v, want it to contain %q", err, tc.want)
+			}
+			if n := len(h.fake.calls); n != 0 {
+				t.Errorf("invalid flat args dispatched %d calls, want 0", n)
+			}
+		})
+	}
+}
+
+// TestSwarmTaskIDPathEscape: a task id that could escape the artifact dir is
+// rejected upfront in both the manifest and the flat one-liner shapes, before
+// any dispatch.
+func TestSwarmTaskIDPathEscape(t *testing.T) {
+	for _, tc := range []struct{ name, argsJSON string }{
+		{"manifest task id", `{"default_model": "opus", "tasks": [{"id": "../escape", "prompt": "A."}]}`},
+		{"flat id", `{"default_model": "opus", "prompt": "A.", "id": "../escape"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newScriptRun(t, "swarm.star", tc.argsJSON, nil, nil, nil)
+			err := h.runErr()
+			if err == nil || !strings.Contains(err.Error(), "forbidden path character") {
+				t.Errorf("err = %v, want the check_name rejection", err)
+			}
+			if n := len(h.fake.calls); n != 0 {
+				t.Errorf("path-escape id dispatched %d calls, want 0", n)
+			}
+		})
+	}
+}
+
+// TestSwarmFlatReplay: the flat one-liner replays identically on resume.
+func TestSwarmFlatReplay(t *testing.T) {
+	checkReplay(t, "swarm.star",
+		`{"default_model": "opus", "default_effort": "high", "prompt": "Audit the auth module."}`,
+		map[string]string{"task": "Auth audit.\n"})
+}

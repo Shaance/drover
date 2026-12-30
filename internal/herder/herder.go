@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -56,6 +57,8 @@ type Backend struct {
 var _ engine.Executor = (*Backend)(nil)
 var _ engine.DirectExecutor = (*Backend)(nil)
 var _ engine.DirectCorrector = (*Backend)(nil)
+var _ engine.InfraRetrier = (*Backend)(nil)
+var _ engine.DirectInfraRetrier = (*Backend)(nil)
 
 func New(cfg Config, checkPin func(context.Context) error) *Backend {
 	verifyCap := cfg.VerifyCap
@@ -89,7 +92,7 @@ func (b *Backend) verifyTermGrace() time.Duration {
 }
 
 // RequestID is "drover:<run id>:<key>:<attempt>"; the corrective resume
-// appends "/fix".
+// appends "/fix" and an infra retry resume appends "/retry<k>".
 func RequestID(runID, key string, attempt int) string {
 	return fmt.Sprintf("drover:%s:%s:%d", runID, key, attempt)
 }
@@ -156,6 +159,14 @@ func (b *Backend) Run(ctx context.Context, call engine.Call) (engine.Outcome, er
 	}
 	if ok {
 		already := true
+		// The record names the last finished turn before the corrective
+		// resume — an infra retry may have advanced it past turn 1. A legacy
+		// record without a turn falls back to the /fix reservation's turn
+		// minus one, else turn 1.
+		turn := rec.Turn
+		if turn <= 0 {
+			turn = 1
+		}
 		if call.Reattached {
 			id, err := b.requestID(call.Key, call.Attempt, "/fix")
 			if err != nil {
@@ -169,10 +180,17 @@ func (b *Backend) Run(ctx context.Context, call engine.Call) (engine.Outcome, er
 			// one for its request ID. An independent advance (a manual
 			// resume under another request ID) must not mark the outcome
 			// AlreadyCorrecting and bypass budget admission.
-			_, already = st.Run.RequestAttempts[id]
+			fixTurn, reserved := st.Run.RequestAttempts[id]
+			already = reserved
+			if reserved && rec.Turn == 0 && fixTurn > 1 {
+				// Legacy record without a turn: the last finished turn
+				// before /fix is the one whose cumulative spend it carries.
+				turn = fixTurn - 1
+			}
 		}
 		out := engine.OK(rec.Text, rec.RunRef).WithUsage(rec.Usage)
 		out.AlreadyCorrecting = already
+		out.Turn = turn
 		return out, nil
 	}
 	briefPath, err := b.writeBrief(call)
@@ -186,13 +204,145 @@ func (b *Backend) Run(ctx context.Context, call engine.Call) (engine.Outcome, er
 	args := dispatchArgs(call.Route, call.Options.Label, id,
 		[]string{"--mode", "review", "--repo", b.cfg.Repo, "--brief", briefPath},
 		[]string{"--expected-head", b.cfg.ExpectedHead}, nil)
-	launch, out, err := b.launchAndWaitRoute(ctx, call.OnLaunched, call.DispatchedAt, dispatchLaunch(id, !call.Reattached), args, call.Options.Schema != nil, call.Options.Model, call.Route)
+	if call.Reattached {
+		return b.runReattached(ctx, call, id, args)
+	}
+	launch, out, err := b.launchAndWaitRoute(ctx, call.OnLaunched, call.DispatchedAt, dispatchLaunch(id, true), args, call.Options.Schema != nil, call.Options.Model, call.Route)
 	if err != nil {
 		// The attempt stays open.
 		return engine.Outcome{}, err
 	}
 	if launch.failed != nil {
 		return out, nil
+	}
+	b.unregister(launch.runID)
+	return out, nil
+}
+
+// runReattached collects a re-attached review attempt whose earlier turns
+// this invocation did not witness: the keyed dispatch replays to the original
+// herder run, the run's request attempts are inspected for the latest turn
+// this call's request family reserved (/retry<k>, descending), and that turn
+// is awaited with the authoritative per-turn usage summed over all turns so
+// far. A replay that reserved nothing beyond turn 1 collects turn 1 exactly
+// like the fresh path.
+func (b *Backend) runReattached(ctx context.Context, call engine.Call, id string, args []string) (engine.Outcome, error) {
+	launch, err := b.sendLaunch(ctx, dispatchLaunch(id, false), args)
+	if err != nil {
+		return engine.Outcome{}, err
+	}
+	if launch.failed != nil {
+		return *launch.failed, nil
+	}
+	b.register(launch.runID)
+	if call.OnLaunched != nil {
+		call.OnLaunched(launch.runID)
+	}
+	turn, sumUsage := launch.turn, false
+	if launch.replayed {
+		var st directStatusData
+		if err := b.observe(ctx, opStatus, launch.runID, &st); err != nil {
+			return engine.Outcome{}, err
+		}
+		if t, phase := latestCallTurn(st.Run.RequestAttempts, RequestID(b.cfg.RunID, call.Key, call.Attempt)); t > turn && isRetryPhase(strings.TrimPrefix(phase, "/")) {
+			turn, sumUsage = t, true
+		}
+	}
+	out, err := b.waitSettledRoute(ctx, launch.runID, b.remaining(call.DispatchedAt), launch.replayed, turn, call.Options.Schema != nil, call.Options.Model, call.Route, sumUsage)
+	if err != nil {
+		// The attempt stays open and the live run stays registered so the
+		// Ctrl-C pause message lists it.
+		return engine.Outcome{}, err
+	}
+	b.unregister(launch.runID)
+	return out, nil
+}
+
+// latestCallTurn returns the highest turn reserved in requestAttempts for one
+// call's request ID family — the base request ID plus its /retry<k> and /fix
+// phases — and the phase suffix that reserved it ("" for the base dispatch).
+// Request IDs outside the family (other calls, manual resumes) never match.
+func latestCallTurn(requestAttempts map[string]int, base string) (turn int, phase string) {
+	best := 0
+	for id, t := range requestAttempts {
+		var suffix string
+		switch {
+		case id == base:
+			suffix = ""
+		case strings.HasPrefix(id, base+"/"):
+			suffix = id[len(base)+1:]
+			if suffix != "fix" && !isRetryPhase(suffix) {
+				continue
+			}
+		default:
+			continue
+		}
+		if t > best {
+			best, phase = t, suffix
+		}
+	}
+	if best > 0 && phase != "" {
+		phase = "/" + phase
+	}
+	return best, phase
+}
+
+// isRetryPhase reports whether suffix is a "retry<k>" phase with a positive
+// decimal k.
+func isRetryPhase(suffix string) bool {
+	if !strings.HasPrefix(suffix, "retry") {
+		return false
+	}
+	digits := suffix[len("retry"):]
+	if digits == "" {
+		return false
+	}
+	for _, c := range digits {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(digits)
+	return err == nil && n > 0
+}
+
+// RetryInfra implements engine.InfraRetrier: it resumes the failed turn's
+// herder run under the keyed request ID ".../retry<retry>" with a short
+// continuation brief telling the worker the previous provider call hit a
+// transient infrastructure error, and waits for the retry turn. The resume is
+// idempotent per (key, attempt, retry): a crash re-sends the same request ID
+// and brief bytes, and herder replays the reservation. A Go error leaves the
+// attempt open.
+func (b *Backend) RetryInfra(ctx context.Context, call engine.Call, prev engine.Outcome, retry int) (engine.Outcome, error) {
+	if prev.RunRef == "" {
+		return engine.Outcome{}, fmt.Errorf("infra retry %d for %s: no run ref to resume", retry, call.Path)
+	}
+	briefPath, err := b.writeRetryBrief(call, retry)
+	if err != nil {
+		return engine.Outcome{}, err
+	}
+	id, err := b.requestID(call.Key, call.Attempt, fmt.Sprintf("/retry%d", retry))
+	if err != nil {
+		return engine.Outcome{}, err
+	}
+	// Register the known run before the send so an interrupt during the
+	// resume still lists it.
+	b.register(prev.RunRef)
+	args := []string{prev.RunRef, "--brief", briefPath, "--request-id", id}
+	launch, err := b.sendLaunch(ctx, resumeLaunch(id), args)
+	if err != nil {
+		return engine.Outcome{}, err
+	}
+	if launch.failed != nil {
+		b.unregister(prev.RunRef)
+		return *launch.failed, nil
+	}
+	if call.OnLaunched != nil {
+		call.OnLaunched(launch.runID)
+	}
+	out, err := b.waitSettledRoute(ctx, launch.runID, b.remaining(call.DispatchedAt), false, launch.turn, call.Options.Schema != nil, call.Options.Model, call.Route, false)
+	if err != nil {
+		return engine.Outcome{}, err
 	}
 	b.unregister(launch.runID)
 	return out, nil
@@ -240,7 +390,7 @@ func (b *Backend) launchAndWaitRoute(ctx context.Context, onLaunched func(runRef
 	if onLaunched != nil {
 		onLaunched(launch.runID)
 	}
-	out, err := b.waitSettledRoute(ctx, launch.runID, b.remaining(dispatchedAt), launch.replayed, launch.turn, allowEmptyReport, alias, route)
+	out, err := b.waitSettledRoute(ctx, launch.runID, b.remaining(dispatchedAt), launch.replayed, launch.turn, allowEmptyReport, alias, route, false)
 	if err != nil {
 		return launch, engine.Outcome{}, err
 	}
@@ -274,7 +424,7 @@ func (b *Backend) Correct(ctx context.Context, call engine.Call, prev engine.Out
 	if call.OnLaunched != nil {
 		call.OnLaunched(launch.runID)
 	}
-	out, err := b.waitSettledRoute(ctx, launch.runID, 10*time.Minute, false, launch.turn, call.Options.Schema != nil, call.Options.Model, call.Route)
+	out, err := b.waitSettledRoute(ctx, launch.runID, 10*time.Minute, false, launch.turn, call.Options.Schema != nil, call.Options.Model, call.Route, false)
 	if err != nil {
 		return engine.Outcome{}, err
 	}
@@ -325,6 +475,13 @@ type launchReply struct {
 	runID    string
 	replayed bool
 	turn     int
+	// sumUsage marks a launch recovering a /retry<k> turn this invocation
+	// did not witness: every later usage read (the wait, the report read and
+	// the verify) sums the authoritative per-turn spend over all turns so far
+	// instead of reading only the recovered turn's delta, so prior turns'
+	// spend is never overwritten. A retry or correction newly launched after
+	// reattachment returns its own turn's delta and leaves this false.
+	sumUsage bool
 	failed   *engine.Outcome
 }
 
@@ -413,6 +570,7 @@ func (b *Backend) sendLaunch(ctx context.Context, kind launchKind, args []string
 
 func refusedOutcome(executor, matched string) *engine.Outcome {
 	out := engine.Failed("", "", fmt.Sprintf("herder refused the launch on an isolated checkout (executor %s, matched %s)", executor, matched))
+	out.NoLaunch = true
 	return &out
 }
 

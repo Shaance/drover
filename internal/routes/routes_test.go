@@ -487,3 +487,85 @@ func TestConcurrentResolve(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// Rule 3 @effort override (Friction #6): a trailing @<effort> on a --route
+// flag pins the effort for that model, overriding both an empty and a
+// non-empty requested effort, and reading back through Resolve.
+func TestFlagEffortOverride(t *testing.T) {
+	table := load(t, Sources{Flags: []string{"m=vibe:ex-model@high"}})
+	for _, requested := range []string{"", "xhigh", "low"} {
+		r := mustResolve(t, table, "m", requested)
+		if want := (engine.Route{Executor: "vibe", Model: "ex-model", Effort: "high"}); r != want {
+			t.Errorf("Resolve(m, %q) = %+v, want %+v (the @effort override wins)", requested, r, want)
+		}
+	}
+	// A flag without @effort keeps passing the requested effort through.
+	plain := load(t, Sources{Flags: []string{"m=vibe:ex-model"}})
+	if r := mustResolve(t, plain, "m", "xhigh"); r.Effort != "xhigh" {
+		t.Errorf("no-override effort = %q, want the requested xhigh", r.Effort)
+	}
+	if r := mustResolve(t, plain, "m", ""); r.Effort != "" {
+		t.Errorf("no-override empty effort = %q, want empty", r.Effort)
+	}
+	// The override wins over a routes.toml effort table too: the later layer
+	// replaces the route entirely.
+	both := load(t, Sources{RoutesPath: routesFixture, Flags: []string{"beta-model=vibe:beta-v1@medium"}})
+	if r := mustResolve(t, both, "beta-model", "max"); r != (engine.Route{Executor: "vibe", Model: "beta-v1", Effort: "medium"}) {
+		t.Errorf("beta-model with a flag override = %+v, want vibe beta-v1 medium", r)
+	}
+	// A later flag replaces the earlier override, including dropping it.
+	seq := load(t, Sources{Flags: []string{"m=vibe:ex-model@high", "m=codex:ex-codex"}})
+	if r := mustResolve(t, seq, "m", "low"); r != (engine.Route{Executor: "codex", Model: "ex-codex", Effort: "low"}) {
+		t.Errorf("later flag without @effort = %+v, want the requested low passed through", r)
+	}
+}
+
+// Rule 3 syntax: a malformed @effort suffix fails as a *FlagError before any
+// route is applied, alongside the other flag syntax errors.
+func TestFlagEffortSyntaxRejected(t *testing.T) {
+	for _, flag := range []string{
+		"m=vibe:@high",      // no executor model before @
+		"m=vibe:ex-model@",  // no effort after @
+		"m=vibe:ex-model@ ", // whitespace
+		"m=vibe:ex-model@hi gh",
+		"m=vibe:ex-model@\n",
+		"m=vibe:ex-model@\t",
+		"m=vibe:ex-model@\x00high", // control character
+		"m=vibe:ex-model@high\r",
+	} {
+		_, err := Load(Sources{Flags: []string{flag}})
+		var fe *FlagError
+		if !errors.As(err, &fe) {
+			t.Errorf("%q: got %v, want *FlagError", flag, err)
+			continue
+		}
+		if fe.Flag != flag || fe.Unwrap() == nil {
+			t.Errorf("%q: FlagError = %+v", flag, fe)
+		}
+	}
+	if _, err := Load(Sources{Flags: []string{"m=bogus:ex-model@high"}}); err == nil {
+		t.Error("unknown executor with @effort: Load succeeded, want a FlagError")
+	}
+}
+
+// Rule 6: Snapshot records the @effort override additively (omitempty) so
+// status -v and meta.Routes carry it, while entries without one stay
+// byte-identical to earlier snapshots.
+func TestSnapshotEffortOverride(t *testing.T) {
+	table := load(t, Sources{Flags: []string{"m=codex:ex-model@high", "plain=vibe:ex-plain"}})
+	want := `{"models":{"m":{"source":"flag","executor":"codex","model":"ex-model","effort":"high"},"plain":{"source":"flag","executor":"vibe","model":"ex-plain"}}}`
+	if got := string(table.Snapshot()); got != want {
+		t.Errorf("Snapshot:\n got %s\nwant %s", got, want)
+	}
+	// ReadSnapshot round-trips the additive field.
+	models, err := ReadSnapshot(table.Snapshot())
+	if err != nil {
+		t.Fatalf("ReadSnapshot: %v", err)
+	}
+	if e := models["m"]; e.Effort != "high" || e.Source != "flag" || e.Executor != "codex" || e.Model != "ex-model" {
+		t.Errorf("m = %+v, want the recorded @effort high", e)
+	}
+	if e := models["plain"]; e.Effort != "" {
+		t.Errorf("plain = %+v, want no recorded effort", e)
+	}
+}

@@ -6,8 +6,11 @@
 # else lands in "blocked" (fail closed). review.artifact_dir must be git-ignored or excluded
 # (drover's checkout pin counts untracked files that are not ignored); reviews save as
 # <dir>/<packet>-<label>.md.
-# args: packets: non-empty [{id, prompt, model?, effort?, paths, checks, ignore_globs?}] with unique
-# ids and pairwise-disjoint paths; default_model, default_effort: optional defaults for packets and
+# args: packets: non-empty [{id, prompt, model?, effort?, paths, checks (required), ignore_globs?}] with unique
+# ids and pairwise-disjoint paths; a flat single-packet one-liner may omit packets:
+# prompt (required), paths (required), checks (required), ignore_globs, model, effort, commit_message and id
+# (default "packet") are normalized into one packets entry before any dispatch, and flat keys never
+# mix with packets. default_model, default_effort: optional defaults for packets and
 # the fix pass; review: required {members: [{model, effort?, role?, label?}], contract?, artifact_dir?}
 # with non-empty members and unique models and labels (label defaults to model); max_fix_rounds:
 # optional 0 or 1 (default 1); fix_model, fix_effort: optional fix implement() overrides.
@@ -59,8 +62,31 @@ def _consistent(r):
 def _ctx(title, r, wt_label):
     return "\n".join([title, wt_label + ": " + r["worktree"], "Base SHA: " + r["base_sha"],
         "Changed files: " + ", ".join(r["changed_files"]), "Checks: " + str(r["checks"])])
+FLAT_KEYS = ["prompt", "paths", "checks", "ignore_globs", "id", "model", "effort", "commit_message"]
+# _resolve_packets normalizes ship's flat single-packet one-liner (Friction #2)
+# into the 1-element packets list the manifest form takes, before any
+# dispatch. prompt and paths are required; id defaults to "packet".
+def _resolve_packets():
+    flat = [k for k in FLAT_KEYS if k in args]
+    if "packets" in args:
+        if flat:
+            fail("ship: flat keys (" + ", ".join(flat) + ") cannot be mixed with packets; pass either packets or a flat prompt")
+        return args.get("packets")
+    prompt = args.get("prompt")
+    if type(prompt) != "string" or not prompt:
+        fail("ship: args needs a non-empty packets list or a flat prompt")
+    pid = args.get("id")
+    if pid == None:
+        pid = "packet"
+    elif type(pid) != "string" or not pid:
+        fail("ship: args.id must be a non-empty string")
+    p = {"id": pid, "prompt": prompt, "paths": args.get("paths")}
+    for k in ["checks", "ignore_globs", "model", "effort", "commit_message"]:
+        if k in args:
+            p[k] = args[k]
+    return [p]
 def _validate():
-    packets, review = args.get("packets"), args.get("review")
+    packets, review = _resolve_packets(), args.get("review")
     if not packets: fail("ship: args needs a non-empty packets list")
     if review == None or not review.get("members"): fail("ship: args needs a review with a non-empty members list")
     mfr = args.get("max_fix_rounds")

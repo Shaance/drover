@@ -1412,3 +1412,244 @@ func TestWebLimitsEndpointNoRoutesFile(t *testing.T) {
 		t.Error("models is null; want an empty array")
 	}
 }
+
+// TestWebTailEventsStructured: herder's additive tail.events (plus
+// hooks_hidden) pass straight through into tailResponse.Events and Lines,
+// so the Activity drawer renders them without re-parsing JSONL.
+func TestWebTailEventsStructured(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	sc := herdertest.Scenario{Rules: []herdertest.Rule{{
+		Cmd:   "status",
+		Match: map[string]string{"run": "h-events"},
+		Envelope: json.RawMessage(`{"ok":true,"data":{"tail":{"lines":["raw-line-1","raw-line-2"],"hooks_hidden":14,"events":[` +
+			`{"ts":"12:00:01","kind":"tool","name":"file_system.bash","summary":"go test ./...","status":"ok","duration_ms":3200},` +
+			`{"ts":"12:00:05","kind":"hook","name":"checkpoint","summary":"Hook builtin:session_start_context continued"}` +
+			`]}},"error":null}`),
+	}}}
+	t.Setenv("DROVER_STUB_SCENARIO", herdertest.WriteScenario(t, t.TempDir(), sc))
+	webCraftRun(t, e, "run-ev", &meta{Status: "running", ScriptName: "w.star", Repo: e.repo},
+		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k1","path":"main/a0","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"r1"}`,
+		obsSettle("k1", "main/a0", "2026-01-01T00:01:00Z", 1, "ok", "h-events", ""),
+	)
+	srv := webTestServer(t, e)
+	code, _, body := webGet(t, srv, "/api/runs/run-ev/calls/h-events/tail?lines=120")
+	if code != 200 {
+		t.Fatalf("tail: status %d\n%s", code, body)
+	}
+	var tr tailResponse
+	if err := json.Unmarshal(body, &tr); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if tr.NoStream {
+		t.Fatalf("structured events reported no_stream: %+v", tr)
+	}
+	if len(tr.Events) != 2 || tr.Events[0].Kind != "tool" || tr.Events[0].Name != "file_system.bash" ||
+		tr.Events[0].Summary != "go test ./..." || tr.Events[0].Status != "ok" || tr.Events[0].DurationMs == nil || *tr.Events[0].DurationMs != 3200 {
+		t.Errorf("events = %+v, want the structured tool step passed through", tr.Events)
+	}
+	if tr.Events[1].Kind != "hook" || tr.Events[1].TS != "12:00:05" {
+		t.Errorf("hook event = %+v", tr.Events[1])
+	}
+	if tr.HooksHidden != 14 {
+		t.Errorf("hooks_hidden = %d, want the herder-reported 14", tr.HooksHidden)
+	}
+	// Lines stay for the Raw JSONL escape hatch.
+	if len(tr.Lines) != 2 || tr.Lines[0] != "raw-line-1" {
+		t.Errorf("lines = %v, want the raw lines preserved", tr.Lines)
+	}
+}
+
+// TestWebTailLinesFallback: an older herder binary that emits only lines
+// gets them parsed on the Go side — full JSON lines, a truncated Codex item
+// line, hook plumbing counted in hooks_hidden, and the todo checklist.
+func TestWebTailLinesFallback(t *testing.T) {
+	lines := []string{
+		// A full Vibe bash effect (last 500 chars of a real line shape).
+		`{"type":"effect","title":"file_system.bash","createdAt":1796826656327,"generationStatus":"completed","detail":{"display":{"summary":"bash: go test ./...","content":null,"verb":"Running","message":"go test ./..."}},"state":{"status":"completed","outputText":"ok\tgithub.com/x/y\t0.4s","durationMs":41.5}}`,
+		// A full Vibe reasoning entry.
+		`{"type":"reasoning","createdAt":1796826657000,"text":"Checking the plan against the call tree."}`,
+		// A hook checkpoint: plumbing that must be hidden from Activity.
+		`{"type":"checkpoint","kind":"hook_run","createdAt":1796826658000,"message":"Hook builtin:session_start_context continued"}`,
+		// A hook notice: plumbing that must be hidden from Activity.
+		`{"type":"notice","level":"info","createdAt":1796826658100,"message":"Running hooks"}`,
+		// A vibe.todo effect carrying the agent plan.
+		`{"type":"effect","title":"vibe.todo","createdAt":1796826659000,"detail":{"input":{"action":"write","todos":[{"id":"g","content":"Read the contracts","status":"completed"},{"id":"e","content":"Implement the flat one-liner","status":"in_progress"}]}},"state":{"status":"completed"}}`,
+		// A Codex item.completed line, truncated exactly the way herder's
+		// 500-character tail cap cuts it.
+		`{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"/bin/zsh -lc 'go test ./...","aggregated_output":"ok ... ...[+9000 bytes]`,
+		// A Codex in-progress item.
+		`{"type":"item.started","item":{"id":"item_2","type":"tool_call","tool":"exec"}}`,
+		// An already-normalized line (the legacy fixture shape).
+		`{"time":"12:00:00","type":"tool","summary":"bash ls"}`,
+		// A real Vibe message line herder cut at 500 chars: its content
+		// object holds the key name "text" as a *value* before the real text.
+		`{"id":"assistant-1","createdAt":1796738451320,"generationStatus":"completed","type":"message","role":"assistant","content":[{"type":"text","text":"I will load the code review protocol ...[+211 bytes]`,
+	}
+	tr := tailResponse{Events: []tailEvent{}}
+	tr.Lines = lines
+	tr.Events, tr.HooksHidden = parseTailLines(lines)
+	if len(tr.Events) != len(lines) {
+		t.Fatalf("got %d events, want one per line", len(tr.Events))
+	}
+	if tr.HooksHidden != 2 {
+		t.Errorf("hooks_hidden = %d, want 2 (checkpoint + notice)", tr.HooksHidden)
+	}
+	want := []struct{ kind, name, status, summary string }{
+		{"tool", "file_system.bash", "ok", "bash: go test ./..."},
+		{"think", "think", "", "Checking the plan against the call tree."},
+		{"hook", "checkpoint", "", "Hook builtin:session_start_context continued"},
+		{"hook", "hook", "", "Running hooks"},
+		{"todo", "vibe.todo", "ok", ""},
+		{"tool", "item", "", "/bin/zsh -lc 'go test ./..."},
+		{"tool", "exec", "running", ""},
+		{"tool", "tool", "", "bash ls"},
+		{"message", "message", "ok", "I will load the code review protocol ...[+211 bytes]"},
+	}
+	for i, w := range want {
+		ev := tr.Events[i]
+		if ev.Kind != w.kind || ev.Name != w.name || ev.Status != w.status || (w.summary != "" && ev.Summary != w.summary) {
+			t.Errorf("event %d = %+v, want kind=%q name=%q status=%q summary=%q", i, ev, w.kind, w.name, w.status, w.summary)
+		}
+		if ev.TS == "" && i < 5 {
+			t.Errorf("event %d has no timestamp", i)
+		}
+	}
+	if ev := tr.Events[0]; ev.DurationMs == nil || *ev.DurationMs != 42 {
+		t.Errorf("event 0 duration = %v, want 42 ms rounded", ev.DurationMs)
+	}
+	if ev := tr.Events[0]; ev.Detail != "ok\tgithub.com/x/y\t0.4s" {
+		t.Errorf("event 0 detail = %q, want the recorded output text", ev.Detail)
+	}
+	if got := tr.Events[4].Detail; got != "completed Read the contracts\nin_progress Implement the flat one-liner" {
+		t.Errorf("todo checklist = %q", got)
+	}
+}
+
+// TestWebTailLinesFallbackHTTP: the fallback path is wired into GET .../tail
+// end to end for a herder that emits only lines.
+func TestWebTailLinesFallbackHTTP(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	sc := herdertest.Scenario{Rules: []herdertest.Rule{{
+		Cmd:   "status",
+		Match: map[string]string{"run": "h-lines"},
+		Envelope: json.RawMessage(`{"ok":true,"data":{"tail":{"lines":[` +
+			`"{\"type\":\"effect\",\"title\":\"file_system.bash\",\"createdAt\":1796826656327,\"detail\":{\"display\":{\"summary\":\"bash: go test ./...\"}},\"state\":{\"status\":\"completed\"}}",` +
+			`"{\"type\":\"notice\",\"message\":\"Running hooks\"}"` +
+			`]}},"error":null}`),
+	}}}
+	t.Setenv("DROVER_STUB_SCENARIO", herdertest.WriteScenario(t, t.TempDir(), sc))
+	webCraftRun(t, e, "run-lines", &meta{Status: "running", ScriptName: "w.star", Repo: e.repo},
+		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k1","path":"main/a0","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"r1"}`,
+		obsSettle("k1", "main/a0", "2026-01-01T00:01:00Z", 1, "ok", "h-lines", ""),
+	)
+	srv := webTestServer(t, e)
+	code, _, body := webGet(t, srv, "/api/runs/run-lines/calls/h-lines/tail?lines=120")
+	if code != 200 {
+		t.Fatalf("tail: status %d\n%s", code, body)
+	}
+	var tr tailResponse
+	if err := json.Unmarshal(body, &tr); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(tr.Events) != 2 || tr.Events[0].Kind != "tool" || tr.Events[0].Summary != "bash: go test ./..." {
+		t.Errorf("events = %+v, want the parsed tool step", tr.Events)
+	}
+	if tr.HooksHidden != 1 || tr.Events[1].Kind != "hook" {
+		t.Errorf("hook fallback = hooks_hidden %d events %+v, want 1 and a hook event", tr.HooksHidden, tr.Events)
+	}
+	if len(tr.Lines) != 2 {
+		t.Errorf("lines = %v, want the raw lines kept alongside events", tr.Lines)
+	}
+}
+
+// TestWebTailEmptyEventsAuthoritative: a modern herder that answers an
+// explicit "events": [] with hooks_hidden > 0 is authoritative: the raw
+// lines are NOT re-parsed into events and hooks_hidden is not overwritten.
+func TestWebTailEmptyEventsAuthoritative(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	sc := herdertest.Scenario{Rules: []herdertest.Rule{{
+		Cmd:   "status",
+		Match: map[string]string{"run": "h-empty-events"},
+		Envelope: json.RawMessage(`{"ok":true,"data":{"tail":{"lines":[` +
+			`"{\"type\":\"effect\",\"title\":\"file_system.bash\",\"detail\":{\"display\":{\"summary\":\"bash: make\"}}}"` +
+			`],"events":[],"hooks_hidden":2}},"error":null}`),
+	}}}
+	t.Setenv("DROVER_STUB_SCENARIO", herdertest.WriteScenario(t, t.TempDir(), sc))
+	webCraftRun(t, e, "run-empty-ev", &meta{Status: "running", ScriptName: "w.star", Repo: e.repo},
+		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k1","path":"main/a0","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"r1"}`,
+		obsSettle("k1", "main/a0", "2026-01-01T00:01:00Z", 1, "ok", "h-empty-events", ""),
+	)
+	srv := webTestServer(t, e)
+	code, _, body := webGet(t, srv, "/api/runs/run-empty-ev/calls/h-empty-events/tail?lines=120")
+	if code != 200 {
+		t.Fatalf("tail: status %d\n%s", code, body)
+	}
+	var tr tailResponse
+	if err := json.Unmarshal(body, &tr); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if tr.NoStream {
+		t.Fatalf("authoritative empty events reported no_stream: %+v", tr)
+	}
+	if len(tr.Events) != 0 {
+		t.Errorf("events = %+v, want none: the explicit empty list is authoritative, lines must not be re-parsed", tr.Events)
+	}
+	if tr.HooksHidden != 2 {
+		t.Errorf("hooks_hidden = %d, want the herder-reported 2 (not overwritten by a lines fallback)", tr.HooksHidden)
+	}
+	if len(tr.Lines) != 1 {
+		t.Errorf("lines = %v, want the raw line preserved for the Raw JSONL view", tr.Lines)
+	}
+}
+
+// TestWebTailMessageContentLines: a full legacy message line carrying its
+// text in content parts keeps that text (the kind-word passthrough must not
+// drop it), and its truncated twin recovers the same text via quoted-field
+// extraction.
+func TestWebTailMessageContentLines(t *testing.T) {
+	lines := []string{
+		// Complete legacy message line: valid JSON, text in content parts.
+		`{"id":"assistant-1","createdAt":1796738451320,"generationStatus":"completed","type":"message","role":"assistant","content":[{"type":"text","text":"Full message text."}]}`,
+		// The same shape cut mid-value by herder's 500-character tail cap.
+		`{"id":"assistant-1","createdAt":1796738451320,"generationStatus":"completed","type":"message","role":"assistant","content":[{"type":"text","text":"Truncated message text`,
+	}
+	events, hooksHidden := parseTailLines(lines)
+	if hooksHidden != 0 {
+		t.Errorf("hooks_hidden = %d, want 0", hooksHidden)
+	}
+	if len(events) != 2 {
+		t.Fatalf("got %d events, want one per line", len(events))
+	}
+	for i, want := range []string{"Full message text.", "Truncated message text"} {
+		if ev := events[i]; ev.Kind != "message" || ev.Summary != want {
+			t.Errorf("event %d = %+v, want kind=message summary=%q", i, ev, want)
+		}
+	}
+	if ev := events[0]; ev.Status != "ok" {
+		t.Errorf("complete message status = %q, want ok from generationStatus completed", ev.Status)
+	}
+}
+
+// TestWebTailTruncatedNumericExitCode: a truncated item.completed line whose
+// exit_code is a bare JSON number (not a quoted string) still marks the step
+// failed, while a zero code stays a clean tool step.
+func TestWebTailTruncatedNumericExitCode(t *testing.T) {
+	lines := []string{
+		`{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"go test ./...","exit_code":1`,
+		`{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"go build ./...","exit_code":0`,
+		`{"type":"item.completed","item":{"id":"item_3","type":"command_execution","command":"make lint","exit_code":"2"}`,
+	}
+	events, _ := parseTailLines(lines)
+	if len(events) != 3 {
+		t.Fatalf("got %d events, want one per line", len(events))
+	}
+	if ev := events[0]; ev.Kind != "error" || ev.Status != "error" {
+		t.Errorf("numeric exit_code 1 = %+v, want kind=error status=error", ev)
+	}
+	if ev := events[1]; ev.Kind == "error" || ev.Status == "error" {
+		t.Errorf("numeric exit_code 0 = %+v, want a clean tool step", ev)
+	}
+	if ev := events[2]; ev.Kind != "error" || ev.Status != "error" {
+		t.Errorf("string exit_code 2 = %+v, want kind=error status=error", ev)
+	}
+}

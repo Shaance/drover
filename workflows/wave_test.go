@@ -252,6 +252,12 @@ func TestWaveUpfrontValidation(t *testing.T) {
 		{"duplicate review models", `{"default_model": "opus", "packets": [
 			{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["c"]}
 		], "review": {"members": [{"model": "astra"}, {"model": "astra"}]}}`, "duplicate review member model astra"},
+		{"packet id path escape", `{"default_model": "opus", "packets": [
+			{"id": "../escape", "prompt": "A.", "paths": ["a"], "checks": ["c"]}
+		]}`, "forbidden path character"},
+		{"review member model path escape", `{"default_model": "opus", "packets": [
+			{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["c"]}
+		], "review": {"members": [{"model": "a/b"}]}}`, "forbidden path character"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newWaveRun(t, tc.argsJSON, nil, nil)
@@ -689,5 +695,101 @@ func TestWaveCustomPhaseMatchesPlan(t *testing.T) {
 	}
 	if !strings.Contains(h.progress.String(), "phase: build\n") {
 		t.Errorf("progress %q misses the custom phase", h.progress.String())
+	}
+}
+
+// TestWaveFlatPacket: the flat single-packet one-liner (Friction #2) is
+// normalized into one packet before dispatch, so prompt/paths/checks/model/
+// effort behave exactly as a one-element packets list.
+func TestWaveFlatPacket(t *testing.T) {
+	argsJSON := `{
+		"default_model": "opus",
+		"default_effort": "high",
+		"default_checks": ["make default"],
+		"prompt": "Implement the fee change.",
+		"paths": ["a"],
+		"model": "model-a",
+		"effort": "max",
+		"ignore_globs": ["*.log"]
+	}`
+	outcomes := map[string]engine.DirectOutcome{
+		"packet": engine.DirectOK("", "run-p", "/wt/p", engine.VerifyReceipt{
+			Verdict: "pass", ScopeOK: true, ChangedFiles: []string{"a/x.go"},
+		}),
+	}
+	h := newWaveRun(t, argsJSON, outcomes, nil)
+	res := decodeWave(t, h.run())
+	if len(res.Passed) != 1 || res.Passed[0] != "packet" || res.Packets[0].ID != "packet" {
+		t.Fatalf("result = %+v, want one passed packet with the default id", res)
+	}
+	if n := len(h.fake.directs); n != 1 {
+		t.Fatalf("want 1 implement call, got %d", n)
+	}
+	d := h.fake.directs[0]
+	if d.Label != "packet" || d.Prompt != "Implement the fee change." {
+		t.Errorf("flat implement call: label %q prompt %q", d.Label, d.Prompt)
+	}
+	if got := d.Direct.Checks(); len(got) != 1 || got[0] != "make default" {
+		t.Errorf("checks %v, want the inherited default_checks", got)
+	}
+	if got := d.Direct.IgnoreGlobs(); len(got) != 1 || got[0] != "*.log" {
+		t.Errorf("ignore_globs %v, want the flat ignore_globs", got)
+	}
+	if d.Route.Model != "model-a" || d.Route.Effort != "max" {
+		t.Errorf("model %q effort %q, want the flat overrides model-a max", d.Route.Model, d.Route.Effort)
+	}
+	if got := d.Direct.Paths(); len(got) != 1 || got[0] != "a" {
+		t.Errorf("paths %v, want the flat paths [a]", got)
+	}
+	// The packet's own checks/id still win over the defaults.
+	argsJSON2 := `{
+		"default_model": "opus",
+		"prompt": "Implement B.",
+		"paths": ["b"],
+		"checks": ["make b"],
+		"id": "bpkt"
+	}`
+	h2 := newWaveRun(t, argsJSON2, map[string]engine.DirectOutcome{
+		"bpkt": engine.DirectOK("", "run-b", "/wt/b", engine.VerifyReceipt{Verdict: "pass", ScopeOK: true}),
+	}, nil)
+	res2 := decodeWave(t, h2.run())
+	if len(res2.Passed) != 1 || res2.Passed[0] != "bpkt" {
+		t.Errorf("result = %+v, want passed [bpkt]", res2)
+	}
+	if got := h2.fake.directs[0].Direct.Checks(); len(got) != 1 || got[0] != "make b" {
+		t.Errorf("checks %v, want the flat checks", got)
+	}
+}
+
+// TestWaveFlatValidation: malformed flat packets and flat/packets mixing fail
+// before any dispatch.
+func TestWaveFlatValidation(t *testing.T) {
+	for _, tc := range []struct{ name, argsJSON, want string }{
+		{"flat without paths", `{"default_model": "opus", "prompt": "A."}`, "needs a non-empty paths list"},
+		{"flat with empty paths", `{"default_model": "opus", "prompt": "A.", "paths": []}`, "needs a non-empty paths list"},
+		{"flat without checks", `{"default_model": "opus", "prompt": "A.", "paths": ["a"]}`, "needs a non-empty checks list"},
+		{"flat with bad path", `{"default_model": "opus", "prompt": "A.", "paths": ["/a"], "checks": ["c"]}`, "is absolute"},
+		{"flat empty prompt", `{"default_model": "opus", "prompt": "", "paths": ["a"], "checks": ["c"]}`, "args needs a non-empty packets list or a flat prompt"},
+		{"flat non-string prompt", `{"default_model": "opus", "prompt": 2, "paths": ["a"], "checks": ["c"]}`, "args needs a non-empty packets list or a flat prompt"},
+		{"flat empty id", `{"default_model": "opus", "prompt": "A.", "paths": ["a"], "checks": ["c"], "id": ""}`, "args.id must be a non-empty string"},
+		{"flat without model", `{"prompt": "A.", "paths": ["a"], "checks": ["c"]}`, "has no model and no default_model"},
+		{"flat prompt with packets", `{"default_model": "opus", "prompt": "A.", "packets": [{"id": "p1", "prompt": "B.", "paths": ["a"], "checks": ["c"]}]}`, "cannot be mixed with packets"},
+		{"flat checks with packets", `{"default_model": "opus", "checks": ["c"], "packets": [{"id": "p1", "prompt": "B.", "paths": ["a"], "checks": ["c"]}]}`, "cannot be mixed with packets"},
+		{"flat paths with packets", `{"default_model": "opus", "paths": ["a"], "packets": [{"id": "p1", "prompt": "B.", "paths": ["b"], "checks": ["c"]}]}`, "cannot be mixed with packets"},
+		{"flat commit_message with packets", `{"default_model": "opus", "commit_message": "m", "packets": [{"id": "p1", "prompt": "B.", "paths": ["a"], "checks": ["c"]}]}`, "cannot be mixed with packets"},
+		{"flat ignore_globs with packets", `{"default_model": "opus", "ignore_globs": ["*.log"], "packets": [{"id": "p1", "prompt": "B.", "paths": ["a"], "checks": ["c"]}]}`, "cannot be mixed with packets"},
+		{"flat id path escape", `{"default_model": "opus", "prompt": "A.", "paths": ["a"], "checks": ["c"], "id": "../escape"}`, "forbidden path character"},
+		{"flat prompt with empty packets", `{"default_model": "opus", "prompt": "A.", "paths": ["a"], "checks": ["c"], "packets": []}`, "cannot be mixed with packets"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newWaveRun(t, tc.argsJSON, nil, nil)
+			err := h.runErr()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err = %v, want it to contain %q", err, tc.want)
+			}
+			if n := h.fake.numCalls(); n != 0 {
+				t.Errorf("invalid flat manifest dispatched %d calls, want 0", n)
+			}
+		})
 	}
 }

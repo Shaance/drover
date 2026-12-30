@@ -338,6 +338,25 @@ func TestPanelDuplicateArtifact(t *testing.T) {
 	}
 }
 
+// TestPanelMemberLabelPathEscape: a member label that could escape the
+// artifact dir is rejected before any dispatch.
+func TestPanelMemberLabelPathEscape(t *testing.T) {
+	h := newScriptRun(t, "panel.star", `{
+		"prompt": "Decide.",
+		"artifact_dir": "panel-out",
+		"members": [
+			{"model": "opus", "effort": "max", "role": "Decider", "label": "../escape"}
+		]
+	}`, nil, nil, nil)
+	err := h.runErr()
+	if err == nil || !strings.Contains(err.Error(), "forbidden path character") {
+		t.Errorf("err = %v, want the check_name rejection", err)
+	}
+	if n := len(h.fake.calls); n != 0 {
+		t.Errorf("path-escape label dispatched %d calls, want 0", n)
+	}
+}
+
 // TestPanelReplay: two fresh runs and a resume of the first return identical
 // result bytes, and the resume makes zero executor calls.
 func TestPanelReplay(t *testing.T) {

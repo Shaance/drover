@@ -11,6 +11,11 @@
 # args: packets (non-empty list of {id, prompt, model?, effort?, paths,
 # checks?, ignore_globs?, allow_overlap?}), default_model, default_effort,
 # default_checks, default_ignore_globs, phase, review: optional.
+# Flat single-packet one-liner: when packets is omitted, pass
+# prompt (required), paths (required), and optionally checks, ignore_globs,
+# model, effort, commit_message, id (default "packet"); it is normalized into
+# a 1-element packets list before any dispatch. Flat keys never mix with
+# packets.
 # Full documentation: workflows/lib/wave.star and DESIGN.md.
 load("@drover/wave", "run_wave")
 

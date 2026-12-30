@@ -1475,3 +1475,46 @@ func TestLandMessageUsageAndCommit(t *testing.T) {
 		t.Errorf("args.json commit_message not honored:\n%s", log)
 	}
 }
+
+// TestLandFlatCommitMessage: a flat single-packet one-liner saves no packets
+// list in args.json, so its top-level commit_message is keyed by the flat id
+// (default "packet") and honored on a --commit landing; an explicit --message
+// still wins over it.
+func TestLandFlatCommitMessage(t *testing.T) {
+	for _, tc := range []struct{ name, runID, packetID, argsJSON, want string }{
+		{"default id", "land-flat-msg-default", "packet",
+			`{"prompt": "Implement the fee change.", "paths": ["a"], "checks": ["true"], "commit_message": "flat subject from args"}`,
+			"flat subject from args"},
+		{"explicit id", "land-flat-msg-id", "solo",
+			`{"prompt": "Implement the fee change.", "paths": ["a"], "checks": ["true"], "id": "solo", "commit_message": "solo subject from args"}`,
+			"solo subject from args"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newCLIEnv(t, herdertest.Scenario{})
+			runDir, _, _ := fabricateLandRun(t, e, tc.runID, []fakePacket{{id: tc.packetID, checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+				writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
+			}}})
+			mustWrite(t, filepath.Join(runDir, "args.json"), []byte(tc.argsJSON))
+			if _, stderr, code := e.run("land", tc.runID, "--commit"); code != 0 {
+				t.Fatalf("land --commit exit %d\n%s", code, stderr)
+			}
+			if got := strings.TrimSpace(git(t, e.repo, "log", "--format=%s", "-1")); got != tc.want {
+				t.Errorf("commit subject = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	t.Run("explicit --message wins", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{})
+		runDir, _, _ := fabricateLandRun(t, e, "land-flat-msg-override", []fakePacket{{id: "packet", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+			writeFile(t, filepath.Join(wt, "a.txt"), "A\n")
+		}}})
+		mustWrite(t, filepath.Join(runDir, "args.json"),
+			[]byte(`{"prompt": "Implement the fee change.", "paths": ["a"], "checks": ["true"], "commit_message": "flat subject from args"}`))
+		if _, stderr, code := e.run("land", "land-flat-msg-override", "--commit", "-m", "explicit wins"); code != 0 {
+			t.Fatalf("land --commit -m exit %d\n%s", code, stderr)
+		}
+		if got := strings.TrimSpace(git(t, e.repo, "log", "--format=%s", "-1")); got != "explicit wins" {
+			t.Errorf("commit subject = %q, want the explicit --message", got)
+		}
+	})
+}

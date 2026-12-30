@@ -121,11 +121,11 @@ func (r *runner) dispatchReview(h *attemptHeader, prompt string, opts Options) (
 			return nil, false, r.fail(fmt.Errorf("agent %s: schema does not compile: %s", h.Path, oneLine(err.Error())))
 		}
 	}
-	release, err := r.startAttempt(h)
+	slots, err := r.startAttempt(h)
 	if err != nil {
 		return nil, false, err
 	}
-	defer release()
+	defer slots.release()
 	opts.Label, opts.Phase = h.Label, h.Phase
 	call := Call{Key: h.Key, Path: h.Path, Attempt: h.Attempt, DispatchedAt: h.DispatchedAt, Reattached: h.Reattached, Prompt: prompt, Options: opts, Route: h.Route, OnLaunched: h.OnLaunched}
 	out, err := r.cfg.Exec.Run(r.ctx, call)
@@ -140,6 +140,9 @@ func (r *runner) dispatchReview(h *attemptHeader, prompt string, opts Options) (
 	if out.Status() == "" {
 		return nil, false, r.fail(fmt.Errorf("agent %s: executor returned unknown status %q", h.Path, out.Status()))
 	}
+	if out, err = r.infraRetryReview(h, &call, out, slots); err != nil {
+		return nil, false, r.fail(err)
+	}
 	return r.finish(h, call, out, sch)
 }
 
@@ -147,10 +150,12 @@ func (r *runner) dispatchReview(h *attemptHeader, prompt string, opts Options) (
 // the queued telemetry, the cap slot and the optional per-model slot, the
 // journaled dispatch line through the gate, and the launched hook. It updates
 // the header's DispatchedAt and OnLaunched in place; the caller must invoke
-// the returned release when the attempt ends. The release frees the cap slot,
-// the model slot and the in-flight reservation when the attempt returns
-// without settling (appendSettle already released the reservation on a
-// successful settle; the header flag makes the release exactly once).
+// the returned slots' release when the attempt ends. The release frees the
+// cap slot, the model slot and the in-flight reservation when the attempt
+// returns without settling (appendSettle already released the reservation on
+// a successful settle; the header flag makes the release exactly once). The
+// infra retry drops and re-acquires the slots around its backoff through the
+// same struct.
 //
 // With Config.Limiter set and a fresh attempt, admission is try-both-or-yield:
 // the run-level semaphore is tried non-blockingly, then the model flock is
@@ -159,24 +164,15 @@ func (r *runner) dispatchReview(h *attemptHeader, prompt string, opts Options) (
 // sleep and a saturated model cannot starve a healthy one. Re-attached
 // attempts skip the model wait entirely: their workers are already running
 // and must be harvested promptly.
-func (r *runner) startAttempt(h *attemptHeader) (func(), error) {
+func (r *runner) startAttempt(h *attemptHeader) (*attemptSlots, error) {
 	// Telemetry: the call is queued until it holds a cap slot, so a viewer
 	// sees it now, before any journal line exists. Best-effort only.
 	r.telemetry.emitQueued(h.Key, h.Path, h.Label, h.Phase, "", h.Route)
-	var modelRelease func()
-	if r.cfg.Limiter != nil && !h.Reattached {
-		var err error
-		modelRelease, err = r.acquireSlots(h)
-		if err != nil {
-			return nil, r.fail(err)
-		}
-	} else {
-		select {
-		case r.sem <- struct{}{}:
-		case <-r.ctx.Done():
-			return nil, r.fail(r.ctx.Err())
-		}
+	model, err := r.acquireTurnSlots(h, false)
+	if err != nil {
+		return nil, r.fail(err)
 	}
+	slots := &attemptSlots{r: r, h: h, model: model, held: true}
 	t := time.Now().UTC().Round(0)
 	d := &dispatchLine{
 		Type: "dispatch", Time: t.Format(time.RFC3339Nano), Key: h.Key, Path: h.Path,
@@ -185,28 +181,17 @@ func (r *runner) startAttempt(h *attemptHeader) (func(), error) {
 	}
 	dispatchedAt, fresh, err := r.gate(d, t)
 	if err != nil {
-		releaseModel(modelRelease)
-		<-r.sem
+		slots.drop()
 		return nil, r.fail(err)
 	}
 	h.DispatchedAt = dispatchedAt
 	h.reserved = fresh
-	release := func() {
-		releaseModel(modelRelease)
-		<-r.sem
-		r.mu.Lock()
-		if h.reserved {
-			h.reserved = false
-			r.inFlight--
-		}
-		r.mu.Unlock()
-	}
 	// The executor reports the live backend run ID through this hook while
 	// the call is in flight (internal/herder wires the call in a follow-up).
 	h.OnLaunched = func(runRef string) {
 		r.telemetry.emitLaunched(h.Key, h.Attempt, runRef)
 	}
-	return release, nil
+	return slots, nil
 }
 
 // releaseModel frees the per-model flock when one was acquired.
@@ -221,8 +206,17 @@ func releaseModel(release func()) {
 // try while holding it; a refusal drops the semaphore before sleeping. Both
 // r.ctx.Done() and r.isStopped() are checked on every iteration so a stopped
 // workflow wakes queued waiters promptly instead of parking until launch.
-func (r *runner) acquireSlots(h *attemptHeader) (func(), error) {
+// When forRetry is true and CallDeadline is set, waiting also stops as soon
+// as the remaining call deadline crosses InfraRetryMinDeadline, returning
+// errRetryDeadlineFloor so the retry loop settles the original failure.
+func (r *runner) acquireSlots(h *attemptHeader, forRetry bool) (func(), error) {
 	lastReason := ""
+	sleep := func(d time.Duration) error {
+		if forRetry {
+			return r.retryWaitSleep(h, d)
+		}
+		return r.sleepSlotWait(d)
+	}
 	for {
 		if err := r.ctx.Err(); err != nil {
 			return nil, err
@@ -230,11 +224,14 @@ func (r *runner) acquireSlots(h *attemptHeader) (func(), error) {
 		if r.isStopped() {
 			return nil, stoppedError{"workflow already stopping"}
 		}
+		if forRetry && !r.infraDeadlineRemaining(h) {
+			return nil, errRetryDeadlineFloor
+		}
 		select {
 		case r.sem <- struct{}{}:
 		default:
 			// Cap slot busy: hold nothing and wait a short jittered beat.
-			if err := r.sleepSlotWait(slotPollMin + jitterDuration(slotPollJitterRange)); err != nil {
+			if err := sleep(slotPollMin + jitterDuration(slotPollJitterRange)); err != nil {
 				return nil, err
 			}
 			continue
@@ -258,7 +255,7 @@ func (r *runner) acquireSlots(h *attemptHeader) (func(), error) {
 		if d <= 0 || d > slotPollMax {
 			d = slotPollMax
 		}
-		if err := r.sleepSlotWait(d + jitterDuration(slotPollJitterRange)); err != nil {
+		if err := sleep(d + jitterDuration(slotPollJitterRange)); err != nil {
 			return nil, err
 		}
 	}
@@ -335,17 +332,17 @@ func (r *runner) validated(h *attemptHeader, call Call, out Outcome, sch *jsonsc
 		// Collection of a corrective turn the executor already launched
 		// before an interruption (herder confirmed the corrective request
 		// owns a turn): never budget-gated — the turn-2 spend is already
-		// incurred. The first turn's spend is made durable while it
-		// collects; the settle line later replaces that placeholder with
+		// incurred. The prior turns' cumulative spend is made durable while
+		// it collects; the settle line later replaces that placeholder with
 		// the merged total.
 		if out.Usage != nil || r.cfg.MaxTokens > 0 || r.cfg.MaxUSD > 0 {
-			if err := r.appendTurnUsage(call.Key, call.Path, call.Attempt, out.Usage); err != nil {
+			if err := r.appendTurnUsage(call.Key, call.Path, call.Attempt, outcomeTurn(out), out.Usage); err != nil {
 				return out, nil, r.fail(fmt.Errorf("agent %s: journaling turn usage: %w", call.Path, err))
 			}
 		}
 	} else {
 		var err error
-		h.reserved, err = r.admitCorrection("agent", call.Key, call.Path, call.Attempt, out.Usage, h.reserved)
+		h.reserved, err = r.admitCorrection("agent", call.Key, call.Path, call.Attempt, outcomeTurn(out), out.Usage, h.reserved, "corrective turn")
 		if err != nil {
 			// A refused correction is a workflow stop, never a call failure;
 			// the attempt stays open and its first-turn spend is already durable.
@@ -479,10 +476,13 @@ func (r *runner) persistSettle(h *attemptHeader, out settleOutcome, line func(*s
 	return s.Value, nil
 }
 
-// mergeOutcome applies a corrective turn's outcome over the previous one:
-// the reply is appended to the first turn's report (a blank line between),
-// and text and run ref stay the first turn's when the correction left them
-// empty.
+// mergeOutcome applies a corrective turn's outcome over the previous one: the
+// reply is appended to the earlier report (a blank line between), text and run
+// ref stay the earlier turn's when the later turn left them empty, and the
+// later turn's status, error, turn number and infra-retry hints win. The settle
+// line carries the merged spend of all turns; a side that reported nothing
+// makes the total unknown (fail closed), and two absent sides merge to nil so
+// usage-free runs keep their journal bytes.
 func mergeOutcome(prev, corr Outcome) Outcome {
 	if corr.Text != "" {
 		if prev.Text == "" {
@@ -495,12 +495,26 @@ func mergeOutcome(prev, corr Outcome) Outcome {
 		prev.RunRef = corr.RunRef
 	}
 	prev.status = corr.status
-	if corr.Error != "" {
+	// A recovered turn clears the earlier failure's error text; a failed later
+	// turn's own cause wins, and a failed turn without one keeps the earlier
+	// cause rather than losing it.
+	if corr.status == StatusOK {
+		prev.Error = ""
+	} else if corr.Error != "" {
 		prev.Error = corr.Error
 	}
-	// The settle line carries the merged spend of both turns; a side that
-	// reported nothing makes the total unknown (fail closed), and two absent
-	// sides merge to nil so usage-free runs keep their journal bytes.
-	prev.Usage = MergeUsage(prev.Usage, corr.Usage)
+	if corr.Turn > 0 {
+		prev.Turn = corr.Turn
+	}
+	prev.RetryableInfra = corr.RetryableInfra
+	prev.RetryAfter = corr.RetryAfter
+	prev.ResumableSession = corr.ResumableSession
+	// The settle line carries the merged spend of both turns; a confirmed
+	// pre-launch refusal (corr.NoLaunch) spent nothing so prev.Usage stands,
+	// whereas a launched turn that reported nothing makes the total unknown
+	// (fail closed), and two absent sides merge to nil.
+	if !corr.NoLaunch {
+		prev.Usage = MergeUsage(prev.Usage, corr.Usage)
+	}
 	return prev
 }

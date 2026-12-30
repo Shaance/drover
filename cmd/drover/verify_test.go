@@ -13,16 +13,15 @@ import (
 	"github.com/Shaance/drover/internal/herdertest"
 )
 
-// TestMetaVersion: an unbudgeted run writes meta.json version 1 (byte-identical
-// to pre-F1); a budgeted run writes version 2, which a pre-F1 drover (version 1)
-// refuses; a newer version fails closed on resume and status; a v0 meta without
-// any version still resumes.
+// TestMetaVersion: an unbudgeted --no-retry run writes meta.json version 1
+// (byte-identical to pre-F1); a newer version fails closed on resume and
+// status; a v0 meta without any version still resumes.
 func TestMetaVersion(t *testing.T) {
 	t.Parallel()
 
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	script := e.writeScript("one.star", oneAgentScript)
-	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1"); code != 0 {
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--no-retry"); code != 0 {
 		t.Fatalf("run exit %d\n%s", code, stderr)
 	}
 	runDir := e.runDir()
@@ -36,7 +35,7 @@ func TestMetaVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A newer version refuses resume and status before anything else.
-	newer := bytes.Replace(data, []byte(`"version": 1`), []byte(`"version": 5`), 1)
+	newer := bytes.Replace(data, []byte(`"version": 1`), []byte(`"version": 6`), 1)
 	if bytes.Equal(newer, data) {
 		t.Fatal(`"version": 1 not found in meta.json`)
 	}
@@ -45,8 +44,8 @@ func TestMetaVersion(t *testing.T) {
 	}
 	for _, args := range [][]string{{"resume", e.runs()[0]}, {"status", e.runs()[0]}} {
 		_, stderr, code := e.run(args...)
-		if code != 1 || !strings.Contains(stderr, "version 5") {
-			t.Errorf("%v: exit %d stderr %q, want exit 1 naming version 5", args, code, stderr)
+		if code != 1 || !strings.Contains(stderr, "version 6") {
+			t.Errorf("%v: exit %d stderr %q, want exit 1 naming version 6", args, code, stderr)
 		}
 	}
 	// A v0 meta without the version field stays resumable.
@@ -62,16 +61,17 @@ func TestMetaVersion(t *testing.T) {
 	}
 }
 
-// TestMetaVersionBudgeted: a run with F1 budgets writes meta.json version 2 —
-// the version a pre-F1 drover (which understands only version 1) refuses —
-// while an unbudgeted run keeps version 1; resuming with a budget override
-// upgrades a version-1 meta to version 2.
+// TestMetaVersionBudgeted: a --no-retry run with F1 budgets writes meta.json
+// version 2 — the version a pre-F1 drover (which understands only version 1)
+// refuses — while an unbudgeted --no-retry run keeps version 1; resuming with
+// a budget override upgrades a version-1 meta to version 2 (resume never
+// upgrades into the v5 retry lifecycle).
 func TestMetaVersionBudgeted(t *testing.T) {
 	t.Parallel()
 
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	script := e.writeScript("one.star", oneAgentScript)
-	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--max-tokens", "1000"); code != 0 {
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--max-tokens", "1000", "--no-retry"); code != 0 {
 		t.Fatalf("budgeted run exit %d\n%s", code, stderr)
 	}
 	m := e.readMeta(t, e.runDir())
@@ -82,7 +82,7 @@ func TestMetaVersionBudgeted(t *testing.T) {
 	// budget override on resume is upgraded to version 2.
 	e2 := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	script2 := e2.writeScript("one.star", oneAgentScript)
-	if _, stderr, code := e2.run("run", script2, "--repo", e2.repo, "--route", "m=vibe:m1"); code != 0 {
+	if _, stderr, code := e2.run("run", script2, "--repo", e2.repo, "--route", "m=vibe:m1", "--no-retry"); code != 0 {
 		t.Fatalf("run exit %d\n%s", code, stderr)
 	}
 	if got := e2.readMeta(t, e2.runDir())["version"]; got != float64(1) {
@@ -462,7 +462,7 @@ func TestCLIImplementMetaVersion4(t *testing.T) {
 
 	e := newCLIEnv(t, herdertest.Scenario{Rules: directRepairPhase1Rules()})
 	script := e.writeScript("impl.star", directRepairImplementScript)
-	_, stderr, _ := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:v1")
+	_, stderr, _ := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:v1", "--no-retry")
 	runID := runIDFrom(t, stderr)
 	if got := e.readMeta(t, e.runDir())["version"]; got != float64(4) {
 		t.Errorf("implement() meta.json version = %v, want 4", got)
@@ -483,21 +483,25 @@ func TestCLIImplementMetaVersion4(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(e.runDir(), "result.json")); err != nil {
 		t.Errorf("result.json missing after the settled repair: %v", err)
 	}
-	// A review-only script keeps version 1 (no budgets, no modules).
+	// A review-only --no-retry script keeps version 1 (no budgets, no modules).
 	e2 := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
 	script2 := e2.writeScript("rev.star", oneAgentScript)
-	if _, stderr, code := e2.run("run", script2, "--repo", e2.repo, "--route", "m=vibe:m1"); code != 0 {
+	if _, stderr, code := e2.run("run", script2, "--repo", e2.repo, "--route", "m=vibe:m1", "--no-retry"); code != 0 {
 		t.Fatalf("review run exit %d\n%s", code, stderr)
 	}
 	if got := e2.readMeta(t, e2.runDir())["version"]; got != float64(1) {
 		t.Errorf("review-only meta.json version = %v, want 1 (no repair lifecycle)", got)
 	}
-	// metaVersionFor keeps the pre-v4 versions for review-only runs.
-	if got := metaVersionFor(0, 0, true, false); got != 3 {
-		t.Errorf("metaVersionFor(modules, no repair) = %d, want 3", got)
+	// metaVersionFor keeps the pre-v5 tiers without infra retry, and writes
+	// metaVersion 5 whenever the retry lifecycle is enabled.
+	if got := metaVersionFor(0, 0, true, false, false); got != 3 {
+		t.Errorf("metaVersionFor(modules, no repair, no retry) = %d, want 3", got)
 	}
-	if got := metaVersionFor(100, 1, true, true); got != 4 {
-		t.Errorf("metaVersionFor(modules + repair) = %d, want 4", got)
+	if got := metaVersionFor(100, 1, true, true, false); got != 4 {
+		t.Errorf("metaVersionFor(modules + repair, no retry) = %d, want 4", got)
+	}
+	if got := metaVersionFor(0, 0, false, false, true); got != 5 {
+		t.Errorf("metaVersionFor(retry enabled) = %d, want 5", got)
 	}
 }
 
@@ -512,7 +516,7 @@ func TestCLIResumeLegacyVersionKeepsNoRepair(t *testing.T) {
 
 	e := newCLIEnv(t, herdertest.Scenario{Rules: directRepairPhase1Rules()})
 	script := e.writeScript("impl.star", directRepairImplementScript)
-	_, stderr, _ := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:v1")
+	_, stderr, _ := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:v1", "--no-retry")
 	runID := runIDFrom(t, stderr)
 	runDir := e.runDir()
 	// Pin the stored meta to legacy v3 (no repair lifecycle) and resume.
@@ -646,10 +650,10 @@ func TestMetaPhasesStampedAndCleared(t *testing.T) {
 	c.kill(t)
 }
 
-// TestSchedulingConfigNeverBumpsMetaVersion: a run whose routes.toml carries
-// [gateway] and [limits.<model>] tables keeps metaVersion 1, keeps its
-// routes snapshot byte-identical to a run without them, and its per-model
-// slot pool files live outside the run directory.
+// TestSchedulingConfigNeverBumpsMetaVersion: a --no-retry run whose
+// routes.toml carries [gateway] and [limits.<model>] tables keeps metaVersion
+// 1, keeps its routes snapshot byte-identical to a run without them, and its
+// per-model slot pool files live outside the run directory.
 func TestSchedulingConfigNeverBumpsMetaVersion(t *testing.T) {
 	t.Parallel()
 
@@ -664,7 +668,7 @@ func TestSchedulingConfigNeverBumpsMetaVersion(t *testing.T) {
 			t.Fatal(err)
 		}
 		script := e.writeScript("one.star", oneAgentScript)
-		stdout, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1")
+		stdout, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--no-retry")
 		if code != 0 {
 			t.Fatalf("run exit %d\n%s", code, stderr)
 		}

@@ -650,7 +650,7 @@ func TestAdmitCorrectionStoppedJournalsTurnUsage(t *testing.T) {
 		t.Fatalf("gate: fresh=%v err=%v", fresh, err)
 	}
 	r.stop(fmt.Errorf("sibling failed"))
-	_, err = r.admitCorrection("agent", "k", "p", 1, tokUsage(60, 0), true)
+	_, err = r.admitCorrection("agent", "k", "p", 1, 1, tokUsage(60, 0), true, "corrective turn")
 	var se stoppedError
 	if !errors.As(err, &se) {
 		t.Fatalf("admitCorrection error = %v, want a stoppedError", err)
@@ -842,7 +842,7 @@ func TestAdmitCorrectionFreshAttemptReusesReservation(t *testing.T) {
 			if _, fresh, err := r.gate(&dispatchLine{Type: "dispatch", Time: now(), Key: "k", Path: "p", Attempt: 1}, time.Now()); err != nil || !fresh {
 				t.Fatalf("gate: fresh=%v err=%v", fresh, err)
 			}
-			nowReserved, err := r.admitCorrection("agent", "k", "p", 1, tokUsage(tc.spent, 0), true)
+			nowReserved, err := r.admitCorrection("agent", "k", "p", 1, 1, tokUsage(tc.spent, 0), true, "corrective turn")
 			if err != nil {
 				t.Fatalf("correction refused: %v", err)
 			}
@@ -890,7 +890,7 @@ func TestAdmitCorrectionReattachedConcurrent(t *testing.T) {
 	for _, k := range []string{"ka", "kb"} {
 		go func(k string) {
 			<-start
-			reserved, err := r.admitCorrection("agent", k, "p/"+k, 1, tokUsage(20, 0), false)
+			reserved, err := r.admitCorrection("agent", k, "p/"+k, 1, 1, tokUsage(20, 0), false, "corrective turn")
 			results <- result{reserved, err}
 		}(k)
 	}
@@ -933,13 +933,13 @@ func TestTurnUsageAppendFailureStops(t *testing.T) {
 	if err := r.j.f.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.admitCorrection("agent", "k", "p", 1, tokUsage(60, 0), false); err == nil {
+	if _, err := r.admitCorrection("agent", "k", "p", 1, 1, tokUsage(60, 0), false, "corrective turn"); err == nil {
 		t.Fatal("admitCorrection error = nil, want the journal write failure")
 	}
 	if !r.isStopped() {
 		t.Error("the workflow is not stopped after the failed turn_usage append in admitCorrection")
 	}
-	if err := r.appendTurnUsage("k", "p", 1, tokUsage(60, 0)); err == nil {
+	if err := r.appendTurnUsage("k", "p", 1, 1, tokUsage(60, 0)); err == nil {
 		t.Fatal("appendTurnUsage error = nil, want the journal write failure")
 	}
 	if !r.isStopped() {

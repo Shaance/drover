@@ -21,6 +21,8 @@
 # Output: {"members": [{"model", "label", "status", "artifact", "value"}]}
 # status is "ok", or "incomplete" when the member returned no value; artifact
 # is null when artifact_dir is omitted.
+load("@drover/lib", "check_name")
+
 DEFAULT_CONTRACT = "Read-only: do not edit any file. Put the full analysis in your final message; drover saves it as your artifact."
 
 def brief_section():
@@ -62,6 +64,7 @@ def main():
         if not m.get("model") or not m.get("effort") or not m.get("role"):
             fail("panel: every member needs model, effort and role")
         label = m.get("label") or m["model"]
+        check_name("panel", "member label", label)
         artifact = artifact_dir + "/" + label + ".md" if artifact_dir else ""
         if artifact:
             if artifact in seen_artifacts:

@@ -77,16 +77,16 @@
         tokens: st === 'ok' ? 18400 + ((i * 1913) % 11800) : null,
         cost_usd: st === 'ok' ? 0 : null,
         _tail: st === 'running' ? [
-          { ts: '23:49:10', kind: 'reasoning', text: `Checking benchmark invariant on ${lbl} against frozen fixture.` },
-          { ts: '23:49:14', kind: 'tool', text: `file_system.read_file  fixtures/${lbl.toLowerCase()}.md` },
-          { ts: '23:49:19', kind: 'tool', text: `file_system.bash  python3 eval_case.py --case ${lbl}` },
-          { ts: '23:49:25', kind: 'message', text: 'Fixture passed 6/6 assertions; formatting verdict payload…' }
+          { ts: '23:49:10', kind: 'think', name: 'reasoning', summary: `Checking benchmark invariant on ${lbl} against frozen fixture.` },
+          { ts: '23:49:14', kind: 'tool', name: 'file_system.read_file', summary: `fixtures/${lbl.toLowerCase()}.md`, status: 'ok', duration_ms: 40 },
+          { ts: '23:49:19', kind: 'tool', name: 'file_system.bash', summary: `python3 eval_case.py --case ${lbl}`, status: 'running', duration_ms: 6200 },
+          { ts: '23:49:25', kind: 'message', name: 'message', summary: 'Fixture passed 6/6 assertions; formatting verdict payload…' }
         ] : st === 'correcting' ? [
-          { ts: '23:49:02', kind: 'message', text: 'Initial output omitted required field `score_delta`.' },
-          { ts: '23:49:15', kind: 'reasoning', text: 'Re-emitting JSON conforming to schema v2 without rerunning tools.' }
+          { ts: '23:49:02', kind: 'message', name: 'message', summary: 'Initial output omitted required field `score_delta`.' },
+          { ts: '23:49:15', kind: 'think', name: 'reasoning', summary: 'Re-emitting JSON conforming to schema v2 without rerunning tools.' }
         ] : st === 'ok' ? [
-          { ts: '23:46:01', kind: 'tool', text: `file_system.bash  python3 eval_case.py --case ${lbl}` },
-          { ts: '23:46:02', kind: 'message', text: 'Settled ok: score=0.94, latency_ms=812.' }
+          { ts: '23:46:01', kind: 'tool', name: 'file_system.bash', summary: `python3 eval_case.py --case ${lbl}`, status: 'ok', duration_ms: 812 },
+          { ts: '23:46:02', kind: 'message', name: 'message', summary: 'Settled ok: score=0.94, latency_ms=812.' }
         ] : [],
         _report: st === 'ok' ? `## Case ${lbl}\n\n- **Outcome:** pass (\`0.94\`)\n- **Assertions:** 6/6 passed` : '',
         _value: st === 'ok' ? { case: lbl, passed: true, score: 0.94, assertions: 6 } : null
@@ -170,9 +170,11 @@
               herder_run_id: '20261228-235409-3ac2', last_activity: 'file_system.read_file', activity_target: 'cmd/drover/render.go', quiet_s: 2,
               superseded: false, _linkedWorktreeCall: '20261228-234851-91f0',
               _tail: [
-                { ts: '23:55:49', kind: 'tool', text: 'file_system.read_file  cmd/drover/render.go:180-260' },
-                { ts: '23:55:56', kind: 'reasoning', text: 'Verifying display-cell padding on multibyte labels.' },
-                { ts: '23:56:01', kind: 'tool', text: 'file_system.bash  go test -run TestRenderAlign ./cmd/drover' }
+                { ts: '23:55:44', kind: 'hook', name: 'checkpoint', summary: 'Hook builtin:session_start_context continued' },
+                { ts: '23:55:49', kind: 'tool', name: 'file_system.read_file', summary: 'Read cmd/drover/render.go:180-260', detail: 'cmd/drover/render.go:180-260 (81 lines)', status: 'ok', duration_ms: 120 },
+                { ts: '23:55:56', kind: 'think', name: 'reasoning', summary: 'Verifying display-cell padding on multibyte labels.', detail: 'Verifying display-cell padding on multibyte labels.\n\nWidths come from rune counts in the fallback path; check whether the compact column pads with utf8.RuneCountInString instead of display cells.' },
+                { ts: '23:56:01', kind: 'todo', name: 'vibe.todo', summary: 'Plan updated', detail: 'completed Read the review contract\nin_progress Verify display-cell padding\npending Report findings', status: 'ok' },
+                { ts: '23:56:04', kind: 'tool', name: 'file_system.bash', summary: "go test -run TestRenderAlign ./cmd/drover", detail: "go test -run TestRenderAlign ./cmd/drover\nok  \tgithub.com/Shaance/drover/cmd/drover\t0.412s", status: 'running', duration_ms: 14200 }
               ]
             },
             {
@@ -182,8 +184,8 @@
               herder_run_id: '20261228-235409-77d1', last_activity: 'reasoning', activity_target: 'internal/engine/journal.go', quiet_s: 24,
               superseded: false, _linkedWorktreeCall: '20261228-234851-91f0',
               _tail: [
-                { ts: '23:52:55', kind: 'tool', text: 'file_system.read_file  internal/engine/journal.go:150-220' },
-                { ts: '23:52:58', kind: 'reasoning', text: 'Cross-checking resume compatibility with type=plan events.' }
+                { ts: '23:52:55', kind: 'tool', name: 'file_system.read_file', summary: 'Read internal/engine/journal.go:150-220', status: 'ok', duration_ms: 90 },
+                { ts: '23:52:58', kind: 'think', name: 'reasoning', summary: 'Cross-checking resume compatibility with type=plan events.', detail: 'Cross-checking resume compatibility with type=plan events.\n\nA plan event emitted after a settle line must not shift replay keys; the fixed-slot parallel() rule covers it.' }
               ]
             }
           ],
@@ -260,8 +262,8 @@
               state: 'ok', state_label: 'ok', elapsed_s: 194,
               herder_run_id: '20261228-231729-15ba', worktree: '/tmp/wt/15ba', superseded: false, tokens: 29345040, cost_usd: 0,
               _tail: [
-                { ts: '23:33:04', kind: 'tool', text: 'file_system.bash  go test -race -count=1 ./cmd/drover' },
-                { ts: '23:33:10', kind: 'message', text: 'Migrated CLI parsing to Kong v1.17.0 and added compact TTY status.' }
+                { ts: '23:33:04', kind: 'tool', name: 'file_system.bash', summary: 'go test -race -count=1 ./cmd/drover', status: 'ok', duration_ms: 3412 },
+                { ts: '23:33:10', kind: 'message', name: 'message', summary: 'Migrated CLI parsing to Kong v1.17.0 and added compact TTY status.', detail: 'Migrated CLI parsing to Kong v1.17.0 and added compact TTY status.\n\nAll 41 tests pass under -race.' }
               ],
               _report: '## Summary\n\nMigrated `cmd/drover` CLI parsing to Kong v1.17.0 and introduced compact TTY frames.',
               _verify: { verdict: 'pass', scope_ok: true, checks: [{ cmd: 'go vet ./cmd/drover', exit_code: 0, passed: true }, { cmd: 'go test -race -count=1 ./cmd/drover', exit_code: 0, passed: true }] },
@@ -485,7 +487,10 @@
               out_of_scope: ['docs/notes.md'],
               checks: [{ cmd: 'go vet ./...', exit_code: 0, passed: true }, { cmd: 'go test -race -count=1 ./internal/engine', exit_code: 1, passed: false }]
             },
-            _tail: [{ ts: '22:18:02', kind: 'message', text: 'FAIL: TestUsagePartialTotals — expected TokensPartial=true' }],
+            _tail: [
+              { ts: '22:17:58', kind: 'tool', name: 'file_system.bash', summary: 'go test -race -count=1 ./internal/engine', detail: 'go test -race -count=1 ./internal/engine\n--- FAIL: TestUsagePartialTotals (0.02s)\n    usage_test.go:88: expected TokensPartial=true', status: 'error', duration_ms: 4180 },
+              { ts: '22:18:02', kind: 'error', name: 'verification', summary: 'FAIL: TestUsagePartialTotals — expected TokensPartial=true', detail: 'exit 1\n--- FAIL: TestUsagePartialTotals (0.02s)\n    usage_test.go:88: expected TokensPartial=true', status: 'error' }
+            ],
             _report: '## Verification Failure\n\n`TestUsagePartialTotals` failed under `-race`; worktree preserved.'
           }],
           total_tokens: 8140200, total_cost_usd: 0, tokens_partial: false, cost_partial: false
@@ -535,10 +540,20 @@
     justDoneStages: new Set(), swappedHeartbeats: new Set(),
     liveCache: new Map(), diffCounts: new Map(), sse: null,
     limits: null, limitsLoaded: false,
-    drawer: { open: false, mode: 'call', callKey: null, tab: 'tail', resultTab: 'summary', tailRaw: false, findingFilter: 'all', highlightFile: null, diffRenderKey: null }
+    drawer: {
+      open: false, mode: 'call', callKey: null, tab: 'tail', resultTab: 'summary',
+      tailRaw: false, findingFilter: 'all', highlightFile: null, diffRenderKey: null,
+      activityFilter: 'activity', activityOpen: new Set(), planOpen: false
+    }
   };
 
   const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  // oneLine collapses whitespace so every timeline row stays one moving line.
+  const oneLine = (s, max) => {
+    const flat = String(s ?? '').replace(/\s+/g, ' ').trim();
+    const n = max || 120;
+    return flat.length > n ? `${flat.slice(0, n - 1)}…` : flat;
+  };
   const fmtTok = (n, p) => n == null ? '—' : (n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n)) + (p ? '+' : '') + ' tok';
   const fmtUSD = (v, p) => v == null ? '—' : '$' + v.toFixed(2) + (p ? '+' : '');
 
@@ -818,7 +833,7 @@
         if (state.drawer.open && state.drawer.tab === 'tail' && state.drawer.callKey) {
           const c = state.runs[state.runId]?.snapshot?.calls?.find((x) => x.key === state.drawer.callKey);
           if (c) state.liveCache.set(tabCacheKey(state.runId, c, 'tail'), JSON.parse(e.data));
-          renderDrawer();
+          renderDrawer({ fromSSE: true });
         }
       } catch {}
     });
@@ -1334,7 +1349,7 @@
     if (!c) return;
     const def = (c.state === 'running' || c.state === 'correcting') ? 'tail' : c._findings?.length ? 'report' : c._diff ? 'diff' : 'report';
     const wasOpen = state.drawer.open;
-    state.drawer = { ...state.drawer, open: true, mode: 'call', callKey, highlightFile: null, tab: forceTab || def, diffRenderKey: null };
+    state.drawer = { ...state.drawer, open: true, mode: 'call', callKey, highlightFile: null, tab: forceTab || def, diffRenderKey: null, activityRenderKey: null, activityOpen: new Set() };
     renderRunDetail();
     renderDrawer({ instantTab: !wasOpen });
     if (!DEMO_MODE) {
@@ -1459,7 +1474,16 @@
     positionIndicator(tabsEl, '.tab-indicator', '.tab-btn.active', !!opts.instantTab);
 
     if (state.drawer.tab !== 'diff') state.drawer.diffRenderKey = null;
-    if (state.drawer.tab === 'tail') renderTabTail(body, r, c);
+    if (state.drawer.tab !== 'tail') state.drawer.activityRenderKey = null;
+    if (state.drawer.tab === 'tail') {
+      // An SSE tick that changes nothing about the stream must not rebuild the
+      // Activity body: a rebuild would drop the user's scroll position and
+      // re-run the expand toggles they opened.
+      const ident = activityRenderKey(r, c);
+      if (opts.fromSSE && state.drawer.activityRenderKey === ident) return;
+      state.drawer.activityRenderKey = ident;
+      renderTabTail(body, r, c);
+    }
     else if (state.drawer.tab === 'report') renderTabReport(body, r, c);
     else if (state.drawer.tab === 'diff') {
       // An SSE or demo tick that changes nothing about the diff must not rebuild
@@ -1473,32 +1497,293 @@
     } else renderTabJson(body, r, c);
   }
 
+  // ── Activity drawer: the story of one worker, not a log dump ─────────────
+  // Activity events arrive either from herder's structured tail.events or from
+  // the demo dataset's _tail rows; normalizeTailEvent maps both onto one shape.
+  const ACT_KIND_LABEL = {
+    tool: 'Tool', think: 'Think', message: 'Msg', todo: 'Plan',
+    error: 'Error', lifecycle: 'Run', hook: 'Hook', log: 'Log'
+  };
+  const ACT_TOOL_LABEL = [
+    ['bash', 'Bash'], ['read', 'Read'], ['edit', 'Edit'], ['write', 'Edit'],
+    ['todo', 'Plan'], ['web_search', 'Web'], ['search', 'Search'], ['grep', 'Search']
+  ];
+  const ACT_TALLY_KEY = [['bash', 'bash'], ['read', 'reads'], ['search', 'searches'], ['edit', 'edits']];
+
+  // activityToolLabel is the row's short human badge ("Bash", "Read", "Think").
+  function activityToolLabel(ev) {
+    const src = String(ev.name || ev.summary || '').toLowerCase();
+    for (const [needle, label] of ACT_TOOL_LABEL) {
+      if (src.includes(needle) || src.includes(needle.replace('_', ' '))) return label;
+    }
+    return ev.kind === 'tool' ? 'Tool' : (ACT_KIND_LABEL[ev.kind] || 'Step');
+  }
+
+  function activityTallyKey(ev) {
+    const src = String(`${ev.name || ''} ${ev.summary || ''}`).toLowerCase();
+    for (const [needle, key] of ACT_TALLY_KEY) {
+      if (src.includes(needle)) return key;
+    }
+    return '';
+  }
+
+  // normalizeTailEvent accepts the server's tail.events shape and the demo
+  // dataset's compact _tail rows, so both render through one timeline.
+  function normalizeTailEvent(o) {
+    const kind = o.kind === 'reasoning' ? 'think' : (o.kind || 'log');
+    const detail = o.detail != null ? String(o.detail) : (o.text != null ? String(o.text) : '');
+    const summary = String(o.summary || o.text || '');
+    const name = o.name || (kind === 'tool' ? summary.split(/\s+/)[0] : kind);
+    return {
+      ts: o.ts || o.time || '',
+      kind, name, summary, detail,
+      status: o.status || '',
+      duration_ms: typeof o.duration_ms === 'number' ? o.duration_ms : null
+    };
+  }
+
+  function activityDuration(ev) {
+    if (ev.duration_ms == null) return '';
+    const s = ev.duration_ms / 1000;
+    if (s < 0.05) return '<50ms';
+    return s < 10 ? `${s.toFixed(1)}s` : fmtDur(s);
+  }
+
+  function activityStatusGlyph(ev) {
+    if (ev.status === 'running') return '<span class="act-st act-run" aria-label="running">…</span>';
+    if (ev.status === 'error') return '<span class="act-st act-err" aria-label="error">✗</span>';
+    if (ev.status === 'ok') return '<span class="act-st act-ok" aria-label="done">✓</span>';
+    return '';
+  }
+
+  // activityPlanItems parses a todo event's checklist (one item per line)
+  // into rows for the Agent plan card. Herder's bracket markers ([x] done,
+  // [~] in progress, [ ] pending) and the legacy "status content" word
+  // prefixes both parse; anything else reads as pending.
+  function activityPlanItems(ev) {
+    const rows = [];
+    String(ev.detail || ev.summary || '').split('\n').forEach((ln) => {
+      const trimmed = ln.trim();
+      if (!trimmed) return;
+      const bracket = trimmed.match(/^\[([x~ ])\]\s*(.*)$/i);
+      if (bracket) {
+        const mark = bracket[1].toLowerCase();
+        rows.push({ status: mark === 'x' ? 'completed' : mark === '~' ? 'in_progress' : 'pending', text: bracket[2] });
+        return;
+      }
+      const m = trimmed.match(/^(completed|done|in_progress|pending|failed|cancelled)\s+(.*)$/i);
+      if (m) rows.push({ status: m[1].toLowerCase(), text: m[2] });
+      else rows.push({ status: 'pending', text: trimmed });
+    });
+    return rows;
+  }
+
+  function activityPlanGlyph(status) {
+    if (status === 'completed' || status === 'done') return '✓';
+    if (status === 'in_progress') return '◐';
+    if (status === 'failed' || status === 'cancelled') return '✗';
+    return '○';
+  }
+
+  // activityRenderKey fingerprints everything the Activity tab draws: the
+  // whole bounded tail payload plus the displayed call state, so an SSE tick
+  // that changed none of it leaves the DOM (and the user's scroll) alone,
+  // while any event change (a running row settling, a mid-stream summary
+  // edit) re-renders instead of hiding behind a length-and-last-row check.
+  function activityRenderKey(run, c) {
+    const api = state.liveCache.get(tabCacheKey(run.meta.run_id, c, 'tail'));
+    const tail = !DEMO_MODE && api ? api : { events: c._tail || [] };
+    return JSON.stringify({
+      run: run.meta.run_id, call: c.key, tab: state.drawer.tab,
+      callStatus: `${c.state}:${c.error || ''}`,
+      filter: state.drawer.activityFilter, rawMode: !!state.drawer.tailRaw,
+      planOpen: !!state.drawer.planOpen, open: [...state.drawer.activityOpen].sort(),
+      tail
+    });
+  }
+
   function renderTabTail(body, run, c) {
     if (!c.herder_run_id) { body.innerHTML = '<div class="phase-empty">Queued — no worker stream yet.</div>'; return; }
     const apiData = state.liveCache.get(tabCacheKey(run.meta.run_id, c, 'tail'));
-    let evs = c._tail || [];
+    let evs = (c._tail || []).map(normalizeTailEvent);
+    let hooksHidden = 0;
     if (!DEMO_MODE && apiData) {
       if (apiData.no_stream) { body.innerHTML = `<div class="phase-empty">${esc(apiData.message || 'Live stream unavailable.')}</div>`; return; }
-      evs = (apiData.lines || []).map((ln) => {
-        try { const o = JSON.parse(ln); return { ts: o.time || '', kind: o.type || 'event', text: o.summary || o.text || ln }; }
-        catch { return { ts: '', kind: 'log', text: ln }; }
-      });
+      hooksHidden = apiData.hooks_hidden || 0;
+      evs = (apiData.events || []).map(normalizeTailEvent);
     }
-    const raw = evs.map((e, i) => JSON.stringify({ seq: i + 1, time: e.ts, type: e.kind, summary: e.text })).join('\n');
-    body.innerHTML = `
-      <div class="tail-bar">
-        <div style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--ink-2)">
-          ${c.state === 'running' || c.state === 'correcting' ? '<span class="dot dot-live"></span><span>Streaming</span>' : '<span>Settled stream</span>'}
-          <span class="mono num">(${evs.length})</span>
+    const hookEvents = evs.filter((e) => e.kind === 'hook').length;
+    const errCount = evs.filter((e) => e.kind === 'error' || e.status === 'error').length;
+    const raw = activityRawJsonl(evs, apiData);
+
+    // Filter pills persist in state.drawer.activityFilter across SSE ticks.
+    // The All pill is offered only when hook rows are actually in the
+    // payload, so a persisted 'all' clamps back to 'activity' when there
+    // are none (herder's hooks_hidden rows are counted, never listed).
+    let filter = state.drawer.activityFilter;
+    if (filter === 'all' && hookEvents === 0) {
+      filter = 'activity';
+      state.drawer.activityFilter = filter;
+    }
+    const shown = evs.filter((e) => {
+      if (filter === 'all') return true;
+      if (filter === 'errors') return e.kind === 'error' || e.status === 'error';
+      return e.kind !== 'hook';
+    });
+
+    const hiddenBadge = Math.max(0, hooksHidden - (filter === 'all' ? hookEvents : 0));
+    const header = `
+      <div class="act-bar">
+        <div class="act-bar-left">
+          ${c.state === 'running' || c.state === 'correcting'
+            ? '<span class="dot dot-live"></span><span>Live</span>'
+            : '<span class="dot dot-muted"></span><span>Settled</span>'}
+          <span class="act-count num">${shown.length}${shown.length !== evs.length ? ` / ${evs.length}` : ''}</span>
+          ${hiddenBadge > 0 ? `<span class="act-count num" title="Hook plumbing events herder counted but hid from the timeline">+${hiddenBadge} hooks hidden</span>` : ''}
         </div>
-        <div style="display:flex;gap:6px">
-          <button class="btn" id="toggleRaw" type="button">${state.drawer.tailRaw ? 'Parsed' : 'Raw JSONL'}</button>
-          <button class="btn" id="copyTail" type="button">Copy</button>
+        <div class="act-bar-right">
+          ${activityFiltersHTML(filter, errCount, hookEvents)}
+          <button class="btn act-btn" id="toggleRaw" type="button" title="Raw JSONL">${state.drawer.tailRaw ? 'Activity' : 'Raw JSONL'}</button>
+          <button class="btn act-btn" id="copyTail" type="button" title="Copy stream">Copy</button>
         </div>
-      </div>
-      ${state.drawer.tailRaw ? `<pre class="tail-raw">${esc(raw)}</pre>` : `<div class="tail-stream">${evs.map((e) => `<div class="tail-ev"><span class="tail-ts num">${esc(e.ts)}</span><span class="tail-kind ${esc(e.kind)}">${esc(e.kind)}</span><span class="tail-text">${esc(e.text)}</span></div>`).join('')}</div>`}`;
+      </div>`;
+
+    if (state.drawer.tailRaw) {
+      body.innerHTML = header + `<pre class="tail-raw">${esc(raw)}</pre>`;
+      bindActivityChrome(body, raw);
+      return;
+    }
+    const pinned = activityPinnedHTML(c, evs);
+    const scroll = body.scrollTop;
+    body.innerHTML = header + pinned + `<div class="act-timeline" id="actTimeline">${shown.length
+      ? shown.map((e) => activityRowHTML(e, activityRowKey(e))).join('')
+      : '<div class="phase-empty" style="padding:12px 4px">No activity matches this filter.</div>'}</div>`;
+    body.scrollTop = scroll;
+    bindActivityChrome(body, raw);
+  }
+
+  function activityFiltersHTML(filter, errCount, hookEvents) {
+    const pills = [['activity', 'Activity'], ['errors', `Errors${errCount ? ` (${errCount})` : ''}`]];
+    if (hookEvents > 0) pills.push(['all', `All (+${hookEvents} hooks)`]);
+    return `<div class="act-filters" role="group" aria-label="Activity filter">${pills.map(([k, l]) =>
+      `<button class="act-filter ${filter === k ? 'active' : ''}" type="button" data-act-filter="${k}" aria-pressed="${filter === k}">${esc(l)}</button>`
+    ).join('')}</div>`;
+  }
+
+  // activityPinnedHTML is the top strip that answers "moving or stuck?".
+  function activityPinnedHTML(c, evs) {
+    const isLive = c.state === 'running' || c.state === 'correcting';
+    const failed = c.state === 'failed' || c.state === 'verify_failed' || c.state === 'unresolved';
+    const parts = [];
+    if (isLive) {
+      const cur = activityActiveEvent(evs);
+      const tally = activityTallyHTML(evs);
+      if (cur || tally) {
+        const verb = cur?.status === 'running' ? 'Running' : (c.state === 'correcting' ? 'Correcting' : 'Last step');
+        parts.push(`<div class="act-pin act-pin-live">${cur
+          ? `<span class="act-now"><span class="dot dot-live"></span><span class="act-now-tool">${esc(verb)} ${esc(activityToolLabel(cur))}</span><span class="act-now-sum">· ${esc(oneLine(cur.summary, 68))}</span>${cur.duration_ms != null ? `<span class="act-now-dur num">· ${esc(activityDuration(cur))}</span>` : ''}</span>`
+          : ''}${tally}</div>`);
+      }
+    }
+    if (failed && c.error) {
+      parts.push(`<div class="act-fail" role="alert"><span class="act-fail-tag">Failure</span><span class="act-fail-text">${esc(c.error)}</span></div>`);
+    }
+    const plan = activityLatestTodo(evs);
+    if (plan) parts.push(activityPlanHTML(plan));
+    return parts.join('');
+  }
+
+  // activityActiveEvent is the latest non-hook step: what the worker did or
+  // is doing right now. Only that latest step can read as running; an older
+  // row's stale running marker is never searched past a completed or errored
+  // latest step.
+  function activityActiveEvent(evs) {
+    const steps = evs.filter((e) => e.kind !== 'hook');
+    return steps.length ? steps[steps.length - 1] : null;
+  }
+
+  function activityTallyHTML(evs) {
+    const counts = new Map();
+    evs.filter((e) => e.kind === 'tool').forEach((e) => {
+      const key = activityTallyKey(e);
+      if (key) counts.set(key, (counts.get(key) || 0) + 1);
+    });
+    if (!counts.size) return '';
+    const bits = ACT_TALLY_KEY.filter(([, key]) => counts.has(key))
+      .map(([, key]) => `${counts.get(key)} ${key}`);
+    return `<span class="act-tally num">${esc(bits.join(' · '))}</span>`;
+  }
+
+  function activityLatestTodo(evs) {
+    for (let i = evs.length - 1; i >= 0; i--) {
+      if (evs[i].kind === 'todo') return evs[i];
+    }
+    return null;
+  }
+
+  function activityPlanHTML(ev) {
+    const items = activityPlanItems(ev);
+    if (!items.length) return '';
+    const done = items.filter((i) => i.status === 'completed' || i.status === 'done').length;
+    return `
+      <details class="act-plan" ${state.drawer.planOpen ? 'open' : ''}>
+        <summary class="act-plan-head">
+          <span class="act-plan-title">Agent plan</span>
+          <span class="act-plan-count num">${done}/${items.length}</span>
+        </summary>
+        <ul class="act-plan-list">${items.map((i) =>
+          `<li class="act-plan-item s-${esc(i.status)}"><span class="act-plan-glyph" aria-hidden="true">${activityPlanGlyph(i.status)}</span><span>${esc(i.text)}</span></li>`
+        ).join('')}</ul>
+      </details>`;
+  }
+
+  // activityRowHTML is one crisp timeline line; the row is a button so
+  // clicking toggles its detail panel without re-rendering the drawer.
+  function activityRowHTML(ev, key) {
+    const open = state.drawer.activityOpen.has(key);
+    const hasDetail = Boolean(ev.detail) || ev.kind === 'think' || ev.kind === 'message';
+    const badge = activityToolLabel(ev);
+    return `
+      <div class="act-row ${open ? 'open' : ''} kind-${esc(ev.kind)}" data-act-row="${esc(key)}">
+        <button class="act-row-main" type="button" ${hasDetail ? `data-act-toggle="${esc(key)}" aria-expanded="${open}"` : 'disabled'}>
+          <span class="act-ts num">${esc(ev.ts)}</span>
+          <span class="act-badge b-${esc(ev.kind)}">${esc(badge)}</span>
+          <span class="act-sum">${esc(oneLine(ev.summary, 120))}</span>
+          <span class="act-dur num">${esc(activityDuration(ev))}</span>
+          <span class="act-status">${activityStatusGlyph(ev)}</span>
+        </button>
+        ${open && hasDetail ? `<div class="act-detail ${ev.kind === 'think' || ev.kind === 'message' ? 'prose' : ''}">${esc(ev.detail || ev.summary)}</div>` : ''}
+      </div>`;
+  }
+
+  // activityRowKey names a row by its content, not its index: herder's tail
+  // window slides forward, and a surviving event keeps its expanded state.
+  function activityRowKey(ev) {
+    return `${ev.ts}|${ev.kind}|${ev.name}|${ev.summary}`;
+  }
+
+  function activityRawJsonl(evs, apiData) {
+    if (!DEMO_MODE && apiData && Array.isArray(apiData.lines) && apiData.lines.length) {
+      return apiData.lines.join('\n');
+    }
+    return evs.map((e, i) => JSON.stringify({ seq: i + 1, time: e.ts, type: e.kind, summary: e.summary })).join('\n');
+  }
+
+  function bindActivityChrome(body, raw) {
     document.getElementById('toggleRaw')?.addEventListener('click', () => { state.drawer.tailRaw = !state.drawer.tailRaw; renderDrawer(); });
-    document.getElementById('copyTail')?.addEventListener('click', () => copyText(raw, 'tail output'));
+    document.getElementById('copyTail')?.addEventListener('click', () => copyText(raw, 'activity'));
+    body.querySelectorAll('[data-act-filter]').forEach((b) => b.addEventListener('click', () => {
+      state.drawer.activityFilter = b.dataset.actFilter;
+      renderDrawer();
+    }));
+    body.querySelectorAll('[data-act-toggle]').forEach((b) => b.addEventListener('click', () => {
+      const key = b.dataset.actToggle;
+      if (state.drawer.activityOpen.has(key)) state.drawer.activityOpen.delete(key);
+      else state.drawer.activityOpen.add(key);
+      renderDrawer();
+    }));
+    const plan = body.querySelector('.act-plan');
+    plan?.addEventListener('toggle', () => { state.drawer.planOpen = plan.open; });
   }
 
   function renderTabReport(body, run, c) {

@@ -254,6 +254,24 @@ type DirectCorrector interface {
 	CorrectDirect(ctx context.Context, call DirectCall, prev DirectOutcome, problem string) (DirectOutcome, error)
 }
 
+// InfraRetrier is the optional upgrade of Executor for backends that can
+// resume a retryable-infrastructure-failed turn inside the same native
+// session. RetryInfra resumes prev's run under the keyed request ID
+// ".../retry<retry>" (retry is the failed turn's number, 1-based) with a
+// short continuation brief and returns the retry turn's own outcome. It must
+// be idempotent per (Key, Attempt, retry) — the engine re-issues it after a
+// crash — and a Go error leaves the attempt open.
+type InfraRetrier interface {
+	RetryInfra(ctx context.Context, call Call, prev Outcome, retry int) (Outcome, error)
+}
+
+// DirectInfraRetrier is the direct-mode counterpart of InfraRetrier for
+// implement() calls: it resumes the failed writer turn on the same managed
+// worktree and verifies the result like RunDirect does.
+type DirectInfraRetrier interface {
+	RetryInfraDirect(ctx context.Context, call DirectCall, prev DirectOutcome, retry int) (DirectOutcome, error)
+}
+
 type Config struct {
 	RunDir, WorkDir string
 	Cap             int
@@ -285,9 +303,35 @@ type Config struct {
 	// DirectRepair enables the one-turn verify-repair of a failed direct
 	// call: a verify_failed outcome whose scope row passed on a runnable
 	// worktree gets one corrective turn through the executor's
-	// DirectCorrector. It is set only for runs whose metaVersion is 4 (a
-	// script calling implement()), so legacy resumes keep their semantics.
+	// DirectCorrector. It is set only for runs whose metaVersion is at least
+	// 4 (a script calling implement()), so legacy resumes keep their
+	// semantics.
 	DirectRepair bool
+	// MaxInfraRetries bounds the engine-layer in-session infra retry of a
+	// failed turn whose outcome carries RetryableInfra on a resumable
+	// session: up to this many /retry<k> resumes per attempt, each admitted
+	// under the same budget gate as a corrective turn. 0 disables the retry
+	// entirely (legacy runs and --no-retry).
+	MaxInfraRetries int
+	// CallDeadline is the per-call deadline counted from the attempt's
+	// journaled dispatch time, the same value the backend counts its waits
+	// from. The infra retry launches only when the remaining deadline covers
+	// InfraRetryMinDeadline both before and after the proposed backoff, and
+	// re-checks the floor after the backoff sleep. 0 means no deadline is
+	// configured and the floor check is skipped.
+	CallDeadline time.Duration
+	// InfraRetryMinDeadline is the minimum remaining call deadline required
+	// to launch an infra retry, checked before the backoff sleep (remaining
+	// minus the proposed backoff must still cover it) and again after the
+	// sleep before the retry turn launches; <= 0 defaults to 2 minutes.
+	// Tests override it for fast deterministic runs.
+	InfraRetryMinDeadline time.Duration
+	// InfraRetryBackoff returns the backoff to sleep before retry number
+	// retry (1-based) after an outcome whose RetryAfter was retryAfter. Nil
+	// uses the default: honor RetryAfter (capped) plus small jitter for rate
+	// limits, else a wider jittered backoff growing with the retry index.
+	// Tests inject a deterministic func.
+	InfraRetryBackoff func(retry int, retryAfter time.Duration) time.Duration
 	// Modules is the pre-resolved transitive load graph, keyed by canonical
 	// module ID ("@drover/lib" or "./helpers/a.star"), as returned by
 	// ResolveModules. Nil means the script has no load() statements; a
@@ -422,6 +466,9 @@ func checkConfig(cfg Config) (int, error) {
 	}
 	if cfg.MaxCalls < 0 {
 		return 0, fmt.Errorf("max calls %d out of range (0 means no cap)", cfg.MaxCalls)
+	}
+	if cfg.MaxInfraRetries < 0 {
+		return 0, fmt.Errorf("max infra retries %d out of range (0 disables the retry)", cfg.MaxInfraRetries)
 	}
 	if cfg.MaxTokens < 0 {
 		return 0, fmt.Errorf("max tokens %d out of range (0 means no budget)", cfg.MaxTokens)
