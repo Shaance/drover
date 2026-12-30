@@ -9,16 +9,24 @@ import (
 	"testing"
 )
 
+// rawDispatch is one dispatch line's "direct" member: direct holds its decoded
+// object, and hasDirect reports whether the key is present at all, because
+// JSON null decodes into a nil map exactly like an absent member.
+type rawDispatch struct {
+	direct    map[string]json.RawMessage
+	hasDirect bool
+}
+
 // rawDispatchDirects returns each dispatch line's raw "direct" member, nil for
 // a line whose object carries no "direct" key. Read by literal key name, so
 // the oracle pins the wire shape instead of re-using the production struct.
-func rawDispatchDirects(t *testing.T, runDir string) []map[string]json.RawMessage {
+func rawDispatchDirects(t *testing.T, runDir string) []rawDispatch {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(runDir, "journal.jsonl"))
 	if err != nil {
 		t.Fatalf("reading journal: %v", err)
 	}
-	var out []map[string]json.RawMessage
+	var out []rawDispatch
 	for _, ln := range strings.Split(string(data), "\n") {
 		if strings.TrimSpace(ln) == "" {
 			continue
@@ -28,13 +36,14 @@ func rawDispatchDirects(t *testing.T, runDir string) []map[string]json.RawMessag
 			t.Fatalf("parsing journal line %q: %v", ln, err)
 		}
 		if string(l["type"]) == `"dispatch"` {
-			var direct map[string]json.RawMessage
+			d := rawDispatch{}
 			if raw, ok := l["direct"]; ok {
-				if err := json.Unmarshal(raw, &direct); err != nil {
+				d.hasDirect = true
+				if err := json.Unmarshal(raw, &d.direct); err != nil {
 					t.Fatalf("parsing the direct object %s: %v", raw, err)
 				}
 			}
-			out = append(out, direct) // nil exactly when the key is absent
+			out = append(out, d)
 		}
 	}
 	return out
@@ -57,13 +66,13 @@ func TestDirectSpecJournalRoundTrip(t *testing.T) {
 		t.Fatalf("run: %v", err)
 	}
 	directs := rawDispatchDirects(t, cfg.RunDir)
-	if len(directs) != 1 || directs[0] == nil {
+	if len(directs) != 1 || directs[0].direct == nil {
 		t.Fatalf("direct members = %v, want one carrying the spec", directs)
 	}
 	for key, want := range map[string]string{
 		"base_sha": `"` + base + `"`, "paths": `["pkg/slug"]`, "checks": `["make"]`, "ignore_globs": `["*.tmp"]`,
 	} {
-		if got := string(directs[0][key]); got != want {
+		if got := string(directs[0].direct[key]); got != want {
 			t.Errorf("direct.%s = %s, want %s", key, got, want)
 		}
 	}
@@ -100,8 +109,8 @@ func TestDirectSpecJournalRoundTrip(t *testing.T) {
 		if _, err := runScript(t, cfg, "def main():\n    return agent(\"p\", model=\"m\", label=\"r\")\n", ""); err != nil {
 			t.Fatalf("run: %v", err)
 		}
-		if directs := rawDispatchDirects(t, cfg.RunDir); len(directs) != 1 || directs[0] != nil {
-			t.Errorf("review dispatch direct members = %v, want one nil", directs)
+		if directs := rawDispatchDirects(t, cfg.RunDir); len(directs) != 1 || directs[0].hasDirect {
+			t.Errorf("review dispatch direct members = %v, want one with no direct key", directs)
 		}
 		if states, err := ReadState(cfg.RunDir); err != nil || len(states) != 1 || states[0].Direct != nil {
 			t.Errorf("review states = %+v (err %v), want Direct nil", states, err)

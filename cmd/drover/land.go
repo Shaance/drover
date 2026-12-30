@@ -145,37 +145,51 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	}
 	o.packetMsg = readPacketCommitMessages(runDir)
 	// Every diff, snapshot and merge-base below uses the packet's own base
-	// commit, and the base the target resolution reports is the commit the
-	// selection actually started from: the one shared base when all packets
-	// agree, else the run's pinned HEAD.
+	// commit. The target's ancestry is checked against the first packet's own
+	// base, never the run's pinned HEAD, which no packet need have been cut
+	// from: a target holding every packet base as an ancestor is then never
+	// refused for the pin's sake. The reported base stays the one the whole
+	// selection started from: the shared base when all packets agree, else
+	// the pinned HEAD.
 	base := sharedPacketBase(todo, m.Pin.Head)
 	for _, p := range todo {
 		if err := checkout.PreflightWorktree(ctx, p.id, p.worktree, p.baseSHA, p.files); err != nil {
 			return fail(stderr, 1, "land: %v", err)
 		}
 	}
-	target, err := checkout.ResolveTarget(ctx, m.Repo, base, o.into, o.commit, o.squash, o.createBranch, o.allowDrift)
+	resolveBase := todo[0].baseSHA
+	target, err := checkout.ResolveTarget(ctx, m.Repo, resolveBase, o.into, o.commit, o.squash, o.createBranch, o.allowDrift)
 	if err != nil {
 		return fail(stderr, 1, "land: %v", err)
 	}
-	// ResolveTarget checked the reported base's ancestry; a packet cut from a
-	// different commit gets the same fail-closed rule, so no packet composes a
-	// 3-way from a base outside the target's history.
+	// ResolveTarget checked the first base's ancestry; every other packet gets
+	// the same fail-closed rule, and target.Drift keeps the weakest guarantee
+	// any of them had (none < fast-forward < diverged-allowed), so no packet
+	// composes a 3-way from a base outside the target's history and the
+	// reported drift matches what the landing actually did.
+	driftBase := resolveBase
 	for _, p := range todo {
-		if p.baseSHA == base {
+		if p.baseSHA == resolveBase {
 			continue
 		}
 		anc, err := checkout.IsAncestor(ctx, m.Repo, p.baseSHA, target.Head)
 		if err != nil {
 			return fail(stderr, 1, "land: %v", err)
 		}
-		if !anc && !o.allowDrift {
-			return fail(stderr, 1, "land: packet %s base %s diverged from target %s (pass --allow-drift to compose anyway)",
-				p.id, shortSHA(p.baseSHA), shortSHA(target.Head))
+		if !anc {
+			if !o.allowDrift {
+				return fail(stderr, 1, "land: packet %s base %s diverged from target %s (pass --allow-drift to compose anyway)",
+					p.id, shortSHA(p.baseSHA), shortSHA(target.Head))
+			}
+			target.Drift = "diverged-allowed"
+			continue
+		}
+		if p.baseSHA != target.Head && target.Drift == "none" {
+			target.Drift, driftBase = "fast-forward", p.baseSHA
 		}
 	}
 	if target.Drift == "fast-forward" {
-		fmt.Fprintf(stderr, "drover: target advanced from base %s; composing 3-way\n", shortSHA(base))
+		fmt.Fprintf(stderr, "drover: target advanced from base %s; composing 3-way\n", shortSHA(driftBase))
 	}
 	o.progressf("planning %d packet(s) onto %s...", len(todo), target.Ref)
 	plan, err := composeLand(ctx, m, target, todo, o, runID)
@@ -188,8 +202,7 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 		}
 	}
 	lacksTreeOID := slices.ContainsFunc(todo, func(p landPacket) bool { return p.verify == nil || p.verify.TreeOID == "" })
-	anyBaseDiffers := slices.ContainsFunc(todo, func(p landPacket) bool { return p.baseSHA != target.Head })
-	runVerify := o.verify || (!o.noVerify && (len(todo) > 1 || anyBaseDiffers || lacksTreeOID))
+	runVerify := o.verify || (!o.noVerify && (len(todo) > 1 || target.Head != base || lacksTreeOID))
 	mode := "uncommitted"
 	if o.squash {
 		mode = "squash"

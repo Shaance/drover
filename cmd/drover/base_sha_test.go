@@ -132,7 +132,7 @@ func TestLandPacketWithAncestorBaseSHA(t *testing.T) {
 	if err := writeMeta(runDir, m); err != nil {
 		t.Fatal(err)
 	}
-	stdout, stderr, code := e.run("land", "land-ancestor-base", "--commit")
+	stdout, stderr, code := e.run("land", "land-ancestor-base", "--commit", "--clean")
 	if code != 0 {
 		t.Fatalf("land exit %d\n%s\n%s", code, stdout, stderr)
 	}
@@ -146,11 +146,120 @@ func TestLandPacketWithAncestorBaseSHA(t *testing.T) {
 	if _, err := os.Stat(marker); err != nil {
 		t.Errorf("combined verify did not run for base %s vs target HEAD %s", shortSHA(baseA), shortSHA(headB))
 	}
+	// --clean re-verifies the worktree against the packet's OWN base A, not
+	// the run's pin B: it must clean the packet instead of skipping it.
+	if n := e.logCount("clean"); n != 1 {
+		t.Errorf("herder clean ran %d times, want 1 for the ancestor-based packet", n)
+	}
 	if out := strings.TrimSpace(git(t, e.repo, "status", "--porcelain")); out != "" {
 		t.Errorf("checkout dirty after --commit: %q", out)
 	}
 	if got := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD~1")); got != headB {
 		t.Errorf("HEAD~1 = %s, want the target HEAD %s", got, headB)
+	}
+}
+
+// landForkedRepo builds a repo whose checked-out branch is at commit B, a
+// child of commit A, plus commit D on a "side" branch forked from A: A is an
+// ancestor of B, D diverged from B.
+func landForkedRepo(t *testing.T, e *cliEnv) (baseA, headB, sideD string) {
+	t.Helper()
+	baseA = strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
+	branch := strings.TrimSpace(git(t, e.repo, "symbolic-ref", "--short", "HEAD"))
+	commit := func(msg, file string) string {
+		writeFile(t, filepath.Join(e.repo, file), msg+"\n")
+		git(t, e.repo, "add", file)
+		git(t, e.repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-q", "-m", msg)
+		return strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
+	}
+	git(t, e.repo, "checkout", "-q", "-b", "side")
+	sideD = commit("commit D", "side.txt")
+	git(t, e.repo, "checkout", "-q", branch)
+	headB = commit("commit B", "later.txt")
+	return baseA, headB, sideD
+}
+
+// TestLandMixedBaseDrift: with packets cut from different bases, ancestry and
+// the reported drift follow the PACKETS' bases, never the run's pin: a
+// diverged packet base refuses without --allow-drift and reports diverged
+// drift with it, a strict-ancestor packet base reports a fast-forward, and a
+// target holding every packet base as an ancestor is not refused for a pin
+// that is not one of them.
+func TestLandMixedBaseDrift(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name, wantDrift string
+		args            []string
+		// a, b are the packet bases; "" means the run's pinned HEAD.
+		a, b string
+		// pinBeyondTarget commits C on the checked-out branch after the run's
+		// journal was fabricated, moving the pin off the target branch's head.
+		pinBeyondTarget bool
+		// refuse expects the landing to be refused, naming diverging base
+		// rather than composing it.
+		refuse string
+	}{
+		{name: "diverged packet base is refused without --allow-drift",
+			args: []string{"--json"}, a: "", b: "side", refuse: "diverged"},
+		{name: "diverged packet base composes under --allow-drift", wantDrift: "diverged-allowed",
+			args: []string{"--allow-drift", "--json"}, a: "", b: "side"},
+		{name: "strict ancestor packet base reports fast-forward", wantDrift: "fast-forward",
+			args: []string{"--json"}, a: "A", b: ""},
+		{name: "target holding every packet base is not refused for a pin beyond it", wantDrift: "fast-forward",
+			args: []string{"--into", "at-b", "--json"}, a: "A", b: "B", pinBeyondTarget: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			e := newCLIEnv(t, herdertest.Scenario{})
+			baseA, headB, sideD := landForkedRepo(t, e)
+			git(t, e.repo, "branch", "at-b", headB)
+			packet := func(id string, base string, file string) fakePacket {
+				return fakePacket{id: id, base: base, checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+					writeFile(t, filepath.Join(wt, file), "x\n")
+				}}
+			}
+			resolve := map[string]string{"": "", "A": baseA, "B": headB, "side": sideD}
+			runDir, _, _ := fabricateLandRun(t, e, "land-mixed", []fakePacket{
+				packet("alpha", resolve[tc.a], "alpha.txt"), packet("beta", resolve[tc.b], "beta.txt"),
+			})
+			if tc.pinBeyondTarget {
+				// The run's pin advances past the target branch's head after
+				// the calls were journaled: every packet base stays an ancestor
+				// of --into at-b while the pin no longer is one.
+				writeFile(t, filepath.Join(e.repo, "c.txt"), "c\n")
+				git(t, e.repo, "add", "c.txt")
+				git(t, e.repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-q", "-m", "commit C")
+				m, err := readMeta(runDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				m.Pin.Head = strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
+				if err := writeMeta(runDir, m); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stdout, stderr, code := e.run(append([]string{"land", "land-mixed"}, tc.args...)...)
+			if tc.refuse != "" {
+				if code != 1 || !strings.Contains(stderr, tc.refuse) || !strings.Contains(stderr, "beta") {
+					t.Fatalf("exit %d stderr %q, want exit 1 naming the diverged packet", code, stderr)
+				}
+				return
+			}
+			if code != 0 {
+				t.Fatalf("land exit %d\n%s", code, stderr)
+			}
+			var out struct {
+				Drift string `json:"drift"`
+			}
+			if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &out); err != nil {
+				t.Fatalf("decoding --json output %q: %v", stdout, err)
+			}
+			if out.Drift != tc.wantDrift {
+				t.Errorf("drift = %q, want %q", out.Drift, tc.wantDrift)
+			}
+		})
 	}
 }
 

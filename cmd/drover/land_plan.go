@@ -89,8 +89,8 @@ type landPacket struct {
 }
 
 // sharedPacketBase returns the one base commit every packet in todo agrees on,
-// or fallback when they disagree or carry none. It is the base the target
-// resolution and the reported drift use.
+// or fallback when they disagree or carry none. It is the base the landing
+// reports; each packet's own base drives its snapshot and merge.
 func sharedPacketBase(todo []landPacket, fallback string) string {
 	base := todo[0].baseSHA
 	if base == "" {

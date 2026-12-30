@@ -111,7 +111,7 @@ func cmdLogs(args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, 2, "%v", err)
 	}
 	if cli.Diff {
-		return logsDiff(m, c, callBaseSHA(callStateOf(res.dir, c), m.Pin.Head), stdout, stderr)
+		return logsDiff(m, c, c.diffBase(m.Pin.Head), stdout, stderr)
 	}
 	mode := "tail"
 	if cli.Report {
@@ -308,21 +308,16 @@ func callBaseSHA(cs engine.CallState, fallback string) string {
 	return fallback
 }
 
-// callStateOf resolves one call view back to its journaled CallState, so the
-// call-keyed views (logs --diff, the web diff endpoint) can read the call's
-// own base SHA. A call with no journal row resolves to the zero state, whose
-// projection falls back to the run's pinned HEAD.
-func callStateOf(runDir string, c *callView) engine.CallState {
-	states, err := engine.ReadState(runDir)
-	if err != nil {
-		return engine.CallState{}
+// diffBase is the commit this call's worktree must be diffed against: the
+// base projected onto the view when the snapshot was built, else the run's
+// pinned HEAD for a legacy journal. Reading it from the view keeps the diff
+// on the same journal frame as the snapshot, so a live resume's newer attempt
+// can never swap the base out from under a resolved call.
+func (c *callView) diffBase(fallback string) string {
+	if c.baseSHA != "" {
+		return c.baseSHA
 	}
-	for _, cs := range states {
-		if cs.Key == c.Key && cs.Attempt == c.Attempt {
-			return cs
-		}
-	}
-	return engine.CallState{}
+	return fallback
 }
 
 // logsDiff prints the call's worktree diff against base (the call's own base

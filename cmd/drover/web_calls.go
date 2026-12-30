@@ -645,7 +645,7 @@ func (s *webServer) handleDiff(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusNotFound, fmt.Sprintf("call %s has no worktree; nothing to diff", c.Path))
 		return
 	}
-	base := callBaseSHA(callStateOf(wr.dir, c), m.Pin.Head)
+	base := c.diffBase(m.Pin.Head)
 	diff, err := checkout.DiffTracked(r.Context(), wt, base)
 	if err != nil {
 		respondErr(w, http.StatusBadGateway, err.Error())
