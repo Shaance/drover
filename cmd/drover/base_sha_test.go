@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -204,8 +205,10 @@ func TestLandMixedBaseDrift(t *testing.T) {
 			args: []string{"--json"}, a: "", b: "side", refuse: "diverged"},
 		{name: "diverged packet base composes under --allow-drift", wantDrift: "diverged-allowed",
 			args: []string{"--allow-drift", "--json"}, a: "", b: "side"},
+		// The packet AT the target's head comes first so ResolveTarget sees no
+		// drift and the later strict-ancestor packet is what promotes it.
 		{name: "strict ancestor packet base reports fast-forward", wantDrift: "fast-forward",
-			args: []string{"--json"}, a: "A", b: ""},
+			args: []string{"--json"}, a: "", b: "A"},
 		{name: "target holding every packet base is not refused for a pin beyond it", wantDrift: "fast-forward",
 			args: []string{"--into", "at-b", "--json"}, a: "A", b: "B", pinBeyondTarget: true},
 	} {
@@ -258,6 +261,74 @@ func TestLandMixedBaseDrift(t *testing.T) {
 			}
 			if out.Drift != tc.wantDrift {
 				t.Errorf("drift = %q, want %q", out.Drift, tc.wantDrift)
+			}
+		})
+	}
+}
+
+// TestLandCreateBranchMixedBases: `--into <missing> --create-branch` seeds the
+// new branch from the packets' own bases without depending on --packet order.
+// With an ancestor/descendant pair the descendant is the only correct parent,
+// so listing the ancestor first must land exactly like listing it last; with
+// genuinely incomparable bases the landing refuses instead of silently
+// inheriting whichever packet came first.
+func TestLandCreateBranchMixedBases(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		// a, b are the packet bases: "A" is an ancestor of "B", "side" forked
+		// from A and diverged from B.
+		a, b   string
+		refuse string
+	}{
+		{name: "ancestor/descendant pair lands on the descendant base"},
+		{name: "incomparable bases refuse", a: "B", b: "side", refuse: "incomparable bases"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			for _, order := range [][2]string{{"alpha", "beta"}, {"beta", "alpha"}} {
+				e := newCLIEnv(t, herdertest.Scenario{})
+				baseA, headB, sideD := landForkedRepo(t, e)
+				resolve := map[string]string{"A": baseA, "B": headB, "side": sideD}
+				baseOf := map[string]string{"alpha": "A", "beta": "B"}
+				if tc.a != "" {
+					baseOf = map[string]string{"alpha": tc.a, "beta": tc.b}
+				}
+				packet := func(id, file string) fakePacket {
+					return fakePacket{id: id, base: resolve[baseOf[id]], checks: []string{"true"},
+						setup: func(t *testing.T, wt string) { writeFile(t, filepath.Join(wt, file), "x\n") }}
+				}
+				runID := "land-mixed-" + order[0] + "-" + order[1]
+				fabricateLandRun(t, e, runID, []fakePacket{packet("alpha", "alpha.txt"), packet("beta", "beta.txt")})
+				stdout, stderr, code := e.run("land", runID, "--into", "feature-"+order[0], "--create-branch",
+					"--commit", "--packet", order[0], "--packet", order[1])
+				if tc.refuse != "" {
+					if code != 1 || !strings.Contains(stderr, tc.refuse) {
+						t.Fatalf("order %v: exit %d stderr %q, want exit 1 refusing %q", order, code, stderr, tc.refuse)
+					}
+					continue
+				}
+				if code != 0 {
+					t.Fatalf("order %v: land exit %d\n%s\n%s", order, code, stdout, stderr)
+				}
+				// The new branch sits on the descendant base B, carries both
+				// packets' changes, and leaves the checked-out branch alone.
+				target := "refs/heads/feature-" + order[0]
+				if anc, err := checkout.IsAncestor(context.Background(), e.repo, headB, target); err != nil || !anc {
+					t.Errorf("order %v: %s is not seeded at the descendant base %s (ancestor %v, err %v); the branch was created from the ancestor base instead",
+						order, target, headB, anc, err)
+				}
+				tree := git(t, e.repo, "ls-tree", "--name-only", target)
+				for _, f := range []string{"alpha.txt", "beta.txt", "later.txt"} {
+					if !strings.Contains(tree, f+"\n") {
+						t.Errorf("order %v: %s missing %s; tree:\n%s", order, target, f, tree)
+					}
+				}
+				if got := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD")); got != headB {
+					t.Errorf("order %v: checked-out branch moved: %s, want %s", order, got, headB)
+				}
 			}
 		})
 	}

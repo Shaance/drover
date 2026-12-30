@@ -145,28 +145,33 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	}
 	o.packetMsg = readPacketCommitMessages(runDir)
 	// Every diff, snapshot and merge-base below uses the packet's own base
-	// commit. The target's ancestry is checked against the first packet's own
-	// base, never the run's pinned HEAD, which no packet need have been cut
-	// from: a target holding every packet base as an ancestor is then never
-	// refused for the pin's sake. The reported base stays the one the whole
-	// selection started from: the shared base when all packets agree, else
-	// the pinned HEAD.
+	// commit. The target's ancestry is checked against the packets' own bases,
+	// never the run's pinned HEAD, which no packet need have been cut from: a
+	// target holding every packet base as an ancestor is then never refused
+	// for the pin's sake. The reported base stays the one the whole selection
+	// started from: the shared base when all packets agree, else the pinned
+	// HEAD.
 	base := sharedPacketBase(todo, m.Pin.Head)
 	for _, p := range todo {
 		if err := checkout.PreflightWorktree(ctx, p.id, p.worktree, p.baseSHA, p.files); err != nil {
 			return fail(stderr, 1, "land: %v", err)
 		}
 	}
-	resolveBase := todo[0].baseSHA
+	resolveBase, err := resolveLandBase(ctx, m.Repo, todo, o.into, o.createBranch)
+	if err != nil {
+		return fail(stderr, 1, "land: %v", err)
+	}
 	target, err := checkout.ResolveTarget(ctx, m.Repo, resolveBase, o.into, o.commit, o.squash, o.createBranch, o.allowDrift)
 	if err != nil {
 		return fail(stderr, 1, "land: %v", err)
 	}
-	// ResolveTarget checked the first base's ancestry; every other packet gets
-	// the same fail-closed rule, and target.Drift keeps the weakest guarantee
-	// any of them had (none < fast-forward < diverged-allowed), so no packet
-	// composes a 3-way from a base outside the target's history and the
-	// reported drift matches what the landing actually did.
+	// ResolveTarget checked resolveBase's ancestry; every packet whose own base
+	// differs from it gets the same fail-closed rule, and target.Drift keeps
+	// the weakest guarantee any of them had (none < fast-forward <
+	// diverged-allowed), so no packet composes a 3-way from a base outside the
+	// target's history and the reported drift matches what the landing
+	// actually did. The checks are order-independent: each one compares a
+	// packet base with the fixed target.Head and only ever weakens Drift.
 	driftBase := resolveBase
 	for _, p := range todo {
 		if p.baseSHA == resolveBase {

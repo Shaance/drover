@@ -104,6 +104,55 @@ func sharedPacketBase(todo []landPacket, fallback string) string {
 	return base
 }
 
+// resolveLandBase returns the base ResolveTarget validates the target against
+// and, for a missing --into branch, the commit it seeds that branch at. Using
+// one packet's base would make the landing depend on --packet order, so the
+// whole selection decides: a shared base is used as is, a unique tip every
+// other packet base is an ancestor of is preferred instead, and genuinely
+// incomparable bases refuse to seed a new branch rather than inherit whichever
+// packet happened to be listed first.
+func resolveLandBase(ctx context.Context, repo string, todo []landPacket, into string, createBranch bool) (string, error) {
+	var uniq []string
+	for _, p := range todo {
+		if !slices.Contains(uniq, p.baseSHA) {
+			uniq = append(uniq, p.baseSHA)
+		}
+	}
+	if len(uniq) == 1 {
+		return uniq[0], nil
+	}
+	for _, tip := range uniq {
+		anc := true
+		for _, other := range uniq {
+			if other == tip {
+				continue
+			}
+			ok, err := checkout.IsAncestor(ctx, repo, other, tip)
+			if err != nil {
+				return "", err
+			}
+			if !ok {
+				anc = false
+				break
+			}
+		}
+		if anc {
+			return tip, nil
+		}
+	}
+	// An existing target is checked per packet below against its fixed head, so
+	// any base is safe there; only a branch created here would inherit an
+	// arbitrary ordering-dependent parent.
+	if into != "" && createBranch {
+		if _, exists, err := checkout.RefOID(ctx, repo, into); err != nil {
+			return "", err
+		} else if !exists {
+			return "", fmt.Errorf("mixed packets have incomparable bases; create branch %s explicitly before landing", into)
+		}
+	}
+	return todo[0].baseSHA, nil
+}
+
 func packetID(cs engine.CallState) string {
 	if cs.Label != "" {
 		return cs.Label
