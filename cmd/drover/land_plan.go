@@ -502,7 +502,7 @@ func isShipRun(scriptName string, ship []shipResultPacket, states []engine.CallS
 		return true
 	}
 	for _, cs := range states {
-		if cs.Phase == "recheck" {
+		if cs.Kind != engine.CallKindDirect && cs.Phase == "recheck" {
 			return true
 		}
 	}

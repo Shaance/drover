@@ -471,6 +471,51 @@ func TestLandReverifiedWaveReviewAutoLands(t *testing.T) {
 	}
 }
 
+// TestLandReverifiedDirectRecheckPhaseAutoLands: the journaled "recheck" phase
+// is a ship signal only for a review call. A wave.star direct packet whose
+// operator-defined phase happens to be "recheck" is still a plain direct
+// packet, so it auto-lands once reverified instead of demanding --packet.
+func TestLandReverifiedDirectRecheckPhaseAutoLands(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	packets := []fakePacket{{id: "p1", phase: "recheck", status: "verify_failed", checks: []string{"true"},
+		setup: func(t *testing.T, wt string) {
+			writeFile(t, filepath.Join(wt, "file.txt"), "p1\n")
+		}}}
+	runDir, base, _ := fabricateLandRun(t, e, "reverify-direct-recheck", packets)
+	m, err := readMeta(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Status, m.ScriptName = "ok", "wave.star"
+	if err := writeMeta(runDir, m); err != nil {
+		t.Fatal(err)
+	}
+	states, err := engine.ReadState(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cs engine.CallState
+	for _, s := range states {
+		if s.Kind == engine.CallKindDirect {
+			cs = s
+		}
+	}
+	if cs.Phase != "recheck" || cs.Kind != engine.CallKindDirect {
+		t.Fatalf("fabricated call = kind %q phase %q, want the direct packet with phase recheck", cs.Kind, cs.Phase)
+	}
+	if err := writeReverify(runDir, []reverifyRecord{reverifyRecordFor(t, cs, base, []string{"file.txt"})}); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := e.run("land", "reverify-direct-recheck", "--commit"); code != 0 {
+		t.Fatalf("auto land exit %d, want the direct recheck-phase packet to auto-land\n%s", code, stderr)
+	}
+	if data, _ := os.ReadFile(filepath.Join(e.repo, "file.txt")); string(data) != "p1\n" {
+		t.Errorf("file.txt = %q after land", data)
+	}
+}
+
 // TestLandShipGateReadyAutoLands: the same reverified ship packet auto-lands
 // once ship's own result.json records status "ready" for its exact receipt,
 // so the gate permits the verdict it trusts and refuses only the ones it does
@@ -691,6 +736,49 @@ func TestReverifyFailureClearsStaleReceipt(t *testing.T) {
 	if len(recs) != 1 || recs[0].CallPath != other.CallPath {
 		t.Fatalf("reverify.json after the failing reverify = %+v, want only the unrelated call's record", recs)
 	}
+}
+
+// TestReverifyInFlightClearsStaleReceipt: the stale passing receipt for the
+// exact 4-tuple is dropped BEFORE herder verify is invoked, under the run lock
+// reverify already holds, so a verify still blocked in flight — and therefore
+// also one killed mid-flight by SIGKILL, where no post-verify cleanup can run
+// at all — has already made the superseded receipt ineligible for drover land.
+func TestReverifyInFlightClearsStaleReceipt(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	runID := reverifyScopeFailedRun(t, e)
+	runDir := runDirPath(e.stateDir, runID)
+	if _, stderr, code := e.run("reverify", runID, "--packet", "p1", "--add-path", "extra/"); code != 0 {
+		t.Fatalf("passing reverify exit %d\n%s", code, stderr)
+	}
+	if recs, err := readReverify(runDir); err != nil || len(recs) != 1 {
+		t.Fatalf("reverify.json = %v (err %v), want the one passing record", recs, err)
+	}
+	// The next verify blocks on a FIFO nobody releases, so the drover child is
+	// alive and its verify is in flight while the receipt is inspected.
+	fifo := herdertest.Mkfifo(t, t.TempDir(), "verify-gate")
+	e.scenario = herdertest.WriteScenario(t, t.TempDir(), herdertest.Scenario{
+		Rules: []herdertest.Rule{{Cmd: "verify", Fifo: fifo}},
+	})
+	before := e.logCount("verify")
+	child := e.startChild("reverify", runID, "--packet", "p1", "--add-path", "extra/", "--verify-deadline", "20s")
+	// The stub logs its invocation before blocking, so a new verify log entry
+	// proves the in-flight verify: the clear has already happened.
+	e.waitLogAtLeast("verify", before+1)
+	recs, err := readReverify(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 0 {
+		t.Fatalf("reverify.json while the verify is still in flight = %+v, want the stale passing receipt already dropped", recs)
+	}
+	select {
+	case <-child.done:
+		t.Fatalf("reverify exited (code %d) while the verify was still blocked on the FIFO gate", exitCodeOf(child.err))
+	default:
+	}
+	child.kill(t)
 }
 
 // TestReverifyTimeoutClearsStaleReceipt: a reverify killed at its verify

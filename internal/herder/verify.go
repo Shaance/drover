@@ -574,9 +574,9 @@ func (b *Backend) Reverify(ctx context.Context, runID string, spec engine.Direct
 	for _, g := range spec.IgnoreGlobs() {
 		verifyArgs = append(verifyArgs, "--ignore-glob", g)
 	}
-	// --timeout mirrors the drover-side deadline so herder records a timed
-	// out verification itself instead of only being killed by runVerifyProcess.
-	verifyArgs = append(verifyArgs, "--timeout", waitSeconds(b.verifyDeadline()))
+	// NO --timeout flag, exactly like verifyDirect: runVerifyProcess already
+	// bounds the verify by b.verifyDeadline() and kills its process group, so
+	// a second herder-side timeout only duplicates that bound.
 	// NO --repo flag, exactly like verifyDirect: herder verify's --repo
 	// declares requires = "accept_with", so the reply's data.run.source_repo
 	// is the real guard and runVerifyProcess bounds the deadline.

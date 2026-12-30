@@ -150,19 +150,16 @@ func cmdReverify(args []string, stdout, stderr io.Writer) int {
 		Bin: bin, Repo: m.Repo, StateDir: m.HerderStateDir, RunID: m.RunID, RunDir: runDir,
 		ExpectedHead: m.Pin.Head, VerifyCap: 1, VerifyDeadline: verifyDeadline, BootID: bootID,
 	}, func(ctx context.Context) error { return checkout.Verify(ctx, m.Repo, m.Pin) })
-	worktree, receipt, passed, err := backend.Reverify(ctx, cs.RunRef, spec)
-	// A reverify that errored or did not pass has just failed to certify this
-	// call, so an older passing receipt for its exact 4-tuple must not stay
-	// eligible for drover land. With no prior record nothing is written: the
-	// sidecar is never created by a reverify that certified nothing.
-	if err != nil || !passed {
-		if cerr := clearReverifyRecord(runDir, keyOfCall(cs)); cerr != nil {
-			if err != nil {
-				return fail(stderr, 1, "reverify: %v (and clearing the stale reverify.json record: %v)", err, cerr)
-			}
-			return fail(stderr, 1, "reverify: clearing stale reverify.json record: %v", cerr)
-		}
+	// The stale passing receipt for this exact 4-tuple is dropped BEFORE the
+	// backend runs, under the run lock this command already holds: the receipt
+	// it supersedes is no longer eligible for drover land from the moment the
+	// verify starts, so a failure, a deadline kill, a mid-flight SIGKILL and a
+	// fresh pass all leave one authoritative answer. With no prior record this
+	// is a no-op that creates no reverify.json.
+	if err := clearReverifyRecord(runDir, keyOfCall(cs)); err != nil {
+		return fail(stderr, 1, "reverify: clearing stale reverify.json record: %v", err)
 	}
+	worktree, receipt, passed, err := backend.Reverify(ctx, cs.RunRef, spec)
 	if err != nil {
 		return fail(stderr, 1, "reverify: %v", err)
 	}
