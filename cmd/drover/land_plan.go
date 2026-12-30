@@ -212,6 +212,25 @@ func selectPackets(runDir, metaStatus string, states []engine.CallState, landed 
 		}
 	}
 	heads := headlineDirect(states)
+	// The post-run reverify sidecar promotes a failed direct packet to ok
+	// before any selection rule runs, so both automatic and explicit landings
+	// see the same effective state. A running run is never reverified: its
+	// journal is still being written.
+	rev := map[reverifyKey]reverifyRecord{}
+	if metaStatus != "running" {
+		recs, err := readReverify(runDir)
+		if err != nil {
+			return nil, err
+		}
+		rev = reverifyIndex(recs)
+	}
+	reverified := map[string]bool{}
+	for i := range heads {
+		if eff, ok := effectiveDirectState(heads[i], fallbackBase, rev); ok {
+			heads[i] = eff
+			reverified[heads[i].Path] = true
+		}
+	}
 	byLabel := map[string]engine.CallState{}
 	for _, cs := range heads {
 		id := packetID(cs)
@@ -268,6 +287,14 @@ func selectPackets(runDir, metaStatus string, states []engine.CallState, landed 
 			if superseded[cs.Path] {
 				skipped = append(skipped, packetID(cs))
 				continue
+			}
+			// A reverified packet is never auto-landed while ship's own
+			// result.json still says blocked (e.g. implement_failed was never
+			// reviewed by the council): the operator must pass --packet.
+			if reverified[cs.Path] {
+				if err := reverifyShipGate(runDir, metaStatus, cs); err != nil {
+					return nil, err
+				}
 			}
 			chosen = append(chosen, cs)
 		}
@@ -382,6 +409,47 @@ func shipResultSupersession(runDir, metaStatus string, heads []engine.CallState,
 		}
 	}
 	return superseded, origOf, nil
+}
+
+// reverifyShipGate refuses to AUTO-select a reverified packet that ship's
+// authoritative result.json still records as blocked (status != "ready", e.g.
+// implement_failed was never reviewed by the council). The reverify receipt
+// proves the worktree verifies; it does not substitute for the review gate.
+// Explicit --packet selection is the operator's override and skips this check.
+func reverifyShipGate(runDir, metaStatus string, cs engine.CallState) error {
+	if runDir == "" || metaStatus != "ok" || cs.RunRef == "" {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(runDir, "result.json"))
+	if err != nil {
+		return nil
+	}
+	var res struct {
+		Ready   []string `json:"ready"`
+		Blocked []string `json:"blocked"`
+		Packets []struct {
+			ID             string `json:"id"`
+			Status         string `json:"status"`
+			InitialReceipt struct {
+				RunID string `json:"run_id"`
+			} `json:"initial_receipt"`
+			FinalReceipt struct {
+				RunID string `json:"run_id"`
+			} `json:"final_receipt"`
+		} `json:"packets"`
+	}
+	if json.Unmarshal(data, &res) != nil || (res.Ready == nil && res.Blocked == nil) || len(res.Packets) == 0 {
+		return nil
+	}
+	for _, p := range res.Packets {
+		if p.Status == "ready" {
+			continue
+		}
+		if p.InitialReceipt.RunID == cs.RunRef || p.FinalReceipt.RunID == cs.RunRef {
+			return fmt.Errorf("packet %s is blocked in ship (status %q); pass --packet explicitly to land it", p.ID, p.Status)
+		}
+	}
+	return nil
 }
 
 // landPlan is the immutable composition result.

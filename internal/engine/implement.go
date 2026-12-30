@@ -56,7 +56,8 @@ func stringList(v starlark.Value, what string) ([]string, error) {
 // checkRelPath validates one implement() path with herder's path rules:
 // relative, no leading slash, no glob metacharacter, and no empty, "." or
 // ".." segment, so a writer can never escape its worktree or address an
-// ambiguous path. A single trailing "/" on a directory path is allowed and
+// ambiguous path. A ".git" segment is refused too: git metadata is never an
+// authorized path. A single trailing "/" on a directory path is allowed and
 // normalized away by normRelPath; a doubled one still leaves an empty
 // segment and is refused.
 func checkRelPath(p string) error {
@@ -75,6 +76,8 @@ func checkRelPath(p string) error {
 			return fmt.Errorf("path %q has an empty segment", p)
 		case ".", "..":
 			return fmt.Errorf("path %q contains %q", p, seg)
+		case ".git":
+			return fmt.Errorf("path %q addresses git metadata (%q); refusing", p, seg)
 		}
 	}
 	return nil
@@ -84,6 +87,16 @@ func checkRelPath(p string) error {
 // directory path, so "pkg/slug/" is stored and dispatched as "pkg/slug".
 func normRelPath(p string) string {
 	return strings.TrimSuffix(p, "/")
+}
+
+// NormalizeRelPath validates and normalizes one relative path prefix with
+// implement()'s own rules, for callers outside the engine that must reject a
+// bad path (or add one to a spec) before any executor work.
+func NormalizeRelPath(p string) (string, error) {
+	if err := checkRelPath(p); err != nil {
+		return "", err
+	}
+	return normRelPath(p), nil
 }
 
 // unpackImplementArgs validates one implement() call's Starlark-level
