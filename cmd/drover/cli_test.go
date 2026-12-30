@@ -2153,3 +2153,163 @@ func TestCLIInfraRetryEndToEnd(t *testing.T) {
 		t.Errorf("meta version = %v, want 5", got)
 	}
 }
+
+// TestRunCheckPreflight: --check validates the script, args and routes
+// without creating a run directory. A script with a validate() hook runs the
+// hook; a validate() that calls a side-effecting builtin fails; a bad route
+// fails; a passing check exits 0 and leaves drover ls untouched.
+func TestRunCheckPreflight(t *testing.T) {
+	t.Parallel()
+
+	t.Run("passing check creates no run directory", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+		script := e.writeScript("one.star", oneAgentScript)
+		stdout, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--check")
+		if code != 0 {
+			t.Fatalf("check exit %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+		}
+		if !strings.Contains(stdout, "ok:") {
+			t.Errorf("stdout = %q, want an ok summary", stdout)
+		}
+		if n := len(e.runs()); n != 0 {
+			t.Errorf("runs = %d, want 0 (--check creates no run directory)", n)
+		}
+	})
+
+	t.Run("validate hook runs and its summary prints", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+		script := e.writeScript("hook.star", `def validate():
+    return {"summary": "preflight ok", "models": ["m"]}
+
+def main():
+    return agent("hello", model="m")
+`)
+		stdout, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--check")
+		if code != 0 {
+			t.Fatalf("check exit %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+		}
+		if !strings.Contains(stdout, "preflight ok") {
+			t.Errorf("stdout = %q, want the validate() summary", stdout)
+		}
+		if n := len(e.runs()); n != 0 {
+			t.Errorf("runs = %d, want 0", n)
+		}
+	})
+
+	t.Run("validate hook calling agent is refused", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+		script := e.writeScript("bad.star", `def validate():
+    return agent("nope", model="m")
+
+def main():
+    return None
+`)
+		_, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--check")
+		if code == 0 {
+			t.Fatal("check exit 0, want failure for a side-effecting validate()")
+		}
+		if !strings.Contains(stderr, "refused") {
+			t.Errorf("stderr = %q, want a refusal naming the builtin", stderr)
+		}
+		if n := len(e.runs()); n != 0 {
+			t.Errorf("runs = %d, want 0", n)
+		}
+	})
+
+	t.Run("bad route fails the check", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+		script := e.writeScript("one.star", oneAgentScript)
+		_, _, code := e.run("run", script, "--repo", e.repo, "--check")
+		if code == 0 {
+			t.Fatal("check exit 0, want failure for an unresolvable model")
+		}
+		if n := len(e.runs()); n != 0 {
+			t.Errorf("runs = %d, want 0", n)
+		}
+	})
+
+	t.Run("validate hook returning an unknown model fails", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+		script := e.writeScript("badmodel.star", `def validate():
+    return {"models": ["nonexistent"]}
+
+def main():
+    return None
+`)
+		_, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--check")
+		if code == 0 {
+			t.Fatal("check exit 0, want failure for an unknown model in validate()")
+		}
+		if !strings.Contains(stderr, "nonexistent") {
+			t.Errorf("stderr = %q, want it to name the unknown model", stderr)
+		}
+	})
+
+	t.Run("json output is structured", func(t *testing.T) {
+		e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+		script := e.writeScript("one.star", oneAgentScript)
+		stdout, _, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--check", "--json")
+		if code != 0 {
+			t.Fatalf("check exit %d, want 0", code)
+		}
+		if !strings.Contains(stdout, `"ok":true`) {
+			t.Errorf("stdout = %q, want structured JSON with ok:true", stdout)
+		}
+	})
+}
+
+// TestRunBuiltinHelpAppendsWorkflowContract: `drover run ship --help` prints
+// the generic run help followed by the built-in workflow's header contract.
+func TestRunBuiltinHelpAppendsWorkflowContract(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	stdout, _, code := e.run("run", "ship", "--help")
+	if code != 0 {
+		t.Fatalf("help exit %d, want 0", code)
+	}
+	if !strings.Contains(stdout, "Usage:") && !strings.Contains(stdout, "usage:") {
+		t.Errorf("stdout missing generic run help:\n%s", stdout)
+	}
+	// The ship workflow's header contract must appear after the generic help.
+	if !strings.Contains(stdout, "ship") {
+		t.Errorf("stdout missing the workflow name:\n%s", stdout)
+	}
+}
+
+// TestStatusCompactFlag: --compact forces the compact single-line format on
+// a piped non-TTY buffer, and refuses to combine with --verbose or --json.
+func TestStatusCompactFlag(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitRule()}})
+	script := e.writeScript("one.star", oneAgentScript)
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:m1", "--no-retry"); code != 0 {
+		t.Fatalf("run exit %d\n%s", code, stderr)
+	}
+	runID := e.runs()[0]
+
+	// --compact on a piped (non-TTY) buffer renders compact labels without
+	// raw 64-char request IDs.
+	stdout, _, code := e.run("status", runID, "--compact")
+	if code != 0 {
+		t.Fatalf("status --compact exit %d, want 0", code)
+	}
+	if strings.Contains(stdout, "routes:") {
+		t.Errorf("compact output carries the routes wall:\n%s", stdout)
+	}
+
+	// --compact refuses --verbose and --json.
+	for _, args := range [][]string{
+		{"status", runID, "--compact", "--verbose"},
+		{"status", runID, "--compact", "--json"},
+	} {
+		_, stderr, code := e.run(args...)
+		if code != 2 {
+			t.Errorf("%v: exit %d, want 2", args, code)
+		}
+		if !strings.Contains(stderr, "--compact") {
+			t.Errorf("%v: stderr %q, want it to name --compact", args, stderr)
+		}
+	}
+}

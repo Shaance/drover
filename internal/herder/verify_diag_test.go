@@ -487,3 +487,45 @@ func runGit(t *testing.T, dir string, args ...string) string {
 	}
 	return strings.TrimSpace(string(out))
 }
+
+// TestReceiptOfBoundedFailingOutput: passing checks keep Output empty (their
+// JSON stays byte-identical); failing checks carry the last 1 KiB of trimmed
+// output, cut on a UTF-8 rune boundary.
+func TestReceiptOfBoundedFailingOutput(t *testing.T) {
+	t.Parallel()
+
+	exit0, exit1 := 0, 1
+	big := strings.Repeat("x", 2000) + "TAIL"
+	v := verification{
+		Verdict: "fail",
+		Checks: []verifyCheck{
+			{Command: scopeCheckCommand, ExitCode: &exit0},
+			{Command: evidenceCheckCommand, ExitCode: &exit0},
+			{Command: "go build ./...", ExitCode: &exit0, Output: "all good"},
+			{Command: "go test ./...", ExitCode: &exit1, Output: "  " + big + "  "},
+		},
+	}
+	r := receiptOf(v)
+	if len(r.Checks) != 2 {
+		t.Fatalf("checks = %d, want 2 user checks", len(r.Checks))
+	}
+	if r.Checks[0].Output != "" {
+		t.Errorf("passing check Output = %q, want empty", r.Checks[0].Output)
+	}
+	got := r.Checks[1].Output
+	if len(got) > checkOutputCap {
+		t.Errorf("failing check Output len = %d, want <= %d", len(got), checkOutputCap)
+	}
+	if !strings.HasSuffix(got, "TAIL") {
+		t.Errorf("failing check Output = %q..., want suffix TAIL", got[:min(len(got), 40)])
+	}
+	if strings.HasPrefix(got, " ") {
+		t.Errorf("failing check Output not trimmed: %q", got[:20])
+	}
+	// A short failing output passes through trimmed and uncut.
+	v.Checks[3].Output = "  short failure  "
+	r = receiptOf(v)
+	if r.Checks[1].Output != "short failure" {
+		t.Errorf("short failing Output = %q, want %q", r.Checks[1].Output, "short failure")
+	}
+}

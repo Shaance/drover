@@ -28,6 +28,12 @@ type dispatchLine struct {
 	// Kind is the call kind ("direct" for implement()); empty for review
 	// calls, so v0 journals keep byte-identical dispatch lines.
 	Kind CallKind `json:"kind,omitempty"`
+	// ChosenAlias is the fallback alias the attempt actually dispatched
+	// under when spillover fired; empty when the primary alias was used, so
+	// non-spilled journals stay byte-identical. Route already carries the
+	// chosen route; ChosenAlias names the alias it was resolved from, so a
+	// re-attached attempt cools the fallback pool that actually 429'd.
+	ChosenAlias string `json:"chosen_alias,omitempty"`
 }
 
 type settleLine struct {
@@ -140,7 +146,7 @@ func (ks keyState) settled() bool {
 func (ks keyState) callState(key string) CallState {
 	cs := CallState{Key: key, Dispatched: ks.dispAt, Settled: ks.settAt,
 		Label: ks.disp.Label, Phase: ks.disp.Phase, Route: routeFromJSON(ks.disp.Route),
-		Kind: ks.disp.Kind}
+		Kind: ks.disp.Kind, ChosenAlias: ks.disp.ChosenAlias}
 	if ks.settled() {
 		cs.Path, cs.Attempt = ks.sett.Path, ks.sett.Attempt
 		cs.Status, cs.RunRef = ks.sett.Status, ks.sett.RunRef

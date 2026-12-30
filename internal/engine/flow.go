@@ -134,7 +134,14 @@ func (h *host) pipeline(t *starlark.Thread, b *starlark.Builtin, args starlark.T
 		}
 	}
 	base := ts(t).next("pipeline")
+	// Each pipeline() frame gets its own path-reservation scope, parented on
+	// the enclosing frame's scope: sibling implement() calls across pipeline
+	// items must keep disjoint paths unless one passes allow_overlap, exactly
+	// like parallel() siblings. Child threads inherit their parent's scope
+	// everywhere else (nested flows), so the guard follows the frame.
+	scope := newPathScope(ts(t).scope)
 	res, err := h.fanout(t, base, items.Len(), func(i int, ct *starlark.Thread) (starlark.Value, error) {
+		ts(ct).scope = scope
 		item, idx := items.Index(i), starlark.MakeInt(i)
 		v, err := h.runStage(ct, stages[0], starlark.Tuple{item, idx}, 0)
 		if err != nil {

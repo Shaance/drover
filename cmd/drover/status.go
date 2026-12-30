@@ -42,6 +42,14 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	all := cli.All
 	jsonOut := cli.JSON
 	verbose := cli.Verbose
+	compact := cli.Compact
+
+	// --compact refuses to combine with --verbose or --json: the compact view
+	// is a human format, and combining it with a machine format would
+	// silently drop information the caller asked for.
+	if compact && (verbose || jsonOut) {
+		return fail(stderr, 2, "--compact cannot be combined with --verbose or --json")
+	}
 
 	// Explicit run ID: zoom into that single run, exactly as before.
 	if cli.Run != nil {
@@ -61,7 +69,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		if watch {
 			return watchStatusV(res.dir, res.id, interval, all, jsonOut, verbose, stdout, stderr)
 		}
-		return renderOneRun(res.dir, res.id, res.repo, all, jsonOut, verbose, stdout, stderr)
+		return renderOneRun(res.dir, res.id, res.repo, all, jsonOut, verbose, compact, stdout, stderr)
 	}
 
 	// No run argument with --json: resolve one run with the caller's repo
@@ -79,7 +87,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 			}
 			return watchStatusV(res.dir, res.id, interval, all, true, verbose, stdout, stderr)
 		}
-		return renderOneRun(res.dir, res.id, res.repo, all, true, verbose, stdout, stderr)
+		return renderOneRun(res.dir, res.id, res.repo, all, true, verbose, compact, stdout, stderr)
 	}
 
 	// No run argument, human output: the multi-run matrix.
@@ -109,18 +117,19 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		if watch {
 			return watchMultiRun(stateDir, cli.Repo, live, interval, all, verbose, stdout, stderr)
 		}
-		return renderOneRun(dir, row.RunID, repo, all, false, verbose, stdout, stderr)
+		return renderOneRun(dir, row.RunID, repo, all, false, verbose, compact, stdout, stderr)
 	default:
 		if watch {
 			return watchMultiRun(stateDir, cli.Repo, live, interval, all, verbose, stdout, stderr)
 		}
-		return renderMultiRun(stateDir, live, all, verbose, stdout, stderr)
+		return renderMultiRun(stateDir, live, all, verbose, compact, stdout, stderr)
 	}
 }
 
 // renderOneRun builds and renders a single run's snapshot, the shared path
-// for the explicit-run and one-live-run cases.
-func renderOneRun(dir, id, repo string, all, jsonOut, verbose bool, stdout, stderr io.Writer) int {
+// for the explicit-run and one-live-run cases. forceCompact renders through
+// the compact path even when stdout is not a TTY (--compact).
+func renderOneRun(dir, id, repo string, all, jsonOut, verbose, forceCompact bool, stdout, stderr io.Writer) int {
 	if repo != "" {
 		w := stdout
 		if jsonOut {
@@ -140,15 +149,16 @@ func renderOneRun(dir, id, repo string, all, jsonOut, verbose bool, stdout, stde
 		}
 		return 0
 	}
-	fmt.Fprint(stdout, renderText(s, renderOpts{All: all, Compact: isTTY(stdout) && !verbose}, time.Now()))
+	compact := forceCompact || (isTTY(stdout) && !verbose)
+	fmt.Fprint(stdout, renderText(s, renderOpts{All: all, Compact: compact}, time.Now()))
 	return 0
 }
 
 // renderMultiRun renders every live run stacked under an "<N> live runs"
 // header, newest first, each block tagged with its repo basename.
-func renderMultiRun(stateDir string, live []runRow, all, verbose bool, stdout, stderr io.Writer) int {
+func renderMultiRun(stateDir string, live []runRow, all, verbose, forceCompact bool, stdout, stderr io.Writer) int {
 	now := time.Now()
-	compact := isTTY(stdout) && !verbose
+	compact := forceCompact || (isTTY(stdout) && !verbose)
 	fmt.Fprintf(stdout, "%d live runs\n", len(live))
 	for _, row := range live {
 		s, err := buildSnapshot(runDirPath(stateDir, row.RunID), row.RunID, now, false)

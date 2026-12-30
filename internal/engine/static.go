@@ -67,6 +67,56 @@ func ScriptUsesImplement(script []byte, modules map[string][]byte) bool {
 	return false
 }
 
+// ScriptUsesAllowFallback reports whether the root script or any resolved
+// module passes allow_fallback=True to agent() or implement(), so a caller
+// can gate the v6 fallback-spillover metaVersion on the script's actual call
+// surface. Like ScriptUsesImplement, an unresolvable binding counts as no.
+func ScriptUsesAllowFallback(script []byte, modules map[string][]byte) bool {
+	if fileUsesKeyword(script, "script", isPredeclared, "allow_fallback") {
+		return true
+	}
+	for canonID, src := range modules {
+		if fileUsesKeyword(src, canonID, isModulePredeclared, "allow_fallback") {
+			return true
+		}
+	}
+	return false
+}
+
+// fileUsesKeyword compiles one file with its resolver surface and walks the
+// resolved AST for a call to agent() or implement() that passes the named
+// keyword option.
+func fileUsesKeyword(src []byte, filename string, predeclared func(string) bool, keyword string) bool {
+	file, _, err := starlark.SourceProgramOptions(&syntax.FileOptions{}, filename, src, predeclared)
+	if err != nil {
+		return false
+	}
+	found := false
+	syntax.Walk(file, func(n syntax.Node) bool {
+		call, ok := n.(*syntax.CallExpr)
+		if !ok {
+			return true
+		}
+		ident, ok := unparen(call.Fn).(*syntax.Ident)
+		if !ok {
+			return true
+		}
+		if flowBuiltin(ident) == "" {
+			return true
+		}
+		for _, a := range call.Args {
+			if bin, ok := a.(*syntax.BinaryExpr); ok && bin.Op == syntax.EQ {
+				if id, ok := bin.X.(*syntax.Ident); ok && id.Name == keyword {
+					found = true
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return found
+}
+
 // fileUsesImplement compiles one file with its resolver surface and walks the
 // resolved AST for an implement() call.
 func fileUsesImplement(src []byte, filename string, predeclared func(string) bool) bool {

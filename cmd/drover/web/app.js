@@ -485,7 +485,7 @@
               verdict: 'fail', scope_ok: false,
               changed_files: ['internal/engine/usage.go', 'internal/engine/usage_test.go', 'docs/notes.md'],
               out_of_scope: ['docs/notes.md'],
-              checks: [{ cmd: 'go vet ./...', exit_code: 0, passed: true }, { cmd: 'go test -race -count=1 ./internal/engine', exit_code: 1, passed: false }]
+              checks: [{ cmd: 'go vet ./...', exit_code: 0, passed: true }, { cmd: 'go test -race -count=1 ./internal/engine', exit_code: 1, passed: false, output: '--- FAIL: TestUsagePartialTotals (0.02s)\n    usage_test.go:88: expected TokensPartial=true\nFAIL\nFAIL\tgithub.com/Shaance/drover/internal/engine\t0.412s' }]
             },
             _tail: [
               { ts: '22:17:58', kind: 'tool', name: 'file_system.bash', summary: 'go test -race -count=1 ./internal/engine', detail: 'go test -race -count=1 ./internal/engine\n--- FAIL: TestUsagePartialTotals (0.02s)\n    usage_test.go:88: expected TokensPartial=true', status: 'error', duration_ms: 4180 },
@@ -1286,6 +1286,13 @@
     return c?.verify || c?._verify || null;
   }
 
+  // outputTail bounds a failing check's captured output to its last bytes so
+  // a huge log cannot flood the drawer; the full string stays in the JSON tab.
+  function outputTail(s, cap = 4000) {
+    const t = String(s ?? '');
+    return t.length > cap ? `…${t.slice(t.length - cap)}` : t;
+  }
+
   // verifyDiagHTML renders a verify_failed call's receipt as visible
   // diagnostics: the out-of-scope files (or the empty-scope verdict) and every
   // failing check with its exit badge. Shown on worker rows/cards and at the
@@ -1297,7 +1304,7 @@
     // A timeout is its own verdict: render the timeout callout, never an
     // "out of scope" inference from an absent diff.
     if (v.verdict === 'timeout') {
-      const err = c.error ? `<div class="vd-check"><span>${esc(c.error)}</span><span class="badge b-fail">timeout</span></div>` : '<div class="vd-check"><span>verification timed out</span><span class="badge b-fail">timeout</span></div>';
+      const err = c.error ? `<div class="vd-check"><span class="wrap-anywhere">${esc(c.error)}</span><span class="badge b-fail">timeout</span></div>` : '<div class="vd-check"><span class="wrap-anywhere">verification timed out</span><span class="badge b-fail">timeout</span></div>';
       return `<div class="vd-block ${variant === 'card' ? 'vd-card' : ''}">${err}</div>`;
     }
     const failed = (v.checks || []).filter((ch) => !ch.passed);
@@ -1306,12 +1313,21 @@
     const scope = oos.length
       ? `<div class="vd-scope"><span class="vd-label">Out of scope</span>${oos.map((f) => `<code>${esc(f)}</code>`).join('')}</div>`
       : !v.scope_ok
-        ? `<div class="vd-scope"><span class="vd-label">Scope check failed</span>${c.error ? `<span>${esc(c.error)}</span>` : ''}</div>`
+        ? `<div class="vd-scope"><span class="vd-label">Scope check failed</span>${c.error ? `<span class="wrap-anywhere">${esc(c.error)}</span>` : ''}</div>`
         : '';
     if (!scope && !failed.length) return '';
     const checks = failed.map((ch) => {
       const badge = ch.exit_code == null ? 'killed' : `exit ${ch.exit_code}`;
-      return `<div class="vd-check"><span>✗ ${esc(ch.cmd)}</span><span class="badge b-fail">${esc(badge)}</span></div>`;
+      // A failing check's captured output (additive CheckResult.output): the
+      // drawer gets a bounded, wrapped tail block; cards and rows get a
+      // one-line preview so the callout stays glanceable.
+      const out = typeof ch.output === 'string' ? ch.output.trim() : '';
+      const tail = out
+        ? variant === 'drawer'
+          ? `<pre class="vd-output">${esc(outputTail(out))}</pre>`
+          : `<div class="vd-output-line">${esc(oneLine(out, 160))}</div>`
+        : '';
+      return `<div class="vd-check"><span class="wrap-anywhere">✗ ${esc(ch.cmd)}</span><span class="badge b-fail">${esc(badge)}</span></div>${tail}`;
     }).join('');
     return `<div class="vd-block ${variant === 'card' ? 'vd-card' : ''}">${scope}${checks}</div>`;
   }
@@ -1325,6 +1341,10 @@
       : c.state === 'queued' ? 'waiting for open slot'
       : c._findings?.length ? `${c._findings.length} findings${c._findings.filter((f) => f.blocking).length ? ` · <strong style="color:var(--fail)">${c._findings.filter((f) => f.blocking).length} blocking</strong>` : ''}`
       : c.worktree ? 'worktree diff ready' : 'settled';
+    // The receipt's diag block already names the failing checks and scope, so
+    // the raw error callout only renders when no diag exists: side by side
+    // they would print the same failing command twice.
+    const diag = verifyDiagHTML(c);
     return `
       <button class="worker-card state-${esc(c.state)} ${sel ? 'selected' : ''}" type="button" data-open-call="${esc(c.key)}">
         <div class="wc-top">
@@ -1335,8 +1355,8 @@
           <span>${esc(c.route?.model || '')}${c.route?.effort ? ` · ${esc(c.route.effort)}` : ''}</span>
           <span style="font-weight:600;color:var(--ink)">${fmtDur(c.elapsed_s)}</span>
         </div>
-        ${c.error ? `<div class="wc-error">${esc(c.error)}</div>` : ''}
-        ${verifyDiagHTML(c)}
+        ${c.error && !diag ? `<div class="wc-error">${esc(c.error)}</div>` : ''}
+        ${diag}
         <div class="wc-bottom">
           <span class="wc-hb ${qw ? 'quiet-warn' : ''}">${hb}</span>
         </div>
@@ -1737,16 +1757,26 @@
       </details>`;
   }
 
+  // fmtActTs renders an event timestamp as a single-line HH:MM:SS: an ISO-8601
+  // instant keeps its full string for the title tooltip, and an already-short
+  // demo HH:MM:SS passes through untouched.
+  function fmtActTs(ts) {
+    const s = String(ts ?? '');
+    const m = s.match(/T(\d{2}:\d{2}:\d{2})/);
+    return m ? { short: m[1], full: s } : { short: s, full: s };
+  }
+
   // activityRowHTML is one crisp timeline line; the row is a button so
   // clicking toggles its detail panel without re-rendering the drawer.
   function activityRowHTML(ev, key) {
     const open = state.drawer.activityOpen.has(key);
     const hasDetail = Boolean(ev.detail) || ev.kind === 'think' || ev.kind === 'message';
     const badge = activityToolLabel(ev);
+    const ts = fmtActTs(ev.ts);
     return `
       <div class="act-row ${open ? 'open' : ''} kind-${esc(ev.kind)}" data-act-row="${esc(key)}">
         <button class="act-row-main" type="button" ${hasDetail ? `data-act-toggle="${esc(key)}" aria-expanded="${open}"` : 'disabled'}>
-          <span class="act-ts num">${esc(ev.ts)}</span>
+          <span class="act-ts num"${ts.short !== ts.full ? ` title="${esc(ts.full)}"` : ''}>${esc(ts.short)}</span>
           <span class="act-badge b-${esc(ev.kind)}">${esc(badge)}</span>
           <span class="act-sum">${esc(oneLine(ev.summary, 120))}</span>
           <span class="act-dur num">${esc(activityDuration(ev))}</span>
@@ -2140,7 +2170,7 @@
         </div>
         ${(verify.checks || []).map((ch) => `
           <div class="verify-check">
-            <span>${ch.passed ? '✓' : '✗'} ${esc(ch.cmd)}</span>
+            <span class="wrap-anywhere">${ch.passed ? '✓' : '✗'} ${esc(ch.cmd)}</span>
             <span class="badge ${ch.passed ? 'b-ok' : 'b-fail'}">exit ${ch.exit_code}</span>
           </div>`).join('')}
       </div>` : '';

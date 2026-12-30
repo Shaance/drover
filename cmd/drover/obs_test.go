@@ -548,6 +548,71 @@ func TestCompactRenderUnresolvedPreservesReqID(t *testing.T) {
 	}
 }
 
+// TestRenderCallLabelGlossNonTTY: non-TTY rows append the call's label on
+// every settled and in-flight state while the legacy prefix stays intact; an
+// empty label or one repeating the path adds nothing, and the unresolved row
+// keeps its request-ID identity without a label gloss.
+func TestRenderCallLabelGlossNonTTY(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	tok := int64(1500)
+	cost := 0.03
+	s := &snapshot{RunID: "run0001"}
+	base := func(state callState, label string) *callView {
+		return &callView{
+			Path: "main/agent0", Key: "k1", Label: label, Phase: "Wave", State: state,
+			Attempt: 1, HerderRunID: "h1", ElapsedS: 12, Tokens: &tok, CostUSD: &cost,
+			reqID: "drover:run0001:k1:1", startedAt: now.Add(-12 * time.Second),
+		}
+	}
+	for _, tc := range []struct {
+		state      callState
+		wantPrefix string
+	}{
+		{stOK, "main/agent0: ok (attempt 1, herder run h1) · 12s"},
+		{stSchemaNull, "main/agent0: null after retry (attempt 1, herder run h1) · 12s"},
+		{stFailed, "main/agent0: failed (attempt 1, herder run h1) · 12s"},
+		{stVerifyFailed, "✗ main/agent0: verify failed (terminal) (attempt 1, herder run h1) · 12s"},
+		{stRunning, "main/agent0: open attempt 1 (dispatched 12s ago, request ID drover:run0001:k1:1)"},
+		{stCorrecting, "main/agent0: open attempt 1 (dispatched 12s ago, request ID drover:run0001:k1:1)"},
+	} {
+		got := renderCall(s, base(tc.state, "reviewer-7"), now)
+		if !strings.HasPrefix(got, tc.wantPrefix) {
+			t.Errorf("%s row %q, want the legacy prefix %q intact", tc.state, got, tc.wantPrefix)
+		}
+		if !strings.HasSuffix(got, " · reviewer-7") {
+			t.Errorf("%s row %q, want the appended label suffix", tc.state, got)
+		}
+	}
+	// A label repeating the path adds nothing: no duplicated path gloss.
+	if got := renderCall(s, base(stOK, "main/agent0"), now); strings.Contains(got, " · main/agent0") {
+		t.Errorf("path-equal label duplicated the path: %q", got)
+	}
+	// An empty label keeps the legacy row byte-identical.
+	want := "main/agent0: ok (attempt 1, herder run h1) · 12s · 1.5k tok · $0.03"
+	if got := renderCall(s, base(stOK, ""), now); got != want {
+		t.Errorf("label-less ok row = %q, want the legacy %q", got, want)
+	}
+	// The unresolved row keeps its request-ID identity, no label gloss.
+	if got := renderCall(s, base(stUnresolved, "reviewer-7"), now); strings.Contains(got, "reviewer-7") {
+		t.Errorf("unresolved row gained a label gloss: %q", got)
+	}
+	// The queued row already rendered its label; it still does.
+	if got := renderCall(s, base(stQueued, "reviewer-7"), now); !strings.Contains(got, "queued · reviewer-7 · waiting for a slot") {
+		t.Errorf("queued row = %q, want the label between the state and the wait gloss", got)
+	}
+	// The non-TTY status frame carries the labeled row end to end.
+	integ := &snapshot{
+		RunID: "run0001", Script: "wave.star", Status: "ok", hasMeta: true,
+		Calls:  []*callView{base(stOK, "reviewer-7")},
+		Phases: []*phaseView{{Name: "Wave", Done: 1, Seen: 1, Complete: true, WallS: 12}},
+	}
+	if out := renderText(integ, renderOpts{}, now); !strings.Contains(out, want+" · reviewer-7") {
+		t.Errorf("non-TTY status output missing the labeled row:\n%s", out)
+	}
+}
+
 // ---- drover result ----
 
 func TestResultPrintsStored(t *testing.T) {

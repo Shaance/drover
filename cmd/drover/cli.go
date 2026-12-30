@@ -45,6 +45,8 @@ type runCLI struct {
 	Quiet          bool     `name:"quiet" short:"q" help:"Suppress progress output on stderr (errors still print)."`
 	NoGlobalCap    bool     `name:"no-global-cap" help:"Ignore the per-model cross-run slot pool for this invocation."`
 	NoRetry        bool     `name:"no-retry" help:"Disable the bounded in-session infra retry for this run."`
+	Check          bool     `name:"check" help:"Preflight only: validate the script, args and routes without creating a run directory."`
+	JSON           bool     `name:"json" help:"JSON output (with --check: structured preflight result)."`
 }
 
 type workflowsCLI struct {
@@ -90,6 +92,12 @@ type statusCLI struct {
 	Interval string  `name:"interval" help:"Watch repaint interval (default 2s)."`
 	Verbose  bool    `name:"verbose" short:"v" help:"Full legacy output (routes, paths, request IDs)."`
 	Repo     string  `name:"repo" help:"Filter the multi-run view to one repository directory."`
+	Compact  bool    `name:"compact" help:"Force compact single-line summary format even on non-TTY output."`
+}
+
+type routesCLI struct {
+	Route []string `name:"route" sep:"none" help:"Route model=executor:model[@effort] preview override (repeatable)."`
+	JSON  bool     `name:"json" help:"JSON output."`
 }
 
 type resultCLI struct {
@@ -139,6 +147,7 @@ type cliRoot struct {
 	Logs      logsCLI      `cmd:"" name:"logs" help:"Show a call's output."`
 	Land      landCLI      `cmd:"" name:"land" help:"Land verified packets."`
 	Limits    limitsCLI    `cmd:"" name:"limits" help:"Show per-model concurrency limits and live slots."`
+	Routes    routesCLI    `cmd:"" name:"routes" help:"Show the resolved routing table (offline)."`
 	Rm        rmCLI        `cmd:"" name:"rm" help:"Remove finished run directories."`
 	Gc        gcCLI        `cmd:"" name:"gc" help:"Prune old finished run directories."`
 	Web       webCLI       `cmd:"" name:"web" help:"Serve the read-only localhost dashboard."`
@@ -369,8 +378,10 @@ func trackShortFlags(chars string, meta *flagMeta, seen map[string]bool) error {
 // parseCommandArgs parses args for one subcommand into target (a pointer to
 // the command's kong struct). It returns -1 on success, else the exit code
 // (0 for help, 2 for usage errors). Help text goes to stdout; errors to
-// stderr.
-func parseCommandArgs(cmdName string, args []string, target any, stdout, stderr io.Writer) int {
+// stderr. When helpAppender is non-nil and help is detected, it runs after
+// the generic help text, letting a command append context-specific docs
+// (drover run <builtin> --help appends the workflow's header contract).
+func parseCommandArgs(cmdName string, args []string, target any, stdout, stderr io.Writer, helpAppender ...func(args []string, w io.Writer)) int {
 	k, err := newKong(target, cmdName, stdout, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "drover: %v\n", err)
@@ -379,6 +390,9 @@ func parseCommandArgs(cmdName string, args []string, target any, stdout, stderr 
 	meta := buildFlagMeta(k)
 	if detectHelp(args, meta) {
 		printCommandHelp(k, stdout)
+		if len(helpAppender) > 0 && helpAppender[0] != nil {
+			helpAppender[0](args, stdout)
+		}
 		return 0
 	}
 	processed, err := preProcessArgs(args, meta)

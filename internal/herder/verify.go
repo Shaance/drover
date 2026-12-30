@@ -95,15 +95,39 @@ func reusableVerification(vs []verification, turn int, checks []string, worktree
 	return v, true
 }
 
+// checkOutputCap bounds one failing check's output tail carried on the
+// receipt, in bytes.
+const checkOutputCap = 1024
+
+// boundCheckOutput returns the last checkOutputCap bytes of s's trimmed
+// output without cutting a UTF-8 rune. Passing checks never call it: their
+// Output stays empty so their JSON stays byte-identical.
+func boundCheckOutput(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= checkOutputCap {
+		return s
+	}
+	cut := len(s) - checkOutputCap
+	for cut < len(s) && !utf8.RuneStart(s[cut]) {
+		cut++
+	}
+	return s[cut:]
+}
+
 // receiptOf builds the engine receipt from a stored verification.
 func receiptOf(v verification) engine.VerifyReceipt {
 	r := engine.VerifyReceipt{Verdict: v.Verdict, ScopeOK: scopeOK(v)}
 	for _, c := range userChecks(v) {
-		r.Checks = append(r.Checks, engine.CheckResult{
+		passed := c.ExitCode != nil && *c.ExitCode == 0
+		cr := engine.CheckResult{
 			Cmd:      c.Command,
 			ExitCode: c.ExitCode,
-			Passed:   c.ExitCode != nil && *c.ExitCode == 0,
-		})
+			Passed:   passed,
+		}
+		if !passed {
+			cr.Output = boundCheckOutput(c.Output)
+		}
+		r.Checks = append(r.Checks, cr)
 	}
 	return r
 }

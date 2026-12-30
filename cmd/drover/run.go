@@ -27,6 +27,7 @@ import (
 	"github.com/Shaance/drover/internal/herder"
 	"github.com/Shaance/drover/internal/proc"
 	"github.com/Shaance/drover/internal/routes"
+	"github.com/Shaance/drover/workflows"
 )
 
 func fail(stderr io.Writer, code int, format string, args ...any) int {
@@ -147,9 +148,53 @@ func positiveDuration(raw, label string, def time.Duration, stored bool) (time.D
 	return d, nil
 }
 
+// runHelpAppender appends a built-in workflow's header contract after the
+// generic `drover run` help text when the script argument is a bare built-in
+// name, so agents discover required args without reading .star source.
+func runHelpAppender(args []string, w io.Writer) {
+	// Find the first positional argument: skip flags and their values. The
+	// script arg is the first bare token that is not a flag value.
+	var scriptArg string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "-h" || a == "--help" {
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			// A value flag consumes the next argument; bool flags and
+			// --flag=value forms consume nothing. We cannot know which is
+			// which without the kong meta, so skip the common value flags
+			// explicitly and treat unknown --flag value pairs conservatively.
+			name := strings.TrimPrefix(a, "--")
+			if i := strings.IndexByte(name, '='); i >= 0 {
+				continue // --flag=value form
+			}
+			switch name {
+			case "args", "title", "repo", "route", "max-calls", "max-tokens", "max-usd", "cap", "deadline", "verify-cap", "verify-deadline", "arg", "arg-json":
+				i++ // value flag: skip its value
+			}
+			continue
+		}
+		scriptArg = a
+		break
+	}
+	if scriptArg == "" || strings.ContainsRune(scriptArg, '/') || strings.ContainsRune(scriptArg, os.PathSeparator) || strings.HasSuffix(scriptArg, ".star") {
+		return // explicit path, not a bare built-in name
+	}
+	src, _, ok := workflows.BuiltinSource(scriptArg)
+	if !ok {
+		return // not a built-in
+	}
+	desc := headerComment(src)
+	if desc == "" {
+		return
+	}
+	fmt.Fprintf(w, "\nWorkflow %q header contract:\n\n%s\n", scriptArg, desc)
+}
+
 func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var cli runCLI
-	if code := parseCommandArgs("run", args, &cli, stdout, stderr); code >= 0 {
+	if code := parseCommandArgs("run", args, &cli, stdout, stderr, runHelpAppender); code >= 0 {
 		return code
 	}
 	maxCalls, err := intFlag(cli.MaxCalls, "max-calls", 200)
@@ -272,6 +317,32 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if _, err := engine.ValidateScript(engine.Config{Routes: table}, scriptName, script, modules); err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
+	// --check: preflight only. Run the full check (static validation plus the
+	// optional validate() hook with side-effecting builtins refused), print
+	// the summary, and exit without creating a run directory or resolving
+	// herder.
+	if cli.Check {
+		summary := engine.Check(engine.Config{Routes: table}, scriptName, script, modules)
+		if cli.JSON {
+			out, _ := json.Marshal(summary)
+			fmt.Fprintln(stdout, string(out))
+		} else if summary.OK {
+			fmt.Fprintf(stdout, "ok: %s", scriptName)
+			if len(summary.Models) > 0 {
+				fmt.Fprintf(stdout, " (models: %s)", strings.Join(summary.Models, ", "))
+			}
+			if summary.Summary != "" {
+				fmt.Fprintf(stdout, "\n%s", summary.Summary)
+			}
+			fmt.Fprintln(stdout)
+		} else {
+			fmt.Fprintf(stderr, "drover: check failed: %s\n", summary.Error)
+		}
+		if !summary.OK {
+			return 1
+		}
+		return 0
+	}
 	// A script that calls implement() gets the one-turn verify-repair
 	// lifecycle, which older drovers would silently skip on resume: those
 	// runs are metaVersion 4.
@@ -302,7 +373,11 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	defer lock.Close()
 	sum := sha256.Sum256(script)
 	pinnedEffort := routes.HasPinnedEffort(cli.Route)
-	ver := metaVersionFor(maxTokens, maxUSD, len(modules) > 0, hasDirectRepair, !cli.NoRetry || pinnedEffort)
+	// v6 only when fallbacks are actually active: the table configures
+	// fallback chains AND the script opts in via allow_fallback. Ordinary
+	// non-fallback runs stay at v5 (or the --no-retry legacy tiers).
+	hasFallback := table.HasFallbacks() && engine.ScriptUsesAllowFallback(script, modules)
+	ver := metaVersionFor(maxTokens, maxUSD, len(modules) > 0, hasDirectRepair, !cli.NoRetry || pinnedEffort, hasFallback)
 	m := &meta{
 		Version:        ver,
 		NoRetry:        cli.NoRetry && ver >= metaVersionInfraRetry,
@@ -574,12 +649,17 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 		m.Deadline = deadline.String()
 	}
 	// The version reflects the run's current semantics without turning on
-	// retry or repair mid-run: 4 when the run is repair-capable, 3 when
-	// modules are pinned, 2 when budgets are set, 1 otherwise. Persisting an
-	// @effort --route override on a pre-v5 run bumps Version to 5 so older
-	// binaries refuse to mis-parse the effort suffix, while setting NoRetry
-	// (and NoDirectRepair for v1-v3 runs) so legacy lifecycle semantics hold.
-	if v := metaVersionFor(maxTokens, maxUSD, len(m.ModuleHashes) > 0, m.Version >= metaVersionDirectRepair && !m.NoDirectRepair, false); v > m.Version {
+	// retry or repair mid-run: 6 when fallbacks are active (the run already
+	// carries v6, or the reloaded table configures fallback chains and the
+	// stored script opts in via allow_fallback), 4 when the run is
+	// repair-capable, 3 when modules are pinned, 2 when budgets are set, 1
+	// otherwise. Persisting an @effort --route override on a pre-v5 run bumps
+	// Version to 5 so older binaries refuse to mis-parse the effort suffix,
+	// while setting NoRetry (and NoDirectRepair for v1-v3 runs) so legacy
+	// lifecycle semantics hold.
+	resumeHasFallback := m.Version >= metaVersionFallback ||
+		(table.HasFallbacks() && engine.ScriptUsesAllowFallback(script, modules))
+	if v := metaVersionFor(maxTokens, maxUSD, len(m.ModuleHashes) > 0, m.Version >= metaVersionDirectRepair && !m.NoDirectRepair, false, resumeHasFallback); v > m.Version {
 		m.Version = v
 	}
 	if routes.HasPinnedEffort(cli.Route) && m.Version < metaVersionRouteEffort {

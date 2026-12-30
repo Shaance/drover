@@ -93,15 +93,18 @@ func paceLockPath(dir string) string    { return filepath.Join(dir, "pace.lock")
 func paceJSONPath(dir string) string    { return filepath.Join(dir, "pace.json") }
 
 // TryAcquire is the non-blocking slot admission for one model. Under one
-// pace.lock hold it checks the 429 cooldown and the launch stagger, then
-// tries LOCK_EX|LOCK_NB on slot-0..slot-(maxConcurrent-1); maxConcurrent <= 0
-// means unlimited concurrency, so no slot is locked at all and only the
-// cooldown and the optional launch stagger bound admission. The launch time
-// is stamped only when admission succeeds. It never sleeps while holding
-// pace.lock and never returns holding anything but the acquired slot. On
-// failure it returns the wait hint and the reason ("cooldown", "pace" or
-// "slots"). The returned release unlocks the slot exactly once; slot and pace
-// files are never unlinked or renamed over.
+// pace.lock hold it checks the 429 cooldown first, then tries LOCK_EX|LOCK_NB
+// on slot-0..slot-(maxConcurrent-1), then checks the launch stagger;
+// maxConcurrent <= 0 means unlimited concurrency, so no slot is locked at all
+// and only the cooldown and the optional launch stagger bound admission. The
+// launch time is stamped only when admission succeeds. It never sleeps while
+// holding pace.lock and never returns holding anything but the acquired slot.
+// On failure it returns the wait hint and the reason ("cooldown", "slots" or
+// "pace"). The slots check runs BEFORE the launch stagger so a burst launch
+// sees "slots" (the pool is full) rather than "pace" (the stagger has not
+// elapsed) when both would refuse: fallback spillover keys on "slots" and
+// "cooldown", never on "pace". The returned release unlocks the slot exactly
+// once; slot and pace files are never unlinked or renamed over.
 //
 // With no concurrency cap and no stagger there is nothing to enforce but a
 // live cooldown, so the model directory is only read, never created: an
@@ -140,18 +143,21 @@ func (p *SlotPool) TryAcquire(modelKey string, maxConcurrent, launchIntervalMs i
 		// most the 60s ceiling remains.
 		return nil, time.Duration(min(rem, slotCooldownMax.Milliseconds())) * time.Millisecond, "cooldown", false, nil
 	}
-	if launchIntervalMs > 0 && st.LastLaunchUnixMs > 0 {
-		if rem := st.LastLaunchUnixMs + int64(launchIntervalMs) - now; rem > 0 {
-			return nil, time.Duration(rem) * time.Millisecond, "pace", false, nil
-		}
-	}
 	if maxConcurrent <= 0 {
-		// Unlimited concurrency: the cooldown and stagger above are the whole
-		// admission rule, so the launch is stamped and no slot file is opened.
+		// Unlimited concurrency: the cooldown above and the stagger below are
+		// the whole admission rule.
+		if launchIntervalMs > 0 && st.LastLaunchUnixMs > 0 {
+			if rem := st.LastLaunchUnixMs + int64(launchIntervalMs) - now; rem > 0 {
+				return nil, time.Duration(rem) * time.Millisecond, "pace", false, nil
+			}
+		}
 		st.LastLaunchUnixMs = now
 		p.writePace(dir, st)
 		return func() {}, 0, "", true, nil
 	}
+	// Slots BEFORE pace: try LOCK_EX|LOCK_NB on slot-0..slot-(maxConcurrent-1)
+	// first, so a burst launch sees "slots" when the pool is full even inside
+	// the stagger window.
 	for i := 0; i < maxConcurrent; i++ {
 		f, err := os.OpenFile(slotPath(dir, i), os.O_CREATE|os.O_RDWR, 0o600)
 		if err != nil {
@@ -163,6 +169,13 @@ func (p *SlotPool) TryAcquire(modelKey string, maxConcurrent, launchIntervalMs i
 				continue
 			}
 			return nil, 0, "", false, err
+		}
+		// A slot is held: now check the launch stagger before stamping.
+		if launchIntervalMs > 0 && st.LastLaunchUnixMs > 0 {
+			if rem := st.LastLaunchUnixMs + int64(launchIntervalMs) - now; rem > 0 {
+				unlockAndClose(f)
+				return nil, time.Duration(rem) * time.Millisecond, "pace", false, nil
+			}
 		}
 		_ = writeSlotPid(f, os.Getpid())
 		st.LastLaunchUnixMs = now

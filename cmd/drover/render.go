@@ -444,6 +444,17 @@ func renderRows(b *strings.Builder, s *snapshot, calls []*callView, diags map[st
 	}
 }
 
+// callLabelGloss renders the call's human label as an additive row suffix,
+// " · <label>", when the label identifies the call beyond its path. Empty for
+// a label-less call or a label that just repeats the path, so those rows keep
+// their legacy bytes; the legacy row text always stays an exact prefix.
+func callLabelGloss(c *callView) string {
+	if c.Label == "" || c.Label == c.Path {
+		return ""
+	}
+	return " · " + c.Label
+}
+
 // renderCall renders one call row. The journaled rows keep the exact text
 // status has always printed (path, attempt, herder run ref, request ID,
 // superseded diagnostics); the gloss after it is the plain-English state and
@@ -465,17 +476,17 @@ func renderCall(s *snapshot, c *callView, now time.Time) string {
 		return line + " · waiting for a slot" + waitReasonGloss(c.WaitReason)
 	case c.State == stOK:
 		return fmt.Sprintf("%s: ok (attempt %d, herder run %s) · %s",
-			c.Path, c.Attempt, c.HerderRunID, ageString(secs(c.ElapsedS))) + callUsageGloss(c)
+			c.Path, c.Attempt, c.HerderRunID, ageString(secs(c.ElapsedS))) + callUsageGloss(c) + callLabelGloss(c)
 	case c.State == stSchemaNull:
 		return fmt.Sprintf("%s: null after retry (attempt %d, herder run %s) · %s",
-			c.Path, c.Attempt, c.HerderRunID, ageString(secs(c.ElapsedS))) + callUsageGloss(c)
+			c.Path, c.Attempt, c.HerderRunID, ageString(secs(c.ElapsedS))) + callUsageGloss(c) + callLabelGloss(c)
 	case c.State == stFailed:
 		line := fmt.Sprintf("%s: failed (attempt %d, herder run %s) · %s",
 			c.Path, c.Attempt, c.HerderRunID, ageString(secs(c.ElapsedS)))
 		if c.Error != "" {
 			line += " · " + oneLine(c.Error, 100)
 		}
-		return line + callUsageGloss(c)
+		return line + callUsageGloss(c) + callLabelGloss(c)
 	case c.State == stVerifyFailed:
 		line := fmt.Sprintf("✗ %s: verify failed (terminal) (attempt %d, herder run %s) · %s",
 			c.Path, c.Attempt, c.HerderRunID, ageString(secs(c.ElapsedS)))
@@ -485,7 +496,7 @@ func renderCall(s *snapshot, c *callView, now time.Time) string {
 		if c.Error != "" {
 			line += " · " + oneLine(c.Error, 100)
 		}
-		return line + callUsageGloss(c)
+		return line + callUsageGloss(c) + callLabelGloss(c)
 	case c.State == stUnresolved:
 		return fmt.Sprintf("%s: unresolved (attempt %d, request ID %s) · needs check (interrupted launch); not auto-retried on resume",
 			c.Path, c.Attempt, c.reqID)
@@ -507,7 +518,7 @@ func renderCall(s *snapshot, c *callView, now time.Time) string {
 		if c.HerderRunID != "" {
 			line += " · herder run " + c.HerderRunID
 		}
-		return line
+		return line + callLabelGloss(c)
 	}
 	return "" // unreachable: every callState has an explicit case above
 }

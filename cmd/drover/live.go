@@ -217,8 +217,8 @@ func (v *liveView) plainTickLocked(now time.Time) {
 	}
 	if now.Sub(v.openSince) >= 30*time.Second && now.Sub(v.lastBeat) >= 30*time.Second {
 		v.lastBeat = now
-		fmt.Fprintf(v.w, "%s … %d call(s) still open (oldest %s %s)\n",
-			now.Format("15:04:05"), open, oldest.Path, ageString(secs(oldest.ElapsedS)))
+		fmt.Fprintf(v.w, "%s … %d call(s) still open (oldest %s%s %s)\n",
+			now.Format("15:04:05"), open, oldest.Path, callLabelGloss(oldest), ageString(secs(oldest.ElapsedS)))
 	}
 }
 
@@ -243,17 +243,17 @@ func (v *liveView) emitTransitionsLocked(s *snapshot, now time.Time) {
 		var line string
 		switch c.State {
 		case stRunning:
-			line = fmt.Sprintf("%s ● %s dispatched (attempt %d)", ts, c.Path, c.Attempt)
+			line = fmt.Sprintf("%s ● %s dispatched (attempt %d)%s", ts, c.Path, c.Attempt, callLabelGloss(c))
 		case stCorrecting:
-			line = fmt.Sprintf("%s ◐ %s correcting (attempt %d)", ts, c.Path, c.Attempt)
+			line = fmt.Sprintf("%s ◐ %s correcting (attempt %d)%s", ts, c.Path, c.Attempt, callLabelGloss(c))
 		case stOK:
-			line = fmt.Sprintf("%s ✓ %s ok %s", ts, c.Path, ageString(secs(c.ElapsedS)))
+			line = fmt.Sprintf("%s ✓ %s ok %s%s", ts, c.Path, ageString(secs(c.ElapsedS)), callLabelGloss(c))
 		case stSchemaNull:
-			line = fmt.Sprintf("%s ◌ %s null after retry %s", ts, c.Path, ageString(secs(c.ElapsedS)))
+			line = fmt.Sprintf("%s ◌ %s null after retry %s%s", ts, c.Path, ageString(secs(c.ElapsedS)), callLabelGloss(c))
 		case stFailed:
-			line = fmt.Sprintf("%s ✗ %s failed %s", ts, c.Path, ageString(secs(c.ElapsedS)))
+			line = fmt.Sprintf("%s ✗ %s failed %s%s", ts, c.Path, ageString(secs(c.ElapsedS)), callLabelGloss(c))
 		case stVerifyFailed:
-			line = fmt.Sprintf("%s ✗ %s verify failed (terminal) %s", ts, c.Path, ageString(secs(c.ElapsedS)))
+			line = fmt.Sprintf("%s ✗ %s verify failed (terminal) %s%s", ts, c.Path, ageString(secs(c.ElapsedS)), callLabelGloss(c))
 		case stUnresolved:
 			line = fmt.Sprintf("%s ! %s needs check (interrupted launch); not auto-retried on resume", ts, c.Path)
 		case stQueued:

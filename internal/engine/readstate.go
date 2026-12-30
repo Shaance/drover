@@ -22,8 +22,12 @@ type CallState struct {
 	Label, Phase, Error string
 	Route               Route
 	Kind                CallKind
-	Worktree            string
-	Verify              *VerifyReceipt
+	// ChosenAlias is the fallback alias the attempt dispatched under when
+	// spillover fired; empty when the primary alias was used. Additive:
+	// replay never reads it, and old journals decode "".
+	ChosenAlias string
+	Worktree    string
+	Verify      *VerifyReceipt
 	// Usage is the latest settle line's reported spend, nil when it carried
 	// none. Additive: replay never reads it, and old journals decode nil.
 	Usage *Usage

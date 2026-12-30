@@ -258,6 +258,56 @@ func TestWebStaticAndSPA(t *testing.T) {
 	}
 }
 
+// TestWebAssetsWaveCUxFixes: the served assets carry the Wave C UX fixes —
+// unbroken check commands wrap inside their card instead of bleeding into the
+// neighbour, the failed verify card prints the failing command once, a failing
+// check's captured output renders as a bounded tail, and Activity timestamps
+// format as single-line HH:MM:SS with the full ISO string in the tooltip.
+func TestWebAssetsWaveCUxFixes(t *testing.T) {
+	e := newCLIEnv(t, herdertest.Scenario{})
+	srv := webTestServer(t, e)
+	code, _, appJS := webGet(t, srv, "/app.js")
+	if code != 200 {
+		t.Fatalf("GET /app.js: status %d", code)
+	}
+	code, _, styleCSS := webGet(t, srv, "/style.css")
+	if code != 200 {
+		t.Fatalf("GET /style.css: status %d", code)
+	}
+	js := string(appJS)
+	for _, want := range []string{
+		"function fmtActTs",       // ISO-8601 collapses to HH:MM:SS
+		`title="${esc(ts.full)}"`, // the full ISO string rides in the tooltip
+		"function outputTail",     // the output block is bounded
+		"ch.output",               // reads the additive CheckResult.output
+		`<pre class="vd-output">`, // drawer renders the wrapped tail block
+		"vd-output-line",          // cards get a one-line preview
+		"c.error && !diag",        // no duplicate command: the error callout yields to the diag
+		`<span class="wrap-anywhere">✗ ${esc(ch.cmd)}`, // the failing command wraps inside its track
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("/app.js missing %q", want)
+		}
+	}
+	css := string(styleCSS)
+	for _, want := range []string{
+		".wrap-anywhere {",
+		"overflow-wrap: anywhere",
+		".vd-output {",
+		".vd-check .badge { flex-shrink: 0; }",
+		".act-ts { color: var(--ink-3); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }",
+	} {
+		if !strings.Contains(css, want) {
+			t.Errorf("/style.css missing %q", want)
+		}
+	}
+	// The worker card is a grid item that may shrink below its content's
+	// min-content width, so a long command can never widen the track.
+	if !strings.Contains(css, "min-width: 0;\n  transition:") {
+		t.Errorf("/style.css .worker-card lost min-width: 0")
+	}
+}
+
 // ---- runs list and detail ----
 
 // webLiveRun crafts a live run (lock held) with one settled ok call and one

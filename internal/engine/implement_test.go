@@ -194,6 +194,55 @@ func TestImplementOverlapGuard(t *testing.T) {
 	})
 }
 
+// TestPipelineOverlapGuard: sibling implement() calls across pipeline items
+// with pairwise overlapping paths are refused before the conflicting item
+// launches, exactly like parallel() siblings; allow_overlap=True permits the
+// race; disjoint paths across items still pass.
+func TestPipelineOverlapGuard(t *testing.T) {
+	t.Parallel()
+
+	t.Run("prefix overlap across items rejected", func(t *testing.T) {
+		script := `def main():
+    return pipeline(["a", "b"], lambda item, idx: implement("do " + item, model="m", paths=["x" if item == "a" else "x/y"], checks=["c"], label=item))
+`
+		fake := &fakeDirect{}
+		cfg := directConfig(t, fake, fakeResolver{})
+		_, err := runScript(t, cfg, script, "")
+		if err == nil || !strings.Contains(err.Error(), "overlap") {
+			t.Fatalf("err = %v, want an overlap refusal", err)
+		}
+		if n := fake.numDirects(); n > 1 {
+			t.Errorf("conflicting sibling launched: %d direct calls, want at most 1", n)
+		}
+	})
+	t.Run("allow_overlap permits the race across items", func(t *testing.T) {
+		script := `def main():
+    return pipeline(["a", "b"], lambda item, idx: implement("do " + item, model="m", paths=["x"], checks=["c"], label=item, allow_overlap=True))
+`
+		fake := &fakeDirect{}
+		cfg := directConfig(t, fake, fakeResolver{})
+		if _, err := runScript(t, cfg, script, ""); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if n := fake.numDirects(); n != 2 {
+			t.Errorf("want 2 direct calls racing, got %d", n)
+		}
+	})
+	t.Run("disjoint paths across items pass", func(t *testing.T) {
+		script := `def main():
+    return pipeline(["a", "b"], lambda item, idx: implement("do " + item, model="m", paths=["x/" + item], checks=["c"], label=item))
+`
+		fake := &fakeDirect{}
+		cfg := directConfig(t, fake, fakeResolver{})
+		if _, err := runScript(t, cfg, script, ""); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if n := fake.numDirects(); n != 2 {
+			t.Errorf("want 2 direct calls, got %d", n)
+		}
+	})
+}
+
 // TestImplementValidation: bad implement() arguments fail fast with zero
 // executor calls.
 func TestImplementValidation(t *testing.T) {

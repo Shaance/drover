@@ -519,3 +519,50 @@ func TestRecordRateLimitWaitsForPaceLock(t *testing.T) {
 		t.Errorf("after contention: cooldown=%d 429s=%d, want the recorded cooldown and 429", snap.CooldownRemaining, snap.Recent429s)
 	}
 }
+
+// TestSlotPoolBurstSeesSlotsNotPace: when every slot is held AND the launch
+// stagger has not elapsed, TryAcquire reports "slots" (the pool is full),
+// not "pace" (the stagger is still running). Fallback spillover keys on
+// "slots" and "cooldown", never on "pace", so a burst launch against a full
+// pool must surface "slots" for the spillover to trigger.
+func TestSlotPoolBurstSeesSlotsNotPace(t *testing.T) {
+	t.Parallel()
+
+	pool := NewSlotPool(t.TempDir())
+	now := time.Unix(1_700_000_000, 0)
+	withClock(pool, &now)
+
+	// Hold the only slot and stamp a launch, so both the slot pool is full
+	// and the stagger is still running.
+	rel, _, _, ok, err := pool.TryAcquire("alpha-model", 1, 5000)
+	if err != nil || !ok {
+		t.Fatalf("first acquire: ok=%v err=%v", ok, err)
+	}
+	defer rel()
+
+	// A second acquire inside the stagger window with the slot held: the
+	// reason must be "slots" (pool full), not "pace" (stagger running).
+	_, _, reason, ok, err := pool.TryAcquire("alpha-model", 1, 5000)
+	if err != nil {
+		t.Fatalf("second acquire: err=%v", err)
+	}
+	if ok {
+		t.Fatal("second acquire succeeded, want refusal")
+	}
+	if reason != "slots" {
+		t.Errorf("second acquire reason = %q, want \"slots\" (pool full masks the stagger)", reason)
+	}
+
+	// With the slot free but the stagger still running, the reason is "pace".
+	rel()
+	_, _, reason, ok, err = pool.TryAcquire("alpha-model", 1, 5000)
+	if err != nil {
+		t.Fatalf("third acquire: err=%v", err)
+	}
+	if ok {
+		t.Fatal("third acquire succeeded, want pace refusal")
+	}
+	if reason != "pace" {
+		t.Errorf("third acquire reason = %q, want \"pace\" (slot free, stagger running)", reason)
+	}
+}
