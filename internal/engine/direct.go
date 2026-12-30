@@ -273,7 +273,11 @@ func mergeDirectOutcome(prev, corr DirectOutcome) DirectOutcome {
 	merged.RetryableInfra = corr.RetryableInfra
 	merged.RetryAfter = corr.RetryAfter
 	merged.ResumableSession = corr.ResumableSession
-	merged.Usage = MergeUsage(prev.Usage, corr.Usage)
+	if corr.NoLaunch {
+		merged.Usage = prev.Usage
+	} else {
+		merged.Usage = MergeUsage(prev.Usage, corr.Usage)
+	}
 	switch corr.status {
 	case StatusOK, StatusVerifyFailed:
 		// Verified variants carry their own receipt; the later turn's

@@ -497,9 +497,12 @@ func mergeOutcome(prev, corr Outcome) Outcome {
 	prev.RetryableInfra = corr.RetryableInfra
 	prev.RetryAfter = corr.RetryAfter
 	prev.ResumableSession = corr.ResumableSession
-	// The settle line carries the merged spend of both turns; a side that
-	// reported nothing makes the total unknown (fail closed), and two absent
-	// sides merge to nil so usage-free runs keep their journal bytes.
-	prev.Usage = MergeUsage(prev.Usage, corr.Usage)
+	// The settle line carries the merged spend of both turns; a confirmed
+	// pre-launch refusal (corr.NoLaunch) spent nothing so prev.Usage stands,
+	// whereas a launched turn that reported nothing makes the total unknown
+	// (fail closed), and two absent sides merge to nil.
+	if !corr.NoLaunch {
+		prev.Usage = MergeUsage(prev.Usage, corr.Usage)
+	}
 	return prev
 }

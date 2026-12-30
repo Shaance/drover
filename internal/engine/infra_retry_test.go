@@ -1313,8 +1313,8 @@ func TestInfraRetryNoLaunchRefusalPreservesKnownSpendAndRunRef(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(states) != 2 || states[0].Status != StatusFailed || states[0].RunRef != "run-a" {
-			t.Errorf("states = %+v, want a failed with run_ref=run-a", states)
+		if len(states) != 2 || states[0].Status != StatusFailed || states[0].RunRef != "run-a" || !strings.Contains(states[0].Error, "isolated checkout") {
+			t.Errorf("states = %+v, want a failed with run_ref=run-a and isolated checkout error", states)
 		}
 		aSettle := settles[0]
 		if aSettle.Usage == nil || aSettle.Usage.UnknownReason != "" || *aSettle.Usage.InputTokens != 10 || *aSettle.Usage.OutputTokens != 5 {
@@ -1359,8 +1359,8 @@ func TestInfraRetryNoLaunchRefusalPreservesKnownSpendAndRunRef(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(states) != 2 || states[0].Status != StatusFailed || states[0].RunRef != "run-a" {
-			t.Errorf("states = %+v, want a failed with run_ref=run-a", states)
+		if len(states) != 2 || states[0].Status != StatusFailed || states[0].RunRef != "run-a" || !strings.Contains(states[0].Error, "isolated checkout") {
+			t.Errorf("states = %+v, want a failed with run_ref=run-a and isolated checkout error", states)
 		}
 		aSettle := settles[0]
 		if aSettle.Usage == nil || aSettle.Usage.UnknownReason != "" || *aSettle.Usage.InputTokens != 10 || *aSettle.Usage.OutputTokens != 5 {
@@ -1368,6 +1368,33 @@ func TestInfraRetryNoLaunchRefusalPreservesKnownSpendAndRunRef(t *testing.T) {
 		}
 		if settles[1].Status != StatusOK {
 			t.Errorf("b settle status = %s, want ok", settles[1].Status)
+		}
+	})
+
+	t.Run("correction merge", func(t *testing.T) {
+		t.Parallel()
+		prev := OK("draft without json", "run-c").WithUsage(tokUsage(10, 5))
+		refused := Failed("", "", "herder refused the launch on an isolated checkout")
+		refused.NoLaunch = true
+		got := mergeOutcome(prev, refused)
+		if got.RunRef != "run-c" || got.Usage == nil || got.Usage.UnknownReason != "" || *got.Usage.InputTokens != 10 || *got.Usage.OutputTokens != 5 {
+			t.Errorf("mergeOutcome(NoLaunch) = (runRef=%q usage=%+v), want run-c and known 10/5", got.RunRef, got.Usage)
+		}
+		launchedNoUsage := Failed("", "run-c", "worker died")
+		if bad := mergeOutcome(prev, launchedNoUsage); bad.Usage == nil || bad.Usage.UnknownReason == "" {
+			t.Errorf("mergeOutcome(launched nil usage) = %+v, want fail-closed unknown reason", bad.Usage)
+		}
+
+		dprev := DirectVerifyFailed("draft", "run-dc", "/wt/c", VerifyReceipt{Verdict: "fail", ScopeOK: true}, "check failed").WithUsage(tokUsage(10, 5))
+		drefused := DirectFailed("", "", "/wt/c", "herder refused the launch on an isolated checkout")
+		drefused.NoLaunch = true
+		dgot := mergeDirectOutcome(dprev, drefused)
+		if dgot.RunRef != "run-dc" || dgot.Usage == nil || dgot.Usage.UnknownReason != "" || *dgot.Usage.InputTokens != 10 || *dgot.Usage.OutputTokens != 5 {
+			t.Errorf("mergeDirectOutcome(NoLaunch) = (runRef=%q usage=%+v), want run-dc and known 10/5", dgot.RunRef, dgot.Usage)
+		}
+		dlaunchedNoUsage := DirectFailed("", "run-dc", "/wt/c", "worker died")
+		if dbad := mergeDirectOutcome(dprev, dlaunchedNoUsage); dbad.Usage == nil || dbad.Usage.UnknownReason == "" {
+			t.Errorf("mergeDirectOutcome(launched nil usage) = %+v, want fail-closed unknown reason", dbad.Usage)
 		}
 	})
 }
