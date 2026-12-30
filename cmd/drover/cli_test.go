@@ -2206,21 +2206,13 @@ func TestRunMetaVersion6AllowFallback(t *testing.T) {
 		}
 	})
 
-	// (c) resuming a legacy --no-retry run whose stored script uses
-	// allow_fallback bumps it to v6 (fallbacks appeared in routes.toml mean-
-	// while) while preserving its original lifecycle semantics: NoRetry for
-	// every pre-v5 tier, NoDirectRepair for v1-v3, and the v4 repair
-	// eligibility untouched.
-	fbReviewScript := `def main():
-    if False:
-        agent("hello", model="m", allow_fallback=True)
-    return 1
-`
-	fbImplementScript := `def main():
-    if False:
-        implement("edit", model="m", paths=["a"], checks=["c"], allow_fallback=True)
-    return 1
-`
+	// (c) resume never upgrades a pre-v6 run to v6: the run's recorded version
+	// is what the runtime fallback gate reads, and a resume is not a new run. A
+	// pre-v5 run whose script splats a ** expression (the same shape that
+	// stamps v6 on a NEW run) and whose saved --route flags carry a literal
+	// '@' from the pre-v5 grammar resumes cleanly: no unsolicited v6 bump, no
+	// refusal, the stored lifecycle flags untouched, and engineFor keeps
+	// fallback spillover disabled for it.
 	writeRoutes := func(t *testing.T, e *cliEnv, withFallback bool) {
 		t.Helper()
 		dir := filepath.Join(e.home, ".config", "drover")
@@ -2235,26 +2227,30 @@ func TestRunMetaVersion6AllowFallback(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	splatScript := `def main():
+    if False:
+        fn = agent
+        fn("hello", model="m", **{"k": 1})
+    return 1
+`
 	for _, tc := range []struct {
-		name         string
-		version      int
-		script       string
-		wantNoRepair bool
+		name    string
+		version int
 	}{
-		{"v1 review-only", 1, fbReviewScript, true},
-		{"v3 review-only", 3, fbReviewScript, true},
-		{"v4 implement run keeps repair", 4, fbImplementScript, false},
+		{"v1 review-only", 1},
+		{"v4 implement run keeps repair", 4},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run("resume keeps the recorded pre-v6 lifecycle/"+tc.name, func(t *testing.T) {
 			e := newCLIEnv(t, herdertest.Scenario{})
 			writeRoutes(t, e, false)
-			script := e.writeScript("fb.star", tc.script)
-			if _, stderr, code := e.run("run", script, "--repo", e.repo, "--no-retry"); code != 0 {
+			script := e.writeScript("fb.star", splatScript)
+			if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:org/model@v2", "--no-retry"); code != 0 {
 				t.Fatalf("run exit %d\n%s", code, stderr)
 			}
 			runDir := e.runDir()
-			// Pin the stored meta to the authentic pre-fix legacy shape: the
-			// version tier and no lifecycle flags.
+			// Pin the stored meta to the authentic pre-v5 shape: the version
+			// tier, no lifecycle flags, and the literal-'@' saved flag a
+			// pre-v5 binary wrote.
 			m, err := readMeta(runDir)
 			if err != nil {
 				t.Fatal(err)
@@ -2262,21 +2258,30 @@ func TestRunMetaVersion6AllowFallback(t *testing.T) {
 			m.Version = tc.version
 			m.NoRetry = false
 			m.NoDirectRepair = false
+			m.RouteFlags = []string{"m=vibe:org/model@v2"}
 			if err := writeMeta(runDir, m); err != nil {
 				t.Fatal(err)
 			}
 			// Fallbacks appear in routes.toml afterwards.
 			writeRoutes(t, e, true)
 			if _, stderr, code := e.run("resume", filepath.Base(runDir)); code != 0 {
-				t.Fatalf("resume exit %d\n%s", code, stderr)
+				t.Fatalf("resume exit %d, want 0 (a resume never refuses the recorded flags)\n%s", code, stderr)
 			}
 			m2, err := readMeta(runDir)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if m2.Version != 6 || !m2.NoRetry || m2.NoDirectRepair != tc.wantNoRepair {
-				t.Errorf("resumed meta = (v=%d noRetry=%v noDirectRepair=%v), want (6, true, %v)",
-					m2.Version, m2.NoRetry, m2.NoDirectRepair, tc.wantNoRepair)
+			// The version is kept: no unsolicited bump to v6 (or to v5 from
+			// the saved literal-'@' flags). Crossing no lifecycle threshold
+			// means the stored lifecycle flags stay as recorded, and the
+			// engine built from them keeps the run's original semantics: no
+			// infra retry, no direct repair, and fallback spillover disabled.
+			if m2.Version >= metaVersionFallback {
+				t.Errorf("resumed version = %d, want the recorded pre-v6 version %d kept", m2.Version, tc.version)
+			}
+			if m2.NoRetry || m2.NoDirectRepair {
+				t.Errorf("resumed meta = (noRetry=%v noDirectRepair=%v), want both flags still unset: no threshold was crossed",
+					m2.NoRetry, m2.NoDirectRepair)
 			}
 			table, err := routes.Load(routes.Sources{})
 			if err != nil {
@@ -2286,51 +2291,14 @@ func TestRunMetaVersion6AllowFallback(t *testing.T) {
 			if cfg.MaxInfraRetries != 0 {
 				t.Errorf("MaxInfraRetries = %d, want 0 (a legacy run never gains the retry mid-run)", cfg.MaxInfraRetries)
 			}
-			if cfg.DirectRepair != !tc.wantNoRepair {
-				t.Errorf("DirectRepair = %v, want %v", cfg.DirectRepair, !tc.wantNoRepair)
+			if cfg.DirectRepair != (m2.Version >= metaVersionDirectRepair) {
+				t.Errorf("DirectRepair = %v for a v%d run, want %v", cfg.DirectRepair, m2.Version, m2.Version >= metaVersionDirectRepair)
+			}
+			if !cfg.DisableFallbacks {
+				t.Errorf("engineFor DisableFallbacks = false for a v%d run, want true", m2.Version)
 			}
 		})
 	}
-
-	// A pre-v5 run whose saved flags carry a literal '@' refuses the resume
-	// once its script's allow_fallback syntax would bump it to v6 and
-	// re-parse those flags with the @<effort> grammar; the stored meta stays
-	// untouched.
-	t.Run("pre-v5 literal-@ flags refuse the v6 bump", func(t *testing.T) {
-		e := newCLIEnv(t, herdertest.Scenario{})
-		writeRoutes(t, e, false)
-		script := e.writeScript("fb.star", fbReviewScript)
-		if _, stderr, code := e.run("run", script, "--repo", e.repo, "--no-retry"); code != 0 {
-			t.Fatalf("run exit %d\n%s", code, stderr)
-		}
-		runDir := e.runDir()
-		m, err := readMeta(runDir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		m.Version = 1
-		m.NoRetry = false
-		m.NoDirectRepair = false
-		m.RouteFlags = []string{"m=vibe:org/model@v2"}
-		if err := writeMeta(runDir, m); err != nil {
-			t.Fatal(err)
-		}
-		writeRoutes(t, e, true)
-		_, stderr, code := e.run("resume", filepath.Base(runDir))
-		if code != 2 {
-			t.Fatalf("resume exit %d, want 2 (refused)\n%s", code, stderr)
-		}
-		if !strings.Contains(stderr, "'@'") {
-			t.Errorf("stderr %q, want the literal-@ refusal", stderr)
-		}
-		m2, err := readMeta(runDir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if m2.Version != 1 {
-			t.Errorf("refused resume wrote version %d, want the stored 1", m2.Version)
-		}
-	})
 }
 
 // TestCLIInfraRetryEndToEnd: a review turn that fails with a scripted

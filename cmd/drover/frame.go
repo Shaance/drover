@@ -49,7 +49,7 @@ func summarizeOverflow(rows []*callView) string {
 	}
 	line := "… " + strings.Join(parts, " · ")
 	if slowest != nil {
-		name := slowest.Label
+		name := sanitizeCallLabel(slowest.Label)
 		if name == "" {
 			name = slowest.Path
 		}

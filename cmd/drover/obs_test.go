@@ -2037,6 +2037,54 @@ func TestRenderCallLabelSanitized(t *testing.T) {
 		assertNoControlBytes(t, out)
 	})
 
+	// The compact TTY view leads with the label, so the same evil label rides
+	// the leading name column; the row keeps its glue on one line.
+	t.Run("compact row sanitizes the leading label", func(t *testing.T) {
+		t.Parallel()
+		out := renderText(snap(mkCall(stOK, evil)), renderOpts{Compact: true}, now)
+		if !strings.Contains(out, "fix the bug") {
+			t.Errorf("compact row missing the sanitized label:\n%q", out)
+		}
+		assertNoControlBytes(t, out)
+		if n := strings.Count(out, "\n"); n != 3 {
+			t.Errorf("compact row broke into %d lines, want 3 (header, one row, blank):\n%q", n, out)
+		}
+	})
+
+	// Two calls whose labels collide once sanitized still disambiguate: the
+	// duplicate map is keyed on the sanitized label, and the appended path
+	// carries no control byte from either label.
+	t.Run("compact duplicate labels disambiguate on the sanitized text", func(t *testing.T) {
+		t.Parallel()
+		first := mkCall(stOK, evil)
+		second := mkCall(stOK, "fix the bug\x1b[1m")
+		second.Path, second.Key, second.HerderRunID = "main/agent1", "k2", "h2"
+		s := snap(first)
+		s.Calls = []*callView{first, second}
+		out := renderText(s, renderOpts{Compact: true}, now)
+		if !strings.Contains(out, "main/agent0") || !strings.Contains(out, "main/agent1") {
+			t.Errorf("compact rows did not disambiguate the colliding labels:\n%q", out)
+		}
+		if strings.Count(out, "fix the bug") < 2 {
+			t.Errorf("compact rows lost a sanitized label:\n%q", out)
+		}
+		assertNoControlBytes(t, out)
+	})
+
+	// A queued row prints the label in its legacy text, not only through the
+	// gloss, so it must be sanitized there too.
+	t.Run("queued row carries no control bytes", func(t *testing.T) {
+		t.Parallel()
+		out := renderText(snap(mkCall(stQueued, evil)), renderOpts{}, now)
+		if !strings.Contains(out, "fix the bug") {
+			t.Errorf("queued row missing the sanitized label:\n%q", out)
+		}
+		assertNoControlBytes(t, out)
+		if n := strings.Count(out, "\n"); n != 3 {
+			t.Errorf("queued row broke into %d lines, want 3 (header, one row, blank):\n%q", n, out)
+		}
+	})
+
 	// The plain live view prints its transition lines through the same gloss.
 	t.Run("plain live output carries no control bytes", func(t *testing.T) {
 		t.Parallel()

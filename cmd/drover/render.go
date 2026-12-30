@@ -356,12 +356,22 @@ func padRight(s string, width int) string {
 // (rank < 4) always show, the rest collapse into one summary line.
 const maxRowsPerPhase = 12
 
+// sanitizeCallLabel neutralizes a call label for display: the label is
+// script- and journal-controlled text, so it is flattened to one line, with
+// no escape sequence, control byte or newline reaching the terminal, and
+// capped so it cannot blow out a row. Every label-rendering path (the row
+// gloss, the compact name, the compact duplicate map, the queued row) goes
+// through it, so no path can emit the raw label.
+func sanitizeCallLabel(s string) string {
+	return oneLine(stripTerminalEscapes(strings.Join(strings.Fields(s), " ")), 80)
+}
+
 // compactDisplayName returns the leading name of a compact call row: the
 // label, or the path when the label is empty, with the path appended in
 // parentheses when two calls in the phase share a label. The path is
 // tail-truncated to 48 runes so a long path cannot blow out the column.
 func compactDisplayName(c *callView, dup bool) string {
-	name := c.Label
+	name := sanitizeCallLabel(c.Label)
 	if name == "" {
 		return c.Path
 	}
@@ -386,13 +396,15 @@ func renderRows(b *strings.Builder, s *snapshot, calls []*callView, diags map[st
 		return strings.Compare(a.Path, b.Path)
 	})
 	// Compact rows lead with the label; two non-superseded calls in one phase
-	// sharing a label get their path appended so the collision is obvious.
+	// sharing a label get their path appended so the collision is obvious. The
+	// key is the sanitized label, matching what compactDisplayName displays,
+	// so two calls whose sanitized labels collide still disambiguate.
 	dup := map[string]bool{}
 	if o.Compact {
 		seen := map[string]int{}
 		for _, c := range calls {
-			if c.Label != "" {
-				seen[c.Label]++
+			if lbl := sanitizeCallLabel(c.Label); lbl != "" {
+				seen[lbl]++
 			}
 		}
 		for l, n := range seen {
@@ -405,7 +417,7 @@ func renderRows(b *strings.Builder, s *snapshot, calls []*callView, diags map[st
 	labelWidth, stateWidth, elapsedWidth := 0, 0, 0
 	if o.Compact {
 		for _, c := range calls {
-			if w := cellWidth(compactDisplayName(c, dup[c.Label])); w > labelWidth {
+			if w := cellWidth(compactDisplayName(c, dup[sanitizeCallLabel(c.Label)])); w > labelWidth {
 				labelWidth = w
 			}
 			if w := cellWidth(c.State.label()); w > stateWidth {
@@ -421,7 +433,7 @@ func renderRows(b *strings.Builder, s *snapshot, calls []*callView, diags map[st
 	}
 	row := func(c *callView) string {
 		if o.Compact {
-			return "  " + renderCallCompact(c, now, dup[c.Label], labelWidth, stateWidth, elapsedWidth)
+			return "  " + renderCallCompact(c, now, dup[sanitizeCallLabel(c.Label)], labelWidth, stateWidth, elapsedWidth)
 		}
 		return renderCall(s, c, now)
 	}
@@ -452,7 +464,7 @@ func renderRows(b *strings.Builder, s *snapshot, calls []*callView, diags map[st
 // flattened to one capped line first: an escape sequence, control byte or
 // newline in a label can neither reach the terminal nor split the row.
 func callLabelGloss(c *callView) string {
-	label := oneLine(stripTerminalEscapes(strings.Join(strings.Fields(c.Label), " ")), 80)
+	label := sanitizeCallLabel(c.Label)
 	if label == "" || label == c.Path {
 		return ""
 	}
@@ -512,8 +524,8 @@ func renderCall(s *snapshot, c *callView, now time.Time) string {
 			c.Path, c.Attempt, c.reqID, c.supersededBy)
 	case c.State == stQueued:
 		line := c.Path + ": queued"
-		if c.Label != "" {
-			line += " · " + c.Label
+		if lbl := sanitizeCallLabel(c.Label); lbl != "" {
+			line += " · " + lbl
 		}
 		return line + " · waiting for a slot" + waitReasonGloss(c.WaitReason)
 	case c.State == stOK:

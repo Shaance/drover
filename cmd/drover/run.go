@@ -608,15 +608,6 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if legacyRouteGrammar && routes.HasPinnedEffort(m.RouteFlags) && routes.HasPinnedEffort(cli.Route) {
 		return fail(stderr, 2, "resume refused: pre-v5 run has saved --route flags containing '@'; cannot combine with @<effort> overrides")
 	}
-	// A pre-v5 run whose saved flags carry a literal '@' must never be
-	// persisted at v5 or newer: the next resume would parse those flags
-	// with the @<effort> grammar and corrupt every saved route. The
-	// allow_fallback syntax stamps v6 on any resume of such a run (the
-	// version bump below), so refuse it here, before the routing table is
-	// rebuilt or any orphan is touched.
-	if legacyRouteGrammar && routes.HasPinnedEffort(m.RouteFlags) && engine.ScriptUsesAllowFallback(script, modules) {
-		return fail(stderr, 2, "resume refused: pre-v5 run has saved --route flags containing '@'; the script's allow_fallback syntax would bump the run to v6 and re-parse those flags with the @<effort> grammar")
-	}
 	var src routes.Sources
 	if legacyRouteGrammar {
 		src, err = routeSources(cli.Route)
@@ -688,18 +679,21 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 		m.Deadline = deadline.String()
 	}
 	// The version reflects the run's current semantics without turning on
-	// retry or repair mid-run: 6 when the stored script uses the
-	// allow_fallback= syntax (the run already carries v6, or the syntax
-	// stamps it — a pre-v6 binary rejects the option, so it must refuse the
-	// run at readMeta), 4 when the run is repair-capable, 3 when modules are
-	// pinned, 2 when budgets are set, 1 otherwise. Persisting an @effort
-	// --route override on a pre-v5 run bumps Version to 5 so older binaries
-	// refuse to mis-parse the effort suffix. Crossing a lifecycle threshold
-	// never silently enables that lifecycle mid-run: NoRetry / NoDirectRepair
+	// retry or repair mid-run: 4 when the run is repair-capable, 3 when
+	// modules are pinned, 2 when budgets are set, 1 otherwise. A resume keeps
+	// the fallback lifecycle the run already recorded: a v6 run stays v6, and
+	// a pre-v6 run stays pre-v6 — allow_fallback= syntax on a resumed script
+	// never upgrades the run, because the run's version is what the runtime
+	// fallback gate reads (engineFor sets DisableFallbacks for every pre-v6
+	// run), and a resume is not a new run. Persisting an @effort --route
+	// override on a pre-v5 run bumps Version to 5 so older binaries refuse to
+	// mis-parse the effort suffix. Crossing a lifecycle threshold never
+	// silently enables that lifecycle mid-run: NoRetry / NoDirectRepair
 	// preserve the run's original semantics across the bump. (The pre-v5
 	// literal-'@' saved-flag refusal happens early, above, before any bump
-	// path can persist a corrupted grammar.)
-	resumeHasFallback := m.Version >= metaVersionFallback || engine.ScriptUsesAllowFallback(script, modules)
+	// path can persist a corrupted grammar: the only bump left for a pre-v5
+	// run is the @effort override, which that refusal rejects.)
+	resumeHasFallback := m.Version >= metaVersionFallback
 	want := metaVersionFor(maxTokens, maxUSD, len(m.ModuleHashes) > 0, m.Version >= metaVersionDirectRepair && !m.NoDirectRepair, false, resumeHasFallback)
 	if routes.HasPinnedEffort(cli.Route) && want < metaVersionRouteEffort {
 		want = metaVersionRouteEffort
