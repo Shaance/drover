@@ -455,11 +455,45 @@ func callLabelGloss(c *callView) string {
 	return " · " + c.Label
 }
 
+// failingCheckExcerpt returns the bounded excerpt lines of the first failing
+// verify check carrying non-empty Output, for rendering under a stVerifyFailed
+// row: the last few non-empty lines of the check's captured output, each
+// flattened and capped. Returns nil when no check failed with output, so rows
+// without a populated CheckResult.Output keep their exact legacy bytes.
+func failingCheckExcerpt(c *callView) []string {
+	if c.Verify == nil {
+		return nil
+	}
+	for _, ch := range c.Verify.Checks {
+		if ch.Passed || ch.Output == "" {
+			continue
+		}
+		var lines []string
+		for _, ln := range strings.Split(ch.Output, "\n") {
+			ln = strings.TrimRight(ln, " \t\r")
+			if ln != "" {
+				lines = append(lines, ln)
+			}
+		}
+		const maxExcerptLines = 3
+		if len(lines) > maxExcerptLines {
+			lines = lines[len(lines)-maxExcerptLines:]
+		}
+		for i, ln := range lines {
+			lines[i] = oneLine(ln, 120)
+		}
+		return lines
+	}
+	return nil
+}
+
 // renderCall renders one call row. The journaled rows keep the exact text
 // status has always printed (path, attempt, herder run ref, request ID,
 // superseded diagnostics); the gloss after it is the plain-English state and
 // live activity. schema_null renders as "null after retry" for humans; the
-// canonical enum stays in --json.
+// canonical enum stays in --json. A stVerifyFailed row whose verify receipt
+// carries a failed check with captured output appends a bounded excerpt of
+// that output on indented lines underneath the row.
 func renderCall(s *snapshot, c *callView, now time.Time) string {
 	switch {
 	case c.Superseded && c.State == stUnresolved:
@@ -496,7 +530,11 @@ func renderCall(s *snapshot, c *callView, now time.Time) string {
 		if c.Error != "" {
 			line += " · " + oneLine(c.Error, 100)
 		}
-		return line + callUsageGloss(c) + callLabelGloss(c)
+		line += callUsageGloss(c) + callLabelGloss(c)
+		for _, ex := range failingCheckExcerpt(c) {
+			line += "\n    " + ex
+		}
+		return line
 	case c.State == stUnresolved:
 		return fmt.Sprintf("%s: unresolved (attempt %d, request ID %s) · needs check (interrupted launch); not auto-retried on resume",
 			c.Path, c.Attempt, c.reqID)
@@ -608,6 +646,11 @@ func renderCallCompact(c *callView, now time.Time, dup bool, labelWidth, stateWi
 		}
 	}
 	line += callUsageGloss(c)
+	if c.State == stVerifyFailed {
+		for _, ex := range failingCheckExcerpt(c) {
+			line += "\n    " + ex
+		}
+	}
 	return line
 }
 

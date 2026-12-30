@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"slices"
 
@@ -23,11 +25,12 @@ type CheckSummary struct {
 // and every resolved module with the full static checks, then — when the
 // script defines a top-level validate() function — executes validate() with
 // every side-effecting builtin (agent, implement, parallel, pipeline, phase,
-// plan) refused. Model names referenced by literal agent()/implement() calls
-// are resolved through cfg.Routes; a validate() return dict's optional
-// "models" list is resolved too. It creates no run directory and dispatches
-// nothing: the summary is the only output.
-func Check(cfg Config, filename string, script []byte, modules map[string][]byte) CheckSummary {
+// plan) refused and the global args bound to the decoded args JSON. Model
+// names referenced by literal agent()/implement() calls are resolved through
+// cfg.Routes; a validate() return dict's optional "models" list is resolved
+// too. It creates no run directory and dispatches nothing: the summary is
+// the only output.
+func Check(cfg Config, filename string, script []byte, modules map[string][]byte, args json.RawMessage) CheckSummary {
 	s := CheckSummary{Script: filename}
 	prog, err := ValidateScript(cfg, filename, script, modules)
 	if err != nil {
@@ -46,7 +49,7 @@ func Check(cfg Config, filename string, script []byte, modules map[string][]byte
 	// Execute the top-level code and, when present, validate(), with every
 	// flow builtin refused: a validate() that dispatches is a bug the check
 	// must catch, not silently perform.
-	summary, hookModels, err := runValidateHook(cfg, prog, filename, script, modules)
+	summary, hookModels, err := runValidateHook(cfg, prog, filename, script, modules, args)
 	if err != nil {
 		s.Error = err.Error()
 		return s
@@ -126,14 +129,25 @@ func literalModels(cfg Config, filename string, script []byte, modules map[strin
 // top-level validate() function exists, calls it. Every flow builtin is
 // replaced with one that refuses: validate() is a pure preflight hook, and
 // a validate() that calls agent() or implement() must fail the check rather
-// than dispatch. It returns the validate() dict's optional "summary" string
-// and the resolved model names from its optional "models" list.
-func runValidateHook(cfg Config, prog *starlark.Program, filename string, script []byte, modules map[string][]byte) (summary string, models []string, err error) {
+// than dispatch. The global args is the decoded args JSON, so validate()
+// runs the same argument validation main() would. It returns the validate()
+// dict's optional "summary" string and the resolved model names from its
+// optional "models" list.
+func runValidateHook(cfg Config, prog *starlark.Program, filename string, script []byte, modules map[string][]byte, argsJSON json.RawMessage) (summary string, models []string, err error) {
 	refuse := func(name string) starlark.Callable {
 		return starlark.NewBuiltin(name, func(t *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 			return nil, fmt.Errorf("%s() is refused inside validate(): the preflight hook must be side-effect free", name)
 		})
 	}
+	if len(bytes.TrimSpace(argsJSON)) == 0 {
+		argsJSON = json.RawMessage("{}")
+	}
+	checkThread := &starlark.Thread{Name: "check-args"}
+	argsVal, err := decodeJSON(checkThread, argsJSON)
+	if err != nil {
+		return "", nil, fmt.Errorf("args: %w", err)
+	}
+	argsVal.Freeze()
 	pre := starlark.StringDict{
 		"agent":     refuse("agent"),
 		"implement": refuse("implement"),
@@ -144,7 +158,7 @@ func runValidateHook(cfg Config, prog *starlark.Program, filename string, script
 		"log": starlark.NewBuiltin("log", func(t *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 			return starlark.None, nil
 		}),
-		"args": starlark.NewDict(0),
+		"args": argsVal,
 	}
 	thread := &starlark.Thread{Name: "check"}
 	thread.SetMaxExecutionSteps(maxSteps)
@@ -152,22 +166,26 @@ func runValidateHook(cfg Config, prog *starlark.Program, filename string, script
 		th.Cancel(fmt.Sprintf("step limit of %d exceeded", maxSteps))
 	}
 	// Module loading inside validate() resolves through the same pre-resolved
-	// module graph, with flow builtins refused on module threads too.
-	loading := false
+	// module graph, with flow builtins refused on module threads too. The
+	// cyclic-load guard tracks each canonical module ID separately so a
+	// module that loads a sibling (wave.star -> @drover/wave -> @drover/lib)
+	// resolves; only a true cycle (a module loading itself, directly or
+	// transitively) is refused.
+	loading := map[string]bool{}
 	thread.Load = func(th *starlark.Thread, spec string) (starlark.StringDict, error) {
-		if loading {
-			return nil, fmt.Errorf("load %q: cyclic load inside validate()", spec)
-		}
 		canonID, err := resolveLoadSpecifier(spec, "")
 		if err != nil {
 			return nil, err
+		}
+		if loading[canonID] {
+			return nil, fmt.Errorf("load %q: cyclic load inside validate()", spec)
 		}
 		src, ok := modules[canonID]
 		if !ok {
 			return nil, fmt.Errorf("load %q: module %q was not pre-resolved", spec, canonID)
 		}
-		loading = true
-		defer func() { loading = false }()
+		loading[canonID] = true
+		defer delete(loading, canonID)
 		modulePre := starlark.StringDict{
 			"agent":     refuse("agent"),
 			"implement": refuse("implement"),

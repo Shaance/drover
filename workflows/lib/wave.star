@@ -52,11 +52,14 @@ def _validate(cfg):
     # The flat one-liner is normalized into a 1-element packets list here,
     # before any implement() dispatch, so both shapes share one validation
     # and dispatch path. Returns the normalized packets so run_wave never
-    # resolves them twice.
+    # resolves them twice. Each packet's model is resolved here too (packet
+    # model or default_model), so validate() and run_wave share one source
+    # of truth for the "no model" failure.
     packets = _resolve_packets(cfg)
     review = cfg.get("review")
     default_checks = cfg.get("default_checks")
     default_globs = cfg.get("default_ignore_globs") or []
+    default_model = cfg.get("default_model")
     if default_checks != None:
         if not default_checks:
             fail("wave: default_checks must be a non-empty list")
@@ -78,6 +81,8 @@ def _validate(cfg):
             fail("wave: packet " + pid + " needs a prompt")
         if not p.get("paths"):
             fail("wave: packet " + pid + " needs a non-empty paths list")
+        if not (p.get("model") or default_model):
+            fail("wave: packet " + pid + " has no model and no default_model")
         checks = p.get("checks") or default_checks
         if not checks:
             fail("wave: packet " + pid + " needs a non-empty checks list")
@@ -113,6 +118,33 @@ def _validate(cfg):
             models[m["model"]] = True
     return packets
 
+# _collect_models returns every model alias the validated cfg references:
+# each packet's resolved model (packet model or default_model) plus every
+# review member's model, deduplicated in first-seen order. Shared by
+# validate_wave and run_wave so the model list never drifts from dispatch.
+def _collect_models(cfg, packets):
+    default_model = cfg.get("default_model")
+    models = []
+    for p in packets:
+        m = p.get("model") or default_model
+        if m not in models:
+            models.append(m)
+    review = cfg.get("review")
+    if review != None:
+        for member in review.get("members") or []:
+            m = member.get("model")
+            if m not in models:
+                models.append(m)
+    return models
+
+# validate_wave is the public preflight hook for the thin workflows/wave.star
+# entrypoint: it runs the same _validate as run_wave (one source of truth)
+# and returns the model aliases to resolve plus a one-line summary. Pure: no
+# flow builtins, safe inside drover run --check.
+def validate_wave(cfg):
+    packets = _validate(cfg)
+    return {"models": _collect_models(cfg, packets), "summary": "wave: " + str(len(packets)) + " packet(s) valid"}
+
 def _implement_thunk(p, model, effort, checks, globs):
     return lambda: implement(
         p["prompt"],
@@ -123,6 +155,7 @@ def _implement_thunk(p, model, effort, checks, globs):
         ignore_globs = globs,
         label = p["id"],
         allow_overlap = p.get("allow_overlap") or False,
+        allow_fallback = True,
     )
 
 def _review_thunk(pid, prompt, member, artifact):
@@ -147,8 +180,6 @@ def run_wave(cfg):
     thunks = []
     for pkt in packets:
         model = pkt.get("model") or default_model
-        if not model:
-            fail("wave: packet " + pkt["id"] + " has no model and no default_model")
         thunks.append(_implement_thunk(pkt, model, pkt.get("effort") or default_effort,
             pkt.get("checks") or default_checks, pkt.get("ignore_globs") or default_globs))
     results = parallel(thunks)

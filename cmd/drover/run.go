@@ -318,11 +318,11 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return fail(stderr, 2, "%v", err)
 	}
 	// --check: preflight only. Run the full check (static validation plus the
-	// optional validate() hook with side-effecting builtins refused), print
-	// the summary, and exit without creating a run directory or resolving
-	// herder.
+	// optional validate() hook with side-effecting builtins refused and the
+	// global args bound to the decoded args JSON), print the summary, and
+	// exit without creating a run directory or resolving herder.
 	if cli.Check {
-		summary := engine.Check(engine.Config{Routes: table}, scriptName, script, modules)
+		summary := engine.Check(engine.Config{Routes: table}, scriptName, script, modules, argsJSON)
 		if cli.JSON {
 			out, _ := json.Marshal(summary)
 			fmt.Fprintln(stdout, string(out))

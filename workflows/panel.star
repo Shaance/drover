@@ -21,6 +21,9 @@
 # Output: {"members": [{"model", "label", "status", "artifact", "value"}]}
 # status is "ok", or "incomplete" when the member returned no value; artifact
 # is null when artifact_dir is omitted.
+#
+# Example args:
+# {"prompt": "Decide: ship the retry policy?", "members": [{"model": "model-a", "effort": "high", "role": "Decider"}, {"model": "model-b", "effort": "high", "role": "Critic"}]}
 load("@drover/lib", "check_name")
 
 DEFAULT_CONTRACT = "Read-only: do not edit any file. Put the full analysis in your final message; drover saves it as your artifact."
@@ -46,20 +49,19 @@ def member_prompt(m, brief):
 def member_thunk(prompt, model, effort, schema, label, artifact):
     return lambda: agent(prompt, model=model, effort=effort, schema=schema, label=label, artifact=artifact)
 
-def main():
-    p = args.get("phase") or "panel"
-    if not p.endswith("?"):
-        plan([p])
-    phase(p)
+# _validate is the single source of truth for panel argument validation,
+# shared by validate() (the drover run --check preflight hook) and main().
+# Returns (brief, resolved, models) where resolved is one
+# [model, effort, role, label, artifact] list per member in roster order.
+def _validate():
     brief = brief_section()
     members = args.get("members")
     if not members:
         fail("panel: args needs a non-empty members list")
-    schema = args.get("schema")
     artifact_dir = args.get("artifact_dir") or ""
     seen_artifacts = {}
-    thunks = []
-    meta = []
+    resolved = []
+    models = []
     for m in members:
         if not m.get("model") or not m.get("effort") or not m.get("role"):
             fail("panel: every member needs model, effort and role")
@@ -70,17 +72,38 @@ def main():
             if artifact in seen_artifacts:
                 fail("panel: duplicate artifact path " + artifact + "; give each member a distinct label")
             seen_artifacts[artifact] = True
-        thunks.append(member_thunk(member_prompt(m, brief), m["model"], m["effort"], schema, label, artifact))
-        meta.append([m["model"], label, artifact])
+        if m["model"] not in models:
+            models.append(m["model"])
+        resolved.append([m["model"], m["effort"], m["role"], label, artifact])
+    return brief, resolved, models
+
+# validate is the pure preflight hook for drover run --check: it runs the
+# same _validate as main() and returns the model aliases to resolve plus a
+# one-line summary. No flow builtins.
+def validate():
+    brief, resolved, models = _validate()
+    return {"models": models, "summary": "panel: " + str(len(resolved)) + " member(s) valid"}
+
+def main():
+    p = args.get("phase") or "panel"
+    if not p.endswith("?"):
+        plan([p])
+    phase(p)
+    brief, resolved, models = _validate()
+    schema = args.get("schema")
+    thunks = []
+    for model, effort, role, label, artifact in resolved:
+        m = {"model": model, "effort": effort, "role": role}
+        thunks.append(member_thunk(member_prompt(m, brief), model, effort, schema, label, artifact))
     results = parallel(thunks)
     entries = []
-    for i in range(len(members)):
+    for i in range(len(resolved)):
         r = results[i]
         entries.append({
-            "model": meta[i][0],
-            "label": meta[i][1],
+            "model": resolved[i][0],
+            "label": resolved[i][3],
             "status": "ok" if r != None else "incomplete",
-            "artifact": meta[i][2] or None,
+            "artifact": resolved[i][4] or None,
             "value": r,
         })
     return {"members": entries}

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/Shaance/drover/internal/herdertest"
+	"github.com/Shaance/drover/workflows"
 )
 
 // writeDeep writes content to path, creating parent directories.
@@ -1174,5 +1175,290 @@ func TestBuildArgsArgPromptFileFlag(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "prompt_file") {
 		t.Errorf("args.json %s kept a prompt_file reference", raw)
+	}
+}
+
+// ---- built-in workflow `# Example args:` blocks and validate() preflight ----
+
+// extractExampleArgs extracts the JSON snippet from a built-in workflow's
+// "# Example args:" header block: the comment line "# Example args:" immediately
+// followed by a comment line "# <json>". Returns the JSON text and whether the
+// block was found.
+func extractExampleArgs(src []byte) (string, bool) {
+	lines := strings.Split(string(src), "\n")
+	for i, ln := range lines {
+		trimmed := strings.TrimRight(ln, "\r")
+		if trimmed == "# Example args:" && i+1 < len(lines) {
+			next := strings.TrimRight(lines[i+1], "\r")
+			if strings.HasPrefix(next, "# ") {
+				return strings.TrimPrefix(next, "# "), true
+			}
+			if strings.HasPrefix(next, "#") {
+				return strings.TrimPrefix(next, "#"), true
+			}
+			return "", false
+		}
+	}
+	return "", false
+}
+
+// syntheticRoutes returns the --route flags matching the generic model
+// aliases used in every built-in workflow's example args block.
+func syntheticRoutes() []string {
+	return []string{
+		"--route", "model-a=vibe:m1",
+		"--route", "model-b=vibe:m2",
+		"--route", "model-c=vibe:m3",
+	}
+}
+
+// TestBuiltinExampleArgsValidAndCheckable: every built-in workflow carries a
+// "# Example args:" JSON block in its header; the snippet parses as valid
+// JSON and passes drover run <wf> --check with matching synthetic routes, so
+// examples can never drift out of sync with workflow validation.
+func TestBuiltinExampleArgsValidAndCheckable(t *testing.T) {
+	t.Parallel()
+	for _, name := range workflows.BuiltinNames() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			src, _, ok := workflows.BuiltinSource(name)
+			if !ok {
+				t.Fatalf("BuiltinSource(%q) not found", name)
+			}
+			snippet, found := extractExampleArgs(src)
+			if !found {
+				t.Fatalf("%s.star has no '# Example args:' header block", name)
+			}
+			var parsed map[string]any
+			if err := json.Unmarshal([]byte(snippet), &parsed); err != nil {
+				t.Fatalf("%s example args not valid JSON: %v\n%s", name, err, snippet)
+			}
+			// The snippet must pass the real preflight: drover run <wf> --check
+			// with the args file and matching synthetic routes.
+			e := newCLIEnv(t, herdertest.Scenario{})
+			argsPath := filepath.Join(t.TempDir(), "args.json")
+			mustWrite(t, argsPath, []byte(snippet))
+			argv := []string{"run", name, "--repo", e.repo, "--args", argsPath, "--check"}
+			argv = append(argv, syntheticRoutes()...)
+			stdout, stderr, code := e.run(argv...)
+			if code != 0 {
+				t.Errorf("%s --check exit %d, want 0\nstdout: %s\nstderr: %s\nargs: %s", name, code, stdout, stderr, snippet)
+			}
+			if runs := e.runs(); len(runs) != 0 {
+				t.Errorf("%s --check created %d run directories, want 0", name, len(runs))
+			}
+		})
+	}
+}
+
+// TestBuiltinValidateHookCatchesInvalidArgs: drover run <wf> --check runs the
+// workflow's validate() hook against the decoded args, catching invalid args,
+// overlapping paths, invalid packet ids and unresolvable models with exit 1
+// and zero run directories.
+func TestBuiltinValidateHookCatchesInvalidArgs(t *testing.T) {
+	t.Parallel()
+
+	// checkFail runs drover run <wf> --check with the given args JSON and
+	// routes, asserting a non-zero exit and zero run directories.
+	checkFail := func(t *testing.T, wf, argsJSON string, routes ...string) {
+		t.Helper()
+		e := newCLIEnv(t, herdertest.Scenario{})
+		argsPath := filepath.Join(t.TempDir(), "args.json")
+		mustWrite(t, argsPath, []byte(argsJSON))
+		argv := []string{"run", wf, "--repo", e.repo, "--args", argsPath, "--check"}
+		argv = append(argv, routes...)
+		_, stderr, code := e.run(argv...)
+		if code == 0 {
+			t.Errorf("%s --check exit 0, want failure\nargs: %s", wf, argsJSON)
+		}
+		if runs := e.runs(); len(runs) != 0 {
+			t.Errorf("%s --check created %d run directories, want 0", wf, len(runs))
+		}
+		_ = stderr
+	}
+
+	routes := syntheticRoutes()
+
+	t.Run("wave: missing packets and prompt", func(t *testing.T) {
+		t.Parallel()
+		checkFail(t, "wave", `{}`, routes...)
+	})
+	t.Run("wave: overlapping paths", func(t *testing.T) {
+		t.Parallel()
+		checkFail(t, "wave", `{
+			"default_model": "model-a",
+			"packets": [
+				{"id": "p1", "prompt": "A.", "paths": ["src/"], "checks": ["make a"]},
+				{"id": "p2", "prompt": "B.", "paths": ["src/pkg/"], "checks": ["make b"]}
+			]
+		}`, routes...)
+	})
+	t.Run("wave: invalid packet id with ..", func(t *testing.T) {
+		t.Parallel()
+		checkFail(t, "wave", `{
+			"default_model": "model-a",
+			"packets": [{"id": "../evil", "prompt": "A.", "paths": ["src/"], "checks": ["make a"]}]
+		}`, routes...)
+	})
+	t.Run("wave: unresolvable model", func(t *testing.T) {
+		t.Parallel()
+		checkFail(t, "wave", `{
+			"default_model": "nonexistent-model",
+			"packets": [{"id": "p1", "prompt": "A.", "paths": ["src/"], "checks": ["make a"]}]
+		}`, routes...)
+	})
+	t.Run("wave: packet with no model and no default", func(t *testing.T) {
+		t.Parallel()
+		checkFail(t, "wave", `{
+			"packets": [{"id": "p1", "prompt": "A.", "paths": ["src/"], "checks": ["make a"]}]
+		}`, routes...)
+	})
+
+	t.Run("ship: missing review members", func(t *testing.T) {
+		t.Parallel()
+		checkFail(t, "ship", `{
+			"default_model": "model-a",
+			"packets": [{"id": "p1", "prompt": "A.", "paths": ["src/"], "checks": ["make a"]}]
+		}`, routes...)
+	})
+	t.Run("ship: overlapping paths", func(t *testing.T) {
+		t.Parallel()
+		checkFail(t, "ship", `{
+			"default_model": "model-a",
+			"packets": [
+				{"id": "p1", "prompt": "A.", "paths": ["src/"], "checks": ["make a"]},
+				{"id": "p2", "prompt": "B.", "paths": ["src/pkg/"], "checks": ["make b"]}
+			],
+			"review": {"members": [{"model": "model-b"}]}
+		}`, routes...)
+	})
+	t.Run("ship: invalid packet id with ..", func(t *testing.T) {
+		t.Parallel()
+		checkFail(t, "ship", `{
+			"default_model": "model-a",
+			"packets": [{"id": "../evil", "prompt": "A.", "paths": ["src/"], "checks": ["make a"]}],
+			"review": {"members": [{"model": "model-b"}]}
+		}`, routes...)
+	})
+	t.Run("ship: unresolvable review model", func(t *testing.T) {
+		t.Parallel()
+		checkFail(t, "ship", `{
+			"default_model": "model-a",
+			"packets": [{"id": "p1", "prompt": "A.", "paths": ["src/"], "checks": ["make a"]}],
+			"review": {"members": [{"model": "nonexistent-model"}]}
+		}`, routes...)
+	})
+
+	t.Run("swarm: missing tasks and prompt", func(t *testing.T) {
+		t.Parallel()
+		checkFail(t, "swarm", `{}`, routes...)
+	})
+	t.Run("swarm: task with no model and no default", func(t *testing.T) {
+		t.Parallel()
+		checkFail(t, "swarm", `{
+			"tasks": [{"id": "t1", "prompt": "Audit."}]
+		}`, routes...)
+	})
+	t.Run("swarm: invalid task id with ..", func(t *testing.T) {
+		t.Parallel()
+		checkFail(t, "swarm", `{
+			"default_model": "model-a",
+			"tasks": [{"id": "../evil", "prompt": "Audit."}]
+		}`, routes...)
+	})
+	t.Run("swarm: unresolvable model", func(t *testing.T) {
+		t.Parallel()
+		checkFail(t, "swarm", `{
+			"default_model": "nonexistent-model",
+			"tasks": [{"id": "t1", "prompt": "Audit."}]
+		}`, routes...)
+	})
+	t.Run("swarm: require_complete not a boolean", func(t *testing.T) {
+		t.Parallel()
+		checkFail(t, "swarm", `{
+			"default_model": "model-a",
+			"require_complete": "yes",
+			"tasks": [{"id": "t1", "prompt": "Audit."}]
+		}`, routes...)
+	})
+
+	t.Run("council: missing target", func(t *testing.T) {
+		t.Parallel()
+		checkFail(t, "council", `{
+			"contract": "Review.", "identity": "0123456789abcdef0123456789abcdef01234567",
+			"members": [{"model": "model-a", "effort": "high", "role": "Reviewer"}]
+		}`, routes...)
+	})
+	t.Run("council: member missing effort", func(t *testing.T) {
+		t.Parallel()
+		checkFail(t, "council", `{
+			"target": "src/", "contract": "Review.", "identity": "0123456789abcdef0123456789abcdef01234567",
+			"members": [{"model": "model-a", "role": "Reviewer"}]
+		}`, routes...)
+	})
+	t.Run("council: unresolvable member model", func(t *testing.T) {
+		t.Parallel()
+		checkFail(t, "council", `{
+			"target": "src/", "contract": "Review.", "identity": "0123456789abcdef0123456789abcdef01234567",
+			"members": [{"model": "nonexistent-model", "effort": "high", "role": "Reviewer"}]
+		}`, routes...)
+	})
+
+	t.Run("panel: missing prompt and brief_path", func(t *testing.T) {
+		t.Parallel()
+		checkFail(t, "panel", `{
+			"members": [{"model": "model-a", "effort": "high", "role": "Decider"}]
+		}`, routes...)
+	})
+	t.Run("panel: missing members", func(t *testing.T) {
+		t.Parallel()
+		checkFail(t, "panel", `{"prompt": "Decide?"}`, routes...)
+	})
+	t.Run("panel: member missing role", func(t *testing.T) {
+		t.Parallel()
+		checkFail(t, "panel", `{
+			"prompt": "Decide?",
+			"members": [{"model": "model-a", "effort": "high"}]
+		}`, routes...)
+	})
+	t.Run("panel: unresolvable member model", func(t *testing.T) {
+		t.Parallel()
+		checkFail(t, "panel", `{
+			"prompt": "Decide?",
+			"members": [{"model": "nonexistent-model", "effort": "high", "role": "Decider"}]
+		}`, routes...)
+	})
+}
+
+// TestBuiltinValidateHookPassingArgs: drover run <wf> --check exits 0 for
+// valid args on every workflow that defines a validate() hook, and the summary
+// names the resolved models.
+func TestBuiltinValidateHookPassingArgs(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ wf, argsJSON string }{
+		{"wave", `{"default_model": "model-a", "packets": [{"id": "p1", "prompt": "A.", "paths": ["src/"], "checks": ["make a"]}]}`},
+		{"ship", `{"default_model": "model-a", "packets": [{"id": "p1", "prompt": "A.", "paths": ["src/"], "checks": ["make a"]}], "review": {"members": [{"model": "model-b"}]}}`},
+		{"swarm", `{"default_model": "model-a", "tasks": [{"id": "t1", "prompt": "Audit."}]}`},
+		{"council", `{"target": "src/", "contract": "Review.", "identity": "0123456789abcdef0123456789abcdef01234567", "members": [{"model": "model-a", "effort": "high", "role": "Reviewer"}]}`},
+		{"panel", `{"prompt": "Decide?", "members": [{"model": "model-a", "effort": "high", "role": "Decider"}]}`},
+	} {
+		t.Run(tc.wf, func(t *testing.T) {
+			t.Parallel()
+			e := newCLIEnv(t, herdertest.Scenario{})
+			argsPath := filepath.Join(t.TempDir(), "args.json")
+			mustWrite(t, argsPath, []byte(tc.argsJSON))
+			argv := []string{"run", tc.wf, "--repo", e.repo, "--args", argsPath, "--check"}
+			argv = append(argv, syntheticRoutes()...)
+			stdout, stderr, code := e.run(argv...)
+			if code != 0 {
+				t.Errorf("--check exit %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+			}
+			if !strings.Contains(stdout, "ok:") {
+				t.Errorf("stdout = %q, want an ok summary", stdout)
+			}
+			if runs := e.runs(); len(runs) != 0 {
+				t.Errorf("created %d run directories, want 0", len(runs))
+			}
+		})
 	}
 }

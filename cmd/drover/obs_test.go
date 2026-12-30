@@ -1781,3 +1781,108 @@ func TestLiveViewPlainQuietModes(t *testing.T) {
 		t.Errorf("quiet errWriter = %T, want the underlying writer so errors print", v.errWriter())
 	}
 }
+
+// TestStatusVerifyFailedPrintsCheckOutput: a stVerifyFailed call whose verify
+// receipt carries a failed check with non-empty CheckResult.Output prints a
+// bounded excerpt of that output underneath the call row, in both the legacy
+// and compact renderers; an empty Output prints nothing extra.
+func TestStatusVerifyFailedPrintsCheckOutput(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	exit1 := 1
+	mkCall := func(output string) *callView {
+		return &callView{
+			Path: "main/implement0", Key: "k1", Label: "impl", Phase: "implement",
+			State: stVerifyFailed, Attempt: 1, HerderRunID: "h1", ElapsedS: 5,
+			Kind: engine.CallKindDirect,
+			Verify: &engine.VerifyReceipt{
+				Verdict: "fail", ScopeOK: true,
+				Checks: []engine.CheckResult{
+					{Cmd: "make build", ExitCode: &exit1, Passed: false, Output: output},
+					{Cmd: "make lint", ExitCode: &exit1, Passed: true},
+				},
+			},
+		}
+	}
+	snap := func(c *callView) *snapshot {
+		return &snapshot{
+			RunID: "run0001", Script: "ship.star", Status: "ok", hasMeta: true,
+			Calls:  []*callView{c},
+			Phases: []*phaseView{{Name: "implement", Done: 1, Seen: 1, Complete: true, WallS: 5}},
+		}
+	}
+
+	t.Run("legacy renderer prints the excerpt", func(t *testing.T) {
+		t.Parallel()
+		out := renderText(snap(mkCall("line one\nline two\nFAIL: TestFoo expected true\n")), renderOpts{}, now)
+		if !strings.Contains(out, "✗ main/implement0: verify failed (terminal)") {
+			t.Errorf("missing the main verify-failed row:\n%s", out)
+		}
+		for _, want := range []string{"line one", "line two", "FAIL: TestFoo expected true"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("output missing %q:\n%s", want, out)
+			}
+		}
+		// The passing check's (empty) output prints nothing.
+		if strings.Contains(out, "make lint") {
+			t.Errorf("passing check leaked into the excerpt:\n%s", out)
+		}
+	})
+
+	t.Run("compact renderer prints the excerpt", func(t *testing.T) {
+		t.Parallel()
+		out := renderText(snap(mkCall("FAIL: TestFoo expected true\n")), renderOpts{Compact: true}, now)
+		if !strings.Contains(out, "FAIL: TestFoo expected true") {
+			t.Errorf("compact output missing the check output:\n%s", out)
+		}
+	})
+
+	t.Run("empty Output prints nothing extra", func(t *testing.T) {
+		t.Parallel()
+		withOutput := renderText(snap(mkCall("some failure detail\n")), renderOpts{}, now)
+		withoutOutput := renderText(snap(mkCall("")), renderOpts{}, now)
+		if strings.Contains(withoutOutput, "some failure detail") {
+			t.Errorf("empty Output leaked excerpt lines:\n%s", withoutOutput)
+		}
+		// The main row is byte-identical whether or not Output is populated.
+		rowOf := func(out string) string {
+			for _, ln := range strings.Split(out, "\n") {
+				if strings.Contains(ln, "verify failed") {
+					return ln
+				}
+			}
+			return ""
+		}
+		if rowOf(withOutput) != rowOf(withoutOutput) {
+			t.Errorf("main row changed with Output populated:\nwith:    %q\nwithout: %q",
+				rowOf(withOutput), rowOf(withoutOutput))
+		}
+	})
+
+	t.Run("excerpt is bounded to the last few lines", func(t *testing.T) {
+		t.Parallel()
+		var b strings.Builder
+		for i := 0; i < 10; i++ {
+			fmt.Fprintf(&b, "line %d\n", i)
+		}
+		out := renderText(snap(mkCall(b.String())), renderOpts{}, now)
+		if strings.Contains(out, "line 0") || strings.Contains(out, "line 5") {
+			t.Errorf("excerpt not bounded to the last lines:\n%s", out)
+		}
+		for _, want := range []string{"line 7", "line 8", "line 9"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("bounded excerpt missing %q:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("no Verify receipt prints nothing extra", func(t *testing.T) {
+		t.Parallel()
+		c := mkCall("ignored")
+		c.Verify = nil
+		out := renderText(snap(c), renderOpts{}, now)
+		if strings.Contains(out, "ignored") {
+			t.Errorf("nil Verify leaked output:\n%s", out)
+		}
+	})
+}

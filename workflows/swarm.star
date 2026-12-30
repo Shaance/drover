@@ -32,9 +32,16 @@
 # caller's context stays tiny.
 #
 # Output: {"tasks": [{"id", "status", "artifact", "value"}],
-#          "synthesis": <value or None>}
+#          "synthesis": <value or None>,
+#          "complete": <bool>, "incomplete_ids": [<id>]}
 # status is "ok", or "incomplete" when the task returned no value; artifact
-# is null when no artifact was configured.
+# is null when no artifact was configured. complete is true iff every task
+# settled ok; incomplete_ids lists the tasks that did not. require_complete:
+# optional bool (default false); when true and the fan-out is incomplete the
+# synthesizer is skipped and synthesis is null.
+#
+# Example args:
+# {"default_model": "model-a", "tasks": [{"id": "t1", "prompt": "Audit the auth module."}, {"id": "t2", "prompt": "Audit the billing module."}]}
 load("@drover/lib", "check_name")
 
 def task_prompt(t):
@@ -44,7 +51,7 @@ def task_prompt(t):
     return prompt
 
 def task_thunk(prompt, model, effort, schema, label, artifact):
-    return lambda: agent(prompt, model=model, effort=effort, schema=schema, label=label, artifact=artifact)
+    return lambda: agent(prompt, model=model, effort=effort, schema=schema, label=label, artifact=artifact, allow_fallback=True)
 
 def _default_pool(raw):
     if type(raw) != "list" or not raw:
@@ -173,11 +180,15 @@ def _swrr_step(cur, pool, total):
     cur[best] -= total
     return best
 
-def main():
-    p = args.get("phase") or "swarm"
-    if not p.endswith("?"):
-        plan([p] if p == "synthesize" else [p, "synthesize?"])
-    phase(p)
+# _validate is the single source of truth for swarm argument validation,
+# shared by validate() (the drover run --check preflight hook) and main().
+# It resolves the task list (flat one-liner or manifest), assigns each task's
+# model (explicit, default_model, or the default_models SWRR pool),
+# validates ids, names, artifact uniqueness, the synthesizer contract and
+# require_complete, and returns (resolved, syn, require_complete, models)
+# where resolved is one [id, prompt, model, effort, schema, label, artifact]
+# list per task in task order. Pure: no flow builtins.
+def _validate():
     tasks = _resolve_tasks()
     default_model = args.get("default_model")
     raw_models = args.get("default_models")
@@ -194,9 +205,14 @@ def main():
     default_schema = args.get("default_schema")
     artifact_dir = args.get("artifact_dir") or ""
     syn = args.get("synthesizer")
+    require_complete = args.get("require_complete")
+    if require_complete == None:
+        require_complete = False
+    elif type(require_complete) != "bool":
+        fail("swarm: require_complete must be a boolean")
     seen_artifacts = {}
-    thunks = []
-    meta = []
+    resolved = []
+    models = []
     for t in tasks:
         if not t.get("id") or not t.get("prompt"):
             fail("swarm: every task needs id and prompt")
@@ -213,6 +229,8 @@ def main():
             effort = t.get("effort") or default_effort
         if not model:
             fail("swarm: task " + t["id"] + " has no model and no default_model")
+        if model not in models:
+            models.append(model)
         label = t.get("label") or t["id"]
         artifact = t.get("artifact") or ""
         if not artifact and artifact_dir:
@@ -221,35 +239,62 @@ def main():
             if artifact in seen_artifacts:
                 fail("swarm: duplicate artifact path " + artifact + " (task " + t["id"] + "); give each task a distinct id or artifact")
             seen_artifacts[artifact] = True
-        thunks.append(task_thunk(task_prompt(t), model, effort, t.get("schema") or default_schema, label, artifact))
-        meta.append([t["id"], label, artifact])
-    # The synthesizer's destination is validated upfront too: it must not
-    # overlap a task's artifact, or parallel publication and replay would
-    # race on the same file.
-    if syn != None and syn.get("artifact"):
-        if syn["artifact"] in seen_artifacts:
-            fail("swarm: synthesizer artifact " + syn["artifact"] + " collides with a task artifact")
-        seen_artifacts[syn["artifact"]] = True
-    results = parallel(thunks)
-    entries = []
-    for i in range(len(tasks)):
-        r = results[i]
-        entries.append({
-            "id": meta[i][0],
-            "status": "ok" if r != None else "incomplete",
-            "artifact": meta[i][2] or None,
-            "value": r,
-        })
-    synthesis = None
+        resolved.append([t["id"], task_prompt(t), model, effort, t.get("schema") or default_schema, label, artifact])
+    # The synthesizer's contract and destination are validated upfront too:
+    # its artifact must not overlap a task's artifact, or parallel publication
+    # and replay would race on the same file.
     if syn != None:
         if not syn.get("model") or not syn.get("effort") or not syn.get("prompt"):
             fail("swarm: synthesizer needs model, effort and prompt")
+        if syn.get("artifact"):
+            if syn["artifact"] in seen_artifacts:
+                fail("swarm: synthesizer artifact " + syn["artifact"] + " collides with a task artifact")
+            seen_artifacts[syn["artifact"]] = True
+        if syn["model"] not in models:
+            models.append(syn["model"])
+    return resolved, syn, require_complete, models
+
+# validate is the pure preflight hook for drover run --check: it runs the
+# same _validate as main() and returns the model aliases to resolve plus a
+# one-line summary. No flow builtins.
+def validate():
+    resolved, syn, require_complete, models = _validate()
+    return {"models": models, "summary": "swarm: " + str(len(resolved)) + " task(s) valid"}
+
+def main():
+    p = args.get("phase") or "swarm"
+    if not p.endswith("?"):
+        plan([p] if p == "synthesize" else [p, "synthesize?"])
+    phase(p)
+    resolved, syn, require_complete, models = _validate()
+    thunks = [task_thunk(r[1], r[2], r[3], r[4], r[5], r[6]) for r in resolved]
+    results = parallel(thunks)
+    entries = []
+    incomplete_ids = []
+    for i in range(len(resolved)):
+        r = results[i]
+        status = "ok" if r != None else "incomplete"
+        if status != "ok":
+            incomplete_ids.append(resolved[i][0])
+        entries.append({
+            "id": resolved[i][0],
+            "status": status,
+            "artifact": resolved[i][6] or None,
+            "value": r,
+        })
+    complete = len(incomplete_ids) == 0
+    # The synthesizer is skipped when require_complete is set and the fan-out
+    # is incomplete: a partial synthesis would present missing input as a
+    # complete picture. The skip is a pure function of the journaled task
+    # results, so it is stable across resume.
+    synthesis = None
+    if syn != None and (complete or not require_complete):
         phase("synthesize")
         blocks = [syn["prompt"]]
-        for i in range(len(tasks)):
+        for i in range(len(resolved)):
             if results[i] == None:
-                blocks.append("Task " + meta[i][0] + " (" + meta[i][1] + "): incomplete, no result")
+                blocks.append("Task " + resolved[i][0] + " (" + resolved[i][5] + "): incomplete, no result")
             else:
-                blocks.append("Task " + meta[i][0] + " (" + meta[i][1] + "):\n" + str(results[i]))
+                blocks.append("Task " + resolved[i][0] + " (" + resolved[i][5] + "):\n" + str(results[i]))
         synthesis = agent("\n\n".join(blocks), model=syn["model"], effort=syn["effort"], schema=syn.get("schema"), label=syn.get("label") or "synthesize", artifact=syn.get("artifact") or "")
-    return {"tasks": entries, "synthesis": synthesis}
+    return {"tasks": entries, "synthesis": synthesis, "complete": complete, "incomplete_ids": incomplete_ids}

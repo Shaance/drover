@@ -78,7 +78,10 @@ def _consistent(r):
         return False
     return not (r["verdict"] == "approve" and p0 > 0)
 
-def run_council(cfg):
+def _validate(cfg):
+    # Single source of truth for council argument validation, shared by
+    # run_council and validate_council. Returns (roster, check, check_mode,
+    # batch_size, artifact_dir, check_all_p1).
     check = True if cfg.get("check") == None else cfg["check"]
     if type(check) != "bool":
         fail("council: args.check must be a boolean")
@@ -111,6 +114,19 @@ def run_council(cfg):
         roster.append(with_family(m))
     artifact_dir = cfg.get("artifact_dir") or ""
     check_all_p1 = cfg.get("check_all_p1") == True
+    return roster, check, check_mode, batch_size, artifact_dir, check_all_p1
+
+# validate_council is the public preflight hook for the thin
+# workflows/council.star entrypoint: it runs the same _validate as
+# run_council (one source of truth) and returns the member model aliases to
+# resolve plus a one-line summary. Pure: no flow builtins.
+def validate_council(cfg):
+    roster, check, check_mode, batch_size, artifact_dir, check_all_p1 = _validate(cfg)
+    models = [m["model"] for m in roster]
+    return {"models": models, "summary": "council: " + str(len(roster)) + " member(s) valid"}
+
+def run_council(cfg):
+    roster, check, check_mode, batch_size, artifact_dir, check_all_p1 = _validate(cfg)
     phase("review")
     thunks = []
     artifacts = []

@@ -70,6 +70,7 @@ type shipPacket struct {
 	Rechecks            []shipRecheck `json:"rechecks"`
 	MissingMembers      []string      `json:"missing_members"`
 	InconsistentMembers []string      `json:"inconsistent_members"`
+	BlockReason         *string       `json:"block_reason"`
 }
 
 type shipReview struct {
@@ -830,4 +831,146 @@ func TestShipFlatPacket(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestShipAllowFallback: workhorse implement() calls (initial implement and
+// fix) opt into allow_fallback=True; review and recheck agent() calls never do.
+func TestShipAllowFallback(t *testing.T) {
+	t.Parallel()
+	argsJSON, outcomes, reports := shipFixScenario()
+	h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
+	h.run()
+	if n := len(h.fake.directs); n != 2 {
+		t.Fatalf("want 2 implement calls (implement + fix), got %d", n)
+	}
+	for _, d := range h.fake.directs {
+		if !d.AllowFallback {
+			t.Errorf("implement call %q AllowFallback = false, want true (workhorse opt-in)", d.Label)
+		}
+	}
+	if n := len(h.fake.calls); n != 4 {
+		t.Fatalf("want 4 agent calls (2 reviews + 2 rechecks), got %d", n)
+	}
+	for _, c := range h.fake.calls {
+		if c.Options.AllowFallback {
+			t.Errorf("agent call %q AllowFallback = true, want false (reviews/rechecks never opt in)", c.Options.Label)
+		}
+	}
+}
+
+// TestShipBlockReason: every packet entry carries an explicit block_reason:
+// null when ready, and one of the four blocked causes otherwise.
+func TestShipBlockReason(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ready packet has null block_reason", func(t *testing.T) {
+		t.Parallel()
+		argsJSON := `{
+			"default_model": "opus",
+			"packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}],
+			"review": {"members": [{"model": "astra"}]}
+		}`
+		outcomes := map[string]engine.DirectOutcome{"p1": shipOk("run-p1", "/wt/p1", "a/x.go")}
+		reports := map[string]string{"review-p1-astra": shipReviewReport("approve")}
+		h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
+		res := decodeShip(t, h.run())
+		p := res.Packets[0]
+		if p.Status != "ready" {
+			t.Fatalf("status %q, want ready", p.Status)
+		}
+		if p.BlockReason != nil {
+			t.Errorf("block_reason = %q, want null for a ready packet", *p.BlockReason)
+		}
+	})
+
+	t.Run("implement_failed", func(t *testing.T) {
+		t.Parallel()
+		argsJSON := `{
+			"default_model": "opus",
+			"packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}],
+			"review": {"members": [{"model": "astra"}]}
+		}`
+		outcomes := map[string]engine.DirectOutcome{
+			"p1": engine.DirectVerifyFailed("", "run-p1", "/wt/p1",
+				engine.VerifyReceipt{Verdict: "fail", ScopeOK: true}, "check failed"),
+		}
+		h := newDirectRun(t, "ship.star", argsJSON, outcomes, nil, nil)
+		res := decodeShip(t, h.run())
+		p := res.Packets[0]
+		if p.Status != "blocked" {
+			t.Fatalf("status %q, want blocked", p.Status)
+		}
+		if p.BlockReason == nil || *p.BlockReason != "implement_failed" {
+			t.Errorf("block_reason = %v, want implement_failed", p.BlockReason)
+		}
+	})
+
+	t.Run("reviewer_failed", func(t *testing.T) {
+		t.Parallel()
+		argsJSON := `{
+			"default_model": "opus",
+			"packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}],
+			"review": {"members": [{"model": "astra"}, {"model": "neon"}]}
+		}`
+		outcomes := map[string]engine.DirectOutcome{"p1": shipOk("run-p1", "/wt/p1", "a/x.go")}
+		// astra approves; neon returns nothing (failed call): missing reviewer.
+		reports := map[string]string{"review-p1-astra": shipReviewReport("approve")}
+		statuses := map[string]engine.Status{"review-p1-neon": engine.StatusFailed}
+		h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, statuses)
+		res := decodeShip(t, h.run())
+		p := res.Packets[0]
+		if p.Status != "blocked" {
+			t.Fatalf("status %q, want blocked", p.Status)
+		}
+		if p.BlockReason == nil || *p.BlockReason != "reviewer_failed" {
+			t.Errorf("block_reason = %v, want reviewer_failed", p.BlockReason)
+		}
+	})
+
+	t.Run("blocking_findings with max_fix_rounds zero", func(t *testing.T) {
+		t.Parallel()
+		argsJSON, outcomes, reports := shipFixScenario()
+		argsJSON = strings.Replace(argsJSON, `"fix_model": "neon",`, `"max_fix_rounds": 0,`, 1)
+		h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
+		res := decodeShip(t, h.run())
+		p := res.Packets[0]
+		if p.Status != "blocked" {
+			t.Fatalf("status %q, want blocked", p.Status)
+		}
+		if p.BlockReason == nil || *p.BlockReason != "blocking_findings" {
+			t.Errorf("block_reason = %v, want blocking_findings", p.BlockReason)
+		}
+	})
+
+	t.Run("blocking_findings when fix itself failed", func(t *testing.T) {
+		t.Parallel()
+		argsJSON, outcomes, reports := shipFixScenario()
+		outcomes["fix-p1"] = engine.DirectVerifyFailed("", "run-fix-p1", "/wt/p1-fix",
+			engine.VerifyReceipt{Verdict: "fail", ScopeOK: true, ChangedFiles: []string{"a/x.go"}}, "check failed")
+		h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
+		res := decodeShip(t, h.run())
+		p := res.Packets[0]
+		if p.Status != "blocked" {
+			t.Fatalf("status %q, want blocked", p.Status)
+		}
+		if p.BlockReason == nil || *p.BlockReason != "blocking_findings" {
+			t.Errorf("block_reason = %v, want blocking_findings (fix failed)", p.BlockReason)
+		}
+	})
+
+	t.Run("recheck_unresolved", func(t *testing.T) {
+		t.Parallel()
+		argsJSON, outcomes, reports := shipFixScenario()
+		// Fix passes but a raising reviewer rejects the recheck.
+		reports["recheck-p1-neon"] = recheckReport("changes_requested", "F3")
+		h := newDirectRun(t, "ship.star", argsJSON, outcomes, reports, nil)
+		res := decodeShip(t, h.run())
+		p := res.Packets[0]
+		if p.Status != "blocked" {
+			t.Fatalf("status %q, want blocked", p.Status)
+		}
+		if p.BlockReason == nil || *p.BlockReason != "recheck_unresolved" {
+			t.Errorf("block_reason = %v, want recheck_unresolved", p.BlockReason)
+		}
+	})
 }

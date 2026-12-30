@@ -401,3 +401,27 @@ func TestPanelCustomPhaseMatchesPlan(t *testing.T) {
 		t.Errorf("progress %q misses the custom phase", h.progress.String())
 	}
 }
+
+// TestPanelNoAllowFallback: panel member calls never opt into allow_fallback;
+// the opt-in is reserved for workhorse implement() and swarm task calls.
+func TestPanelNoAllowFallback(t *testing.T) {
+	t.Parallel()
+	argsJSON := `{
+		"prompt": "Decide: ship the retry policy?",
+		"members": [
+			{"model": "rev1", "effort": "high", "role": "Decider"},
+			{"model": "rev2", "effort": "high", "role": "Critic"}
+		]
+	}`
+	reports := map[string]string{"rev1": "Ship it.", "rev2": "Wait."}
+	h := newScriptRun(t, "panel.star", argsJSON, reports, nil, nil)
+	h.run()
+	if n := len(h.fake.calls); n != 2 {
+		t.Fatalf("want 2 member calls, got %d", n)
+	}
+	for _, c := range h.fake.calls {
+		if c.Options.AllowFallback {
+			t.Errorf("panel member %q AllowFallback = true, want false", c.Options.Label)
+		}
+	}
+}

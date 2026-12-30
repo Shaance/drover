@@ -25,8 +25,15 @@
 # has no call in that stage), so call-tree paths and journaled keys stay stable across resume;
 # each stage's own frame keeps implement() path reservations disjoint from every other stage's.
 # Output: {"packets": [{"id", "status", "initial_receipt", "final_receipt", "reviews", "blocking_findings",
-# "backlog_findings", "fixed", "rechecks", "missing_members", "inconsistent_members"}],
+# "backlog_findings", "fixed", "rechecks", "missing_members", "inconsistent_members", "block_reason"}],
 # "ready": [id], "blocked": [id], "overlaps": [{"packets": [a, b], "files": [...]}]}
+# block_reason is null when status == "ready"; otherwise "implement_failed" (initial receipt not
+# ok), "reviewer_failed" (a reviewer missed or returned an inconsistent verdict), "blocking_findings"
+# (consistent reviews raised blocking findings and no fix ran or passed), or "recheck_unresolved"
+# (the fix passed but the recheck still had missing/inconsistent reviewers or blocking findings).
+#
+# Example args:
+# {"default_model": "model-a", "packets": [{"id": "p1", "prompt": "Implement the feature.", "paths": ["src/"], "checks": ["make test"]}], "review": {"members": [{"model": "model-b"}, {"model": "model-c"}]}}
 load("@drover/lib", "check_path", "check_name", "overlap", "REVIEW_RUBRIC")
 
 # Ship-specific rubric addition (Astra C21): alongside the shared
@@ -129,15 +136,39 @@ def _validate():
         labels[label] = True
         members.append({"model": m["model"], "label": label, "role": m.get("role") or "Reviewer", "effort": m.get("effort") or default_effort})
     return resolved, members, review, mfr
+
+# _collect_models returns every model alias the validated args reference:
+# each packet's resolved model, every review member's model, and the fix
+# model override when set, deduplicated in first-seen order.
+def _collect_models(packets, members):
+    models = []
+    for p in packets:
+        if p["model"] not in models:
+            models.append(p["model"])
+    for m in members:
+        if m["model"] not in models:
+            models.append(m["model"])
+    fix_model = args.get("fix_model")
+    if fix_model and fix_model not in models:
+        models.append(fix_model)
+    return models
+
+# validate is the pure preflight hook for drover run --check: it runs the
+# same _validate as main() (one source of truth) and returns the model
+# aliases to resolve plus a one-line summary. No flow builtins.
+def validate():
+    packets, members, review, mfr = _validate()
+    return {"models": _collect_models(packets, members), "summary": "ship: " + str(len(packets)) + " packet(s), " + str(len(members)) + " reviewer(s) valid"}
 # _impl_slot and _agent_slot build one fixed parallel slot per packet and stage: a packet with no
 # call in the stage gets a no-op thunk, so every packet keeps its call-tree position (and its
 # journaled keys) when a sibling recovers on resume. Captured inputs are built fresh and never
-# mutated afterwards, so parallel()'s freeze is safe.
+# mutated afterwards, so parallel()'s freeze is safe. Workhorse implement() calls opt into
+# allow_fallback; review/recheck agent() calls never do.
 def _impl_slot(spec):
     if spec == None:
         return lambda: None
     return lambda: implement(spec[0], model=spec[1], effort=spec[2], paths=spec[3],
-        checks=spec[4], ignore_globs=spec[5], label=spec[6])
+        checks=spec[4], ignore_globs=spec[5], label=spec[6], allow_fallback=True)
 def _agent_slot(slot, schema):
     if slot == None:
         return lambda: None
@@ -266,10 +297,25 @@ def main():
         status = "ready" if final["status"] == "ok" and cleared else "blocked"
         (ready if status == "ready" else blocked).append(pid)
         if final["status"] == "ok": changed.append([pid, final["changed_files"]])
+        # block_reason names why a blocked packet did not land, in priority
+        # order: the implement itself failed, a reviewer missed or contradicted
+        # itself, the fix passed but the recheck stayed unresolved, or blocking
+        # findings stood with no fix (max_fix_rounds == 0) or a failed fix.
+        if status == "ready":
+            block_reason = None
+        elif receipts[i]["status"] != "ok":
+            block_reason = "implement_failed"
+        elif not r1_ok:
+            block_reason = "reviewer_failed"
+        elif fixes[i] != None and fixes[i]["status"] == "ok":
+            block_reason = "recheck_unresolved"
+        else:
+            block_reason = "blocking_findings"
         entries.append({"id": pid, "status": status, "initial_receipt": receipts[i], "final_receipt": final,
             "reviews": reviews[i], "blocking_findings": blocking[i], "backlog_findings": backlog[i],
             "fixed": fixes[i] != None, "rechecks": rechecks[i],
-            "missing_members": missing[i] + recheck_missing[i], "inconsistent_members": inconsistent[i]})
+            "missing_members": missing[i] + recheck_missing[i], "inconsistent_members": inconsistent[i],
+            "block_reason": block_reason})
     # Overlaps reflect the final receipts, after any fix round.
     overlaps = []
     for i in range(len(changed)):
