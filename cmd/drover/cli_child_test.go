@@ -528,14 +528,16 @@ func TestWaitOrphansUnit(t *testing.T) {
 	t.Parallel()
 
 	stubBin := herdertest.BuildStub(t)
-	stateDir := t.TempDir()
 
+	// Each subtest gets its own state directory: the parallel subtests share
+	// dispatch receipt keys, so a shared state dir would let one row's
+	// receipt be replayed by another.
 	startStub := func(t *testing.T, scenario herdertest.Scenario, args ...string) (*child, time.Time) {
 		t.Helper()
 		scPath := herdertest.WriteScenario(t, t.TempDir(), scenario)
 		cmd := exec.Command(stubBin, args...)
 		cmd.Env = append(stripGit(filterEnv(os.Environ(), "HERDER_STATE_DIR", "DROVER_STUB_SCENARIO", "DROVER_STUB_FIFO_SELF_TIMEOUT")),
-			"HERDER_STATE_DIR="+stateDir, "DROVER_STUB_SCENARIO="+scPath)
+			"HERDER_STATE_DIR="+t.TempDir(), "DROVER_STUB_SCENARIO="+scPath)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		// Match production meta.go (proc.StartTime(os.Getpid())) so Started
 		// shares the exact /proc btime clock domain on Linux.

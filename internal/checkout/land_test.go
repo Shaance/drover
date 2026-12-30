@@ -345,8 +345,16 @@ func TestLandHooksDisabled(t *testing.T) {
 // LandChangedFiles, HeadRev or MergeFFOnly away from the real repo.
 func TestLandEnvIsolation(t *testing.T) {
 	repo, wt, base := landFixture(t)
-	// Build a foreign repo + index to redirect toward.
+	// Build a foreign repo + index to redirect toward. newRepo copies the same
+	// template as the real repo, so give the foreign one its own commit: a
+	// HeadRev that read it would then answer a different SHA than base.
 	foreign := newRepo(t)
+	writeFile(t, filepath.Join(foreign, "foreign.txt"), "foreign\n")
+	git(t, foreign, "add", "foreign.txt")
+	git(t, foreign, "commit", "-q", "-m", "foreign")
+	if foreignHead := strings.TrimSpace(git(t, foreign, "rev-parse", "HEAD")); foreignHead == base {
+		t.Fatalf("foreign HEAD = %s, want a commit distinct from base %s", foreignHead, base)
+	}
 	foreignIndex := filepath.Join(t.TempDir(), "foreign-index")
 	git(t, foreign, "read-tree", "HEAD")
 	cpIndex(t, foreign, foreignIndex)

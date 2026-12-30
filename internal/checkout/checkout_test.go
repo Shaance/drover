@@ -41,8 +41,8 @@ func TestMain(m *testing.M) {
 
 // stripGitVars removes every inherited GIT_* override (GIT_DIR,
 // GIT_INDEX_FILE, GIT_CONFIG_COUNT, …) so no git command of the process can
-// observe the caller's overrides. TestMain runs it once per test process;
-// isolateEnv runs it again when the caller has set a GIT_* variable since.
+// observe the caller's overrides. TestMain runs it once per test process,
+// before it pins the clean git config.
 func stripGitVars() {
 	for _, kv := range os.Environ() {
 		key, _, _ := strings.Cut(kv, "=")
@@ -53,13 +53,24 @@ func stripGitVars() {
 }
 
 // isolateEnv drops every inherited GIT_* override so a git command cannot
-// observe the caller's GIT_DIR, GIT_INDEX_FILE or GIT_CONFIG_COUNT. It rewrites
-// the process environment, so its callers stay serial; everything else it
-// would have pinned (HOME, XDG_CONFIG_HOME, GIT_CONFIG_GLOBAL,
-// GIT_CONFIG_NOSYSTEM) TestMain already pins for the whole process.
+// observe the caller's GIT_DIR, GIT_INDEX_FILE or GIT_CONFIG_COUNT, and pins
+// the clean git config for the test. Everything it touches is restored on
+// cleanup: TestMain's process-wide pinning must survive for the tests that run
+// after this one. It mutates the process environment, so its callers stay
+// serial.
 func isolateEnv(t *testing.T) {
 	t.Helper()
-	stripGitVars()
+	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	for _, kv := range os.Environ() {
+		key, _, _ := strings.Cut(kv, "=")
+		if !strings.HasPrefix(key, "GIT_") || key == "GIT_CONFIG_GLOBAL" || key == "GIT_CONFIG_NOSYSTEM" {
+			continue
+		}
+		val := os.Getenv(key)
+		os.Unsetenv(key)
+		t.Cleanup(func() { os.Setenv(key, val) })
+	}
 }
 
 func git(t *testing.T, dir string, args ...string) string {
@@ -677,6 +688,15 @@ func TestIsolateEnvDropsInheritedGitOverrides(t *testing.T) {
 		if got := os.Getenv(key); got != "" {
 			t.Errorf("%s still set to %q after isolateEnv", key, got)
 		}
+	}
+	// TestMain's clean git config must survive isolation: stripping every
+	// GIT_* variable would drop it and expose later tests to the machine's
+	// system and global gitconfig.
+	if got := os.Getenv("GIT_CONFIG_GLOBAL"); got != "/dev/null" {
+		t.Errorf("GIT_CONFIG_GLOBAL = %q after isolateEnv, want /dev/null (TestMain's pinning)", got)
+	}
+	if got := os.Getenv("GIT_CONFIG_NOSYSTEM"); got != "1" {
+		t.Errorf("GIT_CONFIG_NOSYSTEM = %q after isolateEnv, want 1 (TestMain's pinning)", got)
 	}
 	// Every git command, including Read's own, must work with the overrides gone.
 	dir := newRepo(t)

@@ -85,6 +85,12 @@ func buildTemplateRepo(names []string, tpl RepoTemplate) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.RemoveAll(dir)
+		}
+	}()
 	run := func(args ...string) error {
 		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
 		cmd.Env = cleanGitEnv(dir)
@@ -119,12 +125,18 @@ func buildTemplateRepo(names []string, tpl RepoTemplate) (string, error) {
 			return "", err
 		}
 	}
+	// Every commit and merge a copy makes must work on a machine whose global
+	// config turns on commit.gpgsign: the repository's own config wins.
+	if err := run("config", "commit.gpgsign", "false"); err != nil {
+		return "", err
+	}
 	if err := run("-c", "user.email=t@example.com", "-c", "user.name=t", "add", "-A"); err != nil {
 		return "", err
 	}
 	if err := run("-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "init"); err != nil {
 		return "", err
 	}
+	ok = true
 	return dir, nil
 }
 

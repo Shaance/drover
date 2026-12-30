@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -28,7 +29,42 @@ func TestE1CouncilPanel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fake := &fakeExec{delay: 100 * time.Millisecond}
+	// The three reviews must run concurrently. Each review has two parallel
+	// checks under it, so an in-flight count could reach 2 with the reviews
+	// themselves running one after another; instead the three review calls
+	// meet at a rendezvous that opens only once all three are inside the
+	// executor at the same time. The bounded wait keeps a serial regression
+	// from hanging the suite, and the assertions below report it.
+	reviews := map[string]bool{"review:r1": true, "review:r2": true, "review:r3": true}
+	var (
+		mu          sync.Mutex
+		arrived     = map[string]bool{}
+		open        = make(chan struct{})
+		expiredOnce bool
+	)
+	fake := &fakeExec{delay: 100 * time.Millisecond, onRun: func(call Call) {
+		if !reviews[call.Options.Label] {
+			return
+		}
+		mu.Lock()
+		if arrived[call.Options.Label] {
+			mu.Unlock()
+			return
+		}
+		arrived[call.Options.Label] = true
+		all := len(arrived) == len(reviews)
+		mu.Unlock()
+		if all {
+			close(open)
+		}
+		select {
+		case <-open:
+		case <-time.After(5 * time.Second):
+			mu.Lock()
+			expiredOnce = true
+			mu.Unlock()
+		}
+	}}
 	cfg := testConfig(t, fake, fakeResolver{})
 	result, err := Run(context.Background(), cfg, script, "council-panel.star", args)
 	if err != nil {
@@ -38,10 +74,11 @@ func TestE1CouncilPanel(t *testing.T) {
 		t.Errorf("want 9 executor calls (3 reviews + 6 checks), got %d", n)
 	}
 	assertJSONEqual(t, "council panel result", result, string(want))
-	// The panel's calls overlap: the 100ms delay is long enough that at least
-	// two calls are in flight together, no matter how loaded the machine is.
-	if m := fake.maxInflight; m < 2 {
-		t.Errorf("fake saw at most %d call in flight, want the panel's calls overlapping", m)
+	mu.Lock()
+	concurrent, expired := len(arrived), expiredOnce
+	mu.Unlock()
+	if expired || concurrent != len(reviews) {
+		t.Errorf("%d of %d review calls met at the rendezvous (bounded wait expired: %v), want all three in flight together", concurrent, len(reviews), expired)
 	}
 }
 

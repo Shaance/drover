@@ -339,6 +339,42 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+// TestCopyRepoDisablesGpgSign: a machine whose global git config sets
+// commit.gpgsign = true must not turn every commit in a copied template repo
+// into a signing failure, so the template's own config disables it.
+func TestCopyRepoDisablesGpgSign(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, ".gitconfig"), []byte("[commit]\n\tgpgsign = true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", home)
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(home, ".gitconfig"))
+	dir := t.TempDir()
+	herdertest.CopyRepo(t, dir, herdertest.RepoTemplate{
+		Branch:    "main",
+		UserName:  "Test",
+		UserEmail: "test@example.com",
+		Files:     map[string]string{"tracked.txt": "hello\n"},
+	})
+	cmd := exec.Command("git", "-C", dir, "config", "--local", "commit.gpgsign")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git config --local commit.gpgsign: %v\n%s", err, out)
+	}
+	if got := strings.TrimSpace(string(out)); got != "false" {
+		t.Errorf("local commit.gpgsign = %q, want false", got)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("edited\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd = exec.Command("git", "-C", dir, "commit", "-qam", "second")
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("commit in a copied repo with global gpgsign: %v\n%s", err, out)
+	}
+}
+
 // TestStubWaitScopeFidelity pins the stub's wait to real herder 0.14.0: the
 // attempt and timed_out fields exist only on a --repo-scoped wait, and a
 // missing run answers the structured not_found only when scoped — unscoped,
