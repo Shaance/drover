@@ -101,7 +101,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		if watch {
 			return watchWaitForRun(stateDir, cli.Repo, interval, all, verbose, stdout, stderr)
 		}
-		return showRecentRuns(stateDir, cli.Repo, verbose, stdout, stderr)
+		return showRecentRuns(stateDir, cli.Repo, verbose, compact, stdout, stderr)
 	case 1:
 		row := live[0]
 		dir := runDirPath(stateDir, row.RunID)
@@ -176,7 +176,9 @@ func renderMultiRun(stateDir string, live []runRow, all, verbose, forceCompact b
 // no run is live anywhere (the matrix's zero-live case). A non-empty
 // repoFilter restricts the history to that one canonical repo BEFORE the
 // table is capped at 10 rows, so --repo never shows another repo's runs.
-func showRecentRuns(stateDir, repoFilter string, verbose bool, stdout, stderr io.Writer) int {
+// compact forces the human TITLE-column table even on a non-TTY pipe
+// (--compact); otherwise the human view is the TTY default.
+func showRecentRuns(stateDir, repoFilter string, verbose, compact bool, stdout, stderr io.Writer) int {
 	rows, err := scanRuns(stateDir)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
@@ -199,7 +201,7 @@ func showRecentRuns(stateDir, repoFilter string, verbose bool, stdout, stderr io
 		return 0
 	}
 	fmt.Fprintln(stdout, "no live runs; most recent:")
-	printLSRowsView(stdout, rows[:min(len(rows), 10)], false, isTTY(stdout) && !verbose)
+	printLSRowsView(stdout, rows[:min(len(rows), 10)], false, compact || (isTTY(stdout) && !verbose))
 	return 0
 }
 

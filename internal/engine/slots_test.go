@@ -662,3 +662,84 @@ func TestFallbackChosenAliasJournaled(t *testing.T) {
 		t.Errorf("journal dispatch route missing the fallback model:\n%s", data)
 	}
 }
+
+// TestFallbackReattachOpenAttempt: a crash mid-call leaves an unsettled
+// spilled dispatch line (chosen_alias + the fallback route) in the journal.
+// The resume re-attaches to that attempt: the executor sees the persisted
+// fallback alias and route — never the primary — no second dispatch line is
+// written, and when the collected outcome is a retryable 429 the infra
+// retry's slot re-acquisition targets the FALLBACK pool that actually ran,
+// so the cooldown pressure lands on the fallback, not the primary.
+func TestFallbackReattachOpenAttempt(t *testing.T) {
+	t.Parallel()
+
+	script := `def main():
+    return agent("hello", model="primary", allow_fallback=True, label="a1")
+`
+	// The primary pool is saturated from outside: any slot acquisition that
+	// targeted the primary would block here, so the assertions below prove
+	// the re-attached attempt and its retry stayed on the fallback.
+	lim := newFakeLimiter(map[string]int{"primary": 1, "fallback": 4})
+	blocker := lim.occupy("primary")
+	defer blocker()
+
+	rateLimited := Failed("", "run-a1", "rate_limited (HTTP 429): slow down")
+	rateLimited.Turn = 1
+	rateLimited.RetryableInfra = true
+	rateLimited.ResumableSession = true
+	fake := &infraFake{
+		recovered: map[string]Outcome{"a1": rateLimited},
+		retryScript: map[string][]Outcome{
+			"a1": {OK("recovered report", "run-a1")},
+		},
+	}
+	cfg := testConfig(t, fake, fallbackResolver{fallbacks: map[string][]string{"primary": {"fallback"}}})
+	cfg.Limiter = lim
+	cfg.MaxInfraRetries = 1
+	cfg.InfraRetryBackoff = func(retry int, retryAfter time.Duration) time.Duration { return 0 }
+
+	// Seed the crash window: an unsettled spilled dispatch line whose key
+	// hashed the PRIMARY route but whose route and chosen_alias record the
+	// fallback that actually ran.
+	key := mustCallKey(t, script, "primary", Route{})
+	line := `{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"` + key +
+		`","path":"main/agent0","attempt":1,"route":{"executor":"fake","model":"fallback","effort":"","profile":""},` +
+		`"label":"a1","chosen_alias":"fallback"}` + "\n"
+	if err := os.WriteFile(filepath.Join(cfg.RunDir, "journal.jsonl"), []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := runScript(t, cfg, script, ""); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	// The re-attached collection saw the persisted fallback alias and route.
+	if len(fake.runCalls) != 1 {
+		t.Fatalf("executor Run calls = %d, want 1 (the re-attached collection)", len(fake.runCalls))
+	}
+	call := fake.runCalls[0]
+	if !call.Reattached {
+		t.Errorf("call.Reattached = false, want the open attempt re-attached")
+	}
+	if call.Options.Model != "fallback" || call.Route.Model != "fallback" {
+		t.Errorf("call model/route = %q/%q, want the persisted fallback alias and route", call.Options.Model, call.Route.Model)
+	}
+	// No second dispatch line: the re-attach writes none.
+	data, err := os.ReadFile(filepath.Join(cfg.RunDir, "journal.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(data), `"type":"dispatch"`); n != 1 {
+		t.Errorf("dispatch lines = %d, want 1 (the re-attach writes none)", n)
+	}
+	// The retryable 429 drove one retry turn, and its slot re-acquisition
+	// cooled the FALLBACK pool that actually ran — never the primary.
+	if len(fake.retryCalls) != 1 || fake.retryCalls[0] != 1 {
+		t.Errorf("retry calls = %v, want [1]", fake.retryCalls)
+	}
+	if n := lim.acquires("fallback"); n != 1 {
+		t.Errorf("fallback acquires = %d, want 1 (the retry turn re-acquired the fallback pool)", n)
+	}
+	if n := lim.acquires("primary"); n != 0 {
+		t.Errorf("primary acquires = %d, want 0 (the re-attached attempt never targets the primary)", n)
+	}
+}

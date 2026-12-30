@@ -458,8 +458,11 @@ func callLabelGloss(c *callView) string {
 // failingCheckExcerpt returns the bounded excerpt lines of the first failing
 // verify check carrying non-empty Output, for rendering under a stVerifyFailed
 // row: the last few non-empty lines of the check's captured output, each
-// flattened and capped. Returns nil when no check failed with output, so rows
-// without a populated CheckResult.Output keep their exact legacy bytes.
+// flattened and capped. Every line is neutralized through stripTerminalEscapes
+// first — check output is subprocess-controlled text, so no ANSI escape
+// sequence or control byte it carries may reach the terminal. Returns nil when
+// no check failed with output, so rows without a populated CheckResult.Output
+// keep their exact legacy bytes.
 func failingCheckExcerpt(c *callView) []string {
 	if c.Verify == nil {
 		return nil
@@ -470,6 +473,7 @@ func failingCheckExcerpt(c *callView) []string {
 		}
 		var lines []string
 		for _, ln := range strings.Split(ch.Output, "\n") {
+			ln = stripTerminalEscapes(ln)
 			ln = strings.TrimRight(ln, " \t\r")
 			if ln != "" {
 				lines = append(lines, ln)

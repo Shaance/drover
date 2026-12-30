@@ -132,7 +132,7 @@ func literalModels(cfg Config, filename string, script []byte, modules map[strin
 // than dispatch. The global args is the decoded args JSON, so validate()
 // runs the same argument validation main() would. It returns the validate()
 // dict's optional "summary" string and the resolved model names from its
-// optional "models" list.
+// optional "models" list (bare names or {model, effort?} dicts).
 func runValidateHook(cfg Config, prog *starlark.Program, filename string, script []byte, modules map[string][]byte, argsJSON json.RawMessage) (summary string, models []string, err error) {
 	refuse := func(name string) starlark.Callable {
 		return starlark.NewBuiltin(name, func(t *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
@@ -161,21 +161,32 @@ func runValidateHook(cfg Config, prog *starlark.Program, filename string, script
 		"args": argsVal,
 	}
 	thread := &starlark.Thread{Name: "check"}
+	thread.SetLocal("canonID", rootModuleID)
 	thread.SetMaxExecutionSteps(maxSteps)
 	thread.OnMaxSteps = func(th *starlark.Thread) {
 		th.Cancel(fmt.Sprintf("step limit of %d exceeded", maxSteps))
 	}
-	// Module loading inside validate() resolves through the same pre-resolved
-	// module graph, with flow builtins refused on module threads too. The
-	// cyclic-load guard tracks each canonical module ID separately so a
-	// module that loads a sibling (wave.star -> @drover/wave -> @drover/lib)
+	// Module loading inside validate() mirrors host.loadModule: the importer's
+	// canonical ID rides on the thread (the root script carries rootModuleID,
+	// each module thread its own), so a nested relative specifier resolves
+	// against the importing module's directory; initialized modules are
+	// cached by canonical ID (a repeated load returns the same frozen globals
+	// or the same error, and module top-level code runs at most once); and
+	// every loaded module's globals are frozen, so validate() cannot mutate
+	// them. Flow builtins are refused on module threads too. The loading set
+	// tracks each canonical ID separately, so a module that loads a sibling
 	// resolves; only a true cycle (a module loading itself, directly or
 	// transitively) is refused.
+	cache := map[string]*moduleEntry{}
 	loading := map[string]bool{}
 	thread.Load = func(th *starlark.Thread, spec string) (starlark.StringDict, error) {
-		canonID, err := resolveLoadSpecifier(spec, "")
+		importer, _ := th.Local("canonID").(string)
+		canonID, err := resolveLoadSpecifier(spec, importer)
 		if err != nil {
 			return nil, err
+		}
+		if entry, ok := cache[canonID]; ok {
+			return entry.globals, entry.err
 		}
 		if loading[canonID] {
 			return nil, fmt.Errorf("load %q: cyclic load inside validate()", spec)
@@ -196,9 +207,29 @@ func runValidateHook(cfg Config, prog *starlark.Program, filename string, script
 		}
 		_, moduleProg, err := starlark.SourceProgramOptions(&syntax.FileOptions{}, canonID, src, isModulePredeclared)
 		if err != nil {
-			return nil, fmt.Errorf("module %s: %w", canonID, err)
+			err = fmt.Errorf("module %s: %w", canonID, err)
+			cache[canonID] = &moduleEntry{err: err}
+			return nil, err
 		}
-		return moduleProg.Init(th, modulePre)
+		// The module's top-level code runs on its own thread carrying its
+		// canonical ID, so its own load() statements resolve relative
+		// specifiers against its directory.
+		mt := &starlark.Thread{Name: "load " + canonID}
+		mt.SetLocal("canonID", canonID)
+		mt.Load = thread.Load
+		mt.SetMaxExecutionSteps(maxSteps)
+		mt.OnMaxSteps = thread.OnMaxSteps
+		globals, err := moduleProg.Init(mt, modulePre)
+		if err != nil {
+			err = fmt.Errorf("module %s: %s", canonID, errText(err))
+			cache[canonID] = &moduleEntry{err: err}
+			return nil, err
+		}
+		// Freeze every exported global before caching: module globals are
+		// shared with the script, and validate() must not mutate them.
+		globals.Freeze()
+		cache[canonID] = &moduleEntry{globals: globals}
+		return globals, nil
 	}
 	globals, err := prog.Init(thread, pre)
 	if err != nil {
@@ -220,7 +251,11 @@ func runValidateHook(cfg Config, prog *starlark.Program, filename string, script
 		return "", nil, fmt.Errorf("validate(): %s", errText(err))
 	}
 	// A validate() return dict may carry "summary" (a string) and "models"
-	// (a list of model names to resolve).
+	// (a list of model references to resolve). Each entry is either a bare
+	// model name string (resolved with effort "") or a {"model": m,
+	// "effort": e} dict (resolved with the given effort, "" when absent or
+	// None), so a hook can declare the (model, effort) pairs it will
+	// dispatch and have their compatibility validated.
 	if dict, ok := result.(*starlark.Dict); ok {
 		if v, found, _ := dict.Get(starlark.String("summary")); found {
 			if s, ok := starlark.AsString(v); ok {
@@ -230,21 +265,51 @@ func runValidateHook(cfg Config, prog *starlark.Program, filename string, script
 		if v, found, _ := dict.Get(starlark.String("models")); found {
 			seq, ok := asSequence(v)
 			if !ok {
-				return "", nil, fmt.Errorf("validate(): \"models\" must be a list of strings, got %s", v.Type())
+				return "", nil, fmt.Errorf("validate(): \"models\" must be a list of model names or {model, effort?} dicts, got %s", v.Type())
 			}
 			for i := 0; i < seq.Len(); i++ {
-				m, ok := starlark.AsString(seq.Index(i))
-				if !ok {
-					return "", nil, fmt.Errorf("validate(): \"models\"[%d] must be a string, got %s", i, seq.Index(i).Type())
+				model, effort, err := modelEffortEntry(seq.Index(i))
+				if err != nil {
+					return "", nil, fmt.Errorf("validate(): \"models\"[%d]: %w", i, err)
 				}
-				if _, err := cfg.Routes.Resolve(m, ""); err != nil {
-					return "", nil, fmt.Errorf("validate(): cannot resolve model %q: %w", m, err)
+				if _, err := cfg.Routes.Resolve(model, effort); err != nil {
+					if effort == "" {
+						return "", nil, fmt.Errorf("validate(): cannot resolve model %q: %w", model, err)
+					}
+					return "", nil, fmt.Errorf("validate(): cannot resolve model %q effort %q: %w", model, effort, err)
 				}
-				models = append(models, m)
+				models = append(models, model)
 			}
 		}
 	}
 	return summary, models, nil
+}
+
+// modelEffortEntry decodes one validate() "models" list entry: a bare model
+// name string (effort "") or a {"model": m, "effort": e?} dict.
+func modelEffortEntry(v starlark.Value) (model, effort string, err error) {
+	switch v := v.(type) {
+	case starlark.String:
+		return string(v), "", nil
+	case *starlark.Dict:
+		mv, found, _ := v.Get(starlark.String("model"))
+		if !found {
+			return "", "", fmt.Errorf("dict entry needs a \"model\" key")
+		}
+		model, ok := starlark.AsString(mv)
+		if !ok || model == "" {
+			return "", "", fmt.Errorf("\"model\" must be a non-empty string, got %s", mv.Type())
+		}
+		if ev, found, _ := v.Get(starlark.String("effort")); found && ev != starlark.None {
+			effort, ok = starlark.AsString(ev)
+			if !ok {
+				return "", "", fmt.Errorf("\"effort\" must be a string, got %s", ev.Type())
+			}
+		}
+		return model, effort, nil
+	default:
+		return "", "", fmt.Errorf("must be a model name string or a {model, effort?} dict, got %s", v.Type())
+	}
 }
 
 // dedupeSorted returns the sorted unique strings of in.

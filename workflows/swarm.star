@@ -187,7 +187,8 @@ def _swrr_step(cur, pool, total):
 # validates ids, names, artifact uniqueness, the synthesizer contract and
 # require_complete, and returns (resolved, syn, require_complete, models)
 # where resolved is one [id, prompt, model, effort, schema, label, artifact]
-# list per task in task order. Pure: no flow builtins.
+# list per task in task order and models is the deduplicated [model, effort]
+# pairs every dispatch will use. Pure: no flow builtins.
 def _validate():
     tasks = _resolve_tasks()
     default_model = args.get("default_model")
@@ -229,8 +230,9 @@ def _validate():
             effort = t.get("effort") or default_effort
         if not model:
             fail("swarm: task " + t["id"] + " has no model and no default_model")
-        if model not in models:
-            models.append(model)
+        pair = [model, effort]
+        if pair not in models:
+            models.append(pair)
         label = t.get("label") or t["id"]
         artifact = t.get("artifact") or ""
         if not artifact and artifact_dir:
@@ -250,16 +252,17 @@ def _validate():
             if syn["artifact"] in seen_artifacts:
                 fail("swarm: synthesizer artifact " + syn["artifact"] + " collides with a task artifact")
             seen_artifacts[syn["artifact"]] = True
-        if syn["model"] not in models:
-            models.append(syn["model"])
+        pair = [syn["model"], syn["effort"]]
+        if pair not in models:
+            models.append(pair)
     return resolved, syn, require_complete, models
 
 # validate is the pure preflight hook for drover run --check: it runs the
-# same _validate as main() and returns the model aliases to resolve plus a
-# one-line summary. No flow builtins.
+# same _validate as main() and returns the (model, effort) pairs to resolve
+# plus a one-line summary. No flow builtins.
 def validate():
     resolved, syn, require_complete, models = _validate()
-    return {"models": models, "summary": "swarm: " + str(len(resolved)) + " task(s) valid"}
+    return {"models": [{"model": m, "effort": e} if e else m for m, e in models], "summary": "swarm: " + str(len(resolved)) + " task(s) valid"}
 
 def main():
     p = args.get("phase") or "swarm"

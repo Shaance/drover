@@ -274,8 +274,9 @@ func TestCLIStatusBadInterval(t *testing.T) {
 }
 
 // TestCLIPlainTransitionsCarryLabels: piped run output names the call's label
-// on every settled and in-flight transition while the legacy line text stays
-// intact; a label-less call keeps its exact legacy line.
+// on every settled and in-flight transition as a strictly additive trailing
+// suffix — the legacy line text (herder run ref included) stays an exact
+// prefix — while a label-less call keeps its exact legacy line.
 func TestCLIPlainTransitionsCarryLabels(t *testing.T) {
 	t.Parallel()
 
@@ -295,24 +296,42 @@ func TestCLIPlainTransitionsCarryLabels(t *testing.T) {
 	if len(lines) != 7 {
 		t.Fatalf("transitions = %d lines, want 7:\n%s", len(lines), buf.String())
 	}
+	legacy := []string{
+		"12:00:00 ● main/a0 dispatched (attempt 1)",
+		"12:00:00 ◐ main/a1 correcting (attempt 1)",
+		"12:00:00 ✓ main/a2 ok 5s (herder run h2)",
+		"12:00:00 ◌ main/a3 null after retry 5s (herder run h3)",
+		"12:00:00 ✗ main/a4 failed 5s (herder run h4)",
+		"12:00:00 ✗ main/a5 verify failed (terminal) 5s (herder run h5)",
+		"12:00:00 ✓ main/a6 ok 5s (herder run h6)",
+	}
 	for i, want := range []string{
 		"12:00:00 ● main/a0 dispatched (attempt 1) · reviewer-7",
 		"12:00:00 ◐ main/a1 correcting (attempt 1) · reviewer-7",
-		"12:00:00 ✓ main/a2 ok 5s · reviewer-7 (herder run h2)",
-		"12:00:00 ◌ main/a3 null after retry 5s · reviewer-7 (herder run h3)",
-		"12:00:00 ✗ main/a4 failed 5s · reviewer-7 (herder run h4)",
-		"12:00:00 ✗ main/a5 verify failed (terminal) 5s · reviewer-7 (herder run h5)",
+		"12:00:00 ✓ main/a2 ok 5s (herder run h2) · reviewer-7",
+		"12:00:00 ◌ main/a3 null after retry 5s (herder run h3) · reviewer-7",
+		"12:00:00 ✗ main/a4 failed 5s (herder run h4) · reviewer-7",
+		"12:00:00 ✗ main/a5 verify failed (terminal) 5s (herder run h5) · reviewer-7",
 		"12:00:00 ✓ main/a6 ok 5s (herder run h6)",
 	} {
 		if lines[i] != want {
 			t.Errorf("line %d = %q, want %q", i, lines[i], want)
 		}
+		// The legacy line text is an exact prefix before the " · <label>"
+		// suffix (byte-identical for the label-less call).
+		if !strings.HasPrefix(lines[i], legacy[i]) {
+			t.Errorf("line %d = %q, want the legacy prefix %q preserved", i, lines[i], legacy[i])
+		}
+		if i < 6 && !strings.HasPrefix(lines[i][len(legacy[i]):], " · reviewer-7") {
+			t.Errorf("line %d = %q, want the label suffix after the legacy prefix", i, lines[i])
+		}
 	}
 }
 
 // TestCLIPlainHeartbeatCarriesLabel: the 30s plain-mode heartbeat names the
-// oldest open call's label next to its path, so a background pane sees which
-// packet is still running.
+// oldest open call's label as an additive suffix after the legacy
+// "(oldest <path> <age>)" text, so a background pane sees which packet is
+// still running while the legacy prefix stays byte-identical.
 func TestCLIPlainHeartbeatCarriesLabel(t *testing.T) {
 	t.Parallel()
 
@@ -326,7 +345,15 @@ func TestCLIPlainHeartbeatCarriesLabel(t *testing.T) {
 	v := &liveView{w: &buf, runDir: dir, runID: "run-hb1", seen: map[string]callState{}}
 	v.openSince = now.Add(-31 * time.Second)
 	v.plainTickLocked(now)
-	if out := buf.String(); !strings.Contains(out, "(oldest main/a0 · reviewer-7 ") {
-		t.Errorf("heartbeat %q, want the oldest open call named with its label", out)
+	out := buf.String()
+	if !strings.Contains(out, "(oldest main/a0 ") {
+		t.Errorf("heartbeat %q, want the legacy oldest-call prefix", out)
+	}
+	// The label rides after the closing paren, not inside it.
+	if !strings.Contains(out, ") · reviewer-7\n") {
+		t.Errorf("heartbeat %q, want the label suffix after the legacy prefix", out)
+	}
+	if strings.Contains(out, "(oldest main/a0 ·") {
+		t.Errorf("heartbeat %q, the label moved inside the legacy parens", out)
 	}
 }

@@ -174,7 +174,15 @@ func (h *host) implement(t *starlark.Thread, b *starlark.Builtin, args starlark.
 		return nil, h.r.fail(fmt.Errorf("implement: %w", err))
 	}
 	call := DirectCall{Key: key, Path: path, Prompt: prompt, Label: opts.Label, Phase: opts.Phase, Model: opts.Model, RequestedEffort: opts.Effort, Route: route, Direct: spec, AllowFallback: opts.AllowFallback}
-	value, err := h.r.answerDirect(call, ts(t).scope)
+	// The reservation owner: the enclosing pipeline() item's owner when the
+	// call runs on one of its stage threads (so the item's sequential stages
+	// share one reservation and may touch the same paths), else the call key
+	// (parallel() siblings and unframed calls reserve per call).
+	owner := ts(t).pipelineItemOwner
+	if owner == "" {
+		owner = key
+	}
+	value, err := h.r.answerDirect(call, ts(t).scope, owner)
 	if err != nil {
 		return nil, h.r.fail(err)
 	}

@@ -118,11 +118,11 @@ def _validate(cfg):
 
 # validate_council is the public preflight hook for the thin
 # workflows/council.star entrypoint: it runs the same _validate as
-# run_council (one source of truth) and returns the member model aliases to
-# resolve plus a one-line summary. Pure: no flow builtins.
+# run_council (one source of truth) and returns the member (model, effort)
+# pairs to resolve plus a one-line summary. Pure: no flow builtins.
 def validate_council(cfg):
     roster, check, check_mode, batch_size, artifact_dir, check_all_p1 = _validate(cfg)
-    models = [m["model"] for m in roster]
+    models = [{"model": m["model"], "effort": m["effort"]} if m["effort"] else m["model"] for m in roster]
     return {"models": models, "summary": "council: " + str(len(roster)) + " member(s) valid"}
 
 def run_council(cfg):

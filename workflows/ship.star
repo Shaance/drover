@@ -137,28 +137,32 @@ def _validate():
         members.append({"model": m["model"], "label": label, "role": m.get("role") or "Reviewer", "effort": m.get("effort") or default_effort})
     return resolved, members, review, mfr
 
-# _collect_models returns every model alias the validated args reference:
-# each packet's resolved model, every review member's model, and the fix
-# model override when set, deduplicated in first-seen order.
+# _collect_models returns every (model, effort) pair the validated args will
+# dispatch: each packet's resolved model/effort, every review member's, and
+# the fix pass's pair per packet (fix_model or the packet model, fix_effort
+# or the packet effort), deduplicated in first-seen order.
 def _collect_models(packets, members):
-    models = []
+    pairs = []
+    def add(m, e):
+        if [m, e] not in pairs:
+            pairs.append([m, e])
     for p in packets:
-        if p["model"] not in models:
-            models.append(p["model"])
+        add(p["model"], p["effort"])
     for m in members:
-        if m["model"] not in models:
-            models.append(m["model"])
-    fix_model = args.get("fix_model")
-    if fix_model and fix_model not in models:
-        models.append(fix_model)
-    return models
+        add(m["model"], m["effort"])
+    fix_model = args.get("fix_model") or ""
+    fix_effort = args.get("fix_effort") or ""
+    if fix_model:
+        for p in packets:
+            add(fix_model, fix_effort or p["effort"])
+    return pairs
 
 # validate is the pure preflight hook for drover run --check: it runs the
-# same _validate as main() (one source of truth) and returns the model
-# aliases to resolve plus a one-line summary. No flow builtins.
+# same _validate as main() (one source of truth) and returns the
+# (model, effort) pairs to resolve plus a one-line summary. No flow builtins.
 def validate():
     packets, members, review, mfr = _validate()
-    return {"models": _collect_models(packets, members), "summary": "ship: " + str(len(packets)) + " packet(s), " + str(len(members)) + " reviewer(s) valid"}
+    return {"models": [{"model": m, "effort": e} if e else m for m, e in _collect_models(packets, members)], "summary": "ship: " + str(len(packets)) + " packet(s), " + str(len(members)) + " reviewer(s) valid"}
 # _impl_slot and _agent_slot build one fixed parallel slot per packet and stage: a packet with no
 # call in the stage gets a no-op thunk, so every packet keeps its call-tree position (and its
 # journaled keys) when a sibling recovers on resume. Captured inputs are built fresh and never

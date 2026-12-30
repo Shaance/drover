@@ -52,7 +52,9 @@ def member_thunk(prompt, model, effort, schema, label, artifact):
 # _validate is the single source of truth for panel argument validation,
 # shared by validate() (the drover run --check preflight hook) and main().
 # Returns (brief, resolved, models) where resolved is one
-# [model, effort, role, label, artifact] list per member in roster order.
+# [model, effort, role, label, artifact] list per member in roster order and
+# models is the deduplicated [model, effort] pairs every member dispatches
+# with.
 def _validate():
     brief = brief_section()
     members = args.get("members")
@@ -72,17 +74,18 @@ def _validate():
             if artifact in seen_artifacts:
                 fail("panel: duplicate artifact path " + artifact + "; give each member a distinct label")
             seen_artifacts[artifact] = True
-        if m["model"] not in models:
-            models.append(m["model"])
+        pair = [m["model"], m["effort"]]
+        if pair not in models:
+            models.append(pair)
         resolved.append([m["model"], m["effort"], m["role"], label, artifact])
     return brief, resolved, models
 
 # validate is the pure preflight hook for drover run --check: it runs the
-# same _validate as main() and returns the model aliases to resolve plus a
-# one-line summary. No flow builtins.
+# same _validate as main() and returns the (model, effort) pairs to resolve
+# plus a one-line summary. No flow builtins.
 def validate():
     brief, resolved, models = _validate()
-    return {"models": models, "summary": "panel: " + str(len(resolved)) + " member(s) valid"}
+    return {"models": [{"model": m, "effort": e} if e else m for m, e in models], "summary": "panel: " + str(len(resolved)) + " member(s) valid"}
 
 def main():
     p = args.get("phase") or "panel"

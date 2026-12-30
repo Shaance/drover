@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/Shaance/drover/internal/checkout"
 	"github.com/Shaance/drover/internal/engine"
@@ -1883,6 +1884,33 @@ func TestStatusVerifyFailedPrintsCheckOutput(t *testing.T) {
 		out := renderText(snap(c), renderOpts{}, now)
 		if strings.Contains(out, "ignored") {
 			t.Errorf("nil Verify leaked output:\n%s", out)
+		}
+	})
+
+	t.Run("terminal control sequences are neutralized", func(t *testing.T) {
+		t.Parallel()
+		// CSI color codes, a BEL, an OSC title sequence and bold codes ride
+		// in the captured check output; none may reach the terminal, while
+		// the printable text around them survives.
+		out := renderText(snap(mkCall("\x1b[31mboom\x1b[0m\x07\n\x1b]0;evil-title\x07after-osc\nplain\x1b[1m bold\x1b[0m\n")), renderOpts{}, now)
+		for _, want := range []string{"boom", "after-osc", "plain bold"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("output missing printable text %q:\n%q", want, out)
+			}
+		}
+		if strings.Contains(out, "evil-title") || strings.Contains(out, "31m") {
+			t.Errorf("escape sequence payload leaked into the output:\n%q", out)
+		}
+		for _, r := range out {
+			if r != '\n' && unicode.IsControl(r) {
+				t.Errorf("rendered output carries control rune %q:\n%q", r, out)
+				break
+			}
+		}
+		// The compact renderer neutralizes the same output.
+		cout := renderText(snap(mkCall("\x1b[31mboom\x1b[0m\x07\n")), renderOpts{Compact: true}, now)
+		if strings.ContainsRune(cout, '\x1b') || strings.ContainsRune(cout, '\x07') || !strings.Contains(cout, "boom") {
+			t.Errorf("compact output not neutralized:\n%q", cout)
 		}
 	})
 }

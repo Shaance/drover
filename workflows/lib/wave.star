@@ -118,24 +118,33 @@ def _validate(cfg):
             models[m["model"]] = True
     return packets
 
-# _collect_models returns every model alias the validated cfg references:
-# each packet's resolved model (packet model or default_model) plus every
-# review member's model, deduplicated in first-seen order. Shared by
-# validate_wave and run_wave so the model list never drifts from dispatch.
+# _collect_models returns every (model, effort) pair the validated cfg will
+# dispatch: each packet's resolved model and effort (packet model/effort or
+# the defaults) plus every review member's model and effort, deduplicated in
+# first-seen order. Used by validate_wave so the checked pairs never drift
+# from dispatch.
 def _collect_models(cfg, packets):
     default_model = cfg.get("default_model")
-    models = []
+    default_effort = cfg.get("default_effort") or ""
+    pairs = []
     for p in packets:
-        m = p.get("model") or default_model
-        if m not in models:
-            models.append(m)
+        pair = [p.get("model") or default_model, p.get("effort") or default_effort]
+        if pair not in pairs:
+            pairs.append(pair)
     review = cfg.get("review")
     if review != None:
         for member in review.get("members") or []:
-            m = member.get("model")
-            if m not in models:
-                models.append(m)
-    return models
+            pair = [member.get("model"), member.get("effort") or ""]
+            if pair not in pairs:
+                pairs.append(pair)
+    return pairs
+
+# _model_entries renders collected [model, effort] pairs for a validate()
+# hook's "models" list: a {"model", "effort"} dict when an effort is
+# specified, a bare model name string when it is empty, so drover run --check
+# resolves the exact (model, effort) pairs the run will dispatch.
+def _model_entries(pairs):
+    return [{"model": m, "effort": e} if e else m for m, e in pairs]
 
 # validate_wave is the public preflight hook for the thin workflows/wave.star
 # entrypoint: it runs the same _validate as run_wave (one source of truth)
@@ -143,7 +152,7 @@ def _collect_models(cfg, packets):
 # flow builtins, safe inside drover run --check.
 def validate_wave(cfg):
     packets = _validate(cfg)
-    return {"models": _collect_models(cfg, packets), "summary": "wave: " + str(len(packets)) + " packet(s) valid"}
+    return {"models": _model_entries(_collect_models(cfg, packets)), "summary": "wave: " + str(len(packets)) + " packet(s) valid"}
 
 def _implement_thunk(p, model, effort, checks, globs):
     return lambda: implement(

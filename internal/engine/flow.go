@@ -99,9 +99,13 @@ func (h *host) parallel(t *starlark.Thread, b *starlark.Builtin, args starlark.T
 	// checks and registers across the whole enclosing chain so nesting cannot
 	// bypass the guard. Child threads inherit their parent's scope everywhere
 	// else (pipeline stages, nested flows), so the guard follows the frame.
+	// Siblings reserve by call key: the inherited pipeline item owner is
+	// cleared, because two siblings inside one item are still concurrent and
+	// must not share a single reservation.
 	scope := newPathScope(ts(t).scope)
 	res, err := h.fanout(t, base, thunks.Len(), func(i int, ct *starlark.Thread) (starlark.Value, error) {
 		ts(ct).scope = scope
+		ts(ct).pipelineItemOwner = ""
 		return starlark.Call(ct, thunks.Index(i), nil, nil)
 	})
 	if err != nil {
@@ -135,13 +139,19 @@ func (h *host) pipeline(t *starlark.Thread, b *starlark.Builtin, args starlark.T
 	}
 	base := ts(t).next("pipeline")
 	// Each pipeline() frame gets its own path-reservation scope, parented on
-	// the enclosing frame's scope: sibling implement() calls across pipeline
-	// items must keep disjoint paths unless one passes allow_overlap, exactly
-	// like parallel() siblings. Child threads inherit their parent's scope
-	// everywhere else (nested flows), so the guard follows the frame.
+	// the enclosing frame's scope: different items run concurrently and must
+	// keep disjoint paths unless one passes allow_overlap, exactly like
+	// parallel() siblings. Each item thread reserves under its own owner —
+	// its call-tree path, unique per item and stable across resume — which
+	// its sequential stage threads inherit, so the stages of ONE item may
+	// call implement() on the same paths without self-conflicting while
+	// different items still refuse overlapping paths. Child threads inherit
+	// their parent's scope everywhere else (nested flows), so the guard
+	// follows the frame.
 	scope := newPathScope(ts(t).scope)
 	res, err := h.fanout(t, base, items.Len(), func(i int, ct *starlark.Thread) (starlark.Value, error) {
 		ts(ct).scope = scope
+		ts(ct).pipelineItemOwner = ts(ct).path
 		item, idx := items.Index(i), starlark.MakeInt(i)
 		v, err := h.runStage(ct, stages[0], starlark.Tuple{item, idx}, 0)
 		if err != nil {

@@ -68,9 +68,14 @@ func ScriptUsesImplement(script []byte, modules map[string][]byte) bool {
 }
 
 // ScriptUsesAllowFallback reports whether the root script or any resolved
-// module passes allow_fallback=True to agent() or implement(), so a caller
+// module passes an allow_fallback= keyword argument to ANY call, so a caller
 // can gate the v6 fallback-spillover metaVersion on the script's actual call
-// surface. Like ScriptUsesImplement, an unresolvable binding counts as no.
+// surface. The callee is deliberately not checked: an aliased
+// (fn = agent; fn(..., allow_fallback=True)) or helper-wrapped call stamps
+// the same version, and any use of the syntax at all must stamp v6 because a
+// pre-v6 binary rejects allow_fallback as an unknown option. Like
+// ScriptUsesImplement, an unresolvable binding (a parse failure) counts as
+// no: the static checks report those errors on their own before anything runs.
 func ScriptUsesAllowFallback(script []byte, modules map[string][]byte) bool {
 	if fileUsesKeyword(script, "script", isPredeclared, "allow_fallback") {
 		return true
@@ -84,8 +89,8 @@ func ScriptUsesAllowFallback(script []byte, modules map[string][]byte) bool {
 }
 
 // fileUsesKeyword compiles one file with its resolver surface and walks the
-// resolved AST for a call to agent() or implement() that passes the named
-// keyword option.
+// resolved AST for any call that passes the named keyword argument,
+// regardless of the callee.
 func fileUsesKeyword(src []byte, filename string, predeclared func(string) bool, keyword string) bool {
 	file, _, err := starlark.SourceProgramOptions(&syntax.FileOptions{}, filename, src, predeclared)
 	if err != nil {
@@ -95,13 +100,6 @@ func fileUsesKeyword(src []byte, filename string, predeclared func(string) bool,
 	syntax.Walk(file, func(n syntax.Node) bool {
 		call, ok := n.(*syntax.CallExpr)
 		if !ok {
-			return true
-		}
-		ident, ok := unparen(call.Fn).(*syntax.Ident)
-		if !ok {
-			return true
-		}
-		if flowBuiltin(ident) == "" {
 			return true
 		}
 		for _, a := range call.Args {

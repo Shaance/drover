@@ -63,6 +63,15 @@ type threadState struct {
 	// nil outside one; child threads inherit it, and each parallel() call
 	// gives its own children a fresh scope (see flow.go).
 	scope *pathScope
+	// pipelineItemOwner is the path-reservation owner of the enclosing
+	// pipeline() item thread: the item's call-tree path, unique per item and
+	// stable across resume. Stage threads inherit it, so one item's
+	// sequential stages reserve under a single owner and may touch the same
+	// paths, while different items (different owners) still conflict.
+	// parallel() clears it on its children: siblings inside a parallel()
+	// frame are concurrent and reserve by call key even inside a pipeline
+	// item. Empty outside a pipeline() item.
+	pipelineItemOwner string
 	// inFanout marks a thread created by parallel()/pipeline() fanout;
 	// plan() refuses to run on one (it declares the tree upfront, from
 	// main() only).
@@ -82,12 +91,14 @@ func (h *host) newThread(parent *starlark.Thread, path string) *starlark.Thread 
 	ancestors := map[string]string{}
 	var phase string
 	var scope *pathScope
+	var itemOwner string
 	var inFanout bool
 	if parent != nil {
 		t.Print = parent.Print
 		ps := ts(parent)
 		phase = ps.phase
 		scope = ps.scope
+		itemOwner = ps.pipelineItemOwner
 		inFanout = ps.inFanout
 		for k, v := range ps.ancestors {
 			ancestors[k] = v
@@ -96,7 +107,7 @@ func (h *host) newThread(parent *starlark.Thread, path string) *starlark.Thread 
 			ancestors[k] = v
 		}
 	}
-	t.SetLocal("state", &threadState{path: path, phase: phase, counts: map[string]int{}, ancestors: ancestors, scope: scope, inFanout: inFanout})
+	t.SetLocal("state", &threadState{path: path, phase: phase, counts: map[string]int{}, ancestors: ancestors, scope: scope, pipelineItemOwner: itemOwner, inFanout: inFanout})
 	t.SetMaxExecutionSteps(maxSteps)
 	t.OnMaxSteps = func(th *starlark.Thread) {
 		th.Cancel(fmt.Sprintf("step limit of %d exceeded", maxSteps))

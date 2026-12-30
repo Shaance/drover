@@ -1253,14 +1253,15 @@ func TestBuiltinExampleArgsValidAndCheckable(t *testing.T) {
 
 // TestBuiltinValidateHookCatchesInvalidArgs: drover run <wf> --check runs the
 // workflow's validate() hook against the decoded args, catching invalid args,
-// overlapping paths, invalid packet ids and unresolvable models with exit 1
-// and zero run directories.
+// overlapping paths, invalid packet ids and unresolvable models with exit 1,
+// the specific validation error text on stderr, and zero run directories.
 func TestBuiltinValidateHookCatchesInvalidArgs(t *testing.T) {
 	t.Parallel()
 
 	// checkFail runs drover run <wf> --check with the given args JSON and
-	// routes, asserting a non-zero exit and zero run directories.
-	checkFail := func(t *testing.T, wf, argsJSON string, routes ...string) {
+	// routes, asserting a non-zero exit, the specific expected validation
+	// error text on stderr, and zero run directories.
+	checkFail := func(t *testing.T, wf, argsJSON, want string, routes ...string) {
 		t.Helper()
 		e := newCLIEnv(t, herdertest.Scenario{})
 		argsPath := filepath.Join(t.TempDir(), "args.json")
@@ -1271,17 +1272,19 @@ func TestBuiltinValidateHookCatchesInvalidArgs(t *testing.T) {
 		if code == 0 {
 			t.Errorf("%s --check exit 0, want failure\nargs: %s", wf, argsJSON)
 		}
+		if !strings.Contains(stderr, want) {
+			t.Errorf("%s --check stderr %q, want it to contain %q", wf, stderr, want)
+		}
 		if runs := e.runs(); len(runs) != 0 {
 			t.Errorf("%s --check created %d run directories, want 0", wf, len(runs))
 		}
-		_ = stderr
 	}
 
 	routes := syntheticRoutes()
 
 	t.Run("wave: missing packets and prompt", func(t *testing.T) {
 		t.Parallel()
-		checkFail(t, "wave", `{}`, routes...)
+		checkFail(t, "wave", `{}`, "wave: args needs a non-empty packets list or a flat prompt", routes...)
 	})
 	t.Run("wave: overlapping paths", func(t *testing.T) {
 		t.Parallel()
@@ -1291,27 +1294,27 @@ func TestBuiltinValidateHookCatchesInvalidArgs(t *testing.T) {
 				{"id": "p1", "prompt": "A.", "paths": ["src/"], "checks": ["make a"]},
 				{"id": "p2", "prompt": "B.", "paths": ["src/pkg/"], "checks": ["make b"]}
 			]
-		}`, routes...)
+		}`, "overlaps packet p1 path src/", routes...)
 	})
 	t.Run("wave: invalid packet id with ..", func(t *testing.T) {
 		t.Parallel()
 		checkFail(t, "wave", `{
 			"default_model": "model-a",
 			"packets": [{"id": "../evil", "prompt": "A.", "paths": ["src/"], "checks": ["make a"]}]
-		}`, routes...)
+		}`, "wave: packet id ../evil contains a forbidden path character", routes...)
 	})
 	t.Run("wave: unresolvable model", func(t *testing.T) {
 		t.Parallel()
 		checkFail(t, "wave", `{
 			"default_model": "nonexistent-model",
 			"packets": [{"id": "p1", "prompt": "A.", "paths": ["src/"], "checks": ["make a"]}]
-		}`, routes...)
+		}`, "nonexistent-model", routes...)
 	})
 	t.Run("wave: packet with no model and no default", func(t *testing.T) {
 		t.Parallel()
 		checkFail(t, "wave", `{
 			"packets": [{"id": "p1", "prompt": "A.", "paths": ["src/"], "checks": ["make a"]}]
-		}`, routes...)
+		}`, "wave: packet p1 has no model and no default_model", routes...)
 	})
 
 	t.Run("ship: missing review members", func(t *testing.T) {
@@ -1319,7 +1322,7 @@ func TestBuiltinValidateHookCatchesInvalidArgs(t *testing.T) {
 		checkFail(t, "ship", `{
 			"default_model": "model-a",
 			"packets": [{"id": "p1", "prompt": "A.", "paths": ["src/"], "checks": ["make a"]}]
-		}`, routes...)
+		}`, "ship: args needs a review with a non-empty members list", routes...)
 	})
 	t.Run("ship: overlapping paths", func(t *testing.T) {
 		t.Parallel()
@@ -1330,7 +1333,7 @@ func TestBuiltinValidateHookCatchesInvalidArgs(t *testing.T) {
 				{"id": "p2", "prompt": "B.", "paths": ["src/pkg/"], "checks": ["make b"]}
 			],
 			"review": {"members": [{"model": "model-b"}]}
-		}`, routes...)
+		}`, "overlaps packet p1 path src/", routes...)
 	})
 	t.Run("ship: invalid packet id with ..", func(t *testing.T) {
 		t.Parallel()
@@ -1338,7 +1341,7 @@ func TestBuiltinValidateHookCatchesInvalidArgs(t *testing.T) {
 			"default_model": "model-a",
 			"packets": [{"id": "../evil", "prompt": "A.", "paths": ["src/"], "checks": ["make a"]}],
 			"review": {"members": [{"model": "model-b"}]}
-		}`, routes...)
+		}`, "ship: packet id ../evil contains a forbidden path character", routes...)
 	})
 	t.Run("ship: unresolvable review model", func(t *testing.T) {
 		t.Parallel()
@@ -1346,32 +1349,32 @@ func TestBuiltinValidateHookCatchesInvalidArgs(t *testing.T) {
 			"default_model": "model-a",
 			"packets": [{"id": "p1", "prompt": "A.", "paths": ["src/"], "checks": ["make a"]}],
 			"review": {"members": [{"model": "nonexistent-model"}]}
-		}`, routes...)
+		}`, "nonexistent-model", routes...)
 	})
 
 	t.Run("swarm: missing tasks and prompt", func(t *testing.T) {
 		t.Parallel()
-		checkFail(t, "swarm", `{}`, routes...)
+		checkFail(t, "swarm", `{}`, "swarm: args needs a non-empty tasks list or a flat prompt", routes...)
 	})
 	t.Run("swarm: task with no model and no default", func(t *testing.T) {
 		t.Parallel()
 		checkFail(t, "swarm", `{
 			"tasks": [{"id": "t1", "prompt": "Audit."}]
-		}`, routes...)
+		}`, "swarm: task t1 has no model and no default_model", routes...)
 	})
 	t.Run("swarm: invalid task id with ..", func(t *testing.T) {
 		t.Parallel()
 		checkFail(t, "swarm", `{
 			"default_model": "model-a",
 			"tasks": [{"id": "../evil", "prompt": "Audit."}]
-		}`, routes...)
+		}`, "swarm: task id ../evil contains a forbidden path character", routes...)
 	})
 	t.Run("swarm: unresolvable model", func(t *testing.T) {
 		t.Parallel()
 		checkFail(t, "swarm", `{
 			"default_model": "nonexistent-model",
 			"tasks": [{"id": "t1", "prompt": "Audit."}]
-		}`, routes...)
+		}`, "nonexistent-model", routes...)
 	})
 	t.Run("swarm: require_complete not a boolean", func(t *testing.T) {
 		t.Parallel()
@@ -1379,7 +1382,7 @@ func TestBuiltinValidateHookCatchesInvalidArgs(t *testing.T) {
 			"default_model": "model-a",
 			"require_complete": "yes",
 			"tasks": [{"id": "t1", "prompt": "Audit."}]
-		}`, routes...)
+		}`, "swarm: require_complete must be a boolean", routes...)
 	})
 
 	t.Run("council: missing target", func(t *testing.T) {
@@ -1387,46 +1390,46 @@ func TestBuiltinValidateHookCatchesInvalidArgs(t *testing.T) {
 		checkFail(t, "council", `{
 			"contract": "Review.", "identity": "0123456789abcdef0123456789abcdef01234567",
 			"members": [{"model": "model-a", "effort": "high", "role": "Reviewer"}]
-		}`, routes...)
+		}`, "council: args needs a non-empty target", routes...)
 	})
 	t.Run("council: member missing effort", func(t *testing.T) {
 		t.Parallel()
 		checkFail(t, "council", `{
 			"target": "src/", "contract": "Review.", "identity": "0123456789abcdef0123456789abcdef01234567",
 			"members": [{"model": "model-a", "role": "Reviewer"}]
-		}`, routes...)
+		}`, "council: every member needs model, effort and role", routes...)
 	})
 	t.Run("council: unresolvable member model", func(t *testing.T) {
 		t.Parallel()
 		checkFail(t, "council", `{
 			"target": "src/", "contract": "Review.", "identity": "0123456789abcdef0123456789abcdef01234567",
 			"members": [{"model": "nonexistent-model", "effort": "high", "role": "Reviewer"}]
-		}`, routes...)
+		}`, "nonexistent-model", routes...)
 	})
 
 	t.Run("panel: missing prompt and brief_path", func(t *testing.T) {
 		t.Parallel()
 		checkFail(t, "panel", `{
 			"members": [{"model": "model-a", "effort": "high", "role": "Decider"}]
-		}`, routes...)
+		}`, "panel: args needs prompt or brief_path", routes...)
 	})
 	t.Run("panel: missing members", func(t *testing.T) {
 		t.Parallel()
-		checkFail(t, "panel", `{"prompt": "Decide?"}`, routes...)
+		checkFail(t, "panel", `{"prompt": "Decide?"}`, "panel: args needs a non-empty members list", routes...)
 	})
 	t.Run("panel: member missing role", func(t *testing.T) {
 		t.Parallel()
 		checkFail(t, "panel", `{
 			"prompt": "Decide?",
 			"members": [{"model": "model-a", "effort": "high"}]
-		}`, routes...)
+		}`, "panel: every member needs model, effort and role", routes...)
 	})
 	t.Run("panel: unresolvable member model", func(t *testing.T) {
 		t.Parallel()
 		checkFail(t, "panel", `{
 			"prompt": "Decide?",
 			"members": [{"model": "nonexistent-model", "effort": "high", "role": "Decider"}]
-		}`, routes...)
+		}`, "nonexistent-model", routes...)
 	})
 }
 

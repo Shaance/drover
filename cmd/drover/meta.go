@@ -53,18 +53,18 @@ const metaVersionRouteEffort = 5
 // bump never changes which resumed runs may spill.
 const metaVersionFallback = 6
 
-// metaVersionFor returns the version a run writes: 6 when the run has
-// fallbacks active (the table configures fallback chains and the script opts
-// in via allow_fallback, or a persisted chosen_alias exists — dispatch lines
-// carrying chosen_alias and a chosen route are replay semantics a pre-v6
-// drover would mis-execute), 5 when the engine-layer infra retry is enabled
-// (multi-turn attempts with /retry<k> resumes and turn-keyed cumulative
-// turn_usage lines), 4 when the script calls implement() (one-turn verify
-// repair), 3 when it loads modules (snapshotted under <runDir>/modules/ with
-// ModuleHashes pinning them), 2 when F1 budgets are set, 1 — byte-identical
-// to pre-F1 — when none applies. --no-retry passes infraRetry=false and
-// preserves the lower tiers. Resume never passes infraRetry=true: a legacy
-// run never upgrades into the retry lifecycle mid-run.
+// metaVersionFor returns the version a run writes: 6 when the script uses
+// the allow_fallback= keyword syntax at all (a pre-v6 binary rejects the
+// option as unknown, so it must refuse the run at readMeta instead of
+// mis-executing fallback dispatch lines), 5 when the engine-layer infra
+// retry is enabled (multi-turn attempts with /retry<k> resumes and
+// turn-keyed cumulative turn_usage lines), 4 when the script calls
+// implement() (one-turn verify repair), 3 when it loads modules
+// (snapshotted under <runDir>/modules/ with ModuleHashes pinning them), 2
+// when F1 budgets are set, 1 — byte-identical to pre-F1 — when none applies.
+// --no-retry passes infraRetry=false and preserves the lower tiers. Resume
+// never passes infraRetry=true: a legacy run never upgrades into the retry
+// lifecycle mid-run.
 func metaVersionFor(maxTokens int64, maxUSD float64, hasModules, hasDirectRepair, infraRetry, hasFallback bool) int {
 	switch {
 	case hasFallback:
@@ -96,11 +96,12 @@ type meta struct {
 	MaxCalls       int             `json:"max_calls"`
 	MaxTokens      int64           `json:"max_tokens,omitempty"`
 	MaxUSD         float64         `json:"max_usd,omitempty"`
-	// NoRetry and NoDirectRepair decouple v5 route-grammar protection
-	// (persisted @effort overrides that pre-v5 binaries would mis-parse) from
-	// retry and verify-repair eligibility: a --no-retry run or a pre-v5 run
-	// resumed with @effort bumps Version to 5 while setting these flags so
-	// its original lifecycle semantics stay unchanged.
+	// NoRetry and NoDirectRepair decouple version-bump protection (persisted
+	// @effort overrides that pre-v5 binaries would mis-parse, and the
+	// allow_fallback syntax that pre-v6 binaries reject) from retry and
+	// verify-repair eligibility: a --no-retry run, or a legacy run resumed
+	// into a higher version, sets these flags so its original lifecycle
+	// semantics stay unchanged across the bump.
 	NoRetry        bool `json:"no_retry,omitempty"`
 	NoDirectRepair bool `json:"no_direct_repair,omitempty"`
 	// ModuleHashes pins every loaded module's SHA256 by canonical module ID

@@ -7,31 +7,40 @@ import (
 )
 
 // pathScope tracks the paths reserved by the implement() calls of one
-// parallel() frame, so sibling direct calls with pairwise-overlapping paths
-// are refused before either launches, unless a call passes allow_overlap.
-// A scope lives exactly as long as its frame: reservations are never
-// released inside it, so a fast first call cannot free its paths out from
-// under a slower sibling still being scheduled. A nested parallel() frame
-// gets a scope whose parent is the enclosing frame's scope; a reserve checks
-// and registers across the whole chain, so nesting cannot bypass the guard
-// in either order.
+// parallel() or pipeline() frame, so concurrent direct calls with
+// pairwise-overlapping paths are refused before either launches, unless a
+// call passes allow_overlap. A scope lives exactly as long as its frame:
+// reservations are never released inside it, so a fast first call cannot
+// free its paths out from under a slower sibling still being scheduled. A
+// nested frame gets a scope whose parent is the enclosing frame's scope; a
+// reserve checks and registers across the whole chain, so nesting cannot
+// bypass the guard in either order.
+//
+// Reservations are keyed by OWNER, not by call: two reservations conflict
+// only when their owners differ. A parallel() frame's children reserve under
+// their call key (siblings are concurrent and must stay disjoint, and a
+// re-attaching call keeps its own reservation). A pipeline() item thread
+// reserves under a dedicated item owner inherited by its sequential stage
+// threads, so the stages of one item may touch the same paths while
+// different items — different owners, running concurrently — still conflict.
 type pathScope struct {
-	mu     sync.Mutex
-	parent *pathScope
-	byKey  map[string][]string // call key -> normalized paths
+	mu      sync.Mutex
+	parent  *pathScope
+	byOwner map[string][]string // reservation owner -> normalized paths
 }
 
 func newPathScope(parent *pathScope) *pathScope {
-	return &pathScope{parent: parent, byKey: map[string][]string{}}
+	return &pathScope{parent: parent, byOwner: map[string][]string{}}
 }
 
-// reserve registers the call's paths in every enclosing scope and refuses a
-// pairwise prefix overlap with a different call's reservation in any of them.
-// A call re-attaching to its own open attempt keeps its reservation; an
-// allow_overlap call neither reserves nor checks, which is what permits
-// best-of-N races. The whole chain is locked innermost-first, the order every
-// reserve walks, so concurrent reserves cannot deadlock.
-func (s *pathScope) reserve(key string, paths []string, allowOverlap bool) error {
+// reserve registers the owner's paths in every enclosing scope and refuses a
+// pairwise prefix overlap with a DIFFERENT owner's reservation in any of
+// them. The same owner re-reserving keeps its reservation (a re-attached
+// call, or one item's later stage); an allow_overlap call neither reserves
+// nor checks, which is what permits best-of-N races. The whole chain is
+// locked innermost-first, the order every reserve walks, so concurrent
+// reserves cannot deadlock.
+func (s *pathScope) reserve(owner string, paths []string, allowOverlap bool) error {
 	if s == nil || allowOverlap {
 		return nil
 	}
@@ -49,21 +58,21 @@ func (s *pathScope) reserve(key string, paths []string, allowOverlap bool) error
 		}
 	}()
 	for _, sc := range chain {
-		for other, res := range sc.byKey {
-			if other == key {
+		for other, res := range sc.byOwner {
+			if other == owner {
 				continue
 			}
 			for _, a := range paths {
 				for _, b := range res {
 					if pathsOverlap(a, b) {
-						return fmt.Errorf("paths %q and %q overlap across sibling implement() calls in one parallel() (give each call disjoint paths or pass allow_overlap=True to race them)", a, b)
+						return fmt.Errorf("paths %q and %q overlap across concurrent implement() calls in one frame (give each concurrent call disjoint paths or pass allow_overlap=True to race them)", a, b)
 					}
 				}
 			}
 		}
 	}
 	for _, sc := range chain {
-		sc.byKey[key] = paths
+		sc.byOwner[owner] = paths
 	}
 	return nil
 }

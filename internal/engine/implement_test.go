@@ -243,6 +243,82 @@ func TestPipelineOverlapGuard(t *testing.T) {
 	})
 }
 
+// TestPipelineStagePathScope: the path-reservation owner inside a pipeline()
+// frame is the ITEM, not the call. Sequential stages of one item may call
+// implement() on the same paths (they run one after another), while
+// different items — concurrent — still refuse overlapping paths, and
+// siblings inside a parallel() nested in a stage still refuse each other
+// (parallel() children reserve by call key, not by the item owner).
+func TestPipelineStagePathScope(t *testing.T) {
+	t.Parallel()
+
+	t.Run("sequential stages of one item share its paths", func(t *testing.T) {
+		script := `def main():
+    def stage0(item, idx):
+        return implement("do " + item, model="m", paths=["x/" + item], checks=["c"], label=item + "-0")
+    def stage1(prev, item, idx):
+        return implement("redo " + item, model="m", paths=["x/" + item], checks=["c"], label=item + "-1")
+    return pipeline(["a", "b"], stage0, stage1)
+`
+		fake := &fakeDirect{}
+		cfg := directConfig(t, fake, fakeResolver{})
+		if _, err := runScript(t, cfg, script, ""); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if n := fake.numDirects(); n != 4 {
+			t.Errorf("direct calls = %d, want 4 (2 items x 2 stages on the item's own paths)", n)
+		}
+	})
+
+	t.Run("different items still refuse overlapping paths in later stages", func(t *testing.T) {
+		script := `def main():
+    def stage0(item, idx):
+        return implement("do " + item, model="m", paths=["x/" + item], checks=["c"], label=item + "-0")
+    def stage1(prev, item, idx):
+        return implement("redo " + item, model="m", paths=["x"], checks=["c"], label=item + "-1")
+    return pipeline(["a", "b"], stage0, stage1)
+`
+		fake := &fakeDirect{}
+		cfg := directConfig(t, fake, fakeResolver{})
+		_, err := runScript(t, cfg, script, "")
+		if err == nil || !strings.Contains(err.Error(), "overlap") {
+			t.Fatalf("err = %v, want an overlap refusal between items", err)
+		}
+		// Both stage-0 calls are disjoint and may launch; the two stage-1
+		// calls target the same path under different item owners, so at most
+		// one of them ever launches.
+		stage1 := 0
+		for _, c := range fake.directs {
+			if strings.HasSuffix(c.Label, "-1") {
+				stage1++
+			}
+		}
+		if stage1 > 1 {
+			t.Errorf("stage-1 direct calls = %d, want at most 1 (overlapping items never both launch)", stage1)
+		}
+	})
+
+	t.Run("parallel siblings inside a stage still refuse each other", func(t *testing.T) {
+		script := `def main():
+    def stage0(item, idx):
+        return parallel([
+            lambda: implement("do a", model="m", paths=["x"], checks=["c"], label="a"),
+            lambda: implement("do b", model="m", paths=["x"], checks=["c"], label="b"),
+        ])
+    return pipeline(["only"], stage0)
+`
+		fake := &fakeDirect{}
+		cfg := directConfig(t, fake, fakeResolver{})
+		_, err := runScript(t, cfg, script, "")
+		if err == nil || !strings.Contains(err.Error(), "overlap") {
+			t.Fatalf("err = %v, want an overlap refusal between parallel siblings in a stage", err)
+		}
+		if n := fake.numDirects(); n > 1 {
+			t.Errorf("direct calls = %d, want at most 1 (siblings reserve by call key, not the item owner)", n)
+		}
+	})
+}
+
 // TestImplementValidation: bad implement() arguments fail fast with zero
 // executor calls.
 func TestImplementValidation(t *testing.T) {

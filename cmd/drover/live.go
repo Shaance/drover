@@ -217,8 +217,10 @@ func (v *liveView) plainTickLocked(now time.Time) {
 	}
 	if now.Sub(v.openSince) >= 30*time.Second && now.Sub(v.lastBeat) >= 30*time.Second {
 		v.lastBeat = now
-		fmt.Fprintf(v.w, "%s … %d call(s) still open (oldest %s%s %s)\n",
-			now.Format("15:04:05"), open, oldest.Path, callLabelGloss(oldest), ageString(secs(oldest.ElapsedS)))
+		// The label gloss is a strictly additive suffix after the legacy
+		// "(oldest <path> <age>)" text, which stays an exact prefix.
+		fmt.Fprintf(v.w, "%s … %d call(s) still open (oldest %s %s)%s\n",
+			now.Format("15:04:05"), open, oldest.Path, ageString(secs(oldest.ElapsedS)), callLabelGloss(oldest))
 	}
 }
 
@@ -241,26 +243,34 @@ func (v *liveView) emitTransitionsLocked(s *snapshot, now time.Time) {
 		}
 		v.seen[seenKey(c)] = c.State
 		var line string
+		gloss := true
 		switch c.State {
 		case stRunning:
-			line = fmt.Sprintf("%s ● %s dispatched (attempt %d)%s", ts, c.Path, c.Attempt, callLabelGloss(c))
+			line = fmt.Sprintf("%s ● %s dispatched (attempt %d)", ts, c.Path, c.Attempt)
 		case stCorrecting:
-			line = fmt.Sprintf("%s ◐ %s correcting (attempt %d)%s", ts, c.Path, c.Attempt, callLabelGloss(c))
+			line = fmt.Sprintf("%s ◐ %s correcting (attempt %d)", ts, c.Path, c.Attempt)
 		case stOK:
-			line = fmt.Sprintf("%s ✓ %s ok %s%s", ts, c.Path, ageString(secs(c.ElapsedS)), callLabelGloss(c))
+			line = fmt.Sprintf("%s ✓ %s ok %s", ts, c.Path, ageString(secs(c.ElapsedS)))
 		case stSchemaNull:
-			line = fmt.Sprintf("%s ◌ %s null after retry %s%s", ts, c.Path, ageString(secs(c.ElapsedS)), callLabelGloss(c))
+			line = fmt.Sprintf("%s ◌ %s null after retry %s", ts, c.Path, ageString(secs(c.ElapsedS)))
 		case stFailed:
-			line = fmt.Sprintf("%s ✗ %s failed %s%s", ts, c.Path, ageString(secs(c.ElapsedS)), callLabelGloss(c))
+			line = fmt.Sprintf("%s ✗ %s failed %s", ts, c.Path, ageString(secs(c.ElapsedS)))
 		case stVerifyFailed:
-			line = fmt.Sprintf("%s ✗ %s verify failed (terminal) %s%s", ts, c.Path, ageString(secs(c.ElapsedS)), callLabelGloss(c))
+			line = fmt.Sprintf("%s ✗ %s verify failed (terminal) %s", ts, c.Path, ageString(secs(c.ElapsedS)))
 		case stUnresolved:
 			line = fmt.Sprintf("%s ! %s needs check (interrupted launch); not auto-retried on resume", ts, c.Path)
+			gloss = false // matches renderCall: the unresolved row carries no label gloss
 		case stQueued:
 			continue // too noisy to log every wait
 		}
 		if c.HerderRunID != "" && (c.State == stOK || c.State == stSchemaNull || c.State == stFailed || c.State == stVerifyFailed) {
 			line += " (herder run " + c.HerderRunID + ")"
+		}
+		if gloss {
+			// The label gloss is a strictly additive trailing suffix: the
+			// legacy line (herder run ref included) stays an exact prefix,
+			// matching renderCall in render.go.
+			line += callLabelGloss(c)
 		}
 		fmt.Fprintln(v.w, line)
 	}
