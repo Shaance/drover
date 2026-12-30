@@ -79,7 +79,7 @@ func writeReverify(runDir string, recs []reverifyRecord) error {
 }
 
 // filterReverify returns recs without the record whose 4-tuple is key, plus
-// whether one was dropped: the one filter upsert, drop and the land lookup all
+// whether one was dropped: the one filter upsert, clear and the land lookup all
 // read the same identity through.
 func filterReverify(recs []reverifyRecord, key reverifyKey) (kept []reverifyRecord, dropped bool) {
 	kept = make([]reverifyRecord, 0, len(recs))
@@ -100,23 +100,17 @@ func upsertReverify(recs []reverifyRecord, rec reverifyRecord) []reverifyRecord 
 	return append(kept, rec)
 }
 
-// dropReverify removes the record with the same 4-tuple identity, reporting
-// whether one was there. A failed or errored reverify calls it so an older
-// passing receipt for the same 4-tuple can never stay eligible for drover
-// land after the same packet has just failed to verify.
-func dropReverify(recs []reverifyRecord, key reverifyKey) ([]reverifyRecord, bool) {
-	return filterReverify(recs, key)
-}
-
-// clearReverifyRecord drops key's record from the sidecar in place. With no
-// such record the sidecar is left alone: a reverify that certified nothing
-// never creates reverify.json.
+// clearReverifyRecord drops key's record from the sidecar in place, so an
+// older passing receipt for the same 4-tuple can never stay eligible for
+// drover land after the same packet has just failed to verify. With no such
+// record the sidecar is left alone: a reverify that certified nothing never
+// creates reverify.json.
 func clearReverifyRecord(runDir string, key reverifyKey) error {
 	recs, err := readReverify(runDir)
 	if err != nil {
 		return err
 	}
-	kept, found := dropReverify(recs, key)
+	kept, found := filterReverify(recs, key)
 	if !found {
 		return nil
 	}

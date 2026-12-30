@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Shaance/drover/internal/checkout"
 	"github.com/Shaance/drover/internal/engine"
 	"github.com/Shaance/drover/internal/herdertest"
 )
@@ -257,6 +258,50 @@ func TestReverifyFailClosed(t *testing.T) {
 		_, _, _, revErr := b.Reverify(context.Background(), out.RunRef, reverifySpec(t, head, "true"))
 		if revErr == nil || !contains(revErr.Error(), "different check commands") {
 			t.Fatalf("Reverify with a mismatched check reply: err = %v, want the check-list refusal", revErr)
+		}
+	})
+
+	t.Run("check mutates an already-changed file during verify", func(t *testing.T) {
+		t.Parallel()
+
+		// The check rewrites the very file the receipt would certify. The
+		// filename-level comparison still sees exactly one changed path, so
+		// only the pre-verify snapshot catches that the certified bytes were
+		// written by the check itself rather than by the worker.
+		changed := []string{"src/new.txt"}
+		b, stateDir, runRef, head := setup(t, herdertest.Rule{Cmd: "verify", ChangedFiles: &changed})
+		wt := filepath.Join(stateDir, "worktrees", runRef)
+		snap := func() string {
+			t.Helper()
+			tree, _, err := checkout.Snapshot(context.Background(), checkout.LandPacket{
+				ID: runRef, Worktree: wt, BaseSHA: head, ChangedFiles: changed,
+			})
+			if err != nil {
+				t.Fatalf("Snapshot: %v", err)
+			}
+			return tree
+		}
+		before := snap()
+		_, receipt, passed, err := b.Reverify(context.Background(), runRef, reverifySpec(t, head, "echo mutated > src/new.txt"))
+		if err == nil || !contains(err.Error(), "worktree content changed while herder verify ran") {
+			t.Fatalf("Reverify with a worktree-mutating check: err = %v, want the mid-verify mutation refusal", err)
+		}
+		if passed || receipt.TreeOID != "" {
+			t.Errorf("Reverify with a worktree-mutating check: passed = %v tree_oid = %q, want fail closed with no minted tree", passed, receipt.TreeOID)
+		}
+		after := snap()
+		if after == before {
+			t.Fatal("the check did not change the worktree tree; the test proves nothing")
+		}
+		// Without the pre-verify snapshot guard this receipt satisfied every
+		// other condition verifiedReceipt checks, so Reverify would have
+		// returned passed=true carrying the tree the check had just written.
+		live, lerr := checkout.LandChangedFiles(context.Background(), wt, head)
+		if lerr != nil {
+			t.Fatalf("LandChangedFiles: %v", lerr)
+		}
+		if !slices.Equal(live, changed) {
+			t.Fatalf("live changed files = %v, want %v: the filename-level guard sees no drift", live, changed)
 		}
 	})
 

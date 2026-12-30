@@ -580,6 +580,24 @@ func (b *Backend) Reverify(ctx context.Context, runID string, spec engine.Direct
 	// NO --repo flag, exactly like verifyDirect: herder verify's --repo
 	// declares requires = "accept_with", so the reply's data.run.source_repo
 	// is the real guard and runVerifyProcess bounds the deadline.
+	// Bound the worktree content BEFORE herder verify runs: the receipt's
+	// TreeOID is minted from the post-verify live worktree, so without a
+	// pre-verify snapshot a check command that edits an already-changed file
+	// would certify bytes no check ever saw.
+	preFiles, lerr := checkout.LandChangedFiles(ctx, worktree, spec.BaseSHA())
+	if lerr != nil {
+		return "", engine.VerifyReceipt{}, false, lerr
+	}
+	preTree := ""
+	if len(preFiles) > 0 {
+		tree, _, serr := checkout.Snapshot(ctx, checkout.LandPacket{
+			ID: runID, Worktree: worktree, BaseSHA: spec.BaseSHA(), ChangedFiles: preFiles,
+		})
+		if serr != nil {
+			return "", engine.VerifyReceipt{}, false, serr
+		}
+		preTree = tree
+	}
 	recordPath := filepath.Join(VerifyPGIDDir(b.cfg.RunDir), fmt.Sprintf("reverify-%s-t%d.json", key16(runID), turn))
 	out, verr := b.runVerifyProcess(ctx, recordPath, runID, verifyArgs...)
 	if errors.Is(verr, errVerifyTimeout) {
@@ -639,6 +657,18 @@ func (b *Backend) Reverify(ctx context.Context, runID string, spec engine.Direct
 	if v.Verdict == "pass" && receipt.ScopeOK && len(receipt.ChangedFiles) > 0 && receipt.TreeOID == "" {
 		return "", engine.VerifyReceipt{}, false, fmt.Errorf("herder verify %s passed with %d changed file(s) but authoritative post-verify tree verification could not be established (herder returned no authoritative changed_files, or live worktree files drifted after verify); refusing",
 			runID, len(receipt.ChangedFiles))
+	}
+	// A check command must not change what is being certified: the verified
+	// file set must be exactly the set the worktree held before herder verify
+	// ran, and the minted TreeOID must be the tree it held then. Any
+	// difference means a check mutated the deliverable mid-verify, so refuse
+	// to certify those bytes.
+	if v.Verdict == "pass" && receipt.ScopeOK && len(receipt.ChangedFiles) > 0 {
+		expected := slices.Clone(receipt.ChangedFiles)
+		slices.Sort(expected)
+		if !slices.Equal(preFiles, expected) || receipt.TreeOID != preTree {
+			return "", engine.VerifyReceipt{}, false, fmt.Errorf("herder verify %s: worktree content changed while herder verify ran; refusing to certify modified bytes", runID)
+		}
 	}
 	return worktree, receipt, v.Verdict == "pass" && receipt.ScopeOK, nil
 }

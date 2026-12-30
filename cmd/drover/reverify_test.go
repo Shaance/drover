@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -779,6 +780,12 @@ func TestReverifyInFlightClearsStaleReceipt(t *testing.T) {
 	default:
 	}
 	child.kill(t)
+	// The SIGKILLed drover left its verify process group recorded under the
+	// run directory; reap it now so the detached stub does not linger on the
+	// unreleased FIFO until its own self-timeout.
+	if err := reapOrphanVerifies(runDir, io.Discard); err != nil {
+		t.Fatalf("reapOrphanVerifies: %v", err)
+	}
 }
 
 // TestReverifyTimeoutClearsStaleReceipt: a reverify killed at its verify
