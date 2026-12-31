@@ -59,6 +59,7 @@ var _ engine.DirectExecutor = (*Backend)(nil)
 var _ engine.DirectCorrector = (*Backend)(nil)
 var _ engine.InfraRetrier = (*Backend)(nil)
 var _ engine.DirectInfraRetrier = (*Backend)(nil)
+var _ engine.ReviewCleaner = (*Backend)(nil)
 
 func New(cfg Config, checkPin func(context.Context) error) *Backend {
 	verifyCap := cfg.VerifyCap
@@ -201,9 +202,20 @@ func (b *Backend) Run(ctx context.Context, call engine.Call) (engine.Outcome, er
 	if err != nil {
 		return engine.Outcome{}, err
 	}
+	before := []string{"--expected-head", b.cfg.ExpectedHead}
+	if call.Options.BaseSHA != "" {
+		// A base-pinned review (agent(..., base=C)) runs in a temporary
+		// detached worktree of the composed commit C, exactly like a direct
+		// call's managed worktree: --expected-head still pins the source
+		// checkout. Fail closed rather than pass an empty --expected-head.
+		if b.cfg.ExpectedHead == "" {
+			return engine.Outcome{}, fmt.Errorf("review call %s: no expected head configured (herder Config.ExpectedHead)", call.Path)
+		}
+		before = append(before, "--worktree", call.Options.BaseSHA)
+	}
 	args := dispatchArgs(call.Route, call.Options.Label, id,
 		[]string{"--mode", "review", "--repo", b.cfg.Repo, "--brief", briefPath},
-		[]string{"--expected-head", b.cfg.ExpectedHead}, nil)
+		before, nil)
 	if call.Reattached {
 		return b.runReattached(ctx, call, id, args)
 	}
@@ -217,6 +229,47 @@ func (b *Backend) Run(ctx context.Context, call engine.Call) (engine.Outcome, er
 	}
 	b.unregister(launch.runID)
 	return out, nil
+}
+
+// cleanBound bounds one `herder clean` invocation so a stuck clean never
+// hangs a settled call.
+const cleanBound = 15 * time.Second
+
+// CleanReview implements engine.ReviewCleaner: it removes the temporary
+// detached worktree a base-pinned review (agent(..., base=C)) ran in. The
+// engine calls it strictly after the attempt's settle line landed, so a
+// resumed Correct or RetryInfra never finds its worktree gone. A herder
+// refusal is returned as an error; the engine logs it as a best-effort
+// warning and never turns a settled call into a failure.
+func (b *Backend) CleanReview(ctx context.Context, runRef string) error {
+	if runRef == "" {
+		return fmt.Errorf("herder clean: empty run ref")
+	}
+	ctx, cancel := context.WithTimeout(ctx, cleanBound)
+	defer cancel()
+	// The outer ctx bounds the whole call; bound only the post-cancel
+	// mutator grace so a stuck clean never lingers far past its deadline.
+	out, runErr := b.run(ctx, cleanBound/3, opClean, runRef)
+	env, perr := parseEnvelope(out)
+	if perr != nil {
+		return fmt.Errorf("herder clean %s: %w", runRef, firstErr(runErr, perr))
+	}
+	if env.Error != "" {
+		return fmt.Errorf("herder clean %s: %s", runRef, env.Error)
+	}
+	var raw struct {
+		OK bool `json:"ok"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		return fmt.Errorf("herder clean %s: unreadable envelope: %w", runRef, err)
+	}
+	if runErr != nil {
+		return fmt.Errorf("herder clean %s: %w", runRef, runErr)
+	}
+	if !raw.OK {
+		return fmt.Errorf("herder clean %s: refused", runRef)
+	}
+	return nil
 }
 
 // runReattached collects a re-attached review attempt whose earlier turns

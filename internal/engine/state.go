@@ -45,6 +45,11 @@ type runner struct {
 	primary    error
 	unresolved []string
 	resolved   map[string]bool // paths whose terminal replay hit returned a result this run
+	// composed holds every commit OID compose_tree() produced or replayed in
+	// this run: the only commits a script's opt-in base= argument accepts.
+	// Written under mu (compose_tree and its replay), read under mu by
+	// isComposedCommit.
+	composed map[string]bool
 	// inFlight counts the attempts holding a reservation slot: fresh
 	// dispatches admitted by gate and re-attached attempts whose corrective
 	// turn admitCorrection admitted — incremented and decremented under mu
@@ -77,6 +82,7 @@ func openRunner(ctx context.Context, cfg Config, capLimit int) (*runner, error) 
 		j:         j,
 		telemetry: newProgressLog(cfg.RunDir),
 		resolved:  map[string]bool{},
+		composed:  map[string]bool{},
 	}
 	// Telemetry: mark the invocation boundary. progress.jsonl appends across
 	// resumes, so a viewer uses the latest "start" to tell this invocation's
@@ -111,7 +117,7 @@ func (r *runner) gate(d *dispatchLine, t time.Time) (time.Time, bool, error) {
 		}
 		return time.Time{}, false, stoppedError{"workflow already stopping (unresolved call)"}
 	}
-	if ks, ok := r.j.idx.lookup(d.Key); ok && ks.disp.Attempt == d.Attempt {
+	if ks, ok := r.j.lookup(d.Key); ok && ks.disp.Attempt == d.Attempt {
 		return ks.dispAt, false, nil
 	}
 	if r.cfg.MaxCalls > 0 && r.j.dispatchCount() >= r.cfg.MaxCalls {

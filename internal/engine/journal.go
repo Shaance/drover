@@ -66,6 +66,14 @@ type dispatchLine struct {
 	// calls keep their exact dispatch bytes and legacy journals decode nil.
 	// Additive: replay never reads it.
 	Direct *DirectSpecJSON `json:"direct,omitempty"`
+	// BaseSHA is the composed commit a base-pinned review (agent(..., base=C))
+	// ran its temporary detached worktree in, omitempty so ordinary reviews
+	// keep their exact dispatch bytes and legacy journals decode "". Direct
+	// calls carry their base in Direct.BaseSHA instead. Additive: replay
+	// never reads it — the read-only diff views do, so an in-flight or
+	// uncleaned base-pinned review worktree diffs against the composed commit
+	// instead of the run's pinned HEAD.
+	BaseSHA string `json:"base_sha,omitempty"`
 }
 
 type settleLine struct {
@@ -181,7 +189,8 @@ func (ks keyState) callState(key string) CallState {
 		Kind: ks.disp.Kind, ChosenAlias: ks.disp.ChosenAlias,
 		// A defensive deep copy: a reader mutating its projection can
 		// neither corrupt the loaded index nor another reading of it.
-		Direct: ks.disp.Direct.clone()}
+		Direct:  ks.disp.Direct.clone(),
+		BaseSHA: ks.disp.BaseSHA}
 	if ks.settled() {
 		cs.Path, cs.Attempt = ks.sett.Path, ks.sett.Attempt
 		cs.Status, cs.RunRef = ks.sett.Status, ks.sett.RunRef
@@ -401,15 +410,45 @@ func (idx *index) deleteTurnUsage(key string, attempt int) {
 	}
 }
 
-// lookup returns the loaded state for key. The index is read-only during a
-// Run, so no lock is needed.
+// lookup returns key's loaded state from the in-memory index. The index
+// itself is unsynchronized; a live journal (journal.lookup) holds j.mu, the
+// lock its own appends take, so a reader racing a sibling's append sees a
+// consistent index.
 func (idx *index) lookup(key string) (keyState, bool) {
 	ks, ok := idx.keys[key]
 	return ks, ok
 }
 
+// lookup returns key's loaded state under j.mu, the lock the journal's own
+// appends hold, so a reader racing a sibling's append sees a consistent index.
+func (j *journal) lookup(key string) (keyState, bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.idx.lookup(key)
+}
+
+// keysSnapshot returns a copy of every loaded key's state under j.mu, for the
+// compose_tree() resolution that must scan the whole index while sibling
+// threads append.
+func (j *journal) keysSnapshot() map[string]keyState {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	out := make(map[string]keyState, len(j.idx.keys))
+	for k, ks := range j.idx.keys {
+		out[k] = ks
+	}
+	return out
+}
+
 func (j *journal) appendDispatch(d *dispatchLine) error {
 	b, err := json.Marshal(d)
+	if err != nil {
+		return err
+	}
+	// Parse the timestamp BEFORE the append: a bad time must fail without
+	// writing a line whose parsed form the index cannot mirror, so
+	// j.idx.keys can never desync from journal.jsonl.
+	at, err := journalTime("dispatch", d.Time)
 	if err != nil {
 		return err
 	}
@@ -419,12 +458,25 @@ func (j *journal) appendDispatch(d *dispatchLine) error {
 		return err
 	}
 	j.idx.dispCount++
+	// Keep the in-memory index a complete mirror of the journal: a call
+	// dispatched and settled in THIS run must read exactly like the same
+	// pair reloaded from disk (compose_tree resolves its sources from the
+	// index, and the gate's duplicate-dispatch no-op reads it too).
+	ks := j.idx.keys[d.Key]
+	ks.disp, ks.dispAt = *d, at
+	j.idx.keys[d.Key] = ks
 	return nil
 }
 
 func (j *journal) appendSettle(s *settleLine) error {
 	s.Usage = sanitizeUsage(s.Usage)
 	b, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	// Like appendDispatch: parse before the append so a bad timestamp fails
+	// without writing a line the index cannot mirror.
+	at, err := journalTime("settle", s.Time)
 	if err != nil {
 		return err
 	}
@@ -436,6 +488,9 @@ func (j *journal) appendSettle(s *settleLine) error {
 	j.idx.latest[s.Path] = s.Status
 	j.idx.deleteTurnUsage(s.Key, s.Attempt) // the settle replaces every turn's turn_usage
 	j.idx.usage.add(s.Usage)
+	ks := j.idx.keys[s.Key]
+	ks.sett, ks.settAt = s, at
+	j.idx.keys[s.Key] = ks
 	return nil
 }
 

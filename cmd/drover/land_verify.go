@@ -277,7 +277,7 @@ func reconcilePending(ctx context.Context, m *meta, runDir string, landed []land
 			// pending pack before comparing, or a landing that applied its
 			// delta would read as unpublished and be dropped.
 			if r.PlannedCommit != "" {
-				if err := checkout.EnsureCommit(ctx, m.Repo, r.PlannedCommit, pendingLandPackPath(runDir)); err != nil {
+				if err := checkout.EnsureCommit(ctx, m.Repo, runDir, r.PlannedCommit, pendingLandPackPath(runDir)); err != nil {
 					return nil, err
 				}
 			}

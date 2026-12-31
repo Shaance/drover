@@ -158,14 +158,15 @@ func (h *host) predeclared() (starlark.StringDict, error) {
 	}
 	argsVal.Freeze() // shared with every script thread
 	return starlark.StringDict{
-		"agent":     starlark.NewBuiltin("agent", h.agent),
-		"implement": starlark.NewBuiltin("implement", h.implement),
-		"parallel":  starlark.NewBuiltin("parallel", h.parallel),
-		"pipeline":  starlark.NewBuiltin("pipeline", h.pipeline),
-		"phase":     starlark.NewBuiltin("phase", h.phase),
-		"log":       starlark.NewBuiltin("log", h.log),
-		"plan":      starlark.NewBuiltin("plan", h.plan),
-		"args":      argsVal,
+		"agent":        starlark.NewBuiltin("agent", h.agent),
+		"implement":    starlark.NewBuiltin("implement", h.implement),
+		"compose_tree": starlark.NewBuiltin("compose_tree", h.composeTree),
+		"parallel":     starlark.NewBuiltin("parallel", h.parallel),
+		"pipeline":     starlark.NewBuiltin("pipeline", h.pipeline),
+		"phase":        starlark.NewBuiltin("phase", h.phase),
+		"log":          starlark.NewBuiltin("log", h.log),
+		"plan":         starlark.NewBuiltin("plan", h.plan),
+		"args":         argsVal,
 	}, nil
 }
 
@@ -177,12 +178,13 @@ func (h *host) predeclared() (starlark.StringDict, error) {
 // parallel() at its top level fails closed.
 func (h *host) modulePredeclared() starlark.StringDict {
 	return starlark.StringDict{
-		"agent":     starlark.NewBuiltin("agent", h.agent),
-		"implement": starlark.NewBuiltin("implement", h.implement),
-		"parallel":  starlark.NewBuiltin("parallel", h.parallel),
-		"pipeline":  starlark.NewBuiltin("pipeline", h.pipeline),
-		"phase":     starlark.NewBuiltin("phase", h.phase),
-		"log":       starlark.NewBuiltin("log", h.log),
+		"agent":        starlark.NewBuiltin("agent", h.agent),
+		"implement":    starlark.NewBuiltin("implement", h.implement),
+		"compose_tree": starlark.NewBuiltin("compose_tree", h.composeTree),
+		"parallel":     starlark.NewBuiltin("parallel", h.parallel),
+		"pipeline":     starlark.NewBuiltin("pipeline", h.pipeline),
+		"phase":        starlark.NewBuiltin("phase", h.phase),
+		"log":          starlark.NewBuiltin("log", h.log),
 	}
 }
 
@@ -190,7 +192,7 @@ func (h *host) modulePredeclared() starlark.StringDict {
 // root script's predeclared minus "args" and "plan".
 func isModulePredeclared(name string) bool {
 	switch name {
-	case "agent", "implement", "parallel", "pipeline", "phase", "log":
+	case "agent", "implement", "compose_tree", "parallel", "pipeline", "phase", "log":
 		return true
 	}
 	return false

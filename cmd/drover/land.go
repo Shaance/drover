@@ -143,6 +143,14 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	if err != nil {
 		return fail(stderr, 1, "land: %v", err)
 	}
+	// Whole-tree composition is not landable yet (PR D2b-2 replaces this
+	// guard with DAG supersession): a packet cut from a composed base would
+	// otherwise report false drift against the target, seed a --create-branch
+	// landing at a synthetic commit, and silently omit its source packets'
+	// changes. Fail closed before anything touches the repository.
+	if err := refuseComposedBase(runDir, m, sel); err != nil {
+		return fail(stderr, 1, "%v", err)
+	}
 	var todo []landPacket
 	for _, p := range sel {
 		if len(p.files) == 0 {

@@ -9,7 +9,7 @@ import (
 // allowedOptions is the agent() option set; anything else is rejected.
 var allowedOptions = map[string]bool{
 	"model": true, "effort": true, "schema": true, "label": true, "phase": true, "artifact": true,
-	"allow_fallback": true,
+	"allow_fallback": true, "base": true,
 }
 
 // checkOptionName rejects an option name, with a specific message for the
@@ -41,13 +41,13 @@ func unpackAgentArgs(args starlark.Tuple, kwargs []starlark.Tuple, t *starlark.T
 			return "", opts, fmt.Errorf("agent: %w", err)
 		}
 	}
-	var prompt, model, effort, label, phase, artifact string
+	var prompt, model, effort, label, phase, artifact, base string
 	var schema starlark.Value
 	var allowFallback bool
 	if err := starlark.UnpackArgs("agent", args, kwargs,
 		"prompt", &prompt, "model", &model, "effort?", &effort,
 		"schema??", &schema, "label?", &label, "phase?", &phase, "artifact?", &artifact,
-		"allow_fallback?", &allowFallback); err != nil {
+		"allow_fallback?", &allowFallback, "base?", &base); err != nil {
 		return "", opts, err
 	}
 	if schema != nil {
@@ -60,6 +60,7 @@ func unpackAgentArgs(args starlark.Tuple, kwargs []starlark.Tuple, t *starlark.T
 	opts.Model, opts.Effort = model, effort
 	opts.Label, opts.Phase, opts.Artifact = label, phase, artifact
 	opts.AllowFallback = allowFallback
+	opts.BaseSHA = base
 	return prompt, opts, nil
 }
 
@@ -72,6 +73,9 @@ func (h *host) agent(t *starlark.Thread, b *starlark.Builtin, args starlark.Tupl
 	}
 	prompt, opts, err := unpackAgentArgs(args, kwargs, t)
 	if err != nil {
+		return nil, h.r.fail(err)
+	}
+	if err := h.r.composeBase("agent", opts.BaseSHA, baseSet(kwargs, "base")); err != nil {
 		return nil, h.r.fail(err)
 	}
 	if opts.Phase == "" {

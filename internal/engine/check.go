@@ -149,12 +149,13 @@ func runValidateHook(cfg Config, prog *starlark.Program, filename string, script
 	}
 	argsVal.Freeze()
 	pre := starlark.StringDict{
-		"agent":     refuse("agent"),
-		"implement": refuse("implement"),
-		"parallel":  refuse("parallel"),
-		"pipeline":  refuse("pipeline"),
-		"phase":     refuse("phase"),
-		"plan":      refuse("plan"),
+		"agent":        refuse("agent"),
+		"implement":    refuse("implement"),
+		"compose_tree": refuse("compose_tree"),
+		"parallel":     refuse("parallel"),
+		"pipeline":     refuse("pipeline"),
+		"phase":        refuse("phase"),
+		"plan":         refuse("plan"),
 		"log": starlark.NewBuiltin("log", func(t *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 			return starlark.None, nil
 		}),
@@ -201,12 +202,13 @@ func runValidateHook(cfg Config, prog *starlark.Program, filename string, script
 		loading[canonID] = true
 		defer delete(loading, canonID)
 		modulePre := starlark.StringDict{
-			"agent":     refuse("agent"),
-			"implement": refuse("implement"),
-			"parallel":  refuse("parallel"),
-			"pipeline":  refuse("pipeline"),
-			"phase":     refuse("phase"),
-			"log":       pre["log"],
+			"agent":        refuse("agent"),
+			"implement":    refuse("implement"),
+			"compose_tree": refuse("compose_tree"),
+			"parallel":     refuse("parallel"),
+			"pipeline":     refuse("pipeline"),
+			"phase":        refuse("phase"),
+			"log":          pre["log"],
 		}
 		_, moduleProg, err := starlark.SourceProgramOptions(&syntax.FileOptions{}, canonID, src, isModulePredeclared)
 		if err != nil {

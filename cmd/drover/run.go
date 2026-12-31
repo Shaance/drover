@@ -434,8 +434,13 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	// rejecting the call. Ordinary runs without the syntax stay at v5 (or
 	// the --no-retry legacy tiers).
 	hasFallback := engine.ScriptUsesAllowFallback(script, modules)
+	// v8 whenever the script uses compose_tree() or any base= keyword at all,
+	// even when it never runs: a pre-v8 binary rejects both as unknown, so
+	// the run must refuse to resume there instead of mis-executing a
+	// composition journal. Ordinary runs keep their v1-v7 tier.
+	hasComposition := engine.ScriptUsesComposition(script, modules)
 	fromDirty := snapCommit != ""
-	ver := metaVersionFor(maxTokens, maxUSD, len(modules) > 0, hasDirectRepair, !cli.NoRetry || pinnedEffort, hasFallback, fromDirty)
+	ver := metaVersionFor(maxTokens, maxUSD, len(modules) > 0, hasDirectRepair, !cli.NoRetry || pinnedEffort, hasFallback, fromDirty, hasComposition)
 	m := &meta{
 		Version: ver,
 		// snapCommit is empty for a clean checkout, so a clean run records no
@@ -527,7 +532,7 @@ func ensureSnapshotCommit(ctx context.Context, m *meta, runDir string) error {
 	if !m.isDirtyBase() {
 		return nil
 	}
-	return checkout.EnsureCommit(ctx, m.Repo, m.BaseCommit, snapshotPackPath(runDir))
+	return checkout.EnsureCommit(ctx, m.Repo, runDir, m.BaseCommit, snapshotPackPath(runDir))
 }
 
 func cmdResume(args []string, stdout, stderr io.Writer) int {
@@ -767,7 +772,12 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	// pre-v7 binary would drop it. A pre-v7 run never upgrades into a dirty
 	// base, because resume takes no new snapshot.
 	resumeFromDirty := m.Version >= metaVersionFromDirty || m.isDirtyBase()
-	want := metaVersionFor(maxTokens, maxUSD, len(m.ModuleHashes) > 0, m.Version >= metaVersionDirectRepair && !m.NoDirectRepair, false, resumeHasFallback, resumeFromDirty)
+	// A v8 run keeps its composition semantics on resume: the version is what
+	// the engine's composition gate (DisableComposition) reads, and a resume
+	// is not a new run, so a pre-v8 run never upgrades into composition even
+	// when the script uses compose_tree() -- the engine refuses it at runtime.
+	resumeComposed := m.Version >= metaVersionComposed
+	want := metaVersionFor(maxTokens, maxUSD, len(m.ModuleHashes) > 0, m.Version >= metaVersionDirectRepair && !m.NoDirectRepair, false, resumeHasFallback, resumeFromDirty, resumeComposed)
 	if routes.HasPinnedEffort(cli.Route) && want < metaVersionRouteEffort {
 		want = metaVersionRouteEffort
 	}
@@ -999,6 +1009,14 @@ func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDead
 		// before launching an infra retry; it is the same value the backend
 		// counts its waits from.
 		CallDeadline: deadline,
+		// Composition is v8 semantics: a pre-v8 run refuses compose_tree()
+		// and base= at runtime, so an indirect call can never compose into a
+		// run an older binary would then read.
+		DisableComposition: m.Version < metaVersionComposed,
+		Compose:            composeTree(m),
+		EnsureComposed: func(ctx context.Context, rec engine.ComposedTree, packPath string) error {
+			return ensureComposedInRepo(ctx, m.Repo, runDir, rec, packPath)
+		},
 	}
 	if m.Version >= metaVersionInfraRetry && !m.NoRetry && !noRetry {
 		cfg.MaxInfraRetries = 2

@@ -437,6 +437,84 @@ func TestLandMergeOntoZPaths(t *testing.T) {
 	}
 }
 
+// TestLandMergeOntoRunsNoMergeDriver: MergeOnto merges in its own scratch
+// bare git directory, so the repo's configured merge drivers never run —
+// not for a name selected by a tree .gitattributes, not for merge.default,
+// and not for one named only in the repo's .git/info/attributes. It still
+// performs the real 3-way merge and still refuses a `binary` attribute.
+func TestLandMergeOntoRunsNoMergeDriver(t *testing.T) {
+	t.Parallel()
+
+	repo := newRepo(t)
+	// The three files exist at the merge base, the packet edits one end of
+	// each and the target drifts the other, so every file needs a real
+	// 3-way merge. .gitattributes is dropped from the base: the target adds
+	// it, so the merged tree carries it.
+	packet := map[string]string{"a.txt": "one\ntwo\nTHREE packet\n", "b.dat": "ONE packet\ntwo\nthree\n", "c.bin": "one\ntwo\nTHREE packet\n"}
+	drift := map[string]string{"a.txt": "ONE target\ntwo\nthree\n", "b.dat": "one\ntwo\nTHREE target\n", "c.bin": "ONE target\ntwo\nthree\n"}
+	for name := range packet {
+		writeFile(t, filepath.Join(repo, name), "one\ntwo\nthree\n")
+	}
+	git(t, repo, "add", "-A")
+	git(t, repo, "commit", "-q", "-m", "base")
+	base := strings.TrimSpace(git(t, repo, "rev-parse", "HEAD"))
+	wt := filepath.Join(t.TempDir(), "wt")
+	git(t, repo, "worktree", "add", "--detach", wt, base)
+	var files []string
+	for name, content := range packet {
+		writeFile(t, filepath.Join(wt, name), content)
+		files = append(files, name)
+	}
+	_, snap, err := Snapshot(context.Background(), LandPacket{ID: "d", Worktree: wt, BaseSHA: base, ChangedFiles: files})
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	for name, content := range drift {
+		writeFile(t, filepath.Join(repo, name), content)
+	}
+	// A tree-level attribute names a merge driver and marks one file binary;
+	// repo config names drivers for that name, for merge.default and for
+	// info/attributes, each leaving a marker if it ever runs.
+	writeFile(t, filepath.Join(repo, ".gitattributes"), "*.txt merge=a=b\n*.dat merge\n*.bin binary\n")
+	git(t, repo, "add", "-A")
+	git(t, repo, "commit", "-q", "-m", "drift")
+	cur := strings.TrimSpace(git(t, repo, "rev-parse", "HEAD"))
+	marker := filepath.Join(t.TempDir(), "driver-ran")
+	git(t, repo, "config", "merge.evil.driver", "touch "+marker)
+	git(t, repo, "config", "merge.a=b.driver", "touch "+marker)
+	git(t, repo, "config", "merge.default", "evil")
+	mkdirAll(t, filepath.Join(repo, ".git", "info"))
+	writeFile(t, filepath.Join(repo, ".git", "info", "attributes"), "*.txt merge=evil\n*.dat merge=evil\n")
+
+	_, err = MergeOnto(context.Background(), repo, base, cur, snap)
+	var lc *LandConflict
+	if !errors.As(err, &lc) || len(lc.Paths) != 1 || lc.Paths[0] != "c.bin" {
+		t.Fatalf("MergeOnto err = %v, want a *LandConflict naming [c.bin]", err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Errorf("a configured merge driver ran (marker %s: %v), want none", marker, err)
+	}
+	// Drop the binary attribute so the same merge is clean, and prove the
+	// content is the built-in 3-way result, not a driver's and not our side.
+	writeFile(t, filepath.Join(repo, ".gitattributes"), "*.txt merge=a=b\n*.dat merge\n")
+	git(t, repo, "add", "-A")
+	git(t, repo, "commit", "-q", "-m", "no binary")
+	cur = strings.TrimSpace(git(t, repo, "rev-parse", "HEAD"))
+	merged, err := MergeOnto(context.Background(), repo, base, cur, snap)
+	if err != nil {
+		t.Fatalf("MergeOnto clean: %v", err)
+	}
+	want := map[string]string{"a.txt": "ONE target\ntwo\nTHREE packet\n", "b.dat": "ONE packet\ntwo\nTHREE target\n"}
+	for name, content := range want {
+		if got := git(t, repo, "cat-file", "blob", merged+":"+name); got != content {
+			t.Errorf("merged %s = %q, want %q", name, got, content)
+		}
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Errorf("a configured merge driver ran on the clean merge (marker %s)", marker)
+	}
+}
+
 // TestLandMergeFFOnlyGuards: MergeFFOnly refuses to overwrite an ignored
 // file, overrides a branch mergeOptions=--squash default, and verifies HEAD
 // actually moved to the target commit.
@@ -607,6 +685,59 @@ func TestLandTreeDeltaAndUntrackedIgnored(t *testing.T) {
 	}
 	if !slices.Contains(all, "secret.local") || !slices.Contains(all, "plain.txt") {
 		t.Errorf("UntrackedAndIgnored = %v, want both secret.local and plain.txt", all)
+	}
+}
+
+// TestLandMergeOntoIgnoresAmbientConfigInjection: an inherited
+// GIT_CONFIG_COUNT (which would add a merge driver to every git call) and an
+// inherited GIT_ATTR_SOURCE (which overrides attr.tree) neither reach the
+// merge: the merged content is the built-in 3-way result and no driver runs.
+func TestLandMergeOntoIgnoresAmbientConfigInjection(t *testing.T) {
+	isolateEnv(t)
+	repo := newRepo(t)
+	writeFile(t, filepath.Join(repo, "a.txt"), "one\ntwo\nthree\n")
+	writeFile(t, filepath.Join(repo, "b.dat"), "alpha\nbeta\ngamma\n")
+	git(t, repo, "add", "-A")
+	git(t, repo, "commit", "-q", "-m", "base")
+	base := strings.TrimSpace(git(t, repo, "rev-parse", "HEAD"))
+	wt := filepath.Join(t.TempDir(), "wt")
+	git(t, repo, "worktree", "add", "--detach", wt, base)
+	writeFile(t, filepath.Join(wt, "a.txt"), "one\ntwo\nTHREE packet\n")
+	writeFile(t, filepath.Join(wt, "b.dat"), "alpha\nbeta\nGAMMA packet\n")
+	_, snap, err := Snapshot(context.Background(), LandPacket{ID: "i", Worktree: wt, BaseSHA: base, ChangedFiles: []string{"a.txt", "b.dat"}})
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	writeFile(t, filepath.Join(repo, "a.txt"), "ONE target\ntwo\nthree\n")
+	writeFile(t, filepath.Join(repo, "b.dat"), "ALPHA target\nbeta\ngamma\n")
+	writeFile(t, filepath.Join(repo, ".gitattributes"), "*.txt binary\n*.dat merge=ambient\n")
+	git(t, repo, "add", "-A")
+	git(t, repo, "commit", "-q", "-m", "drift")
+	cur := strings.TrimSpace(git(t, repo, "rev-parse", "HEAD"))
+	marker := filepath.Join(t.TempDir(), "ran")
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "merge.ambient.driver")
+	t.Setenv("GIT_CONFIG_VALUE_0", "touch "+marker)
+	// An ambient attribute source of the base tree would drop the drift
+	// commit's `binary` attribute and turn the conflict into a clean merge.
+	t.Setenv("GIT_ATTR_SOURCE", base)
+	// User-level XDG gitattributes must not override tree attributes (e.g.
+	// marking b.dat binary to force a spurious conflict, or merge=union on
+	// a.txt to hide its real conflict).
+	xdg := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(xdg, "git"), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	writeFile(t, filepath.Join(xdg, "git", "attributes"), "*.dat binary\n*.txt merge=union\n")
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+
+	_, err = MergeOnto(context.Background(), repo, base, cur, snap)
+	var lc *LandConflict
+	if !errors.As(err, &lc) || len(lc.Paths) != 1 || lc.Paths[0] != "a.txt" {
+		t.Fatalf("MergeOnto err = %v, want a *LandConflict naming [a.txt]", err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Errorf("GIT_CONFIG_COUNT injected a merge driver that ran (marker %s)", marker)
 	}
 }
 

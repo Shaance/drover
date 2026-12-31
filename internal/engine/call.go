@@ -45,6 +45,12 @@ type attemptHeader struct {
 	// the commit it was actually cut from. Nil for review calls. Additive:
 	// replay never reads it.
 	Direct *DirectSpecJSON
+	// BaseSHA is the composed commit a base-pinned review (agent(..., base=C))
+	// runs its temporary detached worktree in, journaled on the dispatch line
+	// (omitempty) so a reader can diff that worktree against C instead of the
+	// run's pinned HEAD. Empty for ordinary reviews, whose dispatch bytes stay
+	// exactly as they were. Additive: replay never reads it.
+	BaseSHA string
 	// reserved marks the attempt's reservation slot: set when gate admitted
 	// a fresh dispatch or admitCorrection admitted a re-attached attempt's
 	// corrective turn, cleared exactly once by appendSettle's success or by
@@ -68,7 +74,7 @@ type settleOutcome struct {
 // settled lines, otherwise by dispatching to the Executor. It returns the
 // value as JSON, whether the script should see None, and a workflow error.
 func (r *runner) answer(call Call) (json.RawMessage, bool, error) {
-	h := &attemptHeader{Key: call.Key, Path: call.Path, Label: call.Options.Label, Phase: call.Options.Phase, Model: call.Options.Model, Route: call.Route, Kind: CallKindReview, AllowFallback: call.Options.AllowFallback, RequestedEffort: call.Options.Effort}
+	h := &attemptHeader{Key: call.Key, Path: call.Path, Label: call.Options.Label, Phase: call.Options.Phase, Model: call.Options.Model, Route: call.Route, Kind: CallKindReview, AllowFallback: call.Options.AllowFallback, RequestedEffort: call.Options.Effort, BaseSHA: call.Options.BaseSHA}
 	return r.answerCall(h, []Status{StatusOK, StatusSchemaNull}, func(s *settleLine) error {
 		if err := r.writeArtifact(call, s.Report); err != nil {
 			return r.fail(err)
@@ -86,7 +92,7 @@ func (r *runner) answer(call Call) (json.RawMessage, bool, error) {
 // value returns (the review artifact publish, the direct path reservation)
 // and marks the path resolved. dispatch runs a fresh or re-attached attempt.
 func (r *runner) answerCall(h *attemptHeader, results []Status, onResult func(*settleLine) error, dispatch func() (json.RawMessage, bool, error)) (json.RawMessage, bool, error) {
-	ks, ok := r.j.idx.lookup(h.Key)
+	ks, ok := r.j.lookup(h.Key)
 	terminal := ok && ks.settled()
 	if r.isStopped() {
 		if terminal {
@@ -207,6 +213,7 @@ func (r *runner) startAttempt(h *attemptHeader) (*attemptSlots, error) {
 		Type: "dispatch", Time: t.Format(time.RFC3339Nano), Key: h.Key, Path: h.Path,
 		Attempt: h.Attempt, Route: routeOf(h.Route), Label: h.Label, Phase: h.Phase,
 		Kind: h.Kind, ChosenAlias: h.ChosenAlias, Direct: h.Direct,
+		BaseSHA: h.BaseSHA,
 	}
 	dispatchedAt, fresh, err := r.gate(d, t)
 	if err != nil {
@@ -506,12 +513,27 @@ func (r *runner) finish(h *attemptHeader, call Call, out Outcome, sch *jsonschem
 		s.Value = value
 		return nil
 	}, func(report string) error {
+		// A base-pinned review ran in a temporary detached worktree of the
+		// composed commit: it is removed here, strictly AFTER the settle
+		// line landed and BEFORE any artifact is published, so a resumed
+		// RetryInfra or Correct still found its run intact and an artifact
+		// write failure can never leak the temporary worktree. Best-effort
+		// only: a failed clean warns and never undoes a settled call.
+		if call.Options.BaseSHA != "" && out.RunRef != "" {
+			if rc, ok := r.cfg.Exec.(ReviewCleaner); ok {
+				if err := rc.CleanReview(r.ctx, out.RunRef); err != nil {
+					r.prog.Printf("warning: cleaning review worktree for %s (%s): %v\n", call.Path, out.RunRef, err)
+				}
+			}
+		}
 		// Only a result (ok or schema_null) is published as an artifact; a
 		// failed or unresolved call's partial text stays under reports/.
 		// Resolution tracking: fresh settlements via the journal's latest map,
 		// replay hits in answerCall.
 		if out.Status() == StatusOK || out.Status() == StatusSchemaNull {
-			return r.writeArtifact(call, report)
+			if err := r.writeArtifact(call, report); err != nil {
+				return err
+			}
 		}
 		return nil
 	}); err != nil {

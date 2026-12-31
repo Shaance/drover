@@ -35,7 +35,7 @@ func TestMetaVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A newer version refuses resume and status before anything else.
-	newer := bytes.Replace(data, []byte(`"version": 1`), []byte(`"version": 8`), 1)
+	newer := bytes.Replace(data, []byte(`"version": 1`), []byte(`"version": 9`), 1)
 	if bytes.Equal(newer, data) {
 		t.Fatal(`"version": 1 not found in meta.json`)
 	}
@@ -44,8 +44,8 @@ func TestMetaVersion(t *testing.T) {
 	}
 	for _, args := range [][]string{{"resume", e.runs()[0]}, {"status", e.runs()[0]}} {
 		_, stderr, code := e.run(args...)
-		if code != 1 || !strings.Contains(stderr, "version 8") {
-			t.Errorf("%v: exit %d stderr %q, want exit 1 naming version 8", args, code, stderr)
+		if code != 1 || !strings.Contains(stderr, "version 9") {
+			t.Errorf("%v: exit %d stderr %q, want exit 1 naming version 9", args, code, stderr)
 		}
 	}
 	// A v0 meta without the version field stays resumable.
@@ -494,24 +494,27 @@ func TestCLIImplementMetaVersion4(t *testing.T) {
 	}
 	// metaVersionFor keeps the pre-v6 tiers without fallbacks, writes 5
 	// whenever the retry lifecycle is enabled, writes 6 only when fallbacks
-	// are active, and writes 7 for a dirty-base run.
-	if got := metaVersionFor(0, 0, true, false, false, false, false); got != 3 {
+	// are active, writes 7 for a dirty-base run and 8 for a composition.
+	if got := metaVersionFor(0, 0, true, false, false, false, false, false); got != 3 {
 		t.Errorf("metaVersionFor(modules, no repair, no retry, no fallback) = %d, want 3", got)
 	}
-	if got := metaVersionFor(100, 1, true, true, false, false, false); got != 4 {
+	if got := metaVersionFor(100, 1, true, true, false, false, false, false); got != 4 {
 		t.Errorf("metaVersionFor(modules + repair, no retry, no fallback) = %d, want 4", got)
 	}
-	if got := metaVersionFor(0, 0, false, false, true, false, false); got != 5 {
+	if got := metaVersionFor(0, 0, false, false, true, false, false, false); got != 5 {
 		t.Errorf("metaVersionFor(retry enabled, no fallback) = %d, want 5", got)
 	}
-	if got := metaVersionFor(0, 0, false, false, false, true, false); got != 6 {
+	if got := metaVersionFor(0, 0, false, false, false, true, false, false); got != 6 {
 		t.Errorf("metaVersionFor(fallback active) = %d, want 6", got)
 	}
-	if got := metaVersionFor(0, 0, false, false, true, true, false); got != 6 {
+	if got := metaVersionFor(0, 0, false, false, true, true, false, false); got != 6 {
 		t.Errorf("metaVersionFor(retry + fallback) = %d, want 6", got)
 	}
-	if got := metaVersionFor(0, 0, false, true, true, true, true); got != 7 {
+	if got := metaVersionFor(0, 0, false, true, true, true, true, false); got != 7 {
 		t.Errorf("metaVersionFor(dirty base) = %d, want 7", got)
+	}
+	if got := metaVersionFor(0, 0, true, true, true, true, true, true); got != 8 {
+		t.Errorf("metaVersionFor(composed) = %d, want 8", got)
 	}
 }
 

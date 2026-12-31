@@ -298,12 +298,16 @@ func logsCall(runDir string, m *meta, c *callView, mode string, tail int, stdout
 }
 
 // callBaseSHA is the commit a call's worktree must be compared against: the
-// base the call itself was cut from (journaled on its dispatch line), or the
-// run's pinned HEAD for a legacy journal without one. One rule for the diff
-// and land views, so the read-only and landing paths cannot disagree.
+// base the call itself was cut from — the direct call's own base commit, or
+// the composed commit a base-pinned review (agent(..., base=C)) ran in — or
+// the run's pinned HEAD for a legacy journal without one. One rule for the
+// diff and land views, so the read-only and landing paths cannot disagree.
 func callBaseSHA(cs engine.CallState, fallback string) string {
 	if cs.Direct != nil && cs.Direct.BaseSHA != "" {
 		return cs.Direct.BaseSHA
+	}
+	if cs.BaseSHA != "" {
+		return cs.BaseSHA
 	}
 	return fallback
 }
@@ -349,7 +353,11 @@ func logsDiff(m *meta, c *callView, runDir, base string, stdout, stderr io.Write
 	}
 	fmt.Fprintf(stdout, "call %s · worktree %s (%s)\n", c.Path, wt, state)
 	fmt.Fprintf(stdout, "tracked diff vs %s:\n", base)
-	diff, err := checkout.ReadOnlyDiffTracked(context.Background(), wt, base, snapshotPackPath(runDir))
+	packPath, err := packPathForBase(runDir, m, base)
+	if err != nil {
+		return fail(stderr, 1, "%v", err)
+	}
+	diff, err := checkout.ReadOnlyDiffTracked(context.Background(), wt, base, runDir, packPath)
 	if err != nil {
 		return fail(stderr, 1, "%v", err)
 	}

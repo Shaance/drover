@@ -174,6 +174,41 @@ func TestRealHerderContract(t *testing.T) {
 		assertNoWorkerLaunch(t, filepath.Join(root, "state"))
 	})
 
+	t.Run("base-pinned review worktree is created and cleaned", func(t *testing.T) {
+		// The whole base-pinned review round trip against the real herder:
+		// dispatch --mode review --worktree <head> creates a managed detached
+		// worktree of the pinned commit, and CleanReview (herder --json clean)
+		// removes it once the run is terminal. The executor scripts are
+		// sandbox stubs, so no model CLI and no tokens are involved.
+		root := realHerderSandbox(t)
+		repo, head := realHerderRepo(t, root, "")
+		stubExecutorScripts(t, root, "review report text\n")
+		b := realHerderBackend(t, bin, root, repo, head)
+		call := testCall(1)
+		call.Options.Model = "m"
+		call.Options.BaseSHA = head
+		out, err := b.Run(context.Background(), call)
+		if err != nil {
+			t.Fatalf("Run: %v, want a settled review outcome", err)
+		}
+		if out.Status() != engine.StatusOK {
+			t.Fatalf("status = %s (error %q), want ok", out.Status(), out.Error)
+		}
+		if out.RunRef == "" {
+			t.Fatal("outcome carries no herder run ref; CleanReview needs it")
+		}
+		worktree := filepath.Join(root, "state", "worktrees", out.RunRef)
+		if fi, err := os.Stat(worktree); err != nil || !fi.IsDir() {
+			t.Fatalf("the review's managed worktree %s was not created: %v", worktree, err)
+		}
+		if err := b.CleanReview(context.Background(), out.RunRef); err != nil {
+			t.Fatalf("CleanReview: %v", err)
+		}
+		if _, err := os.Stat(worktree); !os.IsNotExist(err) {
+			t.Errorf("herder clean left the worktree %s behind (stat err %v)", worktree, err)
+		}
+	})
+
 	t.Run("verify --accept-with without --repo is a usage error", func(t *testing.T) {
 		// The direction clap actually enforces (cli.rs: accept_with
 		// requires_all ["repo", "paths"]).
@@ -288,6 +323,43 @@ func realHerderBackend(t *testing.T, bin, root, repo, head string) *Backend {
 		ExpectedHead: head,
 		Deadline:     time.Minute,
 	}, noopCheckPin)
+}
+
+// stubExecutorScripts writes the sandbox executor scripts herder runs for a
+// Vibe dispatch when HERDER_SKILLS_DIR names a directory: a launch script that
+// writes the run's identity files and a report, and a status script that
+// reports the run finished. No model CLI is on PATH (/usr/bin:/bin) and no
+// tokens are spent — only herder's own dispatch, worktree and clean paths run.
+func stubExecutorScripts(t *testing.T, root, report string) {
+	t.Helper()
+	dir := filepath.Join(root, "skills", "vibe-implementer", "scripts")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// launch_vibe.sh <worktree> <brief> <run-dir> -- <extras>: herder parses
+	// RUN_DIR/PID/SESSION_ID out of stdout and confirms them against
+	// <run-dir>/run.pid and <run-dir>/session-id.
+	launch := "#!/bin/sh\n" +
+		"WORK=$1; BRIEF=$2; DIR=$3\n" +
+		"mkdir -p \"$DIR/out\"\n" +
+		"printf '999999\\n' > \"$DIR/run.pid\"\n" +
+		"printf 'session-%s\\n' \"$(basename \"$DIR\")\" > \"$DIR/session-id\"\n" +
+		"cat > \"$DIR/final.md\" <<'REPORT_EOF'\n" + report + "REPORT_EOF\n" +
+		"echo '{\"state\":\"finished\"}'\n" +
+		"echo \"RUN_DIR=$DIR PID=999999 SESSION_ID=session-$(basename \"$DIR\")\"\n" +
+		"exit 0\n"
+	// status_vibe.sh <run-dir> [attempt]: herder reads state=, pid= and a
+	// verdict: COMPLETED line to decide the run finished.
+	status := "#!/bin/sh\n" +
+		"DIR=$1\n" +
+		"echo \"state=exited pid=$(cat \"$DIR/run.pid\") session=$(cat \"$DIR/session-id\") stream_age_s=1\"\n" +
+		"echo 'verdict: COMPLETED'\n" +
+		"exit 0\n"
+	for name, body := range map[string]string{"launch_vibe.sh": launch, "status_vibe.sh": status} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 // assertNoWorkerLaunch fails when the sandbox state dir holds launch

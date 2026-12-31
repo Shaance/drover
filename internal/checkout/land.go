@@ -30,13 +30,19 @@ func (e *LandConflict) Error() string {
 	return "merge conflict in " + strings.Join(e.Paths, ", ")
 }
 
+// landGitFlags is the option set every landing git call carries: fsmonitor
+// off, hooks off, and --literal-pathspecs.
+func landGitFlags() []string {
+	return []string{"-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+		"-c", "hook.post-index-change.enabled=false", "-c", "hook.post-checkout.enabled=false",
+		"-c", "hook.post-merge.enabled=false", "-c", "hook.reference-transaction.enabled=false",
+		"-c", "hook.pre-commit.enabled=false", "-c", "hook.commit-msg.enabled=false", "--literal-pathspecs"}
+}
+
 // landGitCmd builds a git invocation for landing operations: gitCmd's
 // isolation plus disabled hooks and --literal-pathspecs.
 func landGitCmd(ctx context.Context, repo string, env []string, args ...string) *exec.Cmd {
-	argv := append([]string{"-C", repo, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
-		"-c", "hook.post-index-change.enabled=false", "-c", "hook.post-checkout.enabled=false",
-		"-c", "hook.post-merge.enabled=false", "-c", "hook.reference-transaction.enabled=false",
-		"-c", "hook.pre-commit.enabled=false", "-c", "hook.commit-msg.enabled=false", "--literal-pathspecs"}, args...)
+	argv := append(append([]string{"-C", repo}, landGitFlags()...), args...)
 	cmd := exec.CommandContext(ctx, "git", argv...)
 	cmd.Env = append(stripGitEnv(os.Environ()), "GIT_OPTIONAL_LOCKS=0")
 	cmd.Env = append(cmd.Env, env...)
@@ -145,12 +151,35 @@ func CommitTree(ctx context.Context, repo, tree string, parents []string, msg st
 // either way, so a refusal leaves the target exactly as it was. The -z output
 // is NUL-delimited, so quoted, UTF-8 or newline-bearing paths survive
 // verbatim in conflict reporting.
+//
+// The merge runs in a scratch bare GIT_DIR backed by repo's object directory
+// rather than against repo itself: git reads attributes, and the merge driver
+// names they select, from that directory and the configuration it sees, so
+// repo's own config and .git/info/attributes could otherwise point a
+// configured merge.<name>.driver program at the composed content. A scratch
+// directory with only git's default config runs the built-in 3-way merge and
+// no external program at all.
 func MergeOnto(ctx context.Context, repo, base, cur, snap string) (string, error) {
-	cmd := landGitCmd(ctx, repo, nil, "merge-tree", "--write-tree", "--name-only", "-z", "--merge-base="+base, cur, snap)
+	dir, env, cleanup, err := mergeTreeEnv(ctx, repo)
+	if err != nil {
+		return "", fmt.Errorf("checkout %s: %w", repo, err)
+	}
+	defer cleanup()
+	// attr.tree makes the merged tree's own .gitattributes the attribute
+	// source (a scratch bare directory has no work tree to read them from),
+	// so a `binary` attribute still forces a conflict. core.attributesFile
+	// and GIT_ATTR_NOSYSTEM disable user and system gitattributes so host
+	// files cannot inject built-in drivers such as `binary` or `merge=union`.
+	// A driver name the tree selects has no configured program in the scratch
+	// config and falls back to the built-in 3-way merge.
+	args := append(landGitFlags(), "-c", "core.attributesFile=/dev/null", "-c", "attr.tree="+cur, "merge-tree", "--write-tree", "--name-only", "-z", "--merge-base="+base, cur, snap)
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(append(stripGitEnv(os.Environ()), "GIT_OPTIONAL_LOCKS=0"), env...)
 	var out, errBuf bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errBuf
-	err := cmd.Run()
+	err = cmd.Run()
 	tokens := strings.Split(out.String(), "\x00")
 	if err == nil {
 		if len(tokens) == 0 || tokens[0] == "" {
@@ -175,6 +204,56 @@ func MergeOnto(ctx context.Context, repo, base, cur, snap string) (string, error
 		return "", fmt.Errorf("checkout %s: git merge-tree: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
 	}
 	return "", &LandConflict{Paths: paths}
+}
+
+// mergeTreeEnv creates the scratch bare GIT_DIR MergeOnto runs in and returns
+// its path, the environment pointing git at it plus repo's object directory,
+// and a cleanup func. The directory carries a HEAD (git rejects a directory
+// without one), an empty refs/ and the minimal config naming repo's object
+// format, so neither repo's config nor its .git/info/attributes is visible;
+// the environment drops any inherited config injection and disables global
+// and system config. Objects are read from — and the merged tree written to —
+// repo's own object directory, which resolves through a linked worktree to
+// the shared one and carries repo's alternates.
+func mergeTreeEnv(ctx context.Context, repo string) (string, []string, func(), error) {
+	objDir, err := landGitOut(ctx, repo, nil, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+	if err != nil {
+		return "", nil, nil, err
+	}
+	format, err := landGitOut(ctx, repo, nil, "rev-parse", "--show-object-format")
+	if err != nil {
+		return "", nil, nil, err
+	}
+	dir, err := os.MkdirTemp("", "drover-merge-*")
+	if err != nil {
+		return "", nil, nil, err
+	}
+	cleanup := func() { os.RemoveAll(dir) }
+	fail := func(err error) (string, []string, func(), error) {
+		cleanup()
+		return "", nil, nil, err
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "refs"), 0o700); err != nil {
+		return fail(err)
+	}
+	cfg := "[core]\n\trepositoryformatversion = 0\n\tbare = true\n"
+	if f := strings.TrimSpace(format); f != "" && f != "sha1" {
+		cfg = "[core]\n\trepositoryformatversion = 1\n\tbare = true\n[extensions]\n\tobjectformat = " + f + "\n"
+	}
+	if err := os.WriteFile(filepath.Join(dir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o600); err != nil {
+		return fail(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config"), []byte(cfg), 0o600); err != nil {
+		return fail(err)
+	}
+	env := []string{
+		"GIT_DIR=" + dir,
+		"GIT_OBJECT_DIRECTORY=" + strings.TrimSuffix(strings.TrimSuffix(objDir, "\n"), "\r"),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_ATTR_NOSYSTEM=1",
+	}
+	return dir, env, cleanup, nil
 }
 
 // LandChangedFiles lists a worktree's changes against baseSHA deterministically:

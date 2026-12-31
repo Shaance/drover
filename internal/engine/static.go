@@ -91,6 +91,104 @@ func ScriptUsesAllowFallback(script []byte, modules map[string][]byte) bool {
 	return false
 }
 
+// ScriptUsesComposition reports whether the root script or any resolved
+// module uses the composition surface at all: a reference to the
+// compose_tree() builtin (which resolves to Predeclared, so a local shadow
+// never counts), or a base= keyword argument on a call whose callee could
+// reach agent() or implement(). A caller gates the v8 composition metaVersion
+// on it, so an ordinary script never bumps past its v1-v7 tier. A base= passed
+// to a user `def` declared in the file, or to a builtin other than
+// agent/implement, never reaches a drover option parser and does NOT stamp v8;
+// a call through a variable, parameter, load() or dynamic expression does,
+// because such a binding can alias agent()/implement(). A ** splat is
+// deliberately NOT counted here (it is for allow_fallback): every legacy
+// script using keyword splats would falsely stamp v8, and an indirect base= a
+// pre-v8 binary rejects loudly rather than mis-executes.
+func ScriptUsesComposition(script []byte, modules map[string][]byte) bool {
+	if fileUsesComposition(script, "script", isPredeclared) {
+		return true
+	}
+	for canonID, src := range modules {
+		if fileUsesComposition(src, canonID, isModulePredeclared) {
+			return true
+		}
+	}
+	return false
+}
+
+// fileUsesComposition compiles one file with its resolver surface and walks
+// the resolved AST for a compose_tree() reference or a base= keyword argument
+// on a call that can reach a drover builtin.
+func fileUsesComposition(src []byte, filename string, predeclared func(string) bool) bool {
+	file, _, err := starlark.SourceProgramOptions(&syntax.FileOptions{}, filename, src, predeclared)
+	if err != nil {
+		return false
+	}
+	defs := map[*syntax.Ident]bool{}
+	syntax.Walk(file, func(n syntax.Node) bool {
+		if def, ok := n.(*syntax.DefStmt); ok {
+			defs[def.Name] = true
+		}
+		return true
+	})
+	found := false
+	syntax.Walk(file, func(n syntax.Node) bool {
+		switch n := n.(type) {
+		case *syntax.Ident:
+			if n.Name == "compose_tree" && predeclaredBinding(n) {
+				found = true
+			}
+		case *syntax.CallExpr:
+			if !callAcceptsBaseOption(n.Fn, defs) {
+				return true
+			}
+			for _, a := range n.Args {
+				if b, ok := a.(*syntax.BinaryExpr); ok && b.Op == syntax.EQ {
+					if id, ok := b.X.(*syntax.Ident); ok && id.Name == "base" {
+						found = true
+					}
+				}
+			}
+		}
+		return !found
+	})
+	return found
+}
+
+// callAcceptsBaseOption reports whether a base= keyword argument on a call to
+// fn can reach a drover builtin that accepts it. A non-Ident callee (a call
+// result, an index, an attribute) is dynamic, so the callee is unknown and
+// counted. A plain name is excluded only when it is a user `def` declared in
+// this file — the resolver points every reference at the def's own name
+// ident — or a builtin other than agent/implement, whose option parser never
+// accepts base=. Every other binding (a local, parameter, load() or module
+// global that could still be an alias of agent/implement, `f = agent;
+// f(..., base="")`) is counted: an alias would otherwise stamp a legacy
+// metaVersion for a script a pre-v8 binary rejects at its first base=
+// keyword. An explicit base= on a pre-v8 run also fails closed at call time
+// (composeBase), so a dynamic call the classifier misses still refuses.
+func callAcceptsBaseOption(fn syntax.Expr, defs map[*syntax.Ident]bool) bool {
+	ident, ok := unparen(fn).(*syntax.Ident)
+	if !ok {
+		return true
+	}
+	switch b, ok := ident.Binding.(*resolve.Binding); {
+	case !ok:
+		return true
+	case b.Scope == resolve.Predeclared, b.Scope == resolve.Universal:
+		return ident.Name == "agent" || ident.Name == "implement"
+	default:
+		return !defs[b.First]
+	}
+}
+
+// predeclaredBinding reports whether ident resolves to a predeclared name, so
+// a local shadow named compose_tree is never mistaken for the builtin.
+func predeclaredBinding(ident *syntax.Ident) bool {
+	b, ok := ident.Binding.(*resolve.Binding)
+	return ok && b.Scope == resolve.Predeclared
+}
+
 // fileUsesKeyword compiles one file with its resolver surface and walks the
 // resolved AST for any call that passes the named keyword argument, or that
 // splats a ** expression (whose dict can carry that keyword invisibly),

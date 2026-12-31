@@ -29,7 +29,13 @@ type CallState struct {
 	// Direct is the implement() call's direct contract as journaled on its
 	// dispatch line, a defensive copy. Additive: replay never reads it, and
 	// old journals (and review calls) decode it nil.
-	Direct   *DirectSpecJSON
+	Direct *DirectSpecJSON
+	// BaseSHA is the composed commit a base-pinned review (agent(..., base=C))
+	// ran its temporary detached worktree in, projected from the dispatch
+	// line. Empty for ordinary reviews and for legacy journals. Additive:
+	// replay never reads it; the diff views do, so an in-flight or uncleaned
+	// review worktree is diffed against C rather than the run's pinned HEAD.
+	BaseSHA  string
 	Worktree string
 	Verify   *VerifyReceipt
 	// Usage is the latest settle line's reported spend, nil when it carried

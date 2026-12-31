@@ -55,11 +55,15 @@ type SlotLimiter interface {
 // Options are the agent() keyword options. Label, Phase and Artifact are not
 // part of the call key. AllowFallback is a scheduling opt-in, not part of the
 // call key either: the key hashes the primary resolved route only (K2).
+// BaseSHA is the opt-in base= commit (must be a compose_tree() result from
+// this run) the review's temporary detached worktree is cut from; empty
+// means the ordinary checkout-based review.
 type Options struct {
 	Model, Effort          string
 	Schema                 json.RawMessage
 	Label, Phase, Artifact string
 	AllowFallback          bool
+	BaseSHA                string
 }
 
 // CallKind distinguishes read-only review agent() calls from direct-mode
@@ -293,6 +297,13 @@ type DirectInfraRetrier interface {
 	RetryInfraDirect(ctx context.Context, call DirectCall, prev DirectOutcome, retry int) (DirectOutcome, error)
 }
 
+// ReviewCleaner is the optional upgrade of Executor for backends that
+// create a temporary detached worktree for base-pinned review calls
+// (agent(..., base=C)) and remove it once the attempt settles.
+type ReviewCleaner interface {
+	CleanReview(ctx context.Context, runRef string) error
+}
+
 type Config struct {
 	RunDir, WorkDir string
 	Cap             int
@@ -372,6 +383,30 @@ type Config struct {
 	// specifiers resolve against, strictly contained via os.OpenRoot.
 	// Defaults to WorkDir when empty.
 	ScriptRootDir string
+	// Compose performs the git work of one compose_tree() result: it
+	// snapshots every source worktree against its base (verifying the
+	// recorded TreeOID), composes the trees onto baseSHA, commits
+	// deterministically and returns the commit and tree OIDs plus the
+	// self-contained packfile for m.Pin.Head..commit (see ComposedCommitMessage
+	// for the message, which binds the commit OID to key). cmd/drover wires it
+	// to internal/checkout so this package stays decoupled from the git layer.
+	Compose func(ctx context.Context, key, path, baseSHA string, sources []ComposeSource) (commitOID, treeOID string, pack []byte, err error)
+	// EnsureComposed makes sure rec's composed commit is in the repository
+	// object database and is exactly the commit rec records — dropping the run's
+	// packfile onto the object database when `git gc --prune=now` took the
+	// unreferenced composed commit, so a resumed compose_tree() replays the
+	// same commit without re-reading a worktree. It must verify the pack really
+	// carries rec.CommitOID and that the commit reproduces from rec's tree,
+	// base and message rather than trusting a commit that already resolves, so
+	// a hand-edited sidecar can never authorize a commit this run did not
+	// produce.
+	EnsureComposed func(ctx context.Context, rec ComposedTree, packPath string) error
+	// DisableComposition turns compose_tree() and the opt-in base= option off
+	// at runtime even when the script uses them. cmd/drover sets it for
+	// pre-v8 runs, whose metaVersion predates composition, so an indirect
+	// call can never compose or pin into a run an older binary would then
+	// read.
+	DisableComposition bool
 }
 
 // Run executes the workflow script and returns main()'s return value as JSON.
@@ -477,7 +512,7 @@ func ValidateScript(cfg Config, filename string, script []byte, modules map[stri
 // isPredeclared reports the script surface names to the resolver.
 func isPredeclared(name string) bool {
 	switch name {
-	case "agent", "implement", "parallel", "pipeline", "phase", "log", "args", "plan":
+	case "agent", "implement", "compose_tree", "parallel", "pipeline", "phase", "log", "args", "plan":
 		return true
 	}
 	return false
