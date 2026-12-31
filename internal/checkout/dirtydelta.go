@@ -410,11 +410,23 @@ func applyDirtyDelta(ctx context.Context, repo string, deletes []string, writes 
 		}
 		defer cleanup()
 	}
+	// A directory an incoming write still needs must survive the deletions
+	// pass: pruning it here would make the install recreate it with the
+	// default mode, widening (or narrowing) the user's own directory. Only
+	// strict ancestors are kept, so a directory a write replaces with a file
+	// is still pruned away.
+	keepDirs := map[string]bool{}
+	root := filepath.Clean(repo)
+	for _, w := range writes {
+		for dir := filepath.Dir(w.full); dir != root && strings.HasPrefix(dir, root+string(filepath.Separator)); dir = filepath.Dir(dir) {
+			keepDirs[dir] = true
+		}
+	}
 	for _, full := range deletes {
 		if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("checkout %s: removing %s: %w", repo, full, err)
 		}
-		pruneEmptyParents(repo, full)
+		pruneEmptyParents(repo, full, keepDirs)
 	}
 	// The deletions have emptied every directory a write replaces, but
 	// pruneEmptyParents stops at the first directory it cannot remove, so the
@@ -568,10 +580,15 @@ func installSymlink(repo string, w dirtyWrite, target string) error {
 }
 
 // pruneEmptyParents removes the parent directories a deletion left empty,
-// walking up to but never removing repo itself.
-func pruneEmptyParents(repo, full string) {
+// walking up to but never removing repo itself. A directory in keep holds a
+// path a later write needs, so pruning stops there: the directory survives
+// with the permissions the user gave it.
+func pruneEmptyParents(repo, full string, keep map[string]bool) {
 	root := filepath.Clean(repo)
 	for dir := filepath.Dir(full); dir != root && strings.HasPrefix(dir, root+string(filepath.Separator)); dir = filepath.Dir(dir) {
+		if keep[dir] {
+			return
+		}
 		if err := os.Remove(dir); err != nil {
 			return // not empty, or gone: nothing more to prune
 		}

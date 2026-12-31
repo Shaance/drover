@@ -29,6 +29,22 @@ func gitTries(t *testing.T, dir string, args ...string) (string, error) {
 	return string(out), err
 }
 
+// freshExecMode returns the permissions this process's umask leaves on a
+// 0777 request, by measuring one, so an assertion can stay true under a
+// restrictive umask (0077, say) instead of hardcoding 0755.
+func freshExecMode(t *testing.T) os.FileMode {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "probe")
+	if err := os.WriteFile(file, nil, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Mode().Perm()
+}
+
 // treeWith writes a tree from commit plus extra index entries into repo's
 // object database through a scratch index (the repo's index is untouched).
 // Entries map a path to "<mode>:<content>", where the mode is the tree entry
@@ -263,8 +279,11 @@ func TestMaterializeDirtyDelta(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new.sh not written: %v", err)
 	}
-	if fi.Mode().Perm() != 0o755 {
-		t.Errorf("new.sh mode = %o, want 755 (the tree entry's mode, not the fixture's file mode)", fi.Mode().Perm())
+	// checkout-index creates the tree entry's 100755 as 0777 &^ umask, so the
+	// owner exec bit the entry asked for is set and nothing is wider than a
+	// fresh file would be under this process umask.
+	if fresh := freshExecMode(t); fi.Mode().Perm()&0o100 == 0 || fi.Mode().Perm()&^fresh != 0 {
+		t.Errorf("new.sh mode = %o, want an owner-exec mode no wider than %o (0777 &^ umask)", fi.Mode().Perm(), fresh)
 	}
 	link, err := os.Lstat(filepath.Join(repo, "newlink"))
 	if err != nil {
@@ -851,6 +870,86 @@ func TestMaterializeDirtyDeltaReplacesAtomically(t *testing.T) {
 	if target, err := os.Readlink(filepath.Join(repo, "now_link")); err != nil || target != "tracked.txt" {
 		t.Errorf("now_link -> %q (err %v), want tracked.txt", target, err)
 	}
+}
+
+// TestMaterializeDirtyDeltaPreservesPermissions: a landing rewrites content and
+// the exec bit, never the user's own permissions — an existing narrow file
+// stays narrow, and a directory an incoming write still needs keeps the mode it
+// already had instead of being pruned and recreated at the default.
+func TestMaterializeDirtyDeltaPreservesPermissions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("existing file keeps its mode, exec bit follows the tree", func(t *testing.T) {
+		t.Parallel()
+
+		repo := newRepo(t)
+		for _, name := range []string{"tight.txt", "script.txt"} {
+			writeFile(t, filepath.Join(repo, name), "before\n")
+			if err := os.Chmod(filepath.Join(repo, name), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		head := dirtyHead(t, repo)
+		commit, _, dirty, err := SnapshotDirty(context.Background(), repo, head)
+		if err != nil || !dirty {
+			t.Fatalf("SnapshotDirty: dirty=%v err=%v", dirty, err)
+		}
+		finalTree := treeWith(t, repo, commit, map[string]string{
+			"tight.txt":  "100644:after\n",
+			"script.txt": "100755:after\n",
+		})
+		if err := MaterializeDirtyDelta(context.Background(), repo, commit, finalTree); err != nil {
+			t.Fatalf("MaterializeDirtyDelta: %v", err)
+		}
+		for name, want := range map[string]os.FileMode{"tight.txt": 0o600, "script.txt": 0o700} {
+			fi, err := os.Lstat(filepath.Join(repo, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fi.Mode().Perm() != want {
+				t.Errorf("%s mode = %o, want %o: a landing must not widen group or other bits", name, fi.Mode().Perm(), want)
+			}
+			if got := mustReadFile(t, filepath.Join(repo, name)); got != "after\n" {
+				t.Errorf("%s = %q, want the new content", name, got)
+			}
+		}
+	})
+	t.Run("private directory survives a delete and add inside it", func(t *testing.T) {
+		t.Parallel()
+
+		repo := newRepo(t)
+		dir := filepath.Join(repo, "private")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(dir, "old.txt"), "old\n")
+		head := dirtyHead(t, repo)
+		commit, _, dirty, err := SnapshotDirty(context.Background(), repo, head)
+		if err != nil || !dirty {
+			t.Fatalf("SnapshotDirty: dirty=%v err=%v", dirty, err)
+		}
+		// The delta removes private's only file and adds another inside it: the
+		// deletions pass empties private, and pruning it would make the install
+		// recreate it at the default mode.
+		finalTree := deltaTree(t, repo, commit, []string{"private/old.txt"},
+			map[string]string{"private/new.txt": "100644:new\n"})
+		if err := MaterializeDirtyDelta(context.Background(), repo, commit, finalTree); err != nil {
+			t.Fatalf("MaterializeDirtyDelta: %v", err)
+		}
+		if got := mustReadFile(t, filepath.Join(dir, "new.txt")); got != "new\n" {
+			t.Errorf("private/new.txt = %q, want the added content", got)
+		}
+		fi, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o700 {
+			t.Errorf("private mode = %o, want 700: the landing recreated the user's directory", fi.Mode().Perm())
+		}
+	})
 }
 
 // TestSnapshotWorkingTreeRefusesSpecialFile: `git ls-files --others` skips
