@@ -111,13 +111,7 @@ func cmdLogs(args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, 2, "%v", err)
 	}
 	if cli.Diff {
-		// A dirty-base run's snapshot commit is unreferenced and a
-		// `git gc --prune=now` may have taken it: restore it from the run's
-		// pack before diffing against it.
-		if err := ensureSnapshotCommit(context.Background(), m, res.dir); err != nil {
-			return fail(stderr, 1, "%v", err)
-		}
-		return logsDiff(m, c, c.diffBase(m.baseSHA()), stdout, stderr)
+		return logsDiff(m, c, res.dir, c.diffBase(m.baseSHA()), stdout, stderr)
 	}
 	mode := "tail"
 	if cli.Report {
@@ -330,8 +324,10 @@ func (c *callView) diffBase(fallback string) string {
 // commit, or the run's pinned HEAD for a legacy journal): tracked diff plus
 // every untracked file. The worktree comes from the settled call's recorded
 // path, or — in flight — from run.json when worktree_managed and source_repo
-// matches meta.Repo canonically.
-func logsDiff(m *meta, c *callView, base string, stdout, stderr io.Writer) int {
+// matches meta.Repo canonically. The diff is read-only: a snapshot commit a
+// `git gc --prune=now` has taken is unpacked into a scratch object directory,
+// never restored into the repository's own object database.
+func logsDiff(m *meta, c *callView, runDir, base string, stdout, stderr io.Writer) int {
 	wt, state := c.Worktree, "recorded at settle"
 	if wt == "" && c.HerderRunID != "" && m.HerderStateDir != "" {
 		if data, err := os.ReadFile(filepath.Join(m.HerderStateDir, "runs", c.HerderRunID, "run.json")); err == nil {
@@ -353,7 +349,7 @@ func logsDiff(m *meta, c *callView, base string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "call %s · worktree %s (%s)\n", c.Path, wt, state)
 	fmt.Fprintf(stdout, "tracked diff vs %s:\n", base)
-	diff, err := checkout.DiffTracked(context.Background(), wt, base)
+	diff, err := checkout.ReadOnlyDiffTracked(context.Background(), wt, base, snapshotPackPath(runDir))
 	if err != nil {
 		return fail(stderr, 1, "%v", err)
 	}

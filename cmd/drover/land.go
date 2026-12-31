@@ -376,6 +376,9 @@ func resolveDirtyTarget(ctx context.Context, m *meta, allowDrift bool) (*checkou
 	if err := checkout.Verify(ctx, m.Repo, m.Pin); err != nil {
 		return nil, "", err
 	}
+	if err := verifyDirtyTree(ctx, m); err != nil {
+		return nil, "", err
+	}
 	indexTree, err := checkout.IndexTree(ctx, m.Repo)
 	if err != nil {
 		return nil, "", err
@@ -386,6 +389,26 @@ func resolveDirtyTarget(ctx context.Context, m *meta, allowDrift bool) (*checkou
 		t.Ref = "refs/heads/" + curBranch
 	}
 	return t, indexTree, nil
+}
+
+// verifyDirtyTree re-snapshots the whole working tree and requires it to be
+// exactly the tree the run's delta was composed from. checkout.Pin hashes the
+// tracked diff and untracked content, but not an untracked file's mode or
+// type, so a `chmod +x` or a file swapped for a symlink would move the
+// composed tree without moving the pin; comparing the tree catches it.
+func verifyDirtyTree(ctx context.Context, m *meta) error {
+	want, err := checkout.TreeOID(ctx, m.Repo, m.BaseCommit)
+	if err != nil {
+		return err
+	}
+	live, err := checkout.SnapshotWorkingTree(ctx, m.Repo, m.Pin.Head)
+	if err != nil {
+		return err
+	}
+	if live != want {
+		return fmt.Errorf("checkout changed: working tree %s, want the snapshot tree %s; refusing", live, want)
+	}
+	return nil
 }
 
 // checkTargetCollisions applies the collision rule the target's landing mode
@@ -408,6 +431,9 @@ func revalidateLandTarget(ctx context.Context, m *meta, target *checkout.TargetI
 			target.Current, target.CommitMode, false, target.CasOld, finalTree)
 	}
 	if err := checkout.Verify(ctx, m.Repo, m.Pin); err != nil {
+		return err
+	}
+	if err := verifyDirtyTree(ctx, m); err != nil {
 		return err
 	}
 	if idx, err := checkout.IndexTree(ctx, m.Repo); err != nil {

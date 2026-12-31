@@ -646,14 +646,11 @@ func (s *webServer) handleDiff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A dirty-base run's snapshot commit is unreferenced and a
-	// `git gc --prune=now` may have taken it: restore it from the run's pack
-	// before diffing against it.
-	if err := ensureSnapshotCommit(r.Context(), m, wr.dir); err != nil {
-		respondErr(w, http.StatusBadGateway, err.Error())
-		return
-	}
+	// `git gc --prune=now` may have taken it: the diff unpacks the run's own
+	// pack into a scratch object directory, leaving the repository's object
+	// database untouched.
 	base := c.diffBase(m.baseSHA())
-	diff, err := checkout.DiffTracked(r.Context(), wt, base)
+	diff, err := checkout.ReadOnlyDiffTracked(r.Context(), wt, base, snapshotPackPath(wr.dir))
 	if err != nil {
 		respondErr(w, http.StatusBadGateway, err.Error())
 		return

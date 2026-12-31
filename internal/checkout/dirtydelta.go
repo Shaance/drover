@@ -1,0 +1,421 @@
+package checkout
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/Shaance/drover/internal/atomicfile"
+)
+
+// dirtydelta.go applies the delta between a dirty checkpoint's snapshot commit
+// and the composed final tree onto the working tree. The live index is never
+// opened for writing, and every path of the delta is validated before the
+// first byte touches a user file: content is materialized into a scratch
+// directory first, so any refusal or cancellation leaves the checkout exactly
+// as it was.
+
+// dirtyDelta is one entry of the diff between the snapshot commit and the
+// final composed tree. mode and oid describe the destination (the composed)
+// side, srcMode the source (the snapshot) side.
+type dirtyDelta struct {
+	status, srcMode, mode, oid, path string
+}
+
+// dirtyDeltaEntries parses `git diff-tree -r -z --no-renames <from> <to>` into
+// entries, preserving the raw path bytes. diff-tree reads only the object
+// database, so the index and working tree are never consulted; renames are off,
+// so a rename arrives as a delete plus an add. Both the source and the
+// destination mode are kept: a gitlink on either side (a submodule deleted,
+// added, moved or swapped for a file) is refused before anything is written.
+func dirtyDeltaEntries(ctx context.Context, repo, from, to string) ([]dirtyDelta, error) {
+	out, err := landGitOut(ctx, repo, nil, "diff-tree", "-r", "-z", "--no-renames", from, to)
+	if err != nil {
+		return nil, fmt.Errorf("checkout %s: %w", repo, err)
+	}
+	fields := strings.Split(out, "\x00")
+	var entries []dirtyDelta
+	for i := 0; i+1 < len(fields); i += 2 {
+		meta, p := fields[i], fields[i+1]
+		if p == "" {
+			continue
+		}
+		// ":[srcmode] <dstmode> <srcoid> <dstoid> <status>"
+		parts := strings.Split(strings.TrimPrefix(meta, ":"), " ")
+		if len(parts) != 5 {
+			return nil, fmt.Errorf("checkout %s: unexpected diff entry %q", repo, meta)
+		}
+		entries = append(entries, dirtyDelta{status: parts[4], srcMode: parts[0], mode: parts[1], oid: parts[3], path: p})
+	}
+	return entries, nil
+}
+
+// deltaPathCollides reports whether p equals any listed path or is a file or
+// directory ancestor of one (in either direction): the exact-or-prefix test a
+// landing collision must use, so a path can never replace a directory of
+// another path or nest inside a file.
+func deltaPathCollides(list []string, p string) bool {
+	for _, q := range list {
+		if q == p || strings.HasPrefix(p, q+"/") || strings.HasPrefix(q, p+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckDirtyDeltaCollisions refuses a dirty-delta landing that would write over
+// a staged or ignored path. A staged path refuses outright — the landing must
+// never conflate the user's staged work with the packet's delta. An ignored
+// path refuses when the delta adds or modifies it. A non-ignored untracked
+// file the snapshot commit already captured is not in the delta at all, so it
+// never false-collides.
+func CheckDirtyDeltaCollisions(ctx context.Context, repo, snapshotCommit, finalTree string) error {
+	delta, err := dirtyDeltaEntries(ctx, repo, snapshotCommit, finalTree)
+	if err != nil {
+		return err
+	}
+	if len(delta) == 0 {
+		return nil
+	}
+	paths := make([]string, 0, len(delta))
+	for _, d := range delta {
+		paths = append(paths, d.path)
+	}
+	staged, err := StagedPaths(ctx, repo)
+	if err != nil {
+		return err
+	}
+	for _, p := range paths {
+		if deltaPathCollides(staged, p) {
+			return fmt.Errorf("cannot land onto staged path %q; unstage or commit staged changes first", p)
+		}
+	}
+	ignored, err := IgnoredPaths(ctx, repo)
+	if err != nil {
+		return err
+	}
+	var clashes []string
+	for _, d := range delta {
+		if d.status == "D" {
+			continue
+		}
+		if deltaPathCollides(ignored, d.path) {
+			clashes = append(clashes, d.path)
+		}
+	}
+	if len(clashes) > 0 {
+		return fmt.Errorf("target has ignored files landing would overwrite: %s", strings.Join(clashes, ", "))
+	}
+	return nil
+}
+
+// dirtyWrite is one validated delta write, held back until every path of the
+// landing has been checked.
+type dirtyWrite struct {
+	mode, oid, path, full string
+}
+
+// MaterializeDirtyDelta applies only the delta between the snapshot commit and
+// the final composed tree onto the working tree, leaving <repo>/.git/index
+// completely untouched so the user's staged work stays staged. Every path is
+// validated before the first byte is written: any traversal, absolute path,
+// .git segment, symlinked parent component inside repo or gitlink entry on
+// either side refuses the whole landing with the working tree unchanged.
+//
+// The writes themselves happen in two passes. Additions, modifications and
+// type changes are materialized first into a scratch directory through
+// `git update-index` + `git checkout-index`, so git itself applies the
+// checkout rules (crlf/eol, working-tree-encoding, file modes, symlinks) and
+// any error or cancellation aborts before a single user file is replaced. Only
+// then are deletions applied, followed by atomic replacements: each target is
+// swapped in by rename, so there is never a missing-file window and no write
+// ever follows a symlink.
+func MaterializeDirtyDelta(ctx context.Context, repo, snapshotCommit, finalTree string) error {
+	delta, err := dirtyDeltaEntries(ctx, repo, snapshotCommit, finalTree)
+	if err != nil {
+		return err
+	}
+	// A gitlink on either side refuses upfront: the delta would otherwise
+	// delete a submodule's worktree or write a fake file where one sits.
+	for _, d := range delta {
+		if d.srcMode == gitlinkMode || d.mode == gitlinkMode {
+			return fmt.Errorf("checkout %s: gitlink entry %q cannot be materialized into a dirty checkout", repo, d.path)
+		}
+	}
+	deleted := map[string]bool{}
+	var deletes []string
+	var writes []dirtyWrite
+	for _, d := range delta {
+		switch d.status {
+		case "D":
+			deleted[d.path] = true
+			deletes = append(deletes, d.path)
+		case "A", "M", "T":
+			writes = append(writes, dirtyWrite{mode: d.mode, oid: d.oid, path: d.path})
+		default:
+			return fmt.Errorf("checkout %s: unsupported delta status %q for %q", repo, d.status, d.path)
+		}
+	}
+	// Validate every path before touching anything. A file the delta deletes
+	// may sit where a later entry needs a directory (a valid file-to-directory
+	// replacement), so such a parent is allowed: the deletions pass runs first
+	// and frees the path.
+	for i := range writes {
+		full, err := safeDeltaPath(repo, writes[i].path, deleted)
+		if err != nil {
+			return err
+		}
+		writes[i].full = full
+	}
+	for i, p := range deletes {
+		full, err := safeDeltaPath(repo, p, deleted)
+		if err != nil {
+			return err
+		}
+		deletes[i] = full
+	}
+	if err := applyDirtyDelta(ctx, repo, deletes, writes); err != nil {
+		return err
+	}
+	return nil
+}
+
+// applyDirtyDelta runs the three passes of a landing in order: materialize
+// every write into a scratch directory, apply the deletions, then install each
+// write atomically. Deletions run before the installs so a deleted file frees
+// the path a directory (or another file) takes over; materialization runs
+// before both so a failure leaves every user file exactly as it was.
+func applyDirtyDelta(ctx context.Context, repo string, deletes []string, writes []dirtyWrite) error {
+	out := ""
+	if len(writes) > 0 {
+		var cleanup func()
+		var err error
+		if out, cleanup, err = stageDirtyWrites(ctx, repo, writes); err != nil {
+			return err
+		}
+		defer cleanup()
+	}
+	for _, full := range deletes {
+		if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("checkout %s: removing %s: %w", repo, full, err)
+		}
+		pruneEmptyParents(repo, full)
+	}
+	for _, w := range writes {
+		if err := applyDirtyWrite(repo, w, filepath.Join(out, filepath.FromSlash(w.path))); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// stageDirtyWrites materializes every addition, modification and typechange by
+// git itself, into a scratch directory beside no user file: `update-index`
+// feeds the entries into a fresh index and `checkout-index` writes them out,
+// so the checkout rules (crlf/eol, working-tree-encoding, exact file modes,
+// symlinks) apply exactly as a real checkout would. Nothing in repo is touched
+// until every entry has materialized successfully.
+func stageDirtyWrites(ctx context.Context, repo string, writes []dirtyWrite) (out string, cleanup func(), err error) {
+	fa, _, err := filterArgs(ctx, repo)
+	if err != nil {
+		return "", nil, err
+	}
+	// checkout-index applies filter.<name>.smudge to attributed paths, so the
+	// configured drivers are overridden too: no repo-configured program runs
+	// during a landing.
+	smudge, err := smudgeOverrides(ctx, repo)
+	if err != nil {
+		return "", nil, err
+	}
+	dir, err := os.MkdirTemp("", "drover-dirty-out-")
+	if err != nil {
+		return "", nil, err
+	}
+	defer func() {
+		if err != nil {
+			os.RemoveAll(dir)
+		}
+	}()
+	env := []string{"GIT_INDEX_FILE=" + filepath.Join(dir, "index")}
+	var info bytes.Buffer
+	for _, w := range writes {
+		fmt.Fprintf(&info, "%s %s\t%s\x00", w.mode, w.oid, w.path)
+	}
+	upd := landGitCmd(ctx, repo, env, slices.Concat(fa, []string{"update-index", "-z", "--index-info"})...)
+	upd.Stdin = &info
+	var errBuf bytes.Buffer
+	upd.Stderr = &errBuf
+	if err := upd.Run(); err != nil {
+		return "", nil, fmt.Errorf("checkout %s: git update-index: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
+	}
+	out = filepath.Join(dir, "out")
+	if err := os.MkdirAll(out, 0o755); err != nil {
+		return "", nil, err
+	}
+	co := landGitCmd(ctx, repo, env, slices.Concat(fa, smudge, []string{"checkout-index", "-a", "-f", "--prefix=" + out + string(filepath.Separator)})...)
+	errBuf.Reset()
+	co.Stderr = &errBuf
+	if err := co.Run(); err != nil {
+		return "", nil, fmt.Errorf("checkout %s: git checkout-index: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
+	}
+	return out, func() { os.RemoveAll(dir) }, nil
+}
+
+// smudgeOverrides returns -c options blanking the smudge program of every
+// configured filter driver, so `git checkout-index` never executes a
+// repo-configured program.
+func smudgeOverrides(ctx context.Context, repo string) ([]string, error) {
+	_, drivers, err := filterArgs(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(drivers))
+	for name := range drivers {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	var args []string
+	for _, name := range names {
+		args = append(args, "-c", "filter."+name+".smudge=")
+	}
+	return args, nil
+}
+
+// applyDirtyWrite installs one materialized entry at its destination path: a
+// symlink's link text, or a file's exact bytes and mode. The destination is
+// created by rename, so an existing file or symlink there is replaced
+// atomically with no missing-file window, and no write ever follows a symlink.
+func applyDirtyWrite(repo string, w dirtyWrite, staged string) error {
+	if err := os.MkdirAll(filepath.Dir(w.full), 0o755); err != nil {
+		return fmt.Errorf("checkout %s: creating parent of %s: %w", repo, w.path, err)
+	}
+	fi, err := os.Lstat(staged)
+	if err != nil {
+		return fmt.Errorf("checkout %s: reading materialized %s: %w", repo, w.path, err)
+	}
+	if w.mode == "120000" {
+		target, err := os.Readlink(staged)
+		if err != nil {
+			return fmt.Errorf("checkout %s: reading materialized symlink %s: %w", repo, w.path, err)
+		}
+		return installSymlink(repo, w, target)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("checkout %s: materialized %s is %s, want a regular file", repo, w.path, fi.Mode().Type())
+	}
+	data, err := os.ReadFile(staged)
+	if err != nil {
+		return fmt.Errorf("checkout %s: reading materialized %s: %w", repo, w.path, err)
+	}
+	perm := fs.FileMode(0o644)
+	if w.mode == "100755" {
+		perm = 0o755
+	}
+	if err := atomicfile.Write(w.full, data, perm); err != nil {
+		return fmt.Errorf("checkout %s: writing %s: %w", repo, w.path, err)
+	}
+	return nil
+}
+
+// installSymlink atomically replaces w.full with a symlink to target: a fresh
+// symlink is created beside it and renamed over the destination, so an
+// existing file or symlink is swapped with no missing-file window.
+func installSymlink(repo string, w dirtyWrite, target string) error {
+	dir := filepath.Dir(w.full)
+	tmp, err := os.CreateTemp(dir, ".drover-link-")
+	if err != nil {
+		return fmt.Errorf("checkout %s: symlink %s: %w", repo, w.path, err)
+	}
+	name := tmp.Name()
+	tmp.Close()
+	if err := os.Remove(name); err != nil {
+		return fmt.Errorf("checkout %s: symlink %s: %w", repo, w.path, err)
+	}
+	if err := os.Symlink(target, name); err != nil {
+		return fmt.Errorf("checkout %s: symlink %s: %w", repo, w.path, err)
+	}
+	if err := os.Rename(name, w.full); err != nil {
+		os.Remove(name)
+		return fmt.Errorf("checkout %s: symlink %s: %w", repo, w.path, err)
+	}
+	return nil
+}
+
+// pruneEmptyParents removes the parent directories a deletion left empty,
+// walking up to but never removing repo itself.
+func pruneEmptyParents(repo, full string) {
+	root := filepath.Clean(repo)
+	for dir := filepath.Dir(full); dir != root && strings.HasPrefix(dir, root+string(filepath.Separator)); dir = filepath.Dir(dir) {
+		if err := os.Remove(dir); err != nil {
+			return // not empty, or gone: nothing more to prune
+		}
+	}
+}
+
+// safeDeltaPath validates one delta path and returns its location inside repo:
+// relative, clean, no `..`, no `.git` segment, and no symlinked or
+// non-directory parent component below repo (the repo path itself may be a
+// symlink). A non-directory parent is tolerated only when the delta itself
+// deletes that path first (a file-to-directory replacement), and a parent
+// component that is ever a symlink refuses outright.
+func safeDeltaPath(repo, p string, deleted map[string]bool) (string, error) {
+	bad := func(why string) (string, error) {
+		return "", fmt.Errorf("checkout %s: refusing delta path %q: %s", repo, p, why)
+	}
+	if p == "" {
+		return bad("empty path")
+	}
+	if p != filepath.ToSlash(p) || strings.HasPrefix(p, "/") {
+		return bad("not a relative slash path")
+	}
+	if path.Clean(p) != p {
+		return bad("not a clean path")
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." || seg == "." || seg == "" {
+			return bad("path traversal")
+		}
+		if seg == ".git" {
+			return bad("names .git")
+		}
+	}
+	root := filepath.Clean(repo)
+	full := filepath.Join(root, filepath.FromSlash(p))
+	if dir := filepath.Dir(p); dir != "." {
+		// Lstat every parent component from repo down: a symlinked parent
+		// would let the write escape the checkout. A component that does not
+		// exist yet is fine: it is created below, inside a validated parent.
+		cur := root
+		rel := ""
+		for _, seg := range strings.Split(dir, "/") {
+			cur = filepath.Join(cur, seg)
+			rel = path.Join(rel, seg)
+			fi, err := os.Lstat(cur)
+			if err != nil {
+				if os.IsNotExist(err) {
+					break
+				}
+				return bad(fmt.Sprintf("inspecting parent %s: %v", seg, err))
+			}
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return bad("parent directory is a symlink")
+			}
+			if !fi.IsDir() {
+				// A file the delta's own deletions pass removes first is a
+				// valid file-to-directory replacement, not a collision, and
+				// nothing below it can exist yet.
+				if fi.Mode().IsRegular() && deleted[rel] {
+					break
+				}
+				return bad("parent path is not a directory")
+			}
+		}
+	}
+	return full, nil
+}

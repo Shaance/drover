@@ -410,12 +410,37 @@ func MaterializeUncommitted(ctx context.Context, repo, targetHead, finalTree str
 
 // IndexTree returns the tree OID of the repo's current index, used to detect
 // whether a crashed uncommitted landing was materialized before the crash.
+//
+// The repo's own index is never handed to `git write-tree`: that writes the
+// cache-tree extension back into the index file and takes the index lock, so
+// even a --dry-run would mutate <repo>/.git/index. The index is copied to a
+// scratch file first and write-tree runs with GIT_INDEX_FILE pointing at the
+// copy; a repo without an index yields git's empty tree.
 func IndexTree(ctx context.Context, repo string) (string, error) {
-	out, err := landGitOut(ctx, repo, nil, "write-tree")
+	gitDir, err := gitDir(ctx, repo)
+	if err != nil {
+		return "", err
+	}
+	env, cleanup, err := scratchIndex(gitDir)
+	if err != nil {
+		return "", fmt.Errorf("checkout %s: %w", repo, err)
+	}
+	defer cleanup()
+	out, err := landGitOut(ctx, repo, env, "write-tree")
 	if err != nil {
 		return "", fmt.Errorf("checkout %s: %w", repo, err)
 	}
 	return strings.TrimSpace(out), nil
+}
+
+// gitDir resolves repo's absolute git directory, tolerating a trailing CRLF
+// terminator.
+func gitDir(ctx context.Context, repo string) (string, error) {
+	out, err := landGitOut(ctx, repo, nil, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return "", fmt.Errorf("checkout %s: %w", repo, err)
+	}
+	return strings.TrimSuffix(strings.TrimSuffix(out, "\n"), "\r"), nil
 }
 
 // UpdateRefCAS atomically moves ref to newOID, refusing when ref no longer

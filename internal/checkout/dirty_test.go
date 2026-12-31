@@ -8,7 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -29,9 +31,19 @@ func gitTries(t *testing.T, dir string, args ...string) (string, error) {
 
 // treeWith writes a tree from commit plus extra index entries into repo's
 // object database through a scratch index (the repo's index is untouched).
-// Entries are "mode:path:content" triples; a nil content means a
-// modification of an existing path's blob with that content.
+// Entries map a path to "<mode>:<content>", where the mode is the tree entry
+// mode the fixture must carry (100644, 100755 or 120000, the last with the
+// link text as content).
 func treeWith(t *testing.T, repo, commit string, entries map[string]string) string {
+	t.Helper()
+	return deltaTree(t, repo, commit, nil, entries)
+}
+
+// deltaTree builds a tree from base by dropping every path in drop and then
+// adding entries, all through a scratch index. Dropping happens first, so a
+// fixture can express the file-to-directory and directory-to-file replacements
+// git itself refuses to stage in one pass.
+func deltaTree(t *testing.T, repo, base string, drop []string, entries map[string]string) string {
 	t.Helper()
 	scratch := filepath.Join(t.TempDir(), "index")
 	env := append(os.Environ(), "GIT_INDEX_FILE="+scratch)
@@ -44,14 +56,21 @@ func treeWith(t *testing.T, repo, commit string, entries map[string]string) stri
 		}
 		return string(out)
 	}
-	run("read-tree", commit)
-	for p, content := range entries {
+	run("read-tree", base)
+	for _, p := range drop {
+		run("update-index", "--force-remove", p)
+	}
+	for p, spec := range entries {
+		mode, content, ok := strings.Cut(spec, ":")
+		if !ok {
+			t.Fatalf("deltaTree entry %q: want \"<mode>:<content>\"", p)
+		}
 		file := filepath.Join(t.TempDir(), "blob")
 		if err := os.WriteFile(file, []byte(content), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		oid := strings.TrimSpace(run("hash-object", "-w", file))
-		run("update-index", "--add", "--cacheinfo", "100644,"+oid+","+p)
+		run("update-index", "--add", "--cacheinfo", mode+","+oid+","+p)
 	}
 	return strings.TrimSpace(run("write-tree"))
 }
@@ -199,9 +218,9 @@ func TestMaterializeDirtyDelta(t *testing.T) {
 	// executable and a symlink. Built in the object database so the repo's
 	// index is never involved.
 	finalTree := treeWith(t, repo, commit, map[string]string{
-		"shared.txt": "after\n",
-		"new.sh":     "#!/bin/sh\n",
-		"newlink":    "new.sh\n",
+		"shared.txt": "100644:after\n",
+		"new.sh":     "100755:#!/bin/sh\n",
+		"newlink":    "120000:new.sh",
 	})
 	// Drop untracked.txt from the final tree by composing on a tree without it.
 	finalTree = treeWithout(t, repo, finalTree, "untracked.txt")
@@ -210,9 +229,11 @@ func TestMaterializeDirtyDelta(t *testing.T) {
 	if err != nil {
 		t.Fatalf("IndexTree: %v", err)
 	}
-	// write-tree refreshes the index's cache-tree extension, so the bytes to
-	// hold fixed across the landing are the ones after that, not before it.
-	indexBefore = readIndexBytes(t, repo)
+	// IndexTree copies the index to a scratch file before running write-tree,
+	// so it leaves the repo's own index byte-identical.
+	if got := readIndexBytes(t, repo); got != indexBefore {
+		t.Error("IndexTree rewrote the repo index")
+	}
 
 	if err := CheckDirtyDeltaCollisions(context.Background(), repo, commit, finalTree); err != nil {
 		t.Fatalf("CheckDirtyDeltaCollisions: %v", err)
@@ -238,8 +259,22 @@ func TestMaterializeDirtyDelta(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(repo, "untracked.txt")); !os.IsNotExist(err) {
 		t.Errorf("deletion not applied: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(repo, "new.sh")); err != nil {
-		t.Errorf("new.sh not written: %v", err)
+	fi, err := os.Lstat(filepath.Join(repo, "new.sh"))
+	if err != nil {
+		t.Fatalf("new.sh not written: %v", err)
+	}
+	if fi.Mode().Perm() != 0o755 {
+		t.Errorf("new.sh mode = %o, want 755 (the tree entry's mode, not the fixture's file mode)", fi.Mode().Perm())
+	}
+	link, err := os.Lstat(filepath.Join(repo, "newlink"))
+	if err != nil {
+		t.Fatalf("newlink not written: %v", err)
+	}
+	if link.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("newlink mode = %s, want a symlink", link.Mode())
+	}
+	if target, err := os.Readlink(filepath.Join(repo, "newlink")); err != nil || target != "new.sh" {
+		t.Errorf("newlink -> %q (err %v), want new.sh", target, err)
 	}
 	if got := mustReadFile(t, filepath.Join(repo, "staged.txt")); got != "staged\n" {
 		t.Errorf("staged worktree content changed: %q", got)
@@ -364,7 +399,7 @@ func TestCheckDirtyDeltaCollisions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("SnapshotDirty: %v", err)
 		}
-		finalTree := treeWith(t, repo, commit, map[string]string{"staged.txt": "packet\n"})
+		finalTree := treeWith(t, repo, commit, map[string]string{"staged.txt": "100644:packet\n"})
 		err = CheckDirtyDeltaCollisions(context.Background(), repo, commit, finalTree)
 		if err == nil || !strings.Contains(err.Error(), "cannot land onto staged path") {
 			t.Errorf("staged collision: err = %v, want a staged-path refusal", err)
@@ -381,7 +416,7 @@ func TestCheckDirtyDeltaCollisions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("SnapshotDirty: %v", err)
 		}
-		finalTree := treeWith(t, repo, commit, map[string]string{"ignored.bin": "packet\n"})
+		finalTree := treeWith(t, repo, commit, map[string]string{"ignored.bin": "100644:packet\n"})
 		err = CheckDirtyDeltaCollisions(context.Background(), repo, commit, finalTree)
 		if err == nil || !strings.Contains(err.Error(), "ignored") {
 			t.Errorf("ignored collision: err = %v, want an ignored-file refusal", err)
@@ -397,7 +432,7 @@ func TestCheckDirtyDeltaCollisions(t *testing.T) {
 		}
 		// The snapshot commit already carries untracked.txt; a delta that
 		// leaves it alone must not be refused.
-		finalTree := treeWith(t, repo, commit, map[string]string{"fresh.txt": "fresh\n"})
+		finalTree := treeWith(t, repo, commit, map[string]string{"fresh.txt": "100644:fresh\n"})
 		if err := CheckDirtyDeltaCollisions(context.Background(), repo, commit, finalTree); err != nil {
 			t.Errorf("clean delta refused: %v", err)
 		}
@@ -429,5 +464,474 @@ func mustWriteTest(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestMaterializeDirtyDeltaFileDirectorySwap: `D foo` + `A foo/bar.txt` is a
+// valid file-to-directory replacement: the deletions pass frees the file before
+// the write needs a directory there. The mirror case, `D foo/bar.txt` +
+// `A foo`, is a directory-to-file replacement; both land, and a parent path
+// that is a regular file the delta does not delete still refuses.
+func TestMaterializeDirtyDeltaFileDirectorySwap(t *testing.T) {
+	t.Parallel()
+
+	t.Run("file to directory", func(t *testing.T) {
+		t.Parallel()
+
+		repo := newRepo(t)
+		writeFile(t, filepath.Join(repo, "foo"), "a file\n")
+		head, err := HeadRev(context.Background(), repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		commit, _, dirty, err := SnapshotDirty(context.Background(), repo, head)
+		if err != nil || !dirty {
+			t.Fatalf("SnapshotDirty: dirty=%v err=%v", dirty, err)
+		}
+		finalTree := deltaTree(t, repo, commit, []string{"foo"},
+			map[string]string{"foo/bar.txt": "100644:inside\n"})
+		if err := MaterializeDirtyDelta(context.Background(), repo, commit, finalTree); err != nil {
+			t.Fatalf("MaterializeDirtyDelta: %v", err)
+		}
+		if got := mustReadFile(t, filepath.Join(repo, "foo", "bar.txt")); got != "inside\n" {
+			t.Errorf("foo/bar.txt = %q, want the added content", got)
+		}
+	})
+	t.Run("directory to file", func(t *testing.T) {
+		t.Parallel()
+
+		repo := newRepo(t)
+		if err := os.MkdirAll(filepath.Join(repo, "foo"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(repo, "foo", "bar.txt"), "inside\n")
+		head, err := HeadRev(context.Background(), repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		commit, _, dirty, err := SnapshotDirty(context.Background(), repo, head)
+		if err != nil || !dirty {
+			t.Fatalf("SnapshotDirty: dirty=%v err=%v", dirty, err)
+		}
+		finalTree := deltaTree(t, repo, commit, []string{"foo/bar.txt"},
+			map[string]string{"foo": "100644:now a file\n"})
+		if err := MaterializeDirtyDelta(context.Background(), repo, commit, finalTree); err != nil {
+			t.Fatalf("MaterializeDirtyDelta: %v", err)
+		}
+		fi, err := os.Lstat(filepath.Join(repo, "foo"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !fi.Mode().IsRegular() {
+			t.Errorf("foo mode = %s, want a regular file replacing the directory", fi.Mode())
+		}
+		if got := mustReadFile(t, filepath.Join(repo, "foo")); got != "now a file\n" {
+			t.Errorf("foo = %q, want the added file", got)
+		}
+	})
+	t.Run("undeleted file parent refuses", func(t *testing.T) {
+		t.Parallel()
+
+		repo := newRepo(t)
+		head := dirtyHead(t, repo)
+		// The snapshot tree has no `deep`; the worktree later gains a regular
+		// file of that name, and the delta writes `deep/bar.txt` without
+		// deleting it. The parent is not a directory and nothing frees it, so
+		// the write refuses.
+		commit := mustCommitTree(t, repo, treeOIDOfHead(t, repo, head), head)
+		finalTree := deltaTree(t, repo, commit, nil, map[string]string{"deep/bar.txt": "100644:x\n"})
+		writeFile(t, filepath.Join(repo, "deep"), "a file\n")
+		err := MaterializeDirtyDelta(context.Background(), repo, commit, finalTree)
+		if err == nil || !strings.Contains(err.Error(), "not a directory") {
+			t.Errorf("err = %v, want a not-a-directory refusal", err)
+		}
+		if _, err := os.Stat(filepath.Join(repo, "deep")); err != nil {
+			t.Errorf("refusal disturbed the blocking file: %v", err)
+		}
+	})
+}
+
+// TestMaterializeDirtyDeltaRefusesGitlink: a delta that adds, deletes or
+// typechanges a gitlink (mode 160000) refuses upfront, naming the path,
+// before anything touches the working tree.
+func TestMaterializeDirtyDeltaRefusesGitlink(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct{ name, status, mode string }{
+		{"add", "A", gitlinkMode},
+		{"delete", "D", gitlinkMode},
+		{"modify", "M", gitlinkMode},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			repo := newRepo(t)
+			head, err := HeadRev(context.Background(), repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(repo, "tracked.txt"), "user edit\n")
+			commit, _, dirty, err := SnapshotDirty(context.Background(), repo, head)
+			if err != nil || !dirty {
+				t.Fatalf("SnapshotDirty: dirty=%v err=%v", dirty, err)
+			}
+			sub := rawBlob(t, repo, "submodule commit placeholder\n")
+			switch tc.status {
+			case "A", "M":
+				// A gitlink at a path the snapshot does not have: an add.
+				finalTree := rawTree(t, repo, []rawEntry{{gitlinkMode, "sub", sub}})
+				err := MaterializeDirtyDelta(context.Background(), repo, commit, finalTree)
+				if err == nil || !strings.Contains(err.Error(), "sub") {
+					t.Fatalf("err = %v, want a gitlink refusal naming the path", err)
+				}
+			case "D":
+				srcTree := rawTree(t, repo, []rawEntry{{gitlinkMode, "sub", sub}})
+				commit = mustCommitTree(t, repo, srcTree, head)
+				finalTree := rawTree(t, repo, nil)
+				err := MaterializeDirtyDelta(context.Background(), repo, commit, finalTree)
+				if err == nil || !strings.Contains(err.Error(), "sub") {
+					t.Fatalf("err = %v, want a gitlink refusal naming the path", err)
+				}
+			}
+			if got := mustReadFile(t, filepath.Join(repo, "tracked.txt")); got != "user edit\n" {
+				t.Errorf("refused landing changed the working tree: %q", got)
+			}
+		})
+	}
+}
+
+// mustCommitTree writes a commit over treeOID with parent into repo's object
+// database and returns its OID.
+func mustCommitTree(t *testing.T, repo, treeOID, parent string) string {
+	t.Helper()
+	oid, err := CommitTreeDeterministic(context.Background(), repo, treeOID, []string{parent}, "test fixture")
+	if err != nil {
+		t.Fatalf("CommitTreeDeterministic: %v", err)
+	}
+	return oid
+}
+
+// TestMaterializeDirtyDeltaAppliesGitEOL: the delta's bytes are materialized
+// through git's own checkout-index, so an eol=crlf attribute yields the CRLF
+// working-tree bytes git would write, not the blob's LF bytes.
+func TestMaterializeDirtyDeltaAppliesGitEOL(t *testing.T) {
+	t.Parallel()
+
+	repo := newRepo(t)
+	mustWriteTest(t, filepath.Join(repo, ".gitattributes"), "*.txt text eol=crlf\n")
+	git(t, repo, "add", ".gitattributes")
+	git(t, repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-q", "-m", "attrs")
+	head := dirtyHead(t, repo)
+	writeFile(t, filepath.Join(repo, "tracked.txt"), "user edit\n")
+	commit, _, dirty, err := SnapshotDirty(context.Background(), repo, head)
+	if err != nil || !dirty {
+		t.Fatalf("SnapshotDirty: dirty=%v err=%v", dirty, err)
+	}
+	finalTree := treeWith(t, repo, commit, map[string]string{"crlf.txt": "100644:one\ntwo\n"})
+	if err := MaterializeDirtyDelta(context.Background(), repo, commit, finalTree); err != nil {
+		t.Fatalf("MaterializeDirtyDelta: %v", err)
+	}
+	if got := mustReadFile(t, filepath.Join(repo, "crlf.txt")); got != "one\r\ntwo\r\n" {
+		t.Errorf("crlf.txt = %q, want the CRLF bytes git's checkout writes", got)
+	}
+}
+
+// TestMaterializeDirtyDeltaReplacesAtomically: an existing file at a
+// modification target is replaced by rename, so the inode changes and the
+// target is never missing; a symlink replaced by a file and a file replaced by
+// a symlink both land.
+func TestMaterializeDirtyDeltaReplacesAtomically(t *testing.T) {
+	t.Parallel()
+
+	repo := newRepo(t)
+	writeFile(t, filepath.Join(repo, "tracked.txt"), "user edit\n")
+	if err := os.Symlink("nowhere", filepath.Join(repo, "was_link")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(repo, "now_link"), "a file\n")
+	head := dirtyHead(t, repo)
+	commit, _, dirty, err := SnapshotDirty(context.Background(), repo, head)
+	if err != nil || !dirty {
+		t.Fatalf("SnapshotDirty: dirty=%v err=%v", dirty, err)
+	}
+	before, err := os.Lstat(filepath.Join(repo, "tracked.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	finalTree := treeWith(t, repo, commit, map[string]string{
+		"tracked.txt": "100644:replaced\n",
+		"was_link":    "100644:was a symlink\n",
+		"now_link":    "120000:tracked.txt",
+	})
+	if err := MaterializeDirtyDelta(context.Background(), repo, commit, finalTree); err != nil {
+		t.Fatalf("MaterializeDirtyDelta: %v", err)
+	}
+	after, err := os.Lstat(filepath.Join(repo, "tracked.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(before, after) {
+		t.Error("tracked.txt was rewritten in place; want a rename over a fresh inode")
+	}
+	if got := mustReadFile(t, filepath.Join(repo, "tracked.txt")); got != "replaced\n" {
+		t.Errorf("tracked.txt = %q", got)
+	}
+	if got := mustReadFile(t, filepath.Join(repo, "was_link")); got != "was a symlink\n" {
+		t.Errorf("was_link = %q, want a regular file replacing the symlink", got)
+	}
+	fi, err := os.Lstat(filepath.Join(repo, "now_link"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("now_link mode = %s, want a symlink", fi.Mode())
+	}
+	if target, err := os.Readlink(filepath.Join(repo, "now_link")); err != nil || target != "tracked.txt" {
+		t.Errorf("now_link -> %q (err %v), want tracked.txt", target, err)
+	}
+}
+
+// TestSnapshotWorkingTreeRefusesSpecialFile: `git ls-files --others` skips
+// FIFOs silently, so the snapshot walks the tree itself. An unignored FIFO
+// refuses naming the file; an ignored one is the user's business and snapshots
+// fine.
+func TestSnapshotWorkingTreeRefusesSpecialFile(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unignored fifo refuses", func(t *testing.T) {
+		t.Parallel()
+
+		repo := newRepo(t)
+		head := dirtyHead(t, repo)
+		writeFile(t, filepath.Join(repo, "tracked.txt"), "user edit\n")
+		if err := syscall.Mkfifo(filepath.Join(repo, "pipe"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, err := SnapshotDirty(context.Background(), repo, head)
+		if err == nil || !strings.Contains(err.Error(), "pipe") || !strings.Contains(err.Error(), "special file") {
+			t.Fatalf("err = %v, want a special-file refusal naming the FIFO", err)
+		}
+	})
+	t.Run("ignored fifo snapshots", func(t *testing.T) {
+		t.Parallel()
+
+		repo := newRepo(t)
+		mustWriteTest(t, filepath.Join(repo, ".gitignore"), "pipe\n")
+		git(t, repo, "add", ".gitignore")
+		git(t, repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-q", "-m", "ignore")
+		head := dirtyHead(t, repo)
+		writeFile(t, filepath.Join(repo, "tracked.txt"), "user edit\n")
+		if err := syscall.Mkfifo(filepath.Join(repo, "pipe"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, dirty, err := SnapshotDirty(context.Background(), repo, head); err != nil || !dirty {
+			t.Fatalf("SnapshotDirty: dirty=%v err=%v", dirty, err)
+		}
+	})
+}
+
+// TestSnapshotWorkingTreeRefusesDirtySubmodule: a tracked submodule with
+// uncommitted or untracked content refuses even when the repository or
+// .gitmodules configures submodule.<name>.ignore = all, which would otherwise
+// hide the dirt from `git status`.
+func TestSnapshotWorkingTreeRefusesDirtySubmodule(t *testing.T) {
+	t.Parallel()
+
+	repo := newRepo(t)
+	sub := filepath.Join(t.TempDir(), "sub")
+	mustGitInit(t, sub)
+	writeFile(t, filepath.Join(sub, "s.txt"), "sub content\n")
+	git(t, sub, "add", "s.txt")
+	git(t, sub, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-q", "-m", "sub")
+	git(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "mod")
+	git(t, repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-q", "-m", "add sub")
+	git(t, repo, "config", "submodule.mod.ignore", "all")
+	mustWriteTest(t, filepath.Join(repo, ".gitmodules"),
+		"[submodule \"mod\"]\n\tpath = mod\n\turl = "+sub+"\n\tignore = all\n")
+	git(t, repo, "add", ".gitmodules")
+	git(t, repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-q", "-m", "ignore all")
+	head := dirtyHead(t, repo)
+
+	// Untracked content inside the submodule is dirt the snapshot tree cannot
+	// record, and ignore=all hides it from plain `git status`.
+	writeFile(t, filepath.Join(repo, "mod", "untracked.txt"), "stray\n")
+	_, _, _, err := SnapshotDirty(context.Background(), repo, head)
+	if err == nil || !strings.Contains(err.Error(), "submodule") || !strings.Contains(err.Error(), "mod") {
+		t.Fatalf("err = %v, want a dirty-submodule refusal naming the submodule", err)
+	}
+}
+
+// treeOIDOfHead returns the tree OID of commit, read-only.
+func treeOIDOfHead(t *testing.T, repo, commit string) string {
+	t.Helper()
+	out, err := TreeOID(context.Background(), repo, commit)
+	if err != nil {
+		t.Fatalf("TreeOID: %v", err)
+	}
+	return out
+}
+
+// mustGitInit creates an empty git repository at dir.
+func mustGitInit(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git(t, dir, "init", "-q")
+}
+
+// objectCount returns how many loose objects plus packed objects exist in
+// repo's object database: the oracle for "this read wrote no object".
+func objectCount(t *testing.T, repo string) int {
+	t.Helper()
+	loose, err := os.ReadDir(filepath.Join(repo, ".git", "objects"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, ent := range loose {
+		if !ent.IsDir() || len(ent.Name()) != 2 {
+			continue
+		}
+		objs, err := os.ReadDir(filepath.Join(repo, ".git", "objects", ent.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		n += len(objs)
+	}
+	packs, err := os.ReadDir(filepath.Join(repo, ".git", "objects", "pack"))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	for _, ent := range packs {
+		if strings.HasSuffix(ent.Name(), ".pack") {
+			n++
+		}
+	}
+	return n
+}
+
+// TestSnapshotDirtyCleanWritesNoObject: a clean checkout's snapshot writes no
+// object at all — neither a commit, a tree nor a blob — so a `--from-dirty`
+// run on clean work stays free.
+func TestSnapshotDirtyCleanWritesNoObject(t *testing.T) {
+	t.Parallel()
+
+	repo := newRepo(t)
+	head := dirtyHead(t, repo)
+	before := objectCount(t, repo)
+	if _, _, dirty, err := SnapshotDirty(context.Background(), repo, head); err != nil || dirty {
+		t.Fatalf("SnapshotDirty: dirty=%v err=%v", dirty, err)
+	}
+	if after := objectCount(t, repo); after != before {
+		t.Errorf("clean snapshot wrote objects: %d -> %d", before, after)
+	}
+}
+
+// TestSnapshotDirtyIndexOnly: a checkout with a staged change the working tree
+// reverted (or a `git rm --cached`) has a working tree equal to head's tree but
+// is still dirty. It gets a snapshot commit over head's tree, so the run has a
+// dirty base distinct from head and the staged-path collision guard still
+// protects the staged path.
+func TestSnapshotDirtyIndexOnly(t *testing.T) {
+	t.Parallel()
+
+	repo := newRepo(t)
+	head := dirtyHead(t, repo)
+	writeFile(t, filepath.Join(repo, "tracked.txt"), "staged then reverted\n")
+	git(t, repo, "add", "tracked.txt")
+	writeFile(t, filepath.Join(repo, "tracked.txt"), "hello\n")
+
+	commit, tree, dirty, err := SnapshotDirty(context.Background(), repo, head)
+	if err != nil {
+		t.Fatalf("SnapshotDirty: %v", err)
+	}
+	if !dirty {
+		t.Fatal("index-only dirty checkout reported clean")
+	}
+	if commit == head {
+		t.Errorf("commit = head %s, want a snapshot commit distinct from head", head)
+	}
+	if want := strings.TrimSpace(git(t, repo, "rev-parse", head+"^{tree}")); tree != want {
+		t.Errorf("tree = %s, want head's tree %s", tree, want)
+	}
+	staged, err := StagedPaths(context.Background(), repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(staged, "tracked.txt") {
+		t.Fatalf("staged = %v, want tracked.txt", staged)
+	}
+}
+
+// TestSnapshotDirtyKeepsForceStagedIgnoredPath: a path force-staged past
+// .gitignore (`git add -f`) survives the snapshot, because the live index's
+// entries are seeded into the scratch index `git add -A` cannot see them from.
+func TestSnapshotDirtyKeepsForceStagedIgnoredPath(t *testing.T) {
+	t.Parallel()
+
+	repo := newRepo(t)
+	mustWriteTest(t, filepath.Join(repo, ".gitignore"), "ignored.bin\n")
+	git(t, repo, "add", ".gitignore")
+	git(t, repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-q", "-m", "ignore")
+	head := dirtyHead(t, repo)
+	writeFile(t, filepath.Join(repo, "ignored.bin"), "secret\n")
+	git(t, repo, "add", "-f", "ignored.bin")
+
+	_, tree, dirty, err := SnapshotDirty(context.Background(), repo, head)
+	if err != nil {
+		t.Fatalf("SnapshotDirty: %v", err)
+	}
+	if !dirty {
+		t.Fatal("force-staged ignored path reported clean")
+	}
+	if got := git(t, repo, "cat-file", "blob", tree+":ignored.bin"); got != "secret\n" {
+		t.Errorf("snapshot ignored.bin = %q, want the force-staged content", got)
+	}
+}
+
+// TestReadOnlyDiffTrackedAfterGC: a snapshot commit taken by `git gc
+// --prune=now` is read from the run's pack into a scratch object directory, so
+// the diff works while <repo>/.git/objects gains nothing.
+func TestReadOnlyDiffTrackedAfterGC(t *testing.T) {
+	t.Parallel()
+
+	repo := newRepo(t)
+	head := dirtyHead(t, repo)
+	writeFile(t, filepath.Join(repo, "tracked.txt"), "snapshot edit\n")
+	commit, _, dirty, err := SnapshotDirty(context.Background(), repo, head)
+	if err != nil || !dirty {
+		t.Fatalf("SnapshotDirty: dirty=%v err=%v", dirty, err)
+	}
+	pack, err := PackCommitRange(context.Background(), repo, head, commit)
+	if err != nil {
+		t.Fatalf("PackCommitRange: %v", err)
+	}
+	packPath := filepath.Join(t.TempDir(), "snapshot.pack")
+	if err := os.WriteFile(packPath, pack, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "gc", "--prune=now", "--quiet")
+	if CommitPresent(context.Background(), repo, commit) {
+		t.Fatal("gc kept the snapshot commit; the read-only path is not exercised")
+	}
+	writeFile(t, filepath.Join(repo, "tracked.txt"), "worktree edit\n")
+	before := objectCount(t, repo)
+	diff, err := ReadOnlyDiffTracked(context.Background(), repo, commit, packPath)
+	if err != nil {
+		t.Fatalf("ReadOnlyDiffTracked: %v", err)
+	}
+	if !strings.Contains(string(diff), "worktree edit") {
+		t.Errorf("diff = %q, want the worktree edit against the snapshot", diff)
+	}
+	if after := objectCount(t, repo); after != before {
+		t.Errorf("read-only diff wrote %d object(s) into the repo", after-before)
+	}
+	if CommitPresent(context.Background(), repo, commit) {
+		t.Error("read-only diff restored the snapshot commit into the repo's object database")
+	}
+	// A missing pack fails closed rather than diffing against nothing.
+	if _, err := ReadOnlyDiffTracked(context.Background(), repo, commit, filepath.Join(t.TempDir(), "absent.pack")); err == nil {
+		t.Error("ReadOnlyDiffTracked accepted a missing pack")
 	}
 }

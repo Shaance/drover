@@ -3,26 +3,27 @@ package checkout
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
-	"path"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
-
-	"github.com/Shaance/drover/internal/atomicfile"
 )
 
 // dirty.go holds the opt-in `drover run --from-dirty` object-database
 // snapshot: the working tree (staged, unstaged and untracked alike) is written
 // to a tree and a deterministic commit inside the Git object database, packed
 // beside the run so `git gc --prune=now` cannot take it, and later applied
-// back onto the checkout as a delta that leaves the live index untouched.
+// back onto the checkout as a delta that leaves the live index untouched (see
+// dirtydelta.go for the application side).
 //
-// Every git call runs through landGitCmd, so hooks, fsmonitor, ambient
-// repo-selecting GIT_* variables and repo-configured clean/process filters are
-// neutralized, and no call ever opens <repo>/.git/index for writing.
+// Every git call runs through landGitCmd or gitCmd, so hooks, fsmonitor,
+// ambient repo-selecting GIT_* variables and repo-configured clean/process
+// filters are neutralized, and no call ever opens <repo>/.git/index for
+// writing: every index-reading command runs against a scratch copy.
 
 // dirtyIdentEnv pins the identity and the commit timestamps, so the same
 // snapshot tree and parents always produce the same commit OID regardless of
@@ -46,17 +47,25 @@ const gitlinkMode = "160000"
 // dirtyIndexPrefix names the scratch index directory a dirty snapshot uses.
 const dirtyIndexPrefix = "drover-dirty-idx-"
 
+// snapshotSpecialModes lists the directory-entry type bits of the special
+// files a tree can never record: a FIFO, a socket or a device node.
+const snapshotSpecialModes = fs.ModeNamedPipe | fs.ModeSocket | fs.ModeDevice | fs.ModeCharDevice
+
 // SnapshotWorkingTree writes the checkout's whole working tree — tracked
 // modifications and deletions, staged content, untracked files, symlinks and
 // executable bits — into a tree object in repo's object database and returns
 // its OID; the caller compares it with the head tree to tell whether anything
 // is dirty.
 //
-// The repo's index is never opened for writing: read-tree and add both run
-// against a fresh scratch GIT_INDEX_FILE, so snapshotting a dirty tree leaves
-// the real index byte-identical. A special file (FIFO, socket, device) and a
-// dirty tracked submodule (gitlink) refuse instead of hanging the add or
-// silently dropping content a tree cannot record.
+// The repo's index is never opened for writing: read-tree, the staged-entry
+// seeding and add all run against a fresh scratch GIT_INDEX_FILE, so
+// snapshotting a dirty tree leaves the real index byte-identical. The live
+// index is read only to seed its entries into the scratch index, so a path
+// the user force-staged past .gitignore (`git add -f`) survives in the
+// snapshot instead of being dropped by the ignore rules `add -A` honors. A
+// special file (FIFO, socket, device) and a dirty tracked submodule (gitlink)
+// refuse instead of hanging the add or silently dropping content a tree
+// cannot record.
 func SnapshotWorkingTree(ctx context.Context, repo, head string) (string, error) {
 	fa, _, err := filterArgs(ctx, repo)
 	if err != nil {
@@ -70,6 +79,9 @@ func SnapshotWorkingTree(ctx context.Context, repo, head string) (string, error)
 	env := []string{"GIT_INDEX_FILE=" + filepath.Join(dir, "index")}
 	if _, err := landGitOut(ctx, repo, env, slices.Concat(fa, []string{"read-tree", head})...); err != nil {
 		return "", fmt.Errorf("checkout %s: read-tree: %w", repo, err)
+	}
+	if err := seedStagedEntries(ctx, repo, env, fa); err != nil {
+		return "", err
 	}
 	if err := checkSnapshotSafe(ctx, repo, env, fa); err != nil {
 		return "", err
@@ -87,42 +99,53 @@ func SnapshotWorkingTree(ctx context.Context, repo, head string) (string, error)
 	return strings.TrimSpace(out), nil
 }
 
+// seedStagedEntries copies the live index's entries into the scratch index.
+// `git add -A` never stages an ignored path, so a path the user force-staged
+// with `git add -f` would otherwise vanish from the snapshot tree and, worse,
+// look free for a landing to write over. Only the index is read, so the
+// user's index is untouched.
+func seedStagedEntries(ctx context.Context, repo string, env, fa []string) error {
+	stage, err := landGitOut(ctx, repo, nil, slices.Concat(fa, []string{"ls-files", "--stage", "-z", "--", "."})...)
+	if err != nil {
+		return fmt.Errorf("checkout %s: %w", repo, err)
+	}
+	if stage == "" {
+		return nil
+	}
+	cmd := landGitCmd(ctx, repo, env, slices.Concat(fa, []string{"update-index", "-z", "--index-info"})...)
+	cmd.Stdin = strings.NewReader(stage)
+	var errBuf bytes.Buffer
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("checkout %s: git update-index: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
+	}
+	return nil
+}
+
 // checkSnapshotSafe refuses the two working-tree shapes a whole-tree snapshot
 // must not silently mangle: a special file (FIFO, socket, device) among the
-// tracked or non-ignored untracked paths, which `git add` would block on or
-// drop, and a tracked submodule (gitlink) with uncommitted changes, which the
-// snapshot tree can only record as the old gitlink. Every git call runs against
-// the scratch index, so the repo's own index is never opened for writing.
+// non-ignored paths, which `git add` would block on or drop, and a tracked
+// submodule (gitlink) with uncommitted changes, which the snapshot tree can
+// only record as the old gitlink. Every git call runs against the scratch
+// index, so the repo's own index is never opened for writing.
 func checkSnapshotSafe(ctx context.Context, repo string, env, fa []string) error {
-	tracked, err := landGitOut(ctx, repo, env, slices.Concat(fa, []string{"ls-files", "-z"})...)
-	if err != nil {
-		return fmt.Errorf("checkout %s: %w", repo, err)
-	}
-	untracked, err := landGitOut(ctx, repo, env, slices.Concat(fa, []string{"ls-files", "--others", "--exclude-standard", "-z"})...)
-	if err != nil {
-		return fmt.Errorf("checkout %s: %w", repo, err)
-	}
-	for _, p := range append(strings.Split(tracked, "\x00"), strings.Split(untracked, "\x00")...) {
-		if p == "" {
-			continue
-		}
-		fi, err := os.Lstat(filepath.Join(repo, filepath.FromSlash(p)))
-		if err != nil {
-			continue // gone since the listing: nothing to stage
-		}
-		if fi.Mode()&fs.ModeType != 0 && !fi.IsDir() && fi.Mode()&os.ModeSymlink == 0 {
-			return fmt.Errorf("checkout %s: %q is a special file (%s); refusing to snapshot it", repo, p, fi.Mode().Type())
-		}
+	if err := checkNoSpecialFiles(ctx, repo); err != nil {
+		return err
 	}
 	links, err := trackedGitlinks(ctx, repo, env, fa)
 	if err != nil || len(links) == 0 {
 		return err
 	}
 	// `git status --porcelain=v1 -z` reports a submodule whose checked-out
-	// commit differs from the recorded one as a modified path. It runs only
+	// commit differs from the recorded one, and any uncommitted or untracked
+	// file inside it, as a modified path — but only with
+	// --ignore-submodules=none: a repo setting submodule.<name>.ignore=all (or
+	// ignore=dirty) in .gitmodules or .git/config would otherwise hide a dirty
+	// submodule, whose content the snapshot tree cannot record. It runs only
 	// once a gitlink exists, because status refreshes the index it is given;
 	// the scratch index absorbs that refresh and the repo's index is untouched.
-	status, err := landGitOut(ctx, repo, env, slices.Concat(fa, []string{"status", "--porcelain=v1", "-z", "--no-renames", "--", "."})...)
+	status, err := landGitOut(ctx, repo, env, slices.Concat(fa, []string{"status", "--porcelain=v1", "-z", "--no-renames",
+		"--ignore-submodules=none", "--", "."})...)
 	if err != nil {
 		return fmt.Errorf("checkout %s: %w", repo, err)
 	}
@@ -135,6 +158,73 @@ func checkSnapshotSafe(ctx context.Context, repo string, env, fa []string) error
 		}
 	}
 	return nil
+}
+
+// checkNoSpecialFiles fails closed on any special file (FIFO, socket, device)
+// among the checkout's non-ignored paths. `git ls-files --others` skips such
+// entries silently, so the tree is walked directly and each special file is
+// put to `git check-ignore`: an ignored one is the user's business and no
+// concern of the snapshot, an unignored one refuses rather than hanging
+// `git add` or dropping content a tree cannot hold.
+func checkNoSpecialFiles(ctx context.Context, repo string) error {
+	root, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		return fmt.Errorf("checkout %s: %w", repo, err)
+	}
+	var refusal error
+	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || refusal != nil {
+			return err
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if d.Type()&snapshotSpecialModes == 0 {
+			return nil
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		ignored, err := gitIgnored(ctx, repo, rel)
+		if err != nil {
+			return err
+		}
+		if !ignored {
+			refusal = fmt.Errorf("checkout %s: %q is a special file (%s); refusing to snapshot the working tree", repo, rel, d.Type())
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("checkout %s: %w", repo, err)
+	}
+	return refusal
+}
+
+// gitIgnored reports whether repo's ignore rules exclude rel.
+//
+// It runs through gitCmd rather than landGitCmd: check-ignore refuses the
+// --literal-pathspecs global flag ("pathspec magic not supported by this
+// command"), and it needs no filter or pathspec protection of its own — it
+// reads ignore rules only and takes the name as a literal path, never a glob.
+func gitIgnored(ctx context.Context, repo, rel string) (bool, error) {
+	cmd := gitCmd(ctx, repo, nil, "-c", "core.hooksPath=/dev/null", "check-ignore", "-q", "--", rel)
+	var errBuf bytes.Buffer
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	var exitErr *exec.ExitError
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.As(err, &exitErr) && exitErr.ExitCode() == 1:
+		return false, nil
+	default:
+		return false, fmt.Errorf("checkout %s: git check-ignore %s: %w: %s", repo, rel, err, strings.TrimSpace(errBuf.String()))
+	}
 }
 
 // trackedGitlinks returns the set of tracked gitlink (mode 160000) paths.
@@ -172,21 +262,33 @@ func CommitTreeDeterministic(ctx context.Context, repo, treeOID string, parents 
 }
 
 // SnapshotDirty snapshots repo's working tree at head into the object
-// database. A checkout whose working tree already matches head's tree returns
-// (head, tree, false, nil) and writes NO object, so a clean run pays nothing.
-// Otherwise it returns the deterministic snapshot commit (head's child), its
-// tree, and true.
+// database. A checkout with nothing uncommitted — its whole working tree
+// matches head's tree and nothing is staged — returns (head, tree, false, nil)
+// and writes NO object, so a clean run pays nothing. Otherwise it returns the
+// deterministic snapshot commit (head's child), its tree, and true.
+//
+// An index-only dirty checkout (a path staged with `git rm --cached`, or a
+// staged edit reverted in the working tree) has a working tree equal to head's
+// yet is still dirty: its snapshot commit is written over that same tree, so
+// the run gets a dirty base distinct from head, `drover run --from-dirty`
+// works, and the staged-path collision guard still protects every staged path.
 func SnapshotDirty(ctx context.Context, repo, head string) (commitOID, treeOID string, dirty bool, err error) {
 	treeOID, err = SnapshotWorkingTree(ctx, repo, head)
 	if err != nil {
 		return "", "", false, err
 	}
-	headTree, err := treeOIDOf(ctx, repo, head)
+	headTree, err := TreeOID(ctx, repo, head)
 	if err != nil {
 		return "", "", false, err
 	}
 	if treeOID == headTree {
-		return head, treeOID, false, nil
+		staged, err := StagedPaths(ctx, repo)
+		if err != nil {
+			return "", "", false, err
+		}
+		if len(staged) == 0 {
+			return head, treeOID, false, nil
+		}
 	}
 	commitOID, err = CommitTreeDeterministic(ctx, repo, treeOID, []string{head}, dirtySnapshotMsg)
 	if err != nil {
@@ -195,8 +297,8 @@ func SnapshotDirty(ctx context.Context, repo, head string) (commitOID, treeOID s
 	return commitOID, treeOID, true, nil
 }
 
-// treeOIDOf resolves the tree OID of a commit.
-func treeOIDOf(ctx context.Context, repo, commit string) (string, error) {
+// TreeOID resolves the tree OID of a commit, read-only.
+func TreeOID(ctx context.Context, repo, commit string) (string, error) {
 	out, err := landGitOut(ctx, repo, nil, "rev-parse", "--verify", commit+"^{tree}")
 	if err != nil {
 		return "", fmt.Errorf("checkout %s: %w", repo, err)
@@ -228,17 +330,24 @@ func PackCommitRange(ctx context.Context, repo, baseHead, tipCommit string) ([]b
 // packPath when it does not: a `git gc --prune=now` between the run and a
 // resume, a diff or a landing would otherwise take the unreferenced snapshot
 // commit with it. A missing, corrupt or ineffective pack fails closed.
+//
+// This writes into <repo>/.git/objects, so it belongs to the commands that
+// mutate the run or the checkout. Read-only inspection (logs --diff, the web
+// diff view) uses ReadOnlyDiffTracked instead, which unpacks into a temporary
+// object directory and leaves the repository's object database untouched.
 func EnsureCommit(ctx context.Context, repo, commitOID, packPath string) error {
 	if commitOID == "" {
 		return fmt.Errorf("checkout %s: ensure commit: empty commit OID", repo)
 	}
-	if _, err := landGitOut(ctx, repo, nil, "cat-file", "-e", commitOID+"^{commit}"); err == nil {
+	if CommitPresent(ctx, repo, commitOID) {
 		return nil
 	}
 	data, err := os.ReadFile(packPath)
 	if err != nil {
 		return fmt.Errorf("checkout %s: snapshot pack %s: %w", repo, packPath, err)
 	}
+	// The pack is unpacked straight into the repo's object database, which is
+	// what makes this the mutating-path helper.
 	cmd := landGitCmd(ctx, repo, nil, "unpack-objects", "-q")
 	cmd.Stdin = bytes.NewReader(data)
 	var errBuf bytes.Buffer
@@ -246,10 +355,46 @@ func EnsureCommit(ctx context.Context, repo, commitOID, packPath string) error {
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("checkout %s: git unpack-objects %s: %w: %s", repo, packPath, err, strings.TrimSpace(errBuf.String()))
 	}
-	if _, err := landGitOut(ctx, repo, nil, "cat-file", "-e", commitOID+"^{commit}"); err != nil {
-		return fmt.Errorf("checkout %s: snapshot commit %s absent after unpacking %s: %w", repo, commitOID, packPath, err)
+	if !CommitPresent(ctx, repo, commitOID) {
+		return fmt.Errorf("checkout %s: snapshot commit %s absent after unpacking %s", repo, commitOID, packPath)
 	}
 	return nil
+}
+
+// CommitPresent reports whether repo's object database can resolve commitOID
+// as a commit.
+func CommitPresent(ctx context.Context, repo, commitOID string) bool {
+	_, err := landGitOut(ctx, repo, nil, "cat-file", "-e", commitOID+"^{commit}")
+	return err == nil
+}
+
+// unpackInto unpacks packPath into a fresh temporary bare object directory and
+// returns that directory's objects path plus the cleanup removing it. Nothing
+// is written to any repository's object database; the caller points git at the
+// result with an alternate object directory.
+func unpackInto(ctx context.Context, repo, packPath string) (objDir string, cleanup func(), err error) {
+	data, err := os.ReadFile(packPath)
+	if err != nil {
+		return "", nil, fmt.Errorf("checkout %s: snapshot pack %s: %w", repo, packPath, err)
+	}
+	dir, err := os.MkdirTemp("", "drover-ro-odb-")
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup = func() { os.RemoveAll(dir) }
+	if _, err := landGitOut(ctx, dir, nil, "init", "--bare", "-q"); err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("checkout %s: %w", repo, err)
+	}
+	cmd := landGitCmd(ctx, dir, nil, "unpack-objects", "-q")
+	cmd.Stdin = bytes.NewReader(data)
+	var errBuf bytes.Buffer
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("checkout %s: git unpack-objects %s: %w: %s", repo, packPath, err, strings.TrimSpace(errBuf.String()))
+	}
+	return filepath.Join(dir, "objects"), cleanup, nil
 }
 
 // StagedPaths lists every path where the live index differs from HEAD: the
@@ -281,249 +426,24 @@ func nulPaths(out string, err error) ([]string, error) {
 	return paths, nil
 }
 
-// dirtyDelta is one entry of the diff between the snapshot commit and the
-// final composed tree.
-type dirtyDelta struct {
-	status, mode, oid, path string
-}
-
-// dirtyDeltaEntries parses `git diff-tree -r -z --no-renames <from> <to>` into
-// entries, preserving the raw path bytes. diff-tree reads only the object
-// database, so the index and working tree are never consulted; renames are off,
-// so a rename arrives as a delete plus an add.
-func dirtyDeltaEntries(ctx context.Context, repo, from, to string) ([]dirtyDelta, error) {
-	out, err := landGitOut(ctx, repo, nil, "diff-tree", "-r", "-z", "--no-renames", from, to)
+// ReadOnlyDiffTracked returns the tracked diff of worktree against base without
+// writing a single byte into the repository's object database. The normal case
+// — base resolvable in the worktree's own object database — is a plain
+// DiffTracked. When `git gc --prune=now` has taken an unreferenced snapshot
+// commit, the run's pack is unpacked into a temporary object directory exposed
+// as an alternate, so the diff reads the snapshot without restoring it into
+// <repo>/.git/objects. A missing or unreadable pack fails closed.
+func ReadOnlyDiffTracked(ctx context.Context, worktree, base, packPath string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if CommitPresent(ctx, worktree, base) {
+		return DiffTracked(ctx, worktree, base)
+	}
+	objDir, cleanup, err := unpackInto(ctx, worktree, packPath)
 	if err != nil {
-		return nil, fmt.Errorf("checkout %s: %w", repo, err)
+		return nil, err
 	}
-	fields := strings.Split(out, "\x00")
-	var entries []dirtyDelta
-	for i := 0; i+1 < len(fields); i += 2 {
-		meta, p := fields[i], fields[i+1]
-		if p == "" {
-			continue
-		}
-		// ":<srcmode> <dstmode> <srcoid> <dstoid> <status>"
-		parts := strings.Split(strings.TrimPrefix(meta, ":"), " ")
-		if len(parts) != 5 {
-			return nil, fmt.Errorf("checkout %s: unexpected diff entry %q", repo, meta)
-		}
-		entries = append(entries, dirtyDelta{status: parts[4], mode: parts[1], oid: parts[3], path: p})
-	}
-	return entries, nil
-}
-
-// deltaPathCollides reports whether p equals any listed path or is a file or
-// directory ancestor of one (in either direction): the exact-or-prefix test a
-// landing collision must use, so a path can never replace a directory of
-// another path or nest inside a file.
-func deltaPathCollides(list []string, p string) bool {
-	for _, q := range list {
-		if q == p || strings.HasPrefix(p, q+"/") || strings.HasPrefix(q, p+"/") {
-			return true
-		}
-	}
-	return false
-}
-
-// CheckDirtyDeltaCollisions refuses a dirty-delta landing that would write over
-// a staged or ignored path. A staged path refuses outright — the landing must
-// never conflate the user's staged work with the packet's delta. An ignored
-// path refuses when the delta adds or modifies it. A non-ignored untracked
-// file the snapshot commit already captured is not in the delta at all, so it
-// never false-collides.
-func CheckDirtyDeltaCollisions(ctx context.Context, repo, snapshotCommit, finalTree string) error {
-	delta, err := dirtyDeltaEntries(ctx, repo, snapshotCommit, finalTree)
-	if err != nil {
-		return err
-	}
-	if len(delta) == 0 {
-		return nil
-	}
-	paths := make([]string, 0, len(delta))
-	for _, d := range delta {
-		paths = append(paths, d.path)
-	}
-	staged, err := StagedPaths(ctx, repo)
-	if err != nil {
-		return err
-	}
-	for _, p := range paths {
-		if deltaPathCollides(staged, p) {
-			return fmt.Errorf("cannot land onto staged path %q; unstage or commit staged changes first", p)
-		}
-	}
-	ignored, err := IgnoredPaths(ctx, repo)
-	if err != nil {
-		return err
-	}
-	var clashes []string
-	for _, d := range delta {
-		if d.status == "D" {
-			continue
-		}
-		if deltaPathCollides(ignored, d.path) {
-			clashes = append(clashes, d.path)
-		}
-	}
-	if len(clashes) > 0 {
-		return fmt.Errorf("target has ignored files landing would overwrite: %s", strings.Join(clashes, ", "))
-	}
-	return nil
-}
-
-// dirtyWrite is one validated delta write, held back until every path of the
-// landing has been checked.
-type dirtyWrite struct {
-	mode, oid, path, full string
-}
-
-// MaterializeDirtyDelta applies only the delta between the snapshot commit and
-// the final composed tree onto the working tree, leaving <repo>/.git/index
-// completely untouched so the user's staged work stays staged. Every path is
-// validated before the first byte is written: any traversal, absolute path,
-// .git segment, symlinked parent component inside repo or unsupported gitlink
-// entry refuses the whole landing with the working tree unchanged. Deletions
-// run first, then additions and modifications, so a delete that frees a file
-// at a directory path lands before the file written in its place.
-func MaterializeDirtyDelta(ctx context.Context, repo, snapshotCommit, finalTree string) error {
-	delta, err := dirtyDeltaEntries(ctx, repo, snapshotCommit, finalTree)
-	if err != nil {
-		return err
-	}
-	var deletes []string
-	var writes []dirtyWrite
-	for _, d := range delta {
-		full, err := safeDeltaPath(repo, d.path)
-		if err != nil {
-			return err
-		}
-		switch d.status {
-		case "D":
-			deletes = append(deletes, full)
-		case "A", "M", "T":
-			if d.mode == gitlinkMode {
-				return fmt.Errorf("checkout %s: gitlink entry %q cannot be materialized into a dirty checkout", repo, d.path)
-			}
-			writes = append(writes, dirtyWrite{mode: d.mode, oid: d.oid, path: d.path, full: full})
-		default:
-			return fmt.Errorf("checkout %s: unsupported delta status %q for %q", repo, d.status, d.path)
-		}
-	}
-	for _, full := range deletes {
-		if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("checkout %s: removing %s: %w", repo, full, err)
-		}
-		pruneEmptyParents(repo, full)
-	}
-	for _, w := range writes {
-		if err := applyDirtyWrite(ctx, repo, w); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// applyDirtyWrite writes one validated delta entry: a symlink's link text, or
-// a file's exact bytes at the mode its tree entry carries. An entry already at
-// the path (a symlink the user had, or a directory whose last entry the
-// deletions pass removed) is cleared first, so no write ever follows a symlink.
-func applyDirtyWrite(ctx context.Context, repo string, w dirtyWrite) error {
-	if err := os.MkdirAll(filepath.Dir(w.full), 0o755); err != nil {
-		return fmt.Errorf("checkout %s: creating parent of %s: %w", repo, w.path, err)
-	}
-	if err := os.Remove(w.full); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("checkout %s: clearing %s: %w", repo, w.path, err)
-	}
-	data, err := deltaBlob(ctx, repo, w.oid)
-	if err != nil {
-		return err
-	}
-	if w.mode == "120000" {
-		if err := os.Symlink(string(data), w.full); err != nil {
-			return fmt.Errorf("checkout %s: symlink %s: %w", repo, w.path, err)
-		}
-		return nil
-	}
-	perm := fs.FileMode(0o644)
-	if w.mode == "100755" {
-		perm = 0o755
-	}
-	if err := atomicfile.Write(w.full, data, perm); err != nil {
-		return fmt.Errorf("checkout %s: writing %s: %w", repo, w.path, err)
-	}
-	return nil
-}
-
-// deltaBlob reads one blob's exact bytes from repo's object database.
-func deltaBlob(ctx context.Context, repo, oid string) ([]byte, error) {
-	cmd := landGitCmd(ctx, repo, nil, "cat-file", "blob", oid)
-	var out, errBuf bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errBuf
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("checkout %s: git cat-file blob %s: %w: %s", repo, oid, err, strings.TrimSpace(errBuf.String()))
-	}
-	return out.Bytes(), nil
-}
-
-// pruneEmptyParents removes the parent directories a deletion left empty,
-// walking up to but never removing repo itself.
-func pruneEmptyParents(repo, full string) {
-	root := filepath.Clean(repo)
-	for dir := filepath.Dir(full); dir != root && strings.HasPrefix(dir, root+string(filepath.Separator)); dir = filepath.Dir(dir) {
-		if err := os.Remove(dir); err != nil {
-			return // not empty, or gone: nothing more to prune
-		}
-	}
-}
-
-// safeDeltaPath validates one delta path and returns its location inside repo:
-// relative, clean, no `..`, no `.git` segment, and no symlinked or non-directory
-// parent component below repo (the repo path itself may be a symlink).
-func safeDeltaPath(repo, p string) (string, error) {
-	bad := func(why string) (string, error) {
-		return "", fmt.Errorf("checkout %s: refusing delta path %q: %s", repo, p, why)
-	}
-	if p == "" {
-		return bad("empty path")
-	}
-	if p != filepath.ToSlash(p) || strings.HasPrefix(p, "/") {
-		return bad("not a relative slash path")
-	}
-	if path.Clean(p) != p {
-		return bad("not a clean path")
-	}
-	for _, seg := range strings.Split(p, "/") {
-		if seg == ".." || seg == "." || seg == "" {
-			return bad("path traversal")
-		}
-		if seg == ".git" {
-			return bad("names .git")
-		}
-	}
-	root := filepath.Clean(repo)
-	full := filepath.Join(root, filepath.FromSlash(p))
-	if dir := filepath.Dir(p); dir != "." {
-		// Lstat every parent component from repo down: a symlinked parent
-		// would let the write escape the checkout. A component that does not
-		// exist yet is fine: it is created below, inside a validated parent.
-		cur := root
-		for _, seg := range strings.Split(dir, "/") {
-			cur = filepath.Join(cur, seg)
-			fi, err := os.Lstat(cur)
-			if err != nil {
-				if os.IsNotExist(err) {
-					break
-				}
-				return bad(fmt.Sprintf("inspecting parent %s: %v", seg, err))
-			}
-			if fi.Mode()&os.ModeSymlink != 0 {
-				return bad("parent directory is a symlink")
-			}
-			if !fi.IsDir() {
-				return bad("parent path is not a directory")
-			}
-		}
-	}
-	return full, nil
+	defer cleanup()
+	return diffTracked(ctx, worktree, base, []string{"GIT_ALTERNATE_OBJECT_DIRECTORIES=" + objDir})
 }

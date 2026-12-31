@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Shaance/drover/internal/checkout"
 	"github.com/Shaance/drover/internal/herdertest"
@@ -97,12 +98,11 @@ func TestFromDirtyRun(t *testing.T) {
 		t.Fatal("no direct dispatch reached the stub herder")
 	}
 
-	// `git gc --prune=now` takes the unreferenced snapshot commit; every later
-	// reader restores it from the run's own pack.
-	git(t, e.repo, "gc", "--prune=now", "--quiet")
-	if _, err := gitTry(t, e.repo, "cat-file", "-e", snap+"^{commit}"); err == nil {
-		t.Log("note: gc kept the snapshot loose object; resume still verifies it")
-	}
+	// `git gc --prune=now` takes the unreferenced snapshot commit once no
+	// worktree holds it; the gc helper asserts the commit is really gone
+	// BEFORE resume runs, so a resume that later finds it has proved it
+	// restored it from the run's own pack.
+	gcPrunesSnapshot(t, e.repo, snap)
 	if _, stderr, code := e.run("resume", runID); code != 0 {
 		t.Fatalf("resume after gc exit %d\n%s", code, stderr)
 	}
@@ -114,19 +114,31 @@ func TestFromDirtyRun(t *testing.T) {
 	}
 
 	// The landing survives another gc and applies only the packet delta.
-	git(t, e.repo, "gc", "--prune=now", "--quiet")
-	indexBefore := readIndexBytes(t, e.repo)
+	gcPrunesSnapshot(t, e.repo, snap)
 	treeBefore, err := checkout.IndexTree(context.Background(), e.repo)
 	if err != nil {
 		t.Fatal(err)
 	}
-	indexBefore = readIndexBytes(t, e.repo)
+	indexBefore, mtimeBefore := readIndexBytes(t, e.repo), indexMtime(t, e.repo)
+	// A --dry-run plans the landing without touching the checkout at all.
+	if _, stderr, code := e.run("land", runID, "--dry-run"); code != 0 {
+		t.Fatalf("land --dry-run exit %d\n%s", code, stderr)
+	}
+	if got := readIndexBytes(t, e.repo); got != indexBefore {
+		t.Error("land --dry-run rewrote .git/index bytes")
+	}
+	if got := indexMtime(t, e.repo); !got.Equal(mtimeBefore) {
+		t.Errorf("land --dry-run changed .git/index mtime: %v -> %v", mtimeBefore, got)
+	}
 	_, stderr, code = e.run("land", runID)
 	if code != 0 {
 		t.Fatalf("land exit %d\n%s", code, stderr)
 	}
 	if got := readIndexBytes(t, e.repo); got != indexBefore {
 		t.Error("land rewrote the index")
+	}
+	if got := indexMtime(t, e.repo); !got.Equal(mtimeBefore) {
+		t.Errorf("land changed .git/index mtime: %v -> %v", mtimeBefore, got)
 	}
 	if got, err := checkout.IndexTree(context.Background(), e.repo); err != nil || got != treeBefore {
 		t.Errorf("IndexTree = %s want %s, err %v", got, treeBefore, err)
@@ -244,8 +256,14 @@ func TestFromDirtyCleanCheckoutStaysClean(t *testing.T) {
 
 	e := newCLIEnv(t, fromDirtyRules())
 	script := e.writeScript("impl.star", fromDirtyImplementScript)
+	objectsBefore := countObjects(t, e.repo)
 	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:v1", "--from-dirty"); code != 0 {
 		t.Fatalf("run --from-dirty exit %d\n%s", code, stderr)
+	}
+	// Only the herder worktree's own objects may appear: the clean snapshot
+	// writes no commit, tree or blob of its own.
+	if after := countObjects(t, e.repo); after != objectsBefore {
+		t.Errorf("clean --from-dirty changed the object count: %d -> %d", objectsBefore, after)
 	}
 	m := e.readMeta(t, e.runDir())
 	if _, ok := m["base_commit"]; ok {
@@ -344,4 +362,169 @@ func readIndexBytes(t *testing.T, repo string) string {
 		t.Fatal(err)
 	}
 	return string(data)
+}
+
+// indexMtime returns the repo index file's modification time: a write-tree
+// against the live index refreshes its cache-tree extension, moving mtime even
+// when the bytes happen to come out the same.
+func indexMtime(t *testing.T, repo string) time.Time {
+	t.Helper()
+	st, err := os.Stat(filepath.Join(repo, ".git", "index"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st.ModTime()
+}
+
+// gcPrunesSnapshot runs `git gc --prune=now` in repo and fails unless the
+// snapshot commit is really unreachable afterwards: a test that then finds the
+// commit back has proved a restore, never an intact loose object.
+//
+// A registered worktree whose HEAD is the snapshot pins it alive, so the
+// worktree registrations are set aside for the gc and put back after: this is
+// the state of a repo where herder has cleaned up after its run, while the
+// worktree directories stay on disk for `drover land`'s packet preflight.
+func gcPrunesSnapshot(t *testing.T, repo, snap string) {
+	t.Helper()
+	registrations := filepath.Join(repo, ".git", "worktrees")
+	hidden := filepath.Join(repo, ".git", "worktrees.away")
+	moved := false
+	if _, err := os.Stat(registrations); err == nil {
+		if err := os.Rename(registrations, hidden); err != nil {
+			t.Fatal(err)
+		}
+		moved = true
+	}
+	git(t, repo, "gc", "--prune=now", "--quiet")
+	if moved {
+		if err := os.Rename(hidden, registrations); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, err := gitTry(t, repo, "cat-file", "-e", snap+"^{commit}"); err == nil {
+		t.Fatalf("git gc --prune=now kept the snapshot commit (cat-file says %q)", out)
+	}
+}
+
+// TestFromDirtyDiffAfterGCRedReadOnly is the C17 regression: `drover logs
+// --diff` and the web diff view read a snapshot commit `git gc --prune=now`
+// took straight from the run's pack, through a scratch object directory, so
+// the repository's own object database gains nothing — the inspection stays
+// read-only.
+func TestFromDirtyDiffAfterGCReadOnly(t *testing.T) {
+	t.Parallel()
+
+	// The packet edits a TRACKED file, so the tracked diff is non-empty and
+	// really reads the snapshot commit the gc took.
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "dispatch", CreateRun: true, SetState: "finished",
+			WorktreeEdits: []herdertest.FileEdit{{Path: "file.txt", Content: "packet edit\n"}}},
+		{Cmd: "wait"},
+		{Cmd: "verify"},
+	}})
+	makeDirty(t, e)
+	script := e.writeScript("impl.star", `def main():
+    return implement("edit file", model="m", paths=["file.txt"], checks=["test -f file.txt"], label="p1")
+`)
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:v1", "--from-dirty"); code != 0 {
+		t.Fatalf("run --from-dirty exit %d\n%s", code, stderr)
+	}
+	runID := e.runs()[0]
+	runDir := e.runDir()
+	m, err := readMeta(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := m.BaseCommit
+	if snap == "" || snap == m.Pin.Head {
+		t.Fatalf("base_commit = %q, want a snapshot commit", snap)
+	}
+	gcPrunesSnapshot(t, e.repo, snap)
+	objectsBefore := countObjects(t, e.repo)
+
+	stdout, stderr, code := e.run("logs", runID, "--call", "p1", "--diff")
+	if code != 0 {
+		t.Fatalf("logs --diff exit %d\n%s", code, stderr)
+	}
+	if !strings.Contains(stdout, "+packet edit") {
+		t.Errorf("logs --diff stdout missing the packet delta:\n%s", stdout)
+	}
+	srv := webTestServer(t, e)
+	if code, _, body := webGet(t, srv, "/api/runs/"+runID+"/calls/main%2Fimplement0/diff"); code != 200 {
+		t.Fatalf("web diff: status %d\n%s", code, body)
+	} else {
+		var d diffResponse
+		if err := json.Unmarshal(body, &d); err != nil {
+			t.Fatalf("decode: %v\n%s", err, body)
+		}
+		if d.BaseHead != snap {
+			t.Errorf("base_head = %q, want the snapshot commit %s", d.BaseHead, snap)
+		}
+		if !strings.Contains(d.TrackedDiff, "+packet edit") {
+			t.Errorf("tracked_diff missing the packet delta:\n%s", d.TrackedDiff)
+		}
+	}
+	if after := countObjects(t, e.repo); after != objectsBefore {
+		t.Errorf("read-only diff views wrote %d object(s) into .git/objects", after-objectsBefore)
+	}
+	if _, err := gitTry(t, e.repo, "cat-file", "-e", snap+"^{commit}"); err == nil {
+		t.Error("a read-only diff view restored the snapshot commit into .git/objects")
+	}
+}
+
+// countObjects counts the repository's loose objects plus packfiles: the
+// oracle for "this command wrote no object".
+func countObjects(t *testing.T, repo string) int {
+	t.Helper()
+	ents, err := os.ReadDir(filepath.Join(repo, ".git", "objects"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, ent := range ents {
+		if !ent.IsDir() || len(ent.Name()) != 2 {
+			continue
+		}
+		objs, err := os.ReadDir(filepath.Join(repo, ".git", "objects", ent.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		n += len(objs)
+	}
+	packs, err := os.ReadDir(filepath.Join(repo, ".git", "objects", "pack"))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	for _, ent := range packs {
+		if strings.HasSuffix(ent.Name(), ".pack") {
+			n++
+		}
+	}
+	return n
+}
+
+// TestFromDirtyLandRefusesUntrackedModeDrift: the run's pin hashes an untracked
+// file's content but not its mode, so flipping an untracked file's exec bit
+// after the run would slip past the pin. The landing re-snapshots the whole
+// working tree and refuses when it no longer equals the snapshot tree.
+func TestFromDirtyLandRefusesUntrackedModeDrift(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, fromDirtyRules())
+	makeDirty(t, e)
+	script := e.writeScript("impl.star", fromDirtyImplementScript)
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:v1", "--from-dirty"); code != 0 {
+		t.Fatalf("run --from-dirty exit %d\n%s", code, stderr)
+	}
+	untracked := filepath.Join(e.repo, "untracked.txt")
+	if err := os.Chmod(untracked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, code := e.run("land", e.runs()[0])
+	if code != 1 || !strings.Contains(stderr, "checkout changed") {
+		t.Fatalf("land exit %d stderr %q, want exit 1 naming the changed checkout", code, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(e.repo, "a", "one.txt")); !os.IsNotExist(err) {
+		t.Errorf("refused landing wrote a/one.txt: %v", err)
+	}
 }
