@@ -45,6 +45,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdLogs(args[1:], stdout, stderr)
 	case "land":
 		return cmdLand(args[1:], stdout, stderr)
+	case "reverify":
+		return cmdReverify(args[1:], stdout, stderr)
 	case "limits":
 		return cmdLimits(args[1:], stdout, stderr)
 	case "routes":

@@ -9,10 +9,12 @@
 
 # check_path mirrors the engine's checkRelPath exactly so an invalid path
 # fails before any launch: relative, no leading slash, no glob metacharacter,
-# and no empty, "." or ".." segment. A single trailing "/" on a directory
-# path is allowed (the engine normalizes it away); a doubled one still
-# leaves an empty segment. `source` names the calling workflow in error
-# messages; `pid` names the packet/arm/case the path belongs to.
+# and no empty, "." or ".." segment. A bare ".git" segment is refused too, so
+# a path prefix can never authorize a write into git metadata. A single
+# trailing "/" on a directory path is allowed (the engine normalizes it
+# away); a doubled one still leaves an empty segment. `source` names the
+# calling workflow in error messages; `pid` names the packet/arm/case the
+# path belongs to.
 def check_path(source, pid, p):
     if not p:
         fail(source + ": " + pid + " has an empty path")
@@ -25,6 +27,8 @@ def check_path(source, pid, p):
     for seg in q.split("/"):
         if seg == "" or seg == "." or seg == "..":
             fail(source + ": " + pid + " path " + p + " has a bad segment " + seg)
+        if seg == ".git":
+            fail(source + ": " + pid + " path " + p + " addresses git metadata (.git); refusing")
 
 # check_name keeps ids and labels out of artifact paths and call labels:
 # filepath.Join cleans "/", "\\", ".." and NUL away, so distinct raw names

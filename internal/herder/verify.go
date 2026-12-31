@@ -399,33 +399,9 @@ func (b *Backend) verifyDirect(ctx context.Context, call engine.DirectCall, laun
 // 0.14.0 fallback (changed == nil) leave TreeOID empty so drover land fails
 // closed and runs fresh combined verification.
 func (b *Backend) settleVerified(ctx context.Context, call engine.DirectCall, runID, worktree, text string, v verification, usage *engine.Usage, changed *[]string) (engine.DirectOutcome, error) {
-	receipt := receiptOf(v)
-	if changed != nil {
-		receipt.ChangedFiles = *changed
-		// The explicit out_of_scope list exists only when a fresh
-		// authoritative herder changed_files proves the scope row failed:
-		// a historical or 0.14.0 receipt leaves it nil.
-		if !receipt.ScopeOK {
-			receipt.OutOfScope = outOfScopeFiles(receipt.ChangedFiles, call.Direct.Paths())
-		}
-	} else {
-		local, err := checkout.ChangedFiles(ctx, worktree, call.Direct.BaseSHA())
-		if err != nil {
-			return engine.DirectOutcome{}, err
-		}
-		receipt.ChangedFiles = local
-	}
-	if changed != nil && v.Verdict == "pass" && receipt.ScopeOK && worktree != "" && len(receipt.ChangedFiles) > 0 {
-		live, err := checkout.LandChangedFiles(ctx, worktree, call.Direct.BaseSHA())
-		expected := slices.Clone(receipt.ChangedFiles)
-		slices.Sort(expected)
-		if err == nil && slices.Equal(live, expected) {
-			if tree, _, err := checkout.Snapshot(ctx, checkout.LandPacket{
-				ID: runID, Worktree: worktree, BaseSHA: call.Direct.BaseSHA(), ChangedFiles: receipt.ChangedFiles,
-			}); err == nil {
-				receipt.TreeOID = tree
-			}
-		}
+	receipt, err := verifiedReceipt(ctx, call.Direct, runID, worktree, v, changed)
+	if err != nil {
+		return engine.DirectOutcome{}, err
 	}
 	if err := b.checkPin(ctx); err != nil {
 		return engine.DirectOutcome{}, fmt.Errorf("checkout pin: %w", err)
@@ -439,6 +415,262 @@ func (b *Backend) settleVerified(ctx context.Context, call engine.DirectCall, ru
 	// delta brief only; it is never persisted in journal.jsonl.
 	out.RepairOutput = directRepairOutput(v)
 	return out, nil
+}
+
+// verifiedReceipt builds the engine receipt for one stored verification of
+// spec's worktree. changed_files prefers the verify reply's top-level
+// data.changed_files (Herder PR A) when present, an explicit empty list
+// included, and falls back to the read-only local checkout computation on
+// Herder 0.14.0. out_of_scope exists only when a fresh authoritative
+// changed_files proves the scope row failed: a historical or 0.14.0 receipt
+// leaves it nil. TreeOID is minted ONLY on a fresh verification pass where
+// the reply carried authoritative changed_files (changed != nil) AND the
+// post-verify live LandChangedFiles still matches the verified set, catching
+// any out-of-scope file a check generated. Reattached historical
+// verifications and the Herder 0.14.0 fallback (changed == nil) leave TreeOID
+// empty so drover land fails closed and runs fresh combined verification.
+//
+// Shared by settleVerified (which then checks the main-checkout pin) and
+// Reverify (which never does, because post-run recovery may run after other
+// packets landed onto the repo), so the receipt rules live in one place.
+func verifiedReceipt(ctx context.Context, spec engine.DirectSpec, runID, worktree string, v verification, changed *[]string) (engine.VerifyReceipt, error) {
+	receipt := receiptOf(v)
+	if changed != nil {
+		receipt.ChangedFiles = *changed
+		if !receipt.ScopeOK {
+			receipt.OutOfScope = outOfScopeFiles(receipt.ChangedFiles, spec.Paths())
+		}
+	} else {
+		local, err := checkout.ChangedFiles(ctx, worktree, spec.BaseSHA())
+		if err != nil {
+			return engine.VerifyReceipt{}, err
+		}
+		receipt.ChangedFiles = local
+	}
+	if changed != nil && v.Verdict == "pass" && receipt.ScopeOK && worktree != "" && len(receipt.ChangedFiles) > 0 {
+		live, err := checkout.LandChangedFiles(ctx, worktree, spec.BaseSHA())
+		expected := slices.Clone(receipt.ChangedFiles)
+		slices.Sort(expected)
+		if err == nil && slices.Equal(live, expected) {
+			if tree, _, err := checkout.Snapshot(ctx, checkout.LandPacket{
+				ID: runID, Worktree: worktree, BaseSHA: spec.BaseSHA(), ChangedFiles: receipt.ChangedFiles,
+			}); err == nil {
+				receipt.TreeOID = tree
+			}
+		}
+	}
+	return receipt, nil
+}
+
+// checkWorktreePath fails closed unless wt is the absolute path of an
+// existing, real directory that is a managed herder worktree: herder verify
+// runs checks inside it, so the post-run target must be a real worktree the
+// operator can inspect and never a symlink (whose resolution could redirect a
+// verification, and whose checks, into the source checkout or anywhere else).
+//
+// The final component is checked with Lstat — a symlink there is refused even
+// when it points at a directory — and the resolved path is then compared
+// against the configured source repo: verifying inside the source checkout is
+// never legitimate. When the configured state directory has the herder layout
+// the resolved path must also sit under <stateDir>/worktrees, so a path
+// outside the managed root cannot be reached through an intermediate symlink.
+func (b *Backend) checkWorktreePath(wt string) error {
+	if wt == "" {
+		return fmt.Errorf("run records no worktree path; refusing (fail closed)")
+	}
+	if !filepath.IsAbs(wt) {
+		return fmt.Errorf("worktree path %q is not absolute; refusing (fail closed)", wt)
+	}
+	fi, err := os.Lstat(wt)
+	if err != nil {
+		return fmt.Errorf("worktree %s: %w", wt, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("worktree %s is a symlink; refusing (fail closed)", wt)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("worktree %s is not a directory", wt)
+	}
+	evalWT, err := filepath.EvalSymlinks(wt)
+	if err != nil {
+		return fmt.Errorf("worktree %s: %w", wt, err)
+	}
+	evalRepo, err := filepath.EvalSymlinks(b.cfg.Repo)
+	if err != nil {
+		return fmt.Errorf("source repo %s: %w", b.cfg.Repo, err)
+	}
+	if evalWT == evalRepo {
+		return fmt.Errorf("worktree %s resolves to the source checkout %s; refusing to verify inside it (fail closed)", wt, evalRepo)
+	}
+	if b.cfg.StateDir != "" {
+		evalState, err := filepath.EvalSymlinks(b.cfg.StateDir)
+		if err != nil {
+			return fmt.Errorf("herder state dir %s: %w", b.cfg.StateDir, err)
+		}
+		root := filepath.Join(evalState, "worktrees")
+		// The managed root itself is no worktree: a path must be a strict
+		// child directory of <stateDir>/worktrees.
+		if rel, err := filepath.Rel(root, evalWT); err != nil || rel == "." || rel == ".." ||
+			strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("worktree %s is outside the managed worktree root %s; refusing (fail closed)", evalWT, root)
+		}
+	}
+	return nil
+}
+
+// Reverify runs a fresh post-run herder verify against an inactive, terminal
+// managed-worktree run (e.g. a verify_failed or stopped/failed packet),
+// returning the confirmed worktree path, fresh VerifyReceipt (with TreeOID
+// when passing and authoritative changed_files match live LandChangedFiles),
+// and whether the verification passed. It never checks the main-checkout pin
+// (post-run recovery may run after other packets landed onto the repo), and
+// fails closed if the worker is still live, if the run's source repo or
+// worktree disagrees, or if herder returns a mismatched check list.
+func (b *Backend) Reverify(ctx context.Context, runID string, spec engine.DirectSpec) (worktree string, receipt engine.VerifyReceipt, passed bool, err error) {
+	// The verify semaphore serializes herder verify behind the verify cap;
+	// no other lock is taken here, so it cannot deadlock.
+	select {
+	case b.verifySem <- struct{}{}:
+		defer func() { <-b.verifySem }()
+	case <-ctx.Done():
+		return "", engine.VerifyReceipt{}, false, ctx.Err()
+	}
+	var st directStatusData
+	if err := b.observe(ctx, opStatus, runID, &st); err != nil {
+		return "", engine.VerifyReceipt{}, false, err
+	}
+	if st.Outcome == "not_found" || st.Run.ID == "" {
+		return "", engine.VerifyReceipt{}, false, fmt.Errorf("herder status %s: no run in the reply; cannot reverify", runID)
+	}
+	if err := b.checkSourceRepo(st.Run.SourceRepo); err != nil {
+		return "", engine.VerifyReceipt{}, false, err
+	}
+	// A live or unresolved worker may still mutate its worktree: only a
+	// terminal inactive run may be re-verified post-run.
+	switch state := st.Observation.State; state {
+	case "finished", "stopped", "failed":
+	default:
+		return "", engine.VerifyReceipt{}, false, fmt.Errorf("herder run %s is %q; reverify requires a terminal inactive run (finished, stopped or failed)", runID, state)
+	}
+	if !st.Run.WorktreeManaged || st.Run.Repo == "" {
+		return "", engine.VerifyReceipt{}, false, fmt.Errorf("herder run %s records no managed worktree; cannot reverify", runID)
+	}
+	worktree = st.Run.Repo
+	if err := b.checkWorktreePath(worktree); err != nil {
+		return "", engine.VerifyReceipt{}, false, fmt.Errorf("herder run %s: %w", runID, err)
+	}
+	turn := st.Run.Attempt
+	if turn < 1 {
+		return "", engine.VerifyReceipt{}, false, fmt.Errorf("herder run %s records attempt %d; cannot reverify", runID, turn)
+	}
+	prevCount := len(st.Run.Verifications)
+	verifyArgs := []string{runID}
+	for _, p := range spec.Paths() {
+		verifyArgs = append(verifyArgs, "--path", p)
+	}
+	for _, c := range spec.Checks() {
+		verifyArgs = append(verifyArgs, "--check", c)
+	}
+	for _, g := range spec.IgnoreGlobs() {
+		verifyArgs = append(verifyArgs, "--ignore-glob", g)
+	}
+	// NO --timeout flag, exactly like verifyDirect: runVerifyProcess already
+	// bounds the verify by b.verifyDeadline() and kills its process group, so
+	// a second herder-side timeout only duplicates that bound.
+	// NO --repo flag, exactly like verifyDirect: herder verify's --repo
+	// declares requires = "accept_with", so the reply's data.run.source_repo
+	// is the real guard and runVerifyProcess bounds the deadline.
+	// Bound the worktree content BEFORE herder verify runs: the receipt's
+	// TreeOID is minted from the post-verify live worktree, so without a
+	// pre-verify snapshot a check command that edits an already-changed file
+	// would certify bytes no check ever saw.
+	preFiles, lerr := checkout.LandChangedFiles(ctx, worktree, spec.BaseSHA())
+	if lerr != nil {
+		return "", engine.VerifyReceipt{}, false, lerr
+	}
+	preTree := ""
+	if len(preFiles) > 0 {
+		tree, _, serr := checkout.Snapshot(ctx, checkout.LandPacket{
+			ID: runID, Worktree: worktree, BaseSHA: spec.BaseSHA(), ChangedFiles: preFiles,
+		})
+		if serr != nil {
+			return "", engine.VerifyReceipt{}, false, serr
+		}
+		preTree = tree
+	}
+	recordPath := filepath.Join(VerifyPGIDDir(b.cfg.RunDir), fmt.Sprintf("reverify-%s-t%d.json", key16(runID), turn))
+	out, verr := b.runVerifyProcess(ctx, recordPath, runID, verifyArgs...)
+	if errors.Is(verr, errVerifyTimeout) {
+		return "", engine.VerifyReceipt{}, false, fmt.Errorf("herder verify %s exceeded the %s verify deadline", runID, b.verifyDeadline())
+	}
+	if verr != nil && !errors.Is(verr, errVerifyExit) {
+		return "", engine.VerifyReceipt{}, false, verr
+	}
+	env, perr := parseEnvelope(out)
+	if perr != nil {
+		return "", engine.VerifyReceipt{}, false, fmt.Errorf("herder verify %s: %w", runID, perr)
+	}
+	var reply runReply
+	if derr := observerData(env, verr, "verify", runID, &reply); derr != nil {
+		return "", engine.VerifyReceipt{}, false, derr
+	}
+	msg := reply.Message
+	if msg == "" {
+		msg = env.Error
+	}
+	if err := b.checkDirectRun(opVerify, runID, "", turn, reply.Run, msg); err != nil {
+		return "", engine.VerifyReceipt{}, false, err
+	}
+	// The verify reply must still name the same worktree the status reply did
+	// (an absent repo field on an older herder leaves the status path's own
+	// check as the guard).
+	if reply.Run.Repo != "" && reply.Run.Repo != worktree {
+		return "", engine.VerifyReceipt{}, false, fmt.Errorf("herder verify %s names worktree %s, want %s; refusing (fail closed)", runID, reply.Run.Repo, worktree)
+	}
+	// Herder PR A carries the fresh verification as top-level
+	// data.verification; prefer it. Herder 0.14.0 omits it and the newly
+	// appended entry answers.
+	var v verification
+	if reply.Verification != nil {
+		v = *reply.Verification
+	} else {
+		if len(reply.Run.Verifications) <= prevCount {
+			return "", engine.VerifyReceipt{}, false, fmt.Errorf("herder verify %s appended no fresh verification (have %d, want more than %d); cannot reverify",
+				runID, len(reply.Run.Verifications), prevCount)
+		}
+		v = reply.Run.Verifications[len(reply.Run.Verifications)-1]
+	}
+	if v.Attempt != turn {
+		return "", engine.VerifyReceipt{}, false, fmt.Errorf("herder verify %s recorded attempt %d, want this run's attempt %d; cannot reverify", runID, v.Attempt, turn)
+	}
+	if !checksMatch(v, spec.Checks()) {
+		return "", engine.VerifyReceipt{}, false, fmt.Errorf("herder verify %s recorded different check commands than requested; cannot reverify", runID)
+	}
+	receipt, rerr := verifiedReceipt(ctx, spec, runID, worktree, v, reply.ChangedFiles)
+	if rerr != nil {
+		return "", engine.VerifyReceipt{}, false, rerr
+	}
+	// A passing, in-scope verify over non-empty changes must bind the exact
+	// verified content: without an authoritative changed_files list the live
+	// worktree cannot be proven to match what herder verified, so fail closed
+	// rather than hand drover land an unbound receipt.
+	if v.Verdict == "pass" && receipt.ScopeOK && len(receipt.ChangedFiles) > 0 && receipt.TreeOID == "" {
+		return "", engine.VerifyReceipt{}, false, fmt.Errorf("herder verify %s passed with %d changed file(s) but authoritative post-verify tree verification could not be established (herder returned no authoritative changed_files, or live worktree files drifted after verify); refusing",
+			runID, len(receipt.ChangedFiles))
+	}
+	// A check command must not change what is being certified: the verified
+	// file set must be exactly the set the worktree held before herder verify
+	// ran (including when a check removes every previously changed file), and
+	// the minted TreeOID must match preTree. Any difference means a check
+	// mutated the deliverable mid-verify, so refuse to certify those bytes.
+	if v.Verdict == "pass" && receipt.ScopeOK {
+		expected := slices.Clone(receipt.ChangedFiles)
+		slices.Sort(expected)
+		if !slices.Equal(preFiles, expected) || receipt.TreeOID != preTree {
+			return "", engine.VerifyReceipt{}, false, fmt.Errorf("herder verify %s: worktree content changed while herder verify ran; refusing to certify modified bytes", runID)
+		}
+	}
+	return worktree, receipt, v.Verdict == "pass" && receipt.ScopeOK, nil
 }
 
 // checkSourceRepo fails closed unless the source repo herder recorded is the

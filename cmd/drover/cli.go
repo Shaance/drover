@@ -117,6 +117,15 @@ type webCLI struct {
 	NoOpen bool   `name:"no-open" help:"Do not open the dashboard in a browser."`
 }
 
+type reverifyCLI struct {
+	Run            string   `arg:"" help:"Run ID."`
+	Packet         string   `name:"packet" help:"Packet id or path to re-verify (required)."`
+	AddPath        []string `name:"add-path" sep:"none" help:"Extra allowed path prefix for the re-verify (repeatable)."`
+	Check          []string `name:"check" sep:"none" help:"Override verify check command (repeatable)."`
+	VerifyDeadline string   `name:"verify-deadline" help:"Bounds the herder verify (default: run's verify_deadline)."`
+	JSON           bool     `name:"json" help:"JSON output."`
+}
+
 type landCLI struct {
 	Run          string   `arg:"" help:"Run ID."`
 	Packet       []string `name:"packet" sep:"none" help:"Packet ID (repeatable)."`
@@ -146,6 +155,7 @@ type cliRoot struct {
 	Result    resultCLI    `cmd:"" name:"result" help:"Print a finished run's result."`
 	Logs      logsCLI      `cmd:"" name:"logs" help:"Show a call's output."`
 	Land      landCLI      `cmd:"" name:"land" help:"Land verified packets."`
+	Reverify  reverifyCLI  `cmd:"" name:"reverify" help:"Re-run herder verify on a failed packet's worktree."`
 	Limits    limitsCLI    `cmd:"" name:"limits" help:"Show per-model concurrency limits and live slots."`
 	Routes    routesCLI    `cmd:"" name:"routes" help:"Show the resolved routing table (offline)."`
 	Rm        rmCLI        `cmd:"" name:"rm" help:"Remove finished run directories."`
