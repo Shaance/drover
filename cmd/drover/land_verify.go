@@ -342,15 +342,23 @@ func reconcilePending(ctx context.Context, m *meta, runDir string, landed []land
 // landing: the record and the composed tree stay necessary until a human
 // restores the files, and a working tree git cannot be read is refused the
 // same way.
+//
+// snapshot is a commit OID (the record's OldOID, or the run's base), while
+// SnapshotWorkingTree returns a tree OID: the commit's own tree has to be
+// resolved first, or the two can never compare equal.
 func dirtyLandingPartiallyApplied(ctx context.Context, m *meta, snapshot string) bool {
 	if err := checkout.Verify(ctx, m.Repo, m.Pin); err != nil {
+		return true
+	}
+	wantTree, err := checkout.TreeOID(ctx, m.Repo, snapshot)
+	if err != nil {
 		return true
 	}
 	live, err := checkout.SnapshotWorkingTree(ctx, m.Repo, m.Pin.Head)
 	if err != nil {
 		return true
 	}
-	return live != snapshot
+	return live != wantTree
 }
 
 func refOIDOrHead(ctx context.Context, repo, ref string) (string, error) {

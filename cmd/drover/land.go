@@ -249,9 +249,6 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 			return fail(stderr, 1, "land: combined verify: %v", err)
 		}
 	}
-	if err := revalidateLandTarget(ctx, m, target, origIndexTree, plan.finalTree); err != nil {
-		return fail(stderr, 1, "land: %v", err)
-	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	pendingPackets := make([]pendingPacket, len(todo))
 	for i, p := range todo {
@@ -261,11 +258,30 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	// commit, not against HEAD, so OldOID records the tree the delta started
 	// from and a later reconciliation recomputes the very same delta.
 	oldOID := target.Head
+	var prepared *checkout.PreparedDirtyDelta
 	if target.DirtyDelta {
 		oldOID = m.BaseCommit
 		if err := writePendingLandPack(ctx, m.Repo, runDir, oldOID, plan.finalCommit); err != nil {
 			return fail(stderr, 1, "land: %v", err)
 		}
+		// The delta is materialized into a scratch directory before the final
+		// revalidation below: the slow staging work is what verification
+		// opens the window for, so it has to finish BEFORE the proof that the
+		// checkout is still the snapshot it was computed from holds, not
+		// after. Nothing in the checkout is touched here; a refusal just
+		// drops the pack this attempt wrote.
+		prepared, err = checkout.PrepareDirtyDelta(ctx, m.Repo, target.Head, plan.finalTree)
+		if err != nil {
+			removePendingLandPack(runDir)
+			return fail(stderr, 1, "land: %v", err)
+		}
+		defer prepared.Close()
+	}
+	if err := revalidateLandTarget(ctx, m, target, origIndexTree, plan.finalTree); err != nil {
+		if target.DirtyDelta {
+			removePendingLandPack(runDir)
+		}
+		return fail(stderr, 1, "land: %v", err)
 	}
 	pending := landedRecord{Status: "pending", TargetRef: target.Ref, OldOID: oldOID, PlannedCommit: plan.finalCommit,
 		PendingPackets: pendingPackets, CommitMode: target.CommitMode, LandedAt: now, TreeOID: plan.finalTree,
@@ -276,7 +292,12 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	o.progressf("updating %s...", target.Ref)
 	switch {
 	case target.DirtyDelta:
-		err = checkout.MaterializeDirtyDelta(ctx, m.Repo, target.Head, plan.finalTree)
+		// revalidateLandTarget has just proved the pin, an unchanged index
+		// tree and an unchanged working-tree snapshot, and re-checked the
+		// dirty-delta collisions — the paths PrepareDirtyDelta validated
+		// (including whether a directory is replaceable) are still the ones
+		// on disk.
+		err = prepared.Apply()
 	case !target.CommitMode:
 		err = checkout.MaterializeUncommitted(ctx, m.Repo, target.Head, plan.finalTree)
 	case !target.Current:

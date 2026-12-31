@@ -409,6 +409,76 @@ func TestFromDirtyReconcilePending(t *testing.T) {
 	}
 }
 
+// TestFromDirtyReconcilePendingStaleDropped is the C1/C2/C3 regression: a
+// pending dirty record left behind by a crash BEFORE the landing mutated
+// anything — the checkout is still exactly its pin, and still the snapshot tree
+// the delta starts from — is stale and must be dropped cleanly, freeing the run
+// to land. The comparison it depends on is between two OIDs of the same kind:
+// SnapshotWorkingTree returns a TREE, while the record carries the snapshot
+// COMMIT, so a comparison that never resolves `snapshot^{tree}` reads a
+// perfectly untouched checkout as partially applied and fails closed forever.
+func TestFromDirtyReconcilePendingStaleDropped(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, fromDirtyRules())
+	makeDirty(t, e)
+	script := e.writeScript("impl.star", fromDirtyImplementScript)
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:v1", "--from-dirty"); code != 0 {
+		t.Fatalf("run --from-dirty exit %d\n%s", code, stderr)
+	}
+	runDir := e.runDir()
+	runID := e.runs()[0]
+	m, err := readMeta(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := ensureSnapshotCommit(ctx, m, runDir); err != nil {
+		t.Fatal(err)
+	}
+	// The composed tree the crashed landing never got to apply. The pack
+	// beside the run holds it, exactly as a crash between the pack write and
+	// the first mutation leaves it.
+	composed := composedTree(t, e.repo, m.BaseCommit, map[string]string{"a/one.txt": "packet\n"})
+	planned, err := checkout.CommitTreeDeterministic(ctx, e.repo, composed, []string{m.BaseCommit}, "drover: land tmp p1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writePendingLandPack(ctx, m.Repo, runDir, m.BaseCommit, planned); err != nil {
+		t.Fatal(err)
+	}
+	recs := []landedRecord{{
+		Status: "pending", TargetRef: "HEAD", OldOID: m.BaseCommit, PlannedCommit: planned, TreeOID: composed,
+		DirtyDelta: true, LandedAt: "2026-01-01T00:00:00Z",
+		PendingPackets: []pendingPacket{{PacketID: "p1", CallPath: "main/implement-p1", HerderRunID: "herder-p1"}},
+	}}
+	if err := writeLanded(runDir, recs); err != nil {
+		t.Fatal(err)
+	}
+	// The checkout is untouched, so its working tree IS the snapshot tree the
+	// delta starts from: the one state in which dropping the record is safe.
+	out, err := reconcilePending(ctx, m, runDir, recs, false, &strings.Builder{})
+	if err != nil {
+		t.Fatalf("reconcilePending refused an untouched checkout: %v", err)
+	}
+	if len(out) != 0 {
+		t.Errorf("reconciled records = %+v, want the stale pending record dropped", out)
+	}
+	if got := readLandedFile(t, e, runID); len(got) != 0 {
+		t.Errorf("landed.json = %+v, want it emptied of the dropped record", got)
+	}
+	if _, err := os.Stat(pendingLandPackPath(runDir)); !os.IsNotExist(err) {
+		t.Errorf("pending-land.pack kept after the stale record was dropped: %v", err)
+	}
+	// The dropped record leaves nothing behind: the run lands normally.
+	if _, stderr, code := e.run("land", runID); code != 0 {
+		t.Fatalf("land after the stale record was dropped exit %d\n%s", code, stderr)
+	}
+	if got := readFileString(t, filepath.Join(e.repo, "a", "one.txt")); got != "packet\n" {
+		t.Errorf("a/one.txt = %q, want the packet's content", got)
+	}
+}
+
 // TestFromDirtyReconcilePendingPartialLanding: a crash between the individual
 // writes of a dirty delta leaves a checkout that matches neither the snapshot
 // the delta started from nor the composed tree. Reconcile must fail closed:

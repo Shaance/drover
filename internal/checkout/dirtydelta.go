@@ -263,6 +263,110 @@ type dirtyWrite struct {
 	mode, srcMode, oid, path, full string
 }
 
+// PreparedDirtyDelta is a validated dirty landing whose writes are already
+// materialized into a scratch staging directory: nothing in the checkout has
+// been touched yet. Splitting preparation from application lets a caller run
+// its last TOCTOU re-checks between the two — proving the checkout is still
+// the snapshot the delta was composed from — after the expensive staging has
+// already succeeded, instead of re-checking and then redoing work that could
+// itself change the outcome. Callers MUST call Close to release the scratch
+// directory.
+type PreparedDirtyDelta struct {
+	repo      string
+	deletes   []string
+	writes    []dirtyWrite
+	stagedDir string
+	cleanup   func()
+}
+
+// Close drops the scratch staging directory a prepared delta holds.
+func (p *PreparedDirtyDelta) Close() {
+	if p.cleanup != nil {
+		p.cleanup()
+	}
+}
+
+// PrepareDirtyDelta computes the delta between the snapshot commit and the
+// final composed tree, validates every path, and materializes the writes into
+// a scratch directory, leaving the checkout untouched. The returned value
+// carries the work to be applied by Apply.
+//
+// Every path is validated before the first byte is written: any traversal,
+// absolute path, .git segment, symlinked parent component inside repo or
+// gitlink entry on either side refuses the whole landing with the working tree
+// unchanged.
+//
+// The writes are materialized into a scratch directory through
+// `git update-index` + `git checkout-index`, so git itself applies the
+// checkout rules (crlf/eol, working-tree-encoding, file modes, symlinks) and
+// any error or cancellation aborts before a single user file is replaced.
+func PrepareDirtyDelta(ctx context.Context, repo, snapshotCommit, finalTree string) (*PreparedDirtyDelta, error) {
+	delta, err := dirtyDeltaEntries(ctx, repo, snapshotCommit, finalTree)
+	if err != nil {
+		return nil, err
+	}
+	// A gitlink on either side refuses upfront: the delta would otherwise
+	// delete a submodule's worktree or write a fake file where one sits.
+	for _, d := range delta {
+		if d.srcMode == gitlinkMode || d.mode == gitlinkMode {
+			return nil, fmt.Errorf("checkout %s: gitlink entry %q cannot be materialized into a dirty checkout", repo, d.path)
+		}
+	}
+	deleted := map[string]bool{}
+	var deletes []string
+	var writes []dirtyWrite
+	for _, d := range delta {
+		switch d.status {
+		case "D":
+			deleted[d.path] = true
+			deletes = append(deletes, d.path)
+		case "A", "M", "T":
+			writes = append(writes, dirtyWrite{mode: d.mode, srcMode: d.srcMode, oid: d.oid, path: d.path})
+		default:
+			return nil, fmt.Errorf("checkout %s: unsupported delta status %q for %q", repo, d.status, d.path)
+		}
+	}
+	// Validate every path before touching anything. A file the delta deletes
+	// may sit where a later entry needs a directory (a valid file-to-directory
+	// replacement), so such a parent is allowed: the deletions pass runs first
+	// and frees the path.
+	for i := range writes {
+		full, err := safeDeltaPath(repo, writes[i].path, deleted)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkDirReplaceable(repo, full, writes[i].path, deleted); err != nil {
+			return nil, err
+		}
+		writes[i].full = full
+	}
+	for i, p := range deletes {
+		full, err := safeDeltaPath(repo, p, deleted)
+		if err != nil {
+			return nil, err
+		}
+		deletes[i] = full
+	}
+	p := &PreparedDirtyDelta{repo: repo, deletes: deletes, writes: writes}
+	if len(writes) > 0 {
+		out, cleanup, err := stageDirtyWrites(ctx, repo, finalTree, writes)
+		if err != nil {
+			return nil, err
+		}
+		p.stagedDir, p.cleanup = out, cleanup
+	}
+	return p, nil
+}
+
+// Apply writes the prepared delta onto the working tree: the deletions first,
+// then each materialized entry installed atomically. Deletions run before the
+// installs so a deleted file frees the path a directory (or another file)
+// takes over; the content itself was materialized in PrepareDirtyDelta, so a
+// failure there left every user file exactly as it was.
+func (p *PreparedDirtyDelta) Apply() error {
+	return applyDirtyDelta(p.repo, p.stagedDir, p.deletes, p.writes)
+}
+
 // MaterializeDirtyDelta applies only the delta between the snapshot commit and
 // the final composed tree onto the working tree, leaving <repo>/.git/index
 // completely untouched so the user's staged work stays staged. Every path is
@@ -279,56 +383,12 @@ type dirtyWrite struct {
 // swapped in by rename, so there is never a missing-file window and no write
 // ever follows a symlink.
 func MaterializeDirtyDelta(ctx context.Context, repo, snapshotCommit, finalTree string) error {
-	delta, err := dirtyDeltaEntries(ctx, repo, snapshotCommit, finalTree)
+	p, err := PrepareDirtyDelta(ctx, repo, snapshotCommit, finalTree)
 	if err != nil {
 		return err
 	}
-	// A gitlink on either side refuses upfront: the delta would otherwise
-	// delete a submodule's worktree or write a fake file where one sits.
-	for _, d := range delta {
-		if d.srcMode == gitlinkMode || d.mode == gitlinkMode {
-			return fmt.Errorf("checkout %s: gitlink entry %q cannot be materialized into a dirty checkout", repo, d.path)
-		}
-	}
-	deleted := map[string]bool{}
-	var deletes []string
-	var writes []dirtyWrite
-	for _, d := range delta {
-		switch d.status {
-		case "D":
-			deleted[d.path] = true
-			deletes = append(deletes, d.path)
-		case "A", "M", "T":
-			writes = append(writes, dirtyWrite{mode: d.mode, srcMode: d.srcMode, oid: d.oid, path: d.path})
-		default:
-			return fmt.Errorf("checkout %s: unsupported delta status %q for %q", repo, d.status, d.path)
-		}
-	}
-	// Validate every path before touching anything. A file the delta deletes
-	// may sit where a later entry needs a directory (a valid file-to-directory
-	// replacement), so such a parent is allowed: the deletions pass runs first
-	// and frees the path.
-	for i := range writes {
-		full, err := safeDeltaPath(repo, writes[i].path, deleted)
-		if err != nil {
-			return err
-		}
-		if err := checkDirReplaceable(repo, full, writes[i].path, deleted); err != nil {
-			return err
-		}
-		writes[i].full = full
-	}
-	for i, p := range deletes {
-		full, err := safeDeltaPath(repo, p, deleted)
-		if err != nil {
-			return err
-		}
-		deletes[i] = full
-	}
-	if err := applyDirtyDelta(ctx, repo, finalTree, deletes, writes); err != nil {
-		return err
-	}
-	return nil
+	defer p.Close()
+	return p.Apply()
 }
 
 // checkDirReplaceable refuses a landing that would write a file where a
@@ -409,21 +469,11 @@ func hasDeletedUnder(deleted map[string]bool, dir string) bool {
 	return false
 }
 
-// applyDirtyDelta runs the three passes of a landing in order: materialize
-// every write into a scratch directory, apply the deletions, then install each
-// write atomically. Deletions run before the installs so a deleted file frees
-// the path a directory (or another file) takes over; materialization runs
-// before both so a failure leaves every user file exactly as it was.
-func applyDirtyDelta(ctx context.Context, repo, finalTree string, deletes []string, writes []dirtyWrite) error {
-	out := ""
-	if len(writes) > 0 {
-		var cleanup func()
-		var err error
-		if out, cleanup, err = stageDirtyWrites(ctx, repo, finalTree, writes); err != nil {
-			return err
-		}
-		defer cleanup()
-	}
+// applyDirtyDelta runs the two mutating passes of a landing in order: apply
+// the deletions, then install each write atomically from the already staged
+// scratch directory. Deletions run before the installs so a deleted file frees
+// the path a directory (or another file) takes over.
+func applyDirtyDelta(repo, out string, deletes []string, writes []dirtyWrite) error {
 	// A directory an incoming write still needs must survive the deletions
 	// pass: pruning it here would make the install recreate it with the
 	// default mode, widening (or narrowing) the user's own directory. Only
