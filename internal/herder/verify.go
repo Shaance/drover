@@ -660,10 +660,10 @@ func (b *Backend) Reverify(ctx context.Context, runID string, spec engine.Direct
 	}
 	// A check command must not change what is being certified: the verified
 	// file set must be exactly the set the worktree held before herder verify
-	// ran, and the minted TreeOID must be the tree it held then. Any
-	// difference means a check mutated the deliverable mid-verify, so refuse
-	// to certify those bytes.
-	if v.Verdict == "pass" && receipt.ScopeOK && len(receipt.ChangedFiles) > 0 {
+	// ran (including when a check removes every previously changed file), and
+	// the minted TreeOID must match preTree. Any difference means a check
+	// mutated the deliverable mid-verify, so refuse to certify those bytes.
+	if v.Verdict == "pass" && receipt.ScopeOK {
 		expected := slices.Clone(receipt.ChangedFiles)
 		slices.Sort(expected)
 		if !slices.Equal(preFiles, expected) || receipt.TreeOID != preTree {
