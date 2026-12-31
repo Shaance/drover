@@ -286,9 +286,9 @@ func TestBudgetChargesFailedRetry(t *testing.T) {
 		t.Errorf("run 3 made %d executor calls, want 0", n)
 	}
 	// The read-only summary counts both superseded failed attempts.
-	sum, err := ReadUsageSummary(cfg.RunDir)
+	_, sum, err := ReadStateAndUsage(cfg.RunDir)
 	if err != nil {
-		t.Fatalf("ReadUsageSummary: %v", err)
+		t.Fatalf("ReadStateAndUsage: %v", err)
 	}
 	if !sum.Present || sum.TokensPartial || sum.Tokens == nil || *sum.Tokens != 120 {
 		t.Errorf("summary = %+v, want present, complete, 120 tokens", sum)
@@ -373,9 +373,9 @@ func TestUsageJournalCompat(t *testing.T) {
 		if strings.Contains(string(data), "usage") {
 			t.Errorf("usage-free journal mentions usage:\n%s", data)
 		}
-		sum, err := ReadUsageSummary(cfg.RunDir)
+		_, sum, err := ReadStateAndUsage(cfg.RunDir)
 		if err != nil {
-			t.Fatalf("ReadUsageSummary: %v", err)
+			t.Fatalf("ReadStateAndUsage: %v", err)
 		}
 		if sum.Present || sum.Tokens != nil || sum.CostUSD != nil || sum.TokensPartial || sum.CostPartial {
 			t.Errorf("summary = %+v, want the zero summary", sum)
@@ -404,9 +404,9 @@ func TestUsageJournalCompat(t *testing.T) {
 		if c, ok := states[0].Usage.KnownCostUSD(); !ok || c != 0.25 {
 			t.Errorf("projected cost = (%v, %v), want (0.25, true)", c, ok)
 		}
-		sum, err := ReadUsageSummary(cfg.RunDir)
+		_, sum, err := ReadStateAndUsage(cfg.RunDir)
 		if err != nil {
-			t.Fatalf("ReadUsageSummary: %v", err)
+			t.Fatalf("ReadStateAndUsage: %v", err)
 		}
 		if !sum.Present || sum.TokensPartial || sum.CostPartial || sum.Tokens == nil || *sum.Tokens != 10 ||
 			sum.CostUSD == nil || *sum.CostUSD != 0.25 {

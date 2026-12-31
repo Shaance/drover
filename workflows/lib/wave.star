@@ -16,37 +16,14 @@
 # packets list at the top of _validate before any implement() dispatch. Flat
 # keys never mix with packets.
 #
-load("@drover/lib", "check_path", "check_name", "overlap")
+load("@drover/lib", "check_path", "check_name", "overlap", "overlap_pairs", "resolve_flat", "model_entries")
 
-FLAT_KEYS = ["prompt", "paths", "checks", "ignore_globs", "id", "model", "effort", "commit_message"]
-
-# _flat_packets resolves `run_wave`'s flat single-packet one-liner (Friction
-# #2) into the 1-element packets list the manifest form takes, so every
-# validation and dispatch path is shared. prompt and paths are required;
-# id defaults to "packet" and the rest fall through to the top-level
-# defaults exactly as a packets entry's omitted fields do.
-def _flat_packets(cfg):
-    prompt = cfg.get("prompt")
-    if type(prompt) != "string" or not prompt:
-        fail("wave: args needs a non-empty packets list or a flat prompt")
-    pid = cfg.get("id")
-    if pid == None:
-        pid = "packet"
-    elif type(pid) != "string" or not pid:
-        fail("wave: args.id must be a non-empty string")
-    p = {"id": pid, "prompt": prompt, "paths": cfg.get("paths")}
-    for k in ["checks", "ignore_globs", "model", "effort", "commit_message"]:
-        if k in cfg:
-            p[k] = cfg[k]
-    return [p]
-
+# _resolve_packets normalizes the flat single-packet one-liner into a 1-element
+# packets list before any dispatch, so both shapes share one validation and
+# dispatch path. The flat form carries the same optional keys a packets entry
+# does.
 def _resolve_packets(cfg):
-    flat = [k for k in FLAT_KEYS if k in cfg]
-    if "packets" in cfg:
-        if flat:
-            fail("wave: flat keys (" + ", ".join(flat) + ") cannot be mixed with packets; pass either packets or a flat prompt")
-        return cfg.get("packets")
-    return _flat_packets(cfg)
+    return resolve_flat("wave", cfg, "packets", ["checks", "ignore_globs", "model", "effort", "commit_message"])
 
 def _validate(cfg):
     # The flat one-liner is normalized into a 1-element packets list here,
@@ -139,20 +116,13 @@ def _collect_models(cfg, packets):
                 pairs.append(pair)
     return pairs
 
-# _model_entries renders collected [model, effort] pairs for a validate()
-# hook's "models" list: a {"model", "effort"} dict when an effort is
-# specified, a bare model name string when it is empty, so drover run --check
-# resolves the exact (model, effort) pairs the run will dispatch.
-def _model_entries(pairs):
-    return [{"model": m, "effort": e} if e else m for m, e in pairs]
-
 # validate_wave is the public preflight hook for the thin workflows/wave.star
 # entrypoint: it runs the same _validate as run_wave (one source of truth)
 # and returns the model aliases to resolve plus a one-line summary. Pure: no
 # flow builtins, safe inside drover run --check.
 def validate_wave(cfg):
     packets = _validate(cfg)
-    return {"models": _model_entries(_collect_models(cfg, packets)), "summary": "wave: " + str(len(packets)) + " packet(s) valid"}
+    return {"models": model_entries(_collect_models(cfg, packets)), "summary": "wave: " + str(len(packets)) + " packet(s) valid"}
 
 def _implement_thunk(p, model, effort, checks, globs):
     return lambda: implement(
@@ -205,12 +175,7 @@ def run_wave(cfg):
             changed.append([pid, r["changed_files"]])
         else:
             failed.append(pid)
-    overlaps = []
-    for i in range(len(changed)):
-        for j in range(i + 1, len(changed)):
-            shared = [f for f in changed[i][1] if f in changed[j][1]]
-            if shared:
-                overlaps.append({"packets": [changed[i][0], changed[j][0]], "files": shared})
+    overlaps = overlap_pairs(changed)
     reviews = []
     if review != None:
         members = review["members"]

@@ -200,35 +200,57 @@ func (r *runner) infraDeadlineRemaining(h *attemptHeader) bool {
 	return r.deadlineRemaining(h) >= r.infraFloor()
 }
 
-// infraRetryReview runs the bounded in-session infra retry loop for one
-// review attempt: while the held outcome is a retryable infrastructure
-// failure on a resumable session, the retry budget remains, and the call
-// deadline still covers the floor, it journals the failed turn's cumulative
-// spend, admits the retry turn under the same budget/stop gate as a
-// corrective turn, drops the cap and model slots, sleeps the backoff
-// (interruptible like any slot wait), re-acquires the slots, re-gates the
-// deadline and the admission, and resumes the herder run under the keyed
-// /retry<k> request ID. The retry turn's own outcome is the result — the
-// failed turn's text never leaks into it — with only the spend merged
+// retryFields points at the settled-outcome fields the shared infra retry loop
+// merges back: both outcome types carry exactly these, which is why one loop
+// serves both call kinds.
+type retryFields struct {
+	runRef     *string
+	usage      **Usage
+	turn       *int
+	noLaunch   *bool
+	retryAfter *time.Duration
+}
+
+// infraRetryPlan is the per-kind surface the shared loop drives: admission kind
+// and error prefix, the retryable predicate, the settled turn, the merged
+// outcome fields and the executor's retry call. A nil retry means the executor
+// does not implement the kind's retrier interface.
+type infraRetryPlan[O Statused] struct {
+	kind      string // "agent" or "implement"
+	retryable func(O) bool
+	turnOf    func(O) int
+	fields    func(*O) retryFields
+	retry     func(prev O, k int) (O, error)
+}
+
+// infraRetry runs the bounded in-session infra retry loop for one attempt:
+// while the held outcome is a retryable infrastructure failure, the retry
+// budget remains, and the call deadline still covers the floor, it journals
+// the failed turn's cumulative spend, admits the retry turn under the same
+// budget/stop gate as a corrective turn, drops the cap and model slots, sleeps
+// the backoff (interruptible like any slot wait), re-acquires the slots,
+// re-gates the deadline and the admission, and resumes the herder run under
+// the keyed /retry<k> request ID. The retry turn's own outcome is the result —
+// the failed turn's text never leaks into it — with only the spend merged
 // cumulatively, so the settle line carries every turn's total. Any error
 // leaves the attempt open (no settle line).
-func (r *runner) infraRetryReview(h *attemptHeader, call *Call, out Outcome, slots *attemptSlots) (Outcome, error) {
-	retrier, ok := r.cfg.Exec.(InfraRetrier)
-	if !ok || r.cfg.MaxInfraRetries <= 0 {
+func (r *runner) infraRetry[O Statused](h *attemptHeader, out O, slots *attemptSlots, plan infraRetryPlan[O]) (O, error) {
+	if plan.retry == nil || r.cfg.MaxInfraRetries <= 0 {
 		return out, nil
 	}
-	turn := outcomeTurn(out)
-	for turn-1 < r.cfg.MaxInfraRetries && reviewInfraRetryable(out) && r.infraDeadlineRemaining(h) {
+	turn := plan.turnOf(out)
+	for turn-1 < r.cfg.MaxInfraRetries && plan.retryable(out) && r.infraDeadlineRemaining(h) {
 		k := turn // the failed turn's number is the next retry's index
+		f := plan.fields(&out)
 		var err error
-		h.reserved, err = r.admitCorrection("agent", call.Key, call.Path, call.Attempt, turn, out.Usage, h.reserved, "infra retry")
+		h.reserved, err = r.admitCorrection(plan.kind, h.Key, h.Path, h.Attempt, turn, *f.usage, h.reserved, "infra retry")
 		if err != nil {
 			// A refused retry is a workflow stop, never a call failure; the
 			// attempt stays open and the failed turn's spend is durable.
 			return out, err
 		}
 		slots.drop()
-		backoff := r.infraBackoff(k, out.RetryAfter)
+		backoff := r.infraBackoff(k, *f.retryAfter)
 		if r.cfg.CallDeadline > 0 && r.deadlineRemaining(h)-backoff < r.infraFloor() {
 			// The proposed backoff would leave less than the floor: never
 			// sleep or retry without enough deadline left to finish.
@@ -250,39 +272,42 @@ func (r *runner) infraRetryReview(h *attemptHeader, call *Call, out Outcome, slo
 		if !r.infraDeadlineRemaining(h) {
 			break
 		}
-		h.reserved, err = r.admitCorrection("agent", call.Key, call.Path, call.Attempt, turn, out.Usage, h.reserved, "infra retry")
+		h.reserved, err = r.admitCorrection(plan.kind, h.Key, h.Path, h.Attempt, turn, *f.usage, h.reserved, "infra retry")
 		if err != nil {
 			return out, err
 		}
 		prev := out
-		next, err := retrier.RetryInfra(r.ctx, *call, prev, k)
+		next, err := plan.retry(prev, k)
 		if ctxErr := r.ctx.Err(); ctxErr != nil {
 			return out, ctxErr
 		}
 		if err != nil {
-			return out, fmt.Errorf("agent %s: infra retry %d: %w", call.Path, k, err)
+			return out, fmt.Errorf("%s %s: infra retry %d: %w", plan.kind, h.Path, k, err)
 		}
-		if next.Status() == "" {
-			return out, fmt.Errorf("agent %s: infra retry %d returned unknown status %q", call.Path, k, next.Status())
+		if err := checkStatus(next.Status(), plan.kind, h.Path, fmt.Sprintf("infra retry %d", k)); err != nil {
+			return out, err
 		}
 		// The retry turn's own outcome is the result: the failed turn's text
 		// (which may hold a valid fenced json block) never leaks into the
-		// retry's report. For a confirmed pre-launch refusal (NoLaunch), zero
-		// new spend occurred so prior turns' known usage and run identity
-		// stand; otherwise spend merges cumulatively over all turns.
-		if next.RunRef == "" {
-			next.RunRef = prev.RunRef
+		// retry's report, and a retried writer's verify receipt and
+		// RepairOutput ride along so its real failure output reaches the
+		// repair turn. For a confirmed pre-launch refusal (NoLaunch), zero new
+		// spend occurred so prior turns' known usage and run identity stand;
+		// otherwise spend merges cumulatively over all turns.
+		nf := plan.fields(&next)
+		if *nf.runRef == "" {
+			*nf.runRef = *f.runRef
 		}
-		if next.NoLaunch {
-			next.Usage = prev.Usage
-			next.Turn = turn
+		if *nf.noLaunch {
+			*nf.usage = *f.usage
+			*nf.turn = turn
 		} else {
-			next.Usage = MergeUsage(prev.Usage, next.Usage)
-			if next.Turn > 0 {
-				turn = next.Turn
+			*nf.usage = MergeUsage(*f.usage, *nf.usage)
+			if *nf.turn > 0 {
+				turn = *nf.turn
 			} else {
 				turn++
-				next.Turn = turn
+				*nf.turn = turn
 			}
 		}
 		out = next
@@ -290,79 +315,41 @@ func (r *runner) infraRetryReview(h *attemptHeader, call *Call, out Outcome, slo
 	return out, nil
 }
 
-// infraRetryDirect is infraRetryReview for one direct implement() attempt:
-// the retry resumes the failed writer turn on the same managed worktree and
-// verifies the result, and the trigger additionally requires the worktree.
+// infraRetryReview runs the shared infra retry loop for one review attempt.
+func (r *runner) infraRetryReview(h *attemptHeader, call *Call, out Outcome, slots *attemptSlots) (Outcome, error) {
+	plan := infraRetryPlan[Outcome]{
+		kind:      "agent",
+		retryable: reviewInfraRetryable,
+		turnOf:    outcomeTurn,
+		fields: func(o *Outcome) retryFields {
+			return retryFields{&o.RunRef, &o.Usage, &o.Turn, &o.NoLaunch, &o.RetryAfter}
+		},
+	}
+	if retrier, ok := r.cfg.Exec.(InfraRetrier); ok {
+		plan.retry = func(prev Outcome, k int) (Outcome, error) {
+			return retrier.RetryInfra(r.ctx, *call, prev, k)
+		}
+	}
+	return r.infraRetry(h, out, slots, plan)
+}
+
+// infraRetryDirect runs the shared infra retry loop for one direct implement()
+// attempt: the retry resumes the failed writer turn on the same managed
+// worktree and verifies the result, and the trigger additionally requires the
+// worktree.
 func (r *runner) infraRetryDirect(h *attemptHeader, call *DirectCall, out DirectOutcome, slots *attemptSlots) (DirectOutcome, error) {
-	retrier, ok := r.cfg.Exec.(DirectInfraRetrier)
-	if !ok || r.cfg.MaxInfraRetries <= 0 {
-		return out, nil
+	plan := infraRetryPlan[DirectOutcome]{
+		kind:      "implement",
+		retryable: directInfraRetryable,
+		turnOf:    directOutcomeTurn,
+		fields: func(o *DirectOutcome) retryFields {
+			return retryFields{&o.RunRef, &o.Usage, &o.Turn, &o.NoLaunch, &o.RetryAfter}
+		},
 	}
-	turn := directOutcomeTurn(out)
-	for turn-1 < r.cfg.MaxInfraRetries && directInfraRetryable(out) && r.infraDeadlineRemaining(h) {
-		k := turn
-		var err error
-		h.reserved, err = r.admitCorrection("implement", h.Key, h.Path, h.Attempt, turn, out.Usage, h.reserved, "infra retry")
-		if err != nil {
-			return out, err
+	if retrier, ok := r.cfg.Exec.(DirectInfraRetrier); ok {
+		plan.retry = func(prev DirectOutcome, k int) (DirectOutcome, error) {
+			return retrier.RetryInfraDirect(r.ctx, *call, prev, k)
 		}
-		slots.drop()
-		backoff := r.infraBackoff(k, out.RetryAfter)
-		if r.cfg.CallDeadline > 0 && r.deadlineRemaining(h)-backoff < r.infraFloor() {
-			break
-		}
-		if err := r.sleepSlotWait(backoff); err != nil {
-			return out, err
-		}
-		if err := slots.reacquire(); err != nil {
-			if errors.Is(err, errRetryDeadlineFloor) {
-				break
-			}
-			return out, err
-		}
-		// Re-gate after the backoff, exactly like the review loop: the
-		// deadline may have shrunk below the floor, and a sibling may have
-		// latched a stop or spent the budget during the sleep.
-		if !r.infraDeadlineRemaining(h) {
-			break
-		}
-		h.reserved, err = r.admitCorrection("implement", h.Key, h.Path, h.Attempt, turn, out.Usage, h.reserved, "infra retry")
-		if err != nil {
-			return out, err
-		}
-		prev := out
-		next, err := retrier.RetryInfraDirect(r.ctx, *call, prev, k)
-		if ctxErr := r.ctx.Err(); ctxErr != nil {
-			return out, ctxErr
-		}
-		if err != nil {
-			return out, fmt.Errorf("implement %s: infra retry %d: %w", call.Path, k, err)
-		}
-		if next.Status() == "" {
-			return out, fmt.Errorf("implement %s: infra retry %d returned unknown status %q", call.Path, k, next.Status())
-		}
-		// The retry turn's own outcome is the result — its verify receipt and
-		// RepairOutput diagnostics included, so a retried writer whose checks
-		// failed passes its real failure output to the repair turn. For a
-		// confirmed pre-launch refusal (NoLaunch), zero new spend occurred so
-		// prior turns' known usage and run identity stand; otherwise spend
-		// merges cumulatively over all turns.
-		if next.RunRef == "" {
-			next.RunRef = prev.RunRef
-		}
-		if next.NoLaunch {
-			next.Usage = prev.Usage
-			next.Turn = turn
-		} else {
-			next.Usage = MergeUsage(prev.Usage, next.Usage)
-			if next.Turn > 0 {
-				turn = next.Turn
-			} else {
-				turn++
-				next.Turn = turn
-			}
-		}
-		out = next
 	}
-	return out, nil
+	return r.infraRetry(h, out, slots, plan)
 }

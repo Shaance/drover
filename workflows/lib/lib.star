@@ -1,5 +1,7 @@
 # Shared library for drover built-in workflows. Load with:
-#   load("@drover/lib", "check_path", "check_name", "overlap", "REVIEW_RUBRIC", "with_family")
+#   load("@drover/lib", "check_path", "check_name", "overlap")
+#   load("@drover/lib", "resolve_flat", "flat_key_mix", "overlap_pairs", "model_entries")
+#   load("@drover/lib", "REVIEW_RUBRIC", "with_family")
 #
 # All exported names are PUBLIC (no leading underscore): the Starlark
 # resolver rejects load() of names with leading underscores.
@@ -46,6 +48,61 @@ def overlap(a, b):
     a = a.rstrip("/")
     b = b.rstrip("/")
     return a == b or b.startswith(a + "/") or a.startswith(b + "/")
+
+# FLAT_KEYS names the flat single-packet one-liner keys a packets workflow also
+# accepts in place of its manifest key. Flat keys never mix with the manifest.
+FLAT_KEYS = ["prompt", "paths", "checks", "ignore_globs", "id", "model", "effort", "commit_message"]
+
+# flat_key_mix fails closed when any of flat_keys sits in cfg alongside the
+# manifest key; `source` names the calling workflow in the error. A workflow
+# whose flat form means something else (swarm broadcasts one prompt across a
+# model list) passes its own flat_keys.
+def flat_key_mix(source, cfg, flat_keys, manifest_key):
+    flat = [k for k in flat_keys if k in cfg]
+    if flat and manifest_key in cfg:
+        fail(source + ": flat keys (" + ", ".join(flat) + ") cannot be mixed with " + manifest_key + "; pass either " + manifest_key + " or a flat prompt")
+
+# resolve_flat returns the packets list cfg holds under manifest_key, or the
+# 1-element list the flat single-packet one-liner (Friction #2) normalizes into,
+# so both shapes share one validation and dispatch path. `source` names the
+# calling workflow in errors; `fields` are the optional packet keys the flat
+# form carries through. prompt and paths are required; id defaults to "packet".
+def resolve_flat(source, cfg, manifest_key, fields):
+    flat_key_mix(source, cfg, FLAT_KEYS, manifest_key)
+    if manifest_key in cfg:
+        return cfg.get(manifest_key)
+    prompt = cfg.get("prompt")
+    if type(prompt) != "string" or not prompt:
+        fail(source + ": args needs a non-empty " + manifest_key + " list or a flat prompt")
+    pid = cfg.get("id")
+    if pid == None:
+        pid = "packet"
+    elif type(pid) != "string" or not pid:
+        fail(source + ": args.id must be a non-empty string")
+    p = {"id": pid, "prompt": prompt, "paths": cfg.get("paths")}
+    for k in fields:
+        if k in cfg:
+            p[k] = cfg[k]
+    return [p]
+
+# overlap_pairs reports every pair of [id, files] entries whose changed files
+# intersect: one {"packets": [a, b], "files": [...]} entry per overlapping pair
+# in input order, with the shared files in the first entry's order.
+def overlap_pairs(changed):
+    out = []
+    for i in range(len(changed)):
+        for j in range(i + 1, len(changed)):
+            shared = [f for f in changed[i][1] if f in changed[j][1]]
+            if shared:
+                out.append({"packets": [changed[i][0], changed[j][0]], "files": shared})
+    return out
+
+# model_entries renders collected [model, effort] pairs for a validate() hook's
+# "models" list: a {"model", "effort"} dict when an effort is specified, a bare
+# model name string when it is empty, so drover run --check resolves the exact
+# (model, effort) pairs the run dispatches.
+def model_entries(pairs):
+    return [{"model": m, "effort": e} if e else m for m, e in pairs]
 
 # REVIEW_RUBRIC is the shared severity/blocking rubric rendered into review
 # prompts. The JSON schema is never rendered into prompt prose (PD3): the

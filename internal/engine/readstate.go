@@ -126,11 +126,3 @@ func ReadStateAndUsage(runDir string) ([]CallState, UsageSummary, error) {
 	}
 	return projectStates(&idx), idx.effectiveUsage().summary(), nil
 }
-
-// ReadUsageSummary returns the run's total spend over ALL journaled settle
-// lines, superseded attempts included, so status shows true total spend, not
-// just the headline attempts ReadState projects. Read-only like ReadState.
-func ReadUsageSummary(runDir string) (UsageSummary, error) {
-	_, sum, err := ReadStateAndUsage(runDir)
-	return sum, err
-}

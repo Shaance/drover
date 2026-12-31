@@ -50,9 +50,9 @@ func TestBudgetTokenOverflowFailsClosed(t *testing.T) {
 		t.Fatalf("executor calls = %d, want 2: the third dispatch is refused", n)
 	}
 	// The summary never presents a wrapped negative and stays marshalable.
-	sum, err := ReadUsageSummary(cfg.RunDir)
+	_, sum, err := ReadStateAndUsage(cfg.RunDir)
 	if err != nil {
-		t.Fatalf("ReadUsageSummary: %v", err)
+		t.Fatalf("ReadStateAndUsage: %v", err)
 	}
 	if sum.Tokens == nil || *sum.Tokens != math.MaxInt64-10 || !sum.TokensPartial {
 		t.Errorf("summary = %+v, want the pre-overflow lower bound marked partial", sum)
@@ -199,9 +199,9 @@ func TestBudgetHugeCostFailsClosed(t *testing.T) {
 		if _, err := runScript(t, cfg, script, ""); err != nil {
 			t.Fatalf("run: %v", err)
 		}
-		sum, err := ReadUsageSummary(cfg.RunDir)
+		_, sum, err := ReadStateAndUsage(cfg.RunDir)
 		if err != nil {
-			t.Fatalf("ReadUsageSummary: %v", err)
+			t.Fatalf("ReadStateAndUsage: %v", err)
 		}
 		if sum.CostUSD != nil {
 			t.Errorf("CostUSD = %v, want nil (both costs above the ceiling are unknown)", *sum.CostUSD)
@@ -446,9 +446,9 @@ func TestParallelSiblingCorrectionsBudget(t *testing.T) {
 		}
 	}
 	// b's refused turn-1 spend is durable; a's merged settle charged once.
-	sum, err := ReadUsageSummary(cfg.RunDir)
+	_, sum, err := ReadStateAndUsage(cfg.RunDir)
 	if err != nil {
-		t.Fatalf("ReadUsageSummary: %v", err)
+		t.Fatalf("ReadStateAndUsage: %v", err)
 	}
 	if sum.Tokens == nil || *sum.Tokens != 150 {
 		t.Errorf("summary tokens = %v, want 150 (a merged 90 + b turn-1 60)", sum.Tokens)
@@ -476,9 +476,9 @@ func TestParallelSiblingCorrectionsBudget(t *testing.T) {
 	if n := countTurnUsage(); n != 2 {
 		t.Errorf("turn_usage lines after resume = %d, want still 2", n)
 	}
-	sum2, err := ReadUsageSummary(cfg.RunDir)
+	_, sum2, err := ReadStateAndUsage(cfg.RunDir)
 	if err != nil {
-		t.Fatalf("ReadUsageSummary: %v", err)
+		t.Fatalf("ReadStateAndUsage: %v", err)
 	}
 	if sum2.Tokens == nil || *sum2.Tokens != 150 {
 		t.Errorf("summary tokens after resume = %v, want still 150 (no double-count)", sum2.Tokens)
@@ -554,9 +554,9 @@ func TestCorrectionRefusedAfterSiblingStop(t *testing.T) {
 	}
 	// B's completed first-turn spend survives the stopped return and a
 	// reload: the summary reads the journal from disk and reports 160.
-	sum, err := ReadUsageSummary(cfg.RunDir)
+	_, sum, err := ReadStateAndUsage(cfg.RunDir)
 	if err != nil {
-		t.Fatalf("ReadUsageSummary: %v", err)
+		t.Fatalf("ReadStateAndUsage: %v", err)
 	}
 	if sum.Tokens == nil || *sum.Tokens != 160 {
 		t.Errorf("summary tokens = %v, want 160 (a's refused 100 + b's stopped 60)", sum.Tokens)
@@ -655,9 +655,9 @@ func TestAdmitCorrectionStoppedJournalsTurnUsage(t *testing.T) {
 	if !errors.As(err, &se) {
 		t.Fatalf("admitCorrection error = %v, want a stoppedError", err)
 	}
-	sum, err := ReadUsageSummary(dir)
+	_, sum, err := ReadStateAndUsage(dir)
 	if err != nil {
-		t.Fatalf("ReadUsageSummary: %v", err)
+		t.Fatalf("ReadStateAndUsage: %v", err)
 	}
 	if sum.Tokens == nil || *sum.Tokens != 60 {
 		t.Errorf("summary tokens = %v, want 60 (the stopped attempt's turn-1 spend is durable)", sum.Tokens)
@@ -685,9 +685,9 @@ def main():
 	if _, err := runScript(t, cfg, script, ""); err == nil {
 		t.Fatal("run error = nil, want the interruption to stop the run")
 	}
-	sum, err := ReadUsageSummary(cfg.RunDir)
+	_, sum, err := ReadStateAndUsage(cfg.RunDir)
 	if err != nil {
-		t.Fatalf("ReadUsageSummary: %v", err)
+		t.Fatalf("ReadStateAndUsage: %v", err)
 	}
 	if sum.Tokens == nil || *sum.Tokens != 60 {
 		t.Fatalf("summary tokens = %v, want 60 (the admitted turn-1 spend survives the interruption)", sum.Tokens)
@@ -702,9 +702,9 @@ def main():
 	if _, err := runScript(t, cfg, script, ""); err != nil {
 		t.Fatalf("resume: %v", err)
 	}
-	sum2, err := ReadUsageSummary(cfg.RunDir)
+	_, sum2, err := ReadStateAndUsage(cfg.RunDir)
 	if err != nil {
-		t.Fatalf("ReadUsageSummary: %v", err)
+		t.Fatalf("ReadStateAndUsage: %v", err)
 	}
 	if sum2.Tokens == nil || *sum2.Tokens != 90 {
 		t.Errorf("summary tokens after resume = %v, want 90 (merged settle replaces the placeholder)", sum2.Tokens)

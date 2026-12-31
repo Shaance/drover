@@ -24,7 +24,7 @@
 #
 # Example args:
 # {"prompt": "Decide: ship the retry policy?", "members": [{"model": "model-a", "effort": "high", "role": "Decider"}, {"model": "model-b", "effort": "high", "role": "Critic"}]}
-load("@drover/lib", "check_name")
+load("@drover/lib", "check_name", "model_entries")
 
 DEFAULT_CONTRACT = "Read-only: do not edit any file. Put the full analysis in your final message; drover saves it as your artifact."
 
@@ -85,7 +85,7 @@ def _validate():
 # plus a one-line summary. No flow builtins.
 def validate():
     brief, resolved, models = _validate()
-    return {"models": [{"model": m, "effort": e} if e else m for m, e in models], "summary": "panel: " + str(len(resolved)) + " member(s) valid"}
+    return {"models": model_entries(models), "summary": "panel: " + str(len(resolved)) + " member(s) valid"}
 
 def main():
     p = args.get("phase") or "panel"

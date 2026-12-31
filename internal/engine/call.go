@@ -172,8 +172,8 @@ func (r *runner) dispatchReview(h *attemptHeader, prompt string, opts Options) (
 	if err != nil {
 		return nil, false, r.fail(fmt.Errorf("agent %s: executor: %w", h.Path, err))
 	}
-	if out.Status() == "" {
-		return nil, false, r.fail(fmt.Errorf("agent %s: executor returned unknown status %q", h.Path, out.Status()))
+	if err := checkStatus(out.Status(), "agent", h.Path, "executor"); err != nil {
+		return nil, false, r.fail(err)
 	}
 	if out, err = r.infraRetryReview(h, &call, out, slots); err != nil {
 		return nil, false, r.fail(err)
@@ -470,8 +470,8 @@ func (r *runner) validated(h *attemptHeader, call Call, out Outcome, sch *jsonsc
 	if err != nil {
 		return out, nil, fmt.Errorf("agent %s: correction: %w", call.Path, err)
 	}
-	if corr.Status() == "" {
-		return out, nil, fmt.Errorf("agent %s: correction returned unknown status %q", call.Path, corr.Status())
+	if err := checkStatus(corr.Status(), "agent", call.Path, "correction"); err != nil {
+		return out, nil, err
 	}
 	out = mergeOutcome(out, corr)
 	if out.Status() != StatusOK {

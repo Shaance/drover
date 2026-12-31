@@ -51,7 +51,7 @@
 #
 # Example args:
 # {"default_model": "model-a", "packets": [{"id": "p1", "prompt": "Implement the feature.", "paths": ["src/"], "checks": ["make test"]}], "review": {"members": [{"model": "model-b"}, {"model": "model-c"}]}}
-load("@drover/lib", "check_path", "check_name", "overlap", "REVIEW_RUBRIC")
+load("@drover/lib", "check_path", "check_name", "overlap", "overlap_pairs", "resolve_flat", "model_entries", "REVIEW_RUBRIC")
 
 # Ship-specific rubric addition (Astra C21): alongside the shared
 # REVIEW_RUBRIC, a ship review with only non-blocking findings must approve.
@@ -100,29 +100,12 @@ def _consistent(r):
 def _ctx(title, r, wt_label):
     return "\n".join([title, wt_label + ": " + r["worktree"], "Base SHA: " + r["base_sha"],
         "Changed files: " + ", ".join(r["changed_files"]), "Checks: " + str(r["checks"])])
-FLAT_KEYS = ["prompt", "paths", "checks", "ignore_globs", "id", "model", "effort", "commit_message"]
 # _resolve_packets normalizes ship's flat single-packet one-liner (Friction #2)
-# into the 1-element packets list the manifest form takes, before any
-# dispatch. prompt and paths are required; id defaults to "packet".
+# into the 1-element packets list the manifest form takes, before any dispatch.
+# prompt and paths are required; id defaults to "packet".
 def _resolve_packets():
-    flat = [k for k in FLAT_KEYS if k in args]
-    if "packets" in args:
-        if flat:
-            fail("ship: flat keys (" + ", ".join(flat) + ") cannot be mixed with packets; pass either packets or a flat prompt")
-        return args.get("packets")
-    prompt = args.get("prompt")
-    if type(prompt) != "string" or not prompt:
-        fail("ship: args needs a non-empty packets list or a flat prompt")
-    pid = args.get("id")
-    if pid == None:
-        pid = "packet"
-    elif type(pid) != "string" or not pid:
-        fail("ship: args.id must be a non-empty string")
-    p = {"id": pid, "prompt": prompt, "paths": args.get("paths")}
-    for k in ["checks", "ignore_globs", "model", "effort", "commit_message"]:
-        if k in args:
-            p[k] = args[k]
-    return [p]
+    return resolve_flat("ship", args, "packets", ["checks", "ignore_globs", "model", "effort", "commit_message"])
+
 def _validate():
     packets, review = _resolve_packets(), args.get("review")
     if not packets: fail("ship: args needs a non-empty packets list")
@@ -205,7 +188,7 @@ def validate():
     summary = "ship: " + str(len(packets)) + " packet(s), " + str(len(members)) + " reviewer(s) valid"
     if (review.get("scope") or "per_packet") == "integrated":
         summary += " (integrated review)"
-    return {"models": [{"model": m, "effort": e} if e else m for m, e in _collect_models(packets, members, mfr)], "summary": summary}
+    return {"models": model_entries(_collect_models(packets, members, mfr)), "summary": summary}
 # _impl_slot and _agent_slot build one fixed parallel slot per packet and stage: a packet with no
 # call in the stage gets a no-op thunk, so every packet keeps its call-tree position (and its
 # journaled keys) when a sibling recovers on resume. Captured inputs are built fresh and never
@@ -376,11 +359,7 @@ def _main_per_packet(packets, members, review, mfr):
             "missing_members": missing[i] + recheck_missing[i], "inconsistent_members": inconsistent[i],
             "block_reason": block_reason})
     # Overlaps reflect the final receipts, after any fix round.
-    overlaps = []
-    for i in range(len(changed)):
-        for j in range(i + 1, len(changed)):
-            shared = [f for f in changed[i][1] if f in changed[j][1]]
-            if shared: overlaps.append({"packets": [changed[i][0], changed[j][0]], "files": shared})
+    overlaps = overlap_pairs(changed)
     return {"packets": entries, "ready": ready, "blocked": blocked, "overlaps": overlaps}
 
 # ---- review.scope "integrated" ---------------------------------------------------------------
@@ -553,10 +532,6 @@ def _main_integrated(packets, members, review, mfr):
             "fixed": fixes[i] != None, "rechecks": rechecks[i],
             "missing_members": missing[i] + recheck_missing[i], "inconsistent_members": inconsistent[i],
             "block_reason": block_reason})
-    overlaps = []
-    for i in range(len(changed)):
-        for j in range(i + 1, len(changed)):
-            shared = [f for f in changed[i][1] if f in changed[j][1]]
-            if shared: overlaps.append({"packets": [changed[i][0], changed[j][0]], "files": shared})
+    overlaps = overlap_pairs(changed)
     return {"packets": entries, "ready": ready, "blocked": blocked, "overlaps": overlaps,
         "review_scope": "integrated", "composition": recomposed if recomposed != None else composed}
