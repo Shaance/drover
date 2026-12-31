@@ -38,9 +38,15 @@ def _review_prompt(cfg, m):
         parts.append("Threat model:\n" + cfg["threat_model"])
     if cfg.get("deferred"):
         parts.append(_deferred_block(cfg["deferred"]))
-    parts.append("Do not re-run the full test suite when a verification receipt is attached; only <5s probes and targeted single-test repros are acceptable.")
+    parts.append(NO_SUITE_RERUN)
+    parts.append(APPROVE_WHEN_CLEAN)
     parts.append(_header_rule(cfg))
     return "\n\n".join(parts)
+# Verdict discipline shared by the review and recheck prompts: a member that
+# found nothing blocking must approve, so a split vote means a real dispute
+# rather than a hedged verdict.
+APPROVE_WHEN_CLEAN = "When all your findings are non-blocking, your verdict must be approve."
+NO_SUITE_RERUN = "Do not re-run the full test suite when a verification receipt is attached; only <5s probes and targeted single-test repros are acceptable."
 
 # _deferred_block lists already-adjudicated non-blocking items so a reviewer
 # does not re-raise them as blocking unless the change made them reachable.
@@ -80,6 +86,8 @@ def _recheck_prompt(cfg, m):
     if cfg.get("deferred"):
         parts.append(_deferred_block(cfg["deferred"]))
     parts.append("Prior blocking findings to verify closed:\n" + "\n".join(findings))
+    parts.append(NO_SUITE_RERUN)
+    parts.append(APPROVE_WHEN_CLEAN)
     parts.append(_header_rule(cfg))
     return "\n\n".join(parts)
 
@@ -138,7 +146,11 @@ def _peers_for(check_mode, e, dissenters, lone_author, check_all_p1):
     if p0:
         return 2
     if len(dissenters) == 1:
-        return 2 if e["author"] == lone_author else 0
+        # Only the lone dissenter's own BLOCKING P1 earns the two-peer
+        # treatment; a non-blocking P1 stays on the check_all_p1 path so the
+        # disputed budget is not spent on findings nobody blocks on.
+        if e["blocking"] and e["author"] == lone_author:
+            return 2
     return 1 if check_all_p1 else 0
 
 def _consistent(r):
@@ -173,8 +185,10 @@ def _validate(cfg):
             fail("council: args.check=false conflicts with check_mode=\"" + check_mode + "\"")
     else:
         check_mode = "all" if check else "off"
-    mode = cfg.get("mode") or "review"
-    if mode not in ("review", "recheck"):
+    # mode defaults to "review" only when absent or null: an explicit "" or a
+    # non-string is a caller error, not a silent fallback.
+    mode = "review" if cfg.get("mode") == None else cfg["mode"]
+    if type(mode) != "string" or mode not in ("review", "recheck"):
         fail("council: args.mode must be one of \"review\", \"recheck\"")
     batch_size = cfg.get("check_batch_size")
     if batch_size == None:
@@ -190,8 +204,13 @@ def _validate(cfg):
         if type(cfg["deferred"]) != "list":
             fail("council: args.deferred must be a list")
         for d in cfg["deferred"]:
-            if type(d) != "dict" or not d.get("location") or not d.get("summary"):
+            if type(d) != "dict":
+                fail("council: every args.deferred entry must be a dict")
+            if type(d.get("location")) != "string" or not d["location"] or type(d.get("summary")) != "string" or not d["summary"]:
                 fail("council: every args.deferred entry needs a non-empty location and summary")
+            for key in ["cid", "severity", "reason"]:
+                if d.get(key) != None and type(d[key]) != "string":
+                    fail("council: args.deferred entry " + key + " must be a string")
     if mode == "recheck":
         rc = cfg.get("recheck")
         if type(rc) != "dict":
@@ -202,10 +221,13 @@ def _validate(cfg):
         if type(rc.get("findings")) != "list" or not rc["findings"]:
             fail("council: args.recheck needs a non-empty findings list")
         for f in rc["findings"]:
-            if type(f) != "dict" or not f.get("cid") or not f.get("severity") or not f.get("location") or not f.get("summary"):
-                fail("council: every args.recheck.findings entry needs cid, severity, location and summary")
-        if rc.get("delta_ref") != None and (type(rc["delta_ref"]) != "string" or not rc["delta_ref"]):
-            fail("council: args.recheck.delta_ref must be a non-empty string")
+            if type(f) != "dict":
+                fail("council: every args.recheck.findings entry must be a dict")
+            for key in ["cid", "severity", "location", "summary"]:
+                if type(f.get(key)) != "string" or not f[key]:
+                    fail("council: every args.recheck.findings entry needs a non-empty " + key)
+        if rc.get("delta_ref") != None and type(rc["delta_ref"]) != "string":
+            fail("council: args.recheck.delta_ref must be a string")
     if type(cfg.get("members")) != "list" or not cfg["members"]:
         fail("council: args needs a non-empty members list")
     roster = []
@@ -317,21 +339,31 @@ def run_council(cfg):
         exp = expected.get(e["cid"], 0)
         eff = False
         if e["severity"] == "P0":
-            all_refuted = exp > 0 and len(checks) == exp and all([c["verdict"] == "refuted" for c in checks])
+            # Retiring a P0 needs TWO distinct peer families to refute it: a
+            # lone peer never clears a critical finding (fail closed).
+            all_refuted = exp >= 2 and len(checks) == exp and all([c["verdict"] == "refuted" for c in checks])
             e["survives"] = not all_refuted
             eff = e["survives"]
         elif e["severity"] == "P1":
             eff = e["blocking"]
             if exp >= 2:
                 # Two-peer P1 (check_mode="disputed" single-dissenter split):
-                # only a unanimous peer verdict moves the finding, and both
-                # peers must concur on blocking=true to keep it blocking.
+                # unanimous refutation retires it, an unverifiable peer fails
+                # closed on the author's blocking flag, and otherwise both
+                # peers must concur on upheld && blocking=true to keep it
+                # blocking.
                 if len(checks) < exp:
                     e["survives"] = True
                     eff = e["blocking"]
+                elif all([c["verdict"] == "refuted" for c in checks]):
+                    e["survives"] = False
+                    eff = False
+                elif any([c["verdict"] == "unverifiable" for c in checks]):
+                    e["survives"] = True
+                    eff = e["blocking"]
                 else:
-                    e["survives"] = not all([c["verdict"] == "refuted" for c in checks])
-                    eff = e["survives"] and all([c["verdict"] == "upheld" and c["blocking"] for c in checks])
+                    e["survives"] = True
+                    eff = all([c["verdict"] == "upheld" and c["blocking"] for c in checks])
             elif checks and checks[0]["verdict"] == "refuted":
                 e["survives"] = False
                 eff = False
