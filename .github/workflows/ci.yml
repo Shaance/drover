@@ -76,12 +76,16 @@ jobs:
 
       - id: base
         name: pick the comparison base
+        env:
+          # On a pull request the base commit is what the branch is compared
+          # against; on a push GitHub names the previous tip here. Both are
+          # empty on a new branch or a force push, which the fallback covers.
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
         run: |
-          git fetch --quiet origin master || true
-          base=$(git merge-base origin/master HEAD 2>/dev/null || true)
-          # On a master push the merge-base is HEAD itself, which would compare
-          # the tree against nothing; the parent is the run's real baseline.
-          if [ -z "$base" ] || [ "$base" = "$(git rev-parse HEAD)" ]; then
+          base="${PR_BASE:-$PUSH_BEFORE}"
+          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ] \
+             || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
             base=$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)
           fi
           echo "rev=$base" >> "$GITHUB_OUTPUT"
@@ -92,5 +96,8 @@ jobs:
           # go version (1.27) has to be one this release can load, and v2.16.0
           # was verified against it.
           version: v2.16.0
-          args: run --new-from-rev=${{ steps.base.outputs.rev }} ./...
+          # The action supplies the `run` subcommand itself: passing it again in
+          # args makes golangci-lint treat the second one as a path argument
+          # (exit 7, stat ./run: directory not found).
+          args: --new-from-rev=${{ steps.base.outputs.rev }} ./...
 

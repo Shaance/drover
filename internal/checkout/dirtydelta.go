@@ -103,19 +103,24 @@ func isCaseInsensitiveRepo(ctx context.Context, repo string) bool {
 	return err1 == nil && err2 == nil && os.SameFile(fi1, fi2)
 }
 
-// deltaPathCollides reports whether p equals any listed path or is a file or
-// directory ancestor of one (either direction): the exact-or-prefix test a
-// landing collision must use, so a path can never replace a directory of another
-// path or nest inside a file. With fold set, both sides are case-folded, so
-// `readme.md` collides with an ignored `README.md` on a case-insensitive
-// filesystem.
-func deltaPathCollides(list []string, p string, fold bool) bool {
-	return slices.ContainsFunc(list, func(q string) bool {
+// clashPath reports the listed path p collides with, if any: p equals a listed
+// path or is a file or directory ancestor of one (either direction), the
+// exact-or-prefix test a landing collision must use, so a path can never
+// replace a directory of another path or nest inside a file. With fold set,
+// both sides are case-folded, so `readme.md` collides with an ignored
+// `README.md` on a case-insensitive filesystem. It returns the listed path so a
+// refusal can name the file that is actually on disk.
+func clashPath(list []string, p string, fold bool) (string, bool) {
+	for _, q := range list {
+		a, b := p, q
 		if fold {
-			p, q = strings.ToLower(p), strings.ToLower(q)
+			a, b = strings.ToLower(a), strings.ToLower(b)
 		}
-		return q == p || strings.HasPrefix(p, q+"/") || strings.HasPrefix(q, p+"/")
-	})
+		if b == a || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/") {
+			return q, true
+		}
+	}
+	return "", false
 }
 
 // landWrite is one path a landing would write: its path, and whether the landing
@@ -128,19 +133,26 @@ type landWrite struct {
 // refuseClashes refuses a landing whose writes collide with a staged path or
 // with may (which the refusal names what): the one owner of the collision rule
 // — exact path or an ancestor transition either way, case-folded on a
-// case-insensitive filesystem — for both landing shapes.
+// case-insensitive filesystem — for both landing shapes. may and staged are the
+// paths already on disk, so the refusal names the file the user has to move,
+// not the incoming path the composition would write there.
 func refuseClashes(ctx context.Context, repo string, writes []landWrite, staged, may []string, what string) error {
 	if len(writes) == 0 {
 		return nil
 	}
 	fold := isCaseInsensitiveRepo(ctx, repo)
+	seen := map[string]bool{}
 	var clashes []string
 	for _, w := range writes {
-		if deltaPathCollides(staged, w.path, fold) {
+		if _, ok := clashPath(staged, w.path, fold); ok {
 			return fmt.Errorf("cannot land onto staged path %q; unstage or commit staged changes first", w.path)
 		}
-		if !w.delete && deltaPathCollides(may, w.path, fold) {
-			clashes = append(clashes, w.path)
+		if w.delete {
+			continue
+		}
+		if existing, ok := clashPath(may, w.path, fold); ok && !seen[existing] {
+			seen[existing] = true
+			clashes = append(clashes, existing)
 		}
 	}
 	if len(clashes) > 0 {
@@ -156,6 +168,7 @@ func refuseClashes(ctx context.Context, repo string, writes []landWrite, staged,
 // the snapshot commit already captured is not in the delta at all, so it never
 // false-collides.
 func CheckDirtyDeltaCollisions(ctx context.Context, repo, snapshotCommit, finalTree string) error {
+	ctx = withHookIsolation(ctx, repo)
 	delta, err := dirtyDeltaEntries(ctx, repo, snapshotCommit, finalTree)
 	if err != nil {
 		return err
@@ -188,6 +201,7 @@ func CheckDirtyDeltaCollisions(ctx context.Context, repo, snapshotCommit, finalT
 // scratch index: the deletions dropped, the adds and modifications force-added
 // as literal paths, and the resulting tree compared with finalTree.
 func VerifyDirtyDeltaApplied(ctx context.Context, repo, snapshotCommit, finalTree string) (bool, error) {
+	ctx = withHookIsolation(ctx, repo)
 	delta, err := dirtyDeltaEntries(ctx, repo, snapshotCommit, finalTree)
 	if err != nil {
 		return false, err
@@ -341,6 +355,7 @@ func (p *PreparedDirtyDelta) Close() {
 // checkout rules (crlf/eol, working-tree-encoding, file modes, symlinks) and
 // any error or cancellation aborts before a single user file is replaced.
 func PrepareDirtyDelta(ctx context.Context, repo, snapshotCommit, finalTree string) (*PreparedDirtyDelta, error) {
+	ctx = withHookIsolation(ctx, repo)
 	delta, err := dirtyDeltaEntries(ctx, repo, snapshotCommit, finalTree)
 	if err != nil {
 		return nil, err
@@ -421,6 +436,7 @@ func (p *PreparedDirtyDelta) Apply() error {
 // swapped in by rename, so there is never a missing-file window and no write
 // ever follows a symlink.
 func MaterializeDirtyDelta(ctx context.Context, repo, snapshotCommit, finalTree string) error {
+	ctx = withHookIsolation(ctx, repo)
 	p, err := PrepareDirtyDelta(ctx, repo, snapshotCommit, finalTree)
 	if err != nil {
 		return err

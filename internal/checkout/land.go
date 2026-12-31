@@ -64,6 +64,7 @@ func identEnv(ctx context.Context, repo string) []string {
 // untracked files, deletions, symlinks, binary blobs and executable modes
 // are staged with full fidelity. An empty ChangedFiles skips the git add.
 func Snapshot(ctx context.Context, p LandPacket) (tree, snap string, err error) {
+	ctx = withHookIsolation(ctx, p.Worktree)
 	err = withScratchIndex(ctx, p.Worktree, "", p.BaseSHA, func(s scratchIdx) error {
 		fa, _, err := filterArgs(ctx, p.Worktree)
 		if err != nil {
@@ -98,6 +99,7 @@ func Snapshot(ctx context.Context, p LandPacket) (tree, snap string, err error) 
 // CommitTree writes a commit of tree with the given parents in repo's object
 // database and returns its OID. It runs no hooks and signs nothing.
 func CommitTree(ctx context.Context, repo, tree string, parents []string, msg string) (string, error) {
+	ctx = withHookIsolation(ctx, repo)
 	args := []string{"commit-tree", tree}
 	for _, p := range parents {
 		args = append(args, "-p", p)
@@ -125,6 +127,7 @@ func CommitTree(ctx context.Context, repo, tree string, parents []string, msg st
 // directory with only git's default config runs the built-in 3-way merge and
 // no external program at all.
 func MergeOnto(ctx context.Context, repo, base, cur, snap string) (string, error) {
+	ctx = withHookIsolation(ctx, repo)
 	dir, env, cleanup, err := mergeTreeEnv(ctx, repo)
 	if err != nil {
 		return "", fmt.Errorf("checkout %s: %w", repo, err)
@@ -157,8 +160,15 @@ func MergeOnto(ctx context.Context, repo, base, cur, snap string) (string, error
 	// empty one name the conflicting paths (--name-only -z). git always names
 	// at least one path for a conflict, so an empty block is a git merge-tree
 	// failure rather than a conflict.
-	paths, _, _ := strings.Cut(out.String(), "\x00\x00")
-	if conflicts := strings.Split(paths, "\x00"); len(conflicts) >= 2 && errExitCode(err) == 1 {
+	paths, _, found := strings.Cut(out.String(), "\x00\x00")
+	conflicts := strings.Split(paths, "\x00")
+	if len(conflicts) >= 2 && errExitCode(err) == 1 {
+		if !found {
+			// No empty token ended the name block, so the output is not the
+			// "--name-only -z" shape a conflict always has: fail closed
+			// rather than report a conflict naming a truncated path.
+			return "", fail()
+		}
 		return "", &LandConflict{Paths: conflicts[1:]}
 	}
 	return "", fail()
@@ -222,6 +232,7 @@ func mergeTreeEnv(ctx context.Context, repo string) (string, []string, func(), e
 // miss it; a landing refusal must never depend on that race. Read-only: the
 // repo's index is never opened for writing.
 func LandChangedFiles(ctx context.Context, dir, baseSHA string) ([]string, error) {
+	ctx = withHookIsolation(ctx, dir)
 	if dir == "" {
 		return nil, nil
 	}
@@ -230,6 +241,7 @@ func LandChangedFiles(ctx context.Context, dir, baseSHA string) ([]string, error
 
 // HeadRev returns the verified HEAD commit OID of repo.
 func HeadRev(ctx context.Context, repo string) (string, error) {
+	ctx = withHookIsolation(ctx, repo)
 	out, err := gitOut(ctx, repo, nil, "rev-parse", "--verify", "HEAD")
 	if err != nil {
 		return "", notWorkTree(repo, err)
@@ -242,6 +254,7 @@ func HeadRev(ctx context.Context, repo string) (string, error) {
 // exact refs/heads/... identity is used, not rev-parse's abbreviation, which
 // can collide with other ref names.
 func CurrentBranch(ctx context.Context, repo string) (string, error) {
+	ctx = withHookIsolation(ctx, repo)
 	out, err := gitOut(ctx, repo, nil, "symbolic-ref", "-q", "HEAD")
 	if err != nil {
 		if errExitCode(err) == 1 {
@@ -259,6 +272,7 @@ func CurrentBranch(ctx context.Context, repo string) (string, error) {
 // RefOID returns the OID refs/heads/branch points at; ok is false when the
 // branch does not exist.
 func RefOID(ctx context.Context, repo, branch string) (oid string, ok bool, err error) {
+	ctx = withHookIsolation(ctx, repo)
 	out, err := gitOut(ctx, repo, nil, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch)
 	if err != nil {
 		if errExitCode(err) == 1 {
@@ -274,6 +288,7 @@ func RefOID(ctx context.Context, repo, branch string) (oid string, ok bool, err 
 // refs by default, so landing onto an alias would advance its target behind
 // the occupancy check's back; callers must refuse such branches.
 func RefIsSymbolicAlias(ctx context.Context, repo, branch string) (bool, error) {
+	ctx = withHookIsolation(ctx, repo)
 	err := gitCmd(ctx, repo, nil, "symbolic-ref", "-q", "refs/heads/"+branch).Run()
 	if err == nil {
 		return true, nil
@@ -305,6 +320,7 @@ func exactBranchExists(ctx context.Context, repo, branch string) (bool, error) {
 // normalized output must equal the input exactly, rejecting @{-1} and
 // repo-relative expansions.
 func CheckRefFormat(ctx context.Context, repo, branch string) error {
+	ctx = withHookIsolation(ctx, repo)
 	out, err := gitOut(ctx, repo, nil, "check-ref-format", "--branch", branch)
 	if err != nil {
 		return fmt.Errorf("checkout %s: invalid branch name %q: %w", repo, branch, err)
@@ -318,6 +334,7 @@ func CheckRefFormat(ctx context.Context, repo, branch string) error {
 // BranchCheckedElsewhere reports whether refs/heads/branch is checked out in
 // a worktree other than repo itself.
 func BranchCheckedElsewhere(ctx context.Context, repo, branch string) (bool, error) {
+	ctx = withHookIsolation(ctx, repo)
 	out, err := gitOut(ctx, repo, nil, "worktree", "list", "--porcelain")
 	if err != nil {
 		return false, fmt.Errorf("checkout %s: %w", repo, err)
@@ -348,6 +365,7 @@ func sameDir(a, b string) bool {
 
 // IsAncestor reports whether base is an ancestor of head.
 func IsAncestor(ctx context.Context, repo, base, head string) (bool, error) {
+	ctx = withHookIsolation(ctx, repo)
 	err := gitCmd(ctx, repo, nil, "merge-base", "--is-ancestor", base, head).Run()
 	if err == nil {
 		return true, nil
@@ -362,6 +380,7 @@ func IsAncestor(ctx context.Context, repo, base, head string) (bool, error) {
 // commits, NUL-delimited and sorted. This is the actual composed tree delta
 // a landing would write, used for untracked/ignored collision checks.
 func TreeDeltaNames(ctx context.Context, repo, from, to string) ([]string, error) {
+	ctx = withHookIsolation(ctx, repo)
 	paths, err := listedPaths(ctx, repo, "diff", "--name-only", "-z", "--no-renames", from, to, "--")
 	if err != nil {
 		return nil, fmt.Errorf("checkout %s: %w", repo, err)
@@ -373,6 +392,7 @@ func TreeDeltaNames(ctx context.Context, repo, from, to string) ([]string, error
 // files included (no --exclude-standard), NUL-delimited and sorted. A landing
 // must not overwrite any of them, ignored or not.
 func UntrackedAndIgnored(ctx context.Context, repo string) ([]string, error) {
+	ctx = withHookIsolation(ctx, repo)
 	paths, err := listedPaths(ctx, repo, "ls-files", "--others", "-z")
 	if err != nil {
 		return nil, fmt.Errorf("checkout %s: %w", repo, err)
@@ -384,6 +404,7 @@ func UntrackedAndIgnored(ctx context.Context, repo string) ([]string, error) {
 // and writes the changed files, via a two-tree read-tree -m -u. It refuses
 // when an untracked file would be clobbered, leaving the checkout untouched.
 func MaterializeUncommitted(ctx context.Context, repo, targetHead, finalTree string) error {
+	ctx = withHookIsolation(ctx, repo)
 	if _, err := gitOut(ctx, repo, nil, "read-tree", "-m", "-u", targetHead, finalTree); err != nil {
 		return fmt.Errorf("checkout %s: %w", repo, err)
 	}
@@ -399,6 +420,7 @@ func MaterializeUncommitted(ctx context.Context, repo, targetHead, finalTree str
 // scratch file first and write-tree runs with GIT_INDEX_FILE pointing at the
 // copy; a repo without an index yields git's empty tree.
 func IndexTree(ctx context.Context, repo string) (string, error) {
+	ctx = withHookIsolation(ctx, repo)
 	gitDir, err := gitDir(ctx, repo)
 	if err != nil {
 		return "", err
@@ -432,6 +454,7 @@ func gitDir(ctx context.Context, repo string) (string, error) {
 // points at oldOID; the zero OID means ref must not yet exist. --no-deref
 // refuses to follow a symbolic ref.
 func UpdateRefCAS(ctx context.Context, repo, ref, newOID, oldOID string) error {
+	ctx = withHookIsolation(ctx, repo)
 	if _, err := gitOut(ctx, repo, nil, "update-ref", "--no-deref", ref, newOID, oldOID); err != nil {
 		return fmt.Errorf("checkout %s: %w", repo, err)
 	}
@@ -446,6 +469,7 @@ func UpdateRefCAS(ctx context.Context, repo, ref, newOID, oldOID string) error {
 // configuration that declines the fast-forward cannot be recorded as a
 // successful landing.
 func MergeFFOnly(ctx context.Context, repo, commit string) error {
+	ctx = withHookIsolation(ctx, repo)
 	if _, err := gitOut(ctx, repo, nil, "merge", "--ff-only", "--no-overwrite-ignore", "--no-squash", commit); err != nil {
 		return fmt.Errorf("checkout %s: %w", repo, err)
 	}
@@ -461,6 +485,7 @@ func MergeFFOnly(ctx context.Context, repo, commit string) error {
 
 // AddDetached creates a detached worktree of repo at dir pinned to commit.
 func AddDetached(ctx context.Context, repo, dir, commit string) error {
+	ctx = withHookIsolation(ctx, repo)
 	if _, err := gitOut(ctx, repo, nil, "worktree", "add", "--detach", dir, commit); err != nil {
 		return fmt.Errorf("checkout %s: %w", repo, err)
 	}
@@ -469,6 +494,7 @@ func AddDetached(ctx context.Context, repo, dir, commit string) error {
 
 // RemoveWorktree force-removes the worktree at dir.
 func RemoveWorktree(ctx context.Context, repo, dir string) error {
+	ctx = withHookIsolation(ctx, repo)
 	if _, err := gitOut(ctx, repo, nil, "worktree", "remove", "--force", dir); err != nil {
 		return fmt.Errorf("checkout %s: %w", repo, err)
 	}
@@ -479,6 +505,7 @@ func RemoveWorktree(ctx context.Context, repo, dir string) error {
 // collides with the composed tree delta between targetHead and finalTree —
 // by exact path or by a file/directory ancestor transition.
 func CheckCollisions(ctx context.Context, repo, targetHead, finalTree string) error {
+	ctx = withHookIsolation(ctx, repo)
 	delta, err := TreeDeltaNames(ctx, repo, targetHead, finalTree)
 	if err != nil {
 		return err
@@ -507,6 +534,7 @@ func CheckCollisions(ctx context.Context, repo, targetHead, finalTree string) er
 // branch (exact or case-canonical match), become checked out elsewhere, or
 // moved from casOld.
 func RevalidateTarget(ctx context.Context, repo, ref, expectedHead, expectedBranch string, current, commitMode, dirtyDelta bool, casOld, finalTree string) error {
+	ctx = withHookIsolation(ctx, repo)
 	head, err := HeadRev(ctx, repo)
 	if err != nil {
 		return err
@@ -600,6 +628,7 @@ type TargetInfo struct {
 // current branch, case-variant names are canonicalized, into implies commit
 // mode unless squash, and drift from the run base is classified.
 func ResolveTarget(ctx context.Context, repo, base, into string, commit, squash, createBranch, allowDrift bool) (*TargetInfo, error) {
+	ctx = withHookIsolation(ctx, repo)
 	curBranch, err := CurrentBranch(ctx, repo)
 	if err != nil {
 		return nil, err
@@ -686,6 +715,7 @@ func ResolveTarget(ctx context.Context, repo, base, into string, commit, squash,
 // PreflightWorktree refuses a packet worktree that moved off the run base or
 // whose filename set changed after its herder verify receipt was recorded.
 func PreflightWorktree(ctx context.Context, id, worktree, base string, files []string) error {
+	ctx = withHookIsolation(ctx, worktree)
 	if _, err := os.Stat(worktree); err != nil {
 		return fmt.Errorf("packet %s: worktree %s: %w", id, worktree, err)
 	}

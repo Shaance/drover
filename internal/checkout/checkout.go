@@ -104,12 +104,89 @@ var gitIsolationArgs = func() []string {
 	return args
 }()
 
+// hookIsolation is the per-repo half of the hook deny: the hook.<name> keys
+// the repo configures, already spelled as -c arguments. It rides on the
+// context because the names are only knowable per repo (see
+// withHookIsolation), while gitCmd is handed the context it was called with.
+type hookIsolation struct {
+	repo string
+	args []string
+}
+
+type hookIsolationKey struct{}
+
+// withHookIsolation returns ctx whose gitCmd also carries
+// -c hook.<name>.enabled=false for every named hook the repo configures.
+//
+// The event-level disable in gitIsolationArgs is not enough on Apple Git 2.54
+// (the git the tests and the developer machines run): probed with a configured
+// [hook "mine"] post-index-change hook, `git add` under all 28
+// hook.<event>.enabled=false keys still ran the hook, and only
+// -c hook.mine.enabled=false stopped it. The names are arbitrary, so they come
+// from the repo's config; a repo with no hook.* key spends one config read and
+// every later call in the session reuses the answer, and a session that
+// already carries the disable for this repo is left as it is.
+func withHookIsolation(ctx context.Context, repo string) context.Context {
+	if h, ok := ctx.Value(hookIsolationKey{}).(hookIsolation); ok && h.repo == repo {
+		return ctx
+	}
+	// A session opened on a different repo must not ride on this config read:
+	// its -c args would be listed as this repo's and its names read as ours.
+	names := configuredHookNames(context.WithValue(ctx, hookIsolationKey{}, hookIsolation{}), repo)
+	args := make([]string, 0, 2*len(names))
+	for _, name := range names {
+		args = append(args, "-c", "hook."+name+".enabled=false")
+	}
+	return context.WithValue(ctx, hookIsolationKey{}, hookIsolation{repo: repo, args: args})
+}
+
+// configuredHookNames lists the friendly-names of the named hooks repo's
+// config defines: the hook.<name>.<key> subsections with a key after the name.
+// --get-regexp exits 1 when no hook key exists at all, which is the common case
+// and needs no names.
+//
+// Two kinds of key are not names: the event-level hook.<event>.enabled that
+// gitIsolationArgs already carries, and the keyless hook.jobs. The event names
+// must be filtered out explicitly because gitIsolationArgs rides on this very
+// config read, so its 28 -c entries are part of what --get-regexp reports; and
+// git says a friendly-name may not equal an event name anyway.
+func configuredHookNames(ctx context.Context, repo string) []string {
+	out, err := gitOut(ctx, repo, nil, "config", "-z", "--get-regexp", `^hook\.`)
+	if err != nil {
+		return nil
+	}
+	names := map[string]bool{}
+	for _, entry := range strings.Split(out, "\x00") {
+		key, _, _ := strings.Cut(entry, "\n")
+		rest, ok := strings.CutPrefix(key, "hook.")
+		if !ok {
+			continue
+		}
+		i := strings.LastIndex(rest, ".")
+		if i <= 0 || rest[i+1:] == "enabled" && slices.Contains(gitHookEvents, rest[:i]) {
+			continue
+		}
+		names[rest[:i]] = true
+	}
+	list := make([]string, 0, len(names))
+	for name := range names {
+		list = append(list, name)
+	}
+	slices.Sort(list)
+	return list
+}
+
 // gitCmd is the one git invocation builder in this package: isolation argv,
-// ambient repo-selecting and config-injecting GIT_* stripped, no optional
-// locks, then env. Pinning, landing and dirty snapshots all go through it, so
-// the invariants REVIEW.md gates on have one owner.
+// the repo's own named-hook disables when the session carries them, ambient
+// repo-selecting and config-injecting GIT_* stripped, no optional locks, then
+// env. Pinning, landing and dirty snapshots all go through it, so the
+// invariants REVIEW.md gates on have one owner.
 func gitCmd(ctx context.Context, repo string, env []string, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "git", slices.Concat([]string{"-C", repo}, gitIsolationArgs, args)...)
+	argv := slices.Concat([]string{"-C", repo}, gitIsolationArgs)
+	if h, ok := ctx.Value(hookIsolationKey{}).(hookIsolation); ok {
+		argv = slices.Concat(argv, h.args)
+	}
+	cmd := exec.CommandContext(ctx, "git", slices.Concat(argv, args)...)
 	cmd.Env = append(append(stripGitEnv(os.Environ()), "GIT_OPTIONAL_LOCKS=0"), env...)
 	return cmd
 }
@@ -125,11 +202,17 @@ func gitOut(ctx context.Context, repo string, env []string, args ...string) (str
 	return out.String(), nil
 }
 
-// ReadOnlyGitOut runs one read-only git command in dir under this package's
-// isolation and returns its stdout, for read-only inspection outside the
-// package rather than a hand-rolled argv that drifts from these rules.
-func ReadOnlyGitOut(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	out, err := gitOut(ctx, dir, nil, args...)
+// UntrackedFiles lists dir's untracked, non-ignored paths, NUL-delimited, under
+// this package's isolation — the alternative to a caller hand-rolling an argv
+// that drifts from these rules.
+//
+// It is deliberately one named command and not a general escape hatch: a
+// caller passing `diff` or `status` would read the repo's real index and run
+// its filter drivers, since neither the scratch index nor the filter overrides
+// exist at this seam. Listing untracked paths needs neither.
+func UntrackedFiles(ctx context.Context, dir string) ([]byte, error) {
+	ctx = withHookIsolation(ctx, dir)
+	out, err := gitOut(ctx, dir, nil, "ls-files", "--others", "--exclude-standard", "-z")
 	return []byte(out), err
 }
 
@@ -328,6 +411,7 @@ func (ro *readOnly) git(ctx context.Context, repo string, args ...string) *exec.
 // scratch file so no diff writes the repo's index. A non-repo or an unborn HEAD
 // fails as ErrNotWorkTree. seedTree chooses the scratch index's seed.
 func withReadOnly(ctx context.Context, repo, seedTree string, fn func(ro *readOnly) error) error {
+	ctx = withHookIsolation(ctx, repo)
 	fa, drivers, err := filterArgs(ctx, repo)
 	if err != nil {
 		return err
@@ -353,6 +437,7 @@ func withReadOnly(ctx context.Context, repo, seedTree string, fn func(ro *readOn
 // configured programs (external diff, textconv, fsmonitor, clean/process
 // filters, hooks), and refuses tracked paths using a configured driver.
 func Read(ctx context.Context, repo string) (Pin, error) {
+	ctx = withHookIsolation(ctx, repo)
 	out, err := gitOut(ctx, repo, nil, "rev-parse", "--is-inside-work-tree", "--show-toplevel")
 	if err != nil {
 		return Pin{}, notWorkTree(repo, err)
@@ -448,6 +533,7 @@ func entryHash(path string) (string, error) {
 
 // Verify returns nil when the checkout still matches want, else *ChangedError.
 func Verify(ctx context.Context, repo string, want Pin) error {
+	ctx = withHookIsolation(ctx, repo)
 	got, err := Read(ctx, repo)
 	if err != nil {
 		return err
@@ -468,6 +554,7 @@ func Verify(ctx context.Context, repo string, want Pin) error {
 // repo-configured clean/process program ever runs, and the diffs run against
 // a scratch index, so the repo's index is never written.
 func RequireCleanTracked(ctx context.Context, repo string) error {
+	ctx = withHookIsolation(ctx, repo)
 	return withReadOnly(ctx, repo, "", func(ro *readOnly) error {
 		// Staged: scratch index vs HEAD. Unstaged: worktree vs scratch index.
 		for _, args := range [][]string{
@@ -497,6 +584,7 @@ func RequireCleanTracked(ctx context.Context, repo string) error {
 
 // DiffTracked returns the tracked diff of repo's worktree against base, read-only.
 func DiffTracked(ctx context.Context, repo, base string) ([]byte, error) {
+	ctx = withHookIsolation(ctx, repo)
 	return diffTracked(ctx, repo, base, nil)
 }
 
@@ -531,6 +619,7 @@ func diffTracked(ctx context.Context, repo, base string, extra []string) ([]byte
 // clean/process program runs and the repo's index is never written. An
 // empty dir (no managed worktree was published) lists nothing.
 func ChangedFiles(ctx context.Context, dir, baseSHA string) ([]string, error) {
+	ctx = withHookIsolation(ctx, dir)
 	if dir == "" {
 		return nil, nil
 	}

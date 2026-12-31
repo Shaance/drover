@@ -64,6 +64,7 @@ const snapshotSpecialModes = fs.ModeNamedPipe | fs.ModeSocket | fs.ModeDevice | 
 // and a dirty tracked submodule (gitlink) refuse instead of hanging the add or
 // silently dropping content a tree cannot record.
 func SnapshotWorkingTree(ctx context.Context, repo, head string) (string, error) {
+	ctx = withHookIsolation(ctx, repo)
 	var tree string
 	err := withScratchIndex(ctx, repo, "", head, func(s scratchIdx) error {
 		fa, _, err := filterArgs(ctx, repo)
@@ -314,6 +315,7 @@ func trackedGitlinks(ctx context.Context, repo string, env, fa []string) (map[st
 // commit-tree write an `encoding` header that deterministicCommitPayload does
 // not carry, so the commit OID would no longer reproduce from the payload.
 func CommitTreeDeterministic(ctx context.Context, repo, treeOID string, parents []string, msg string) (string, error) {
+	ctx = withHookIsolation(ctx, repo)
 	args := []string{"-c", "commit.gpgsign=false", "-c", "i18n.commitEncoding=utf-8", "commit-tree", treeOID}
 	for _, p := range parents {
 		args = append(args, "-p", p)
@@ -460,6 +462,7 @@ func packContainsCommit(ctx context.Context, repo, rootDir, packPath, commitOID 
 // pack is read through rootDir's os.OpenRoot (see readPackFile), so no symlink
 // in the run directory can redirect it outside rootDir.
 func EnsureComposedCommit(ctx context.Context, repo, rootDir, packPath, commitOID, treeOID, parentOID, msg string) error {
+	ctx = withHookIsolation(ctx, repo)
 	switch {
 	case commitOID == "":
 		return fmt.Errorf("checkout %s: ensure composed commit: empty commit OID", repo)
@@ -496,6 +499,7 @@ func EnsureComposedCommit(ctx context.Context, repo, rootDir, packPath, commitOI
 // the run gets a dirty base distinct from head, `drover run --from-dirty`
 // works, and the staged-path collision guard still protects every staged path.
 func SnapshotDirty(ctx context.Context, repo, head string) (commitOID, treeOID string, dirty bool, err error) {
+	ctx = withHookIsolation(ctx, repo)
 	treeOID, err = SnapshotWorkingTree(ctx, repo, head)
 	if err != nil {
 		return "", "", false, err
@@ -522,6 +526,7 @@ func SnapshotDirty(ctx context.Context, repo, head string) (commitOID, treeOID s
 
 // TreeOID resolves the tree OID of a commit, read-only.
 func TreeOID(ctx context.Context, repo, commit string) (string, error) {
+	ctx = withHookIsolation(ctx, repo)
 	out, err := gitOut(ctx, repo, nil, "rev-parse", "--verify", commit+"^{tree}")
 	if err != nil {
 		return "", fmt.Errorf("checkout %s: %w", repo, err)
@@ -535,6 +540,7 @@ func TreeOID(ctx context.Context, repo, commit string) (string, error) {
 // as it was and the objects are unreachable local objects until the pack is
 // unpacked back into a repository whose object database lost them.
 func PackCommitRange(ctx context.Context, repo, baseHead, tipCommit string) ([]byte, error) {
+	ctx = withHookIsolation(ctx, repo)
 	revs, err := gitOut(ctx, repo, nil, "rev-list", "--objects", baseHead+".."+tipCommit)
 	if err != nil {
 		return nil, fmt.Errorf("checkout %s: %w", repo, err)
@@ -563,6 +569,7 @@ func PackCommitRange(ctx context.Context, repo, baseHead, tipCommit string) ([]b
 // diff view) uses ReadOnlyDiffTracked instead, which unpacks into a temporary
 // object directory and leaves the repository's object database untouched.
 func EnsureCommit(ctx context.Context, repo, rootDir, commitOID, packPath string) error {
+	ctx = withHookIsolation(ctx, repo)
 	if commitOID == "" {
 		return fmt.Errorf("checkout %s: ensure commit: empty commit OID", repo)
 	}
@@ -591,6 +598,7 @@ func EnsureCommit(ctx context.Context, repo, rootDir, commitOID, packPath string
 // CommitPresent reports whether repo's object database can resolve commitOID
 // as a commit.
 func CommitPresent(ctx context.Context, repo, commitOID string) bool {
+	ctx = withHookIsolation(ctx, repo)
 	_, err := gitOut(ctx, repo, nil, "cat-file", "-e", commitOID+"^{commit}")
 	return err == nil
 }
@@ -629,12 +637,14 @@ func unpackInto(ctx context.Context, repo, rootDir, packPath string) (objDir str
 // paths a dirty-delta landing must never touch, because writing there would
 // conflate the user's staged work with the landing.
 func StagedPaths(ctx context.Context, repo string) ([]string, error) {
+	ctx = withHookIsolation(ctx, repo)
 	return listedPaths(ctx, repo, "diff", "--cached", "--name-only", "-z", "--no-renames", "HEAD", "--")
 }
 
 // IgnoredPaths lists the worktree's ignored untracked paths: a landing may
 // never write over one, even though no pin counts it.
 func IgnoredPaths(ctx context.Context, repo string) ([]string, error) {
+	ctx = withHookIsolation(ctx, repo)
 	return listedPaths(ctx, repo, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
 }
 
@@ -656,6 +666,13 @@ func listedPaths(ctx context.Context, repo string, args ...string) ([]string, er
 // <repo>/.git/objects. The pack is read through rootDir's os.OpenRoot (see
 // readPackFile), and a missing, unreadable or escaping pack fails closed.
 func ReadOnlyDiffTracked(ctx context.Context, worktree, base, rootDir, packPath string) ([]byte, error) {
+	// A cancelled request (the web diff view's r.Context()) must report
+	// context.Canceled, not fall through CommitPresent's false into a pack
+	// read that would fail as a pack-boundary refusal instead.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ctx = withHookIsolation(ctx, worktree)
 	if CommitPresent(ctx, worktree, base) {
 		return DiffTracked(ctx, worktree, base)
 	}
