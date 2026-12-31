@@ -349,7 +349,11 @@ func logsDiff(m *meta, c *callView, runDir, base string, stdout, stderr io.Write
 	}
 	fmt.Fprintf(stdout, "call %s · worktree %s (%s)\n", c.Path, wt, state)
 	fmt.Fprintf(stdout, "tracked diff vs %s:\n", base)
-	diff, err := checkout.ReadOnlyDiffTracked(context.Background(), wt, base, snapshotPackPath(runDir))
+	packPath, err := packPathForBase(runDir, m, base)
+	if err != nil {
+		return fail(stderr, 1, "%v", err)
+	}
+	diff, err := checkout.ReadOnlyDiffTracked(context.Background(), wt, base, packPath)
 	if err != nil {
 		return fail(stderr, 1, "%v", err)
 	}

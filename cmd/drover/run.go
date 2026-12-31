@@ -1014,8 +1014,8 @@ func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDead
 		// run an older binary would then read.
 		DisableComposition: m.Version < metaVersionComposed,
 		Compose:            composeTree(m),
-		EnsureComposed: func(ctx context.Context, commitOID, packPath string) error {
-			return checkout.EnsureCommit(ctx, m.Repo, commitOID, packPath)
+		EnsureComposed: func(ctx context.Context, commitOID, treeOID, packPath string) error {
+			return ensureComposedInRepo(ctx, m.Repo, commitOID, treeOID, packPath)
 		},
 	}
 	if m.Version >= metaVersionInfraRetry && !m.NoRetry && !noRetry {

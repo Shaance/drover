@@ -506,6 +506,19 @@ func (r *runner) finish(h *attemptHeader, call Call, out Outcome, sch *jsonschem
 		s.Value = value
 		return nil
 	}, func(report string) error {
+		// A base-pinned review ran in a temporary detached worktree of the
+		// composed commit: it is removed here, strictly AFTER the settle
+		// line landed and BEFORE any artifact is published, so a resumed
+		// RetryInfra or Correct still found its run intact and an artifact
+		// write failure can never leak the temporary worktree. Best-effort
+		// only: a failed clean warns and never undoes a settled call.
+		if call.Options.BaseSHA != "" && out.RunRef != "" {
+			if rc, ok := r.cfg.Exec.(ReviewCleaner); ok {
+				if err := rc.CleanReview(r.ctx, out.RunRef); err != nil {
+					r.prog.Printf("warning: cleaning review worktree for %s (%s): %v\n", call.Path, out.RunRef, err)
+				}
+			}
+		}
 		// Only a result (ok or schema_null) is published as an artifact; a
 		// failed or unresolved call's partial text stays under reports/.
 		// Resolution tracking: fresh settlements via the journal's latest map,
@@ -513,18 +526,6 @@ func (r *runner) finish(h *attemptHeader, call Call, out Outcome, sch *jsonschem
 		if out.Status() == StatusOK || out.Status() == StatusSchemaNull {
 			if err := r.writeArtifact(call, report); err != nil {
 				return err
-			}
-		}
-		// A base-pinned review ran in a temporary detached worktree of the
-		// composed commit: it is removed here, strictly AFTER the settle
-		// line landed, so a resumed RetryInfra or Correct still finds its
-		// run intact. Best-effort only: a failed clean warns and never
-		// undoes a settled call.
-		if call.Options.BaseSHA != "" && out.RunRef != "" {
-			if rc, ok := r.cfg.Exec.(ReviewCleaner); ok {
-				if err := rc.CleanReview(r.ctx, out.RunRef); err != nil {
-					r.prog.Printf("warning: cleaning review worktree for %s (%s): %v\n", call.Path, out.RunRef, err)
-				}
 			}
 		}
 		return nil

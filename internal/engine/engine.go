@@ -393,7 +393,10 @@ type Config struct {
 	// EnsureComposed restores commitOID into the repository object database
 	// from packPath when a `git gc --prune=now` took it, so a resumed
 	// compose_tree() replays the same commit without re-reading a worktree.
-	EnsureComposed func(ctx context.Context, commitOID, packPath string) error
+	// treeOID is the tree the sidecar recorded for that commit: the git layer
+	// verifies the restored commit still hashes to it and fails closed on a
+	// mismatch, so a tampered sidecar can never authorize the commit.
+	EnsureComposed func(ctx context.Context, commitOID, treeOID, packPath string) error
 	// DisableComposition turns compose_tree() and the opt-in base= option off
 	// at runtime even when the script uses them. cmd/drover sets it for
 	// pre-v8 runs, whose metaVersion predates composition, so an indirect

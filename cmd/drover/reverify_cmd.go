@@ -147,6 +147,13 @@ func cmdReverify(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, 2, "reverify: %v", err)
 	}
+	// A packet cut from a composed base (implement(..., base=C)) is
+	// re-verified against C, which is unreferenced and so may have been taken
+	// by a `git gc --prune=now` since: restore it from the run's own pack
+	// first, verifying the commit still hashes to the recorded tree.
+	if err := ensureComposedCommit(ctx, m.Repo, runDir, baseSHA); err != nil {
+		return fail(stderr, 1, "reverify: %v", err)
+	}
 	if verifyDeadline == 0 {
 		if verifyDeadline, err = positiveDuration(m.VerifyDeadline, "verify_deadline", 10*time.Minute, true); err != nil {
 			return fail(stderr, 1, "%v", err)

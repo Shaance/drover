@@ -92,6 +92,10 @@ func composeRunID(v starlark.Value, i int) (string, error) {
 func (r *runner) resolveComposeSources(path string, runIDs []string) ([]ComposeSource, string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// One snapshot of the journal index serves every run_id: a second
+	// snapshot mid-loop could observe a sibling's settle and resolve the same
+	// herder run under a different key halfway through the resolution.
+	keys := r.j.keysSnapshot()
 	sources := make([]ComposeSource, 0, len(runIDs))
 	seenRun := map[string]bool{}
 	seenKey := map[string]bool{}
@@ -101,7 +105,10 @@ func (r *runner) resolveComposeSources(path string, runIDs []string) ([]ComposeS
 			return nil, "", fmt.Errorf("compose_tree: duplicate run_id %q", id)
 		}
 		seenRun[id] = true
-		ks, key, ok := r.findSettledDirect(id)
+		ks, key, ok, err := findSettledDirect(keys, id)
+		if err != nil {
+			return nil, "", err
+		}
 		if !ok {
 			return nil, "", fmt.Errorf("compose_tree: run_id %q is not a settled ok implement() call of this run", id)
 		}
@@ -139,15 +146,24 @@ func (r *runner) resolveComposeSources(path string, runIDs []string) ([]ComposeS
 }
 
 // findSettledDirect returns the journal state of the settled direct call
-// whose latest settle carries run_id. Caller holds r.mu.
-func (r *runner) findSettledDirect(runID string) (keyState, string, bool) {
-	for key, ks := range r.j.keysSnapshot() {
+// whose latest settle carries runID. keys is the journal index snapshot
+// resolveComposeSources took once for the whole call. Two distinct call keys
+// sharing one herder run ID are ambiguous — a herder run belongs to exactly
+// one call — so the lookup fails closed instead of picking whichever key the
+// map iteration reached first.
+func findSettledDirect(keys map[string]keyState, runID string) (keyState, string, bool, error) {
+	var match keyState
+	var matchKey string
+	for key, ks := range keys {
 		if ks.disp.Kind != CallKindDirect || !ks.settled() || ks.sett.RunRef != runID {
 			continue
 		}
-		return ks, key, true
+		if matchKey != "" && key != matchKey {
+			return keyState{}, "", false, fmt.Errorf("compose_tree: two call keys share herder run %q (%s, %s); refusing an ambiguous source", runID, matchKey, key)
+		}
+		match, matchKey = ks, key
 	}
-	return keyState{}, "", false
+	return match, matchKey, matchKey != "", nil
 }
 
 // sourceBase is the base commit a source packet was cut from: the call's

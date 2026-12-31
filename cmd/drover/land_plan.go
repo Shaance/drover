@@ -94,6 +94,33 @@ type landPacket struct {
 	baseSHA              string
 }
 
+// refuseComposedBase fails closed when any selected packet was cut from a
+// composed commit: whole-tree composed landing (a composed base holding its
+// source packets' changes) is not implemented yet, and landing such a packet
+// would report false drift against the target, seed a --create-branch landing
+// at a synthetic composed commit, and silently omit the source packets'
+// changes. The sidecar is read here, not in the selection, so a corrupt
+// compositions.json refuses the landing instead of being ignored.
+func refuseComposedBase(runDir string, sel []landPacket) error {
+	recs, err := engine.ReadCompositions(runDir)
+	if err != nil {
+		return fmt.Errorf("land: %w", err)
+	}
+	if len(recs) == 0 {
+		return nil
+	}
+	composed := make(map[string]bool, len(recs))
+	for _, rec := range recs {
+		composed[rec.CommitOID] = true
+	}
+	for _, p := range sel {
+		if p.baseSHA != "" && composed[p.baseSHA] {
+			return fmt.Errorf("land: packet %s was built on composed commit %s; whole-tree composed landing is not yet supported", p.id, shortSHA(p.baseSHA))
+		}
+	}
+	return nil
+}
+
 // sharedPacketBase returns the one base commit every packet in todo agrees on,
 // or fallback when they disagree or carry none. It is the base the landing
 // reports; each packet's own base drives its snapshot and merge.

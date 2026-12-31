@@ -10,6 +10,11 @@ import (
 	"github.com/Shaance/drover/internal/engine"
 )
 
+// compose.go wires the composition surface to internal/checkout: the
+// compose_tree() composer, the closed set of git helpers that restore a
+// composed base after `git gc --prune=now`, and the sidecar lookups the
+// landing, reverify and diff commands share.
+
 // composeTree wires engine.Config.Compose to internal/checkout: it snapshots
 // every source packet's worktree against the base the packet was cut from,
 // verifies the snapshot tree against the resolved receipt's TreeOID (so an
@@ -52,4 +57,76 @@ func composeTree(m *meta) func(ctx context.Context, path, baseSHA string, source
 		}
 		return commit, cur, pack, nil
 	}
+}
+
+// composedRecord returns the composition sidecar record whose composed commit
+// is commitOID, if any: the one lookup a composed base reads through so the
+// landing guard, the reverify base restore and the read-only diff views can
+// never disagree about which commit is a composed one.
+func composedRecord(runDir, commitOID string) (engine.ComposedTree, bool, error) {
+	if commitOID == "" {
+		return engine.ComposedTree{}, false, nil
+	}
+	recs, err := engine.ReadCompositions(runDir)
+	if err != nil {
+		return engine.ComposedTree{}, false, err
+	}
+	for _, rec := range recs {
+		if rec.CommitOID == commitOID {
+			return rec, true, nil
+		}
+	}
+	return engine.ComposedTree{}, false, nil
+}
+
+// ensureComposedInRepo makes sure commitOID exists in repo's object database
+// and still hashes to the tree the composition sidecar recorded: the pack is
+// unpacked when `git gc --prune=now` took the unreferenced composed commit,
+// and a commit whose tree disagrees with treeOID fails closed. This writes
+// into <repo>/.git/objects, so only the commands that mutate the run or the
+// checkout call it.
+func ensureComposedInRepo(ctx context.Context, repo, commitOID, treeOID, packPath string) error {
+	if err := checkout.EnsureCommit(ctx, repo, commitOID, packPath); err != nil {
+		return err
+	}
+	if treeOID == "" {
+		return fmt.Errorf("checkout %s: composed commit %s: no recorded tree OID", repo, commitOID)
+	}
+	got, err := checkout.TreeOID(ctx, repo, commitOID)
+	if err != nil {
+		return err
+	}
+	if got != treeOID {
+		return fmt.Errorf("checkout %s: composed commit %s has tree %s, but compositions.json records %s; refusing the commit", repo, commitOID, shortSHA(got), shortSHA(treeOID))
+	}
+	return nil
+}
+
+// ensureComposedCommit restores a composed base commit from the run's own
+// pack, for a command that is about to read or verify against a packet base:
+// `drover reverify` on an implement(..., base=C) packet after a
+// `git gc --prune=now` took the unreferenced composed commit C. A base that
+// is not a composed commit is left to the caller's own base handling.
+func ensureComposedCommit(ctx context.Context, repo, runDir, baseSHA string) error {
+	rec, ok, err := composedRecord(runDir, baseSHA)
+	if err != nil || !ok {
+		return err
+	}
+	return ensureComposedInRepo(ctx, repo, rec.CommitOID, rec.TreeOID, engine.ComposedPackPath(runDir, rec.Key))
+}
+
+// packPathForBase returns the packfile holding baseSHA for a read-only diff:
+// the run's snapshot pack for a dirty-base run's own snapshot commit, a
+// composition's pack for a composed base a base-pinned packet was cut from,
+// and "" when the base needs no pack. The diff views unpack it into a scratch
+// object directory and never write into <repo>/.git/objects.
+func packPathForBase(runDir string, m *meta, baseSHA string) (string, error) {
+	if m != nil && m.isDirtyBase() && baseSHA == m.BaseCommit {
+		return snapshotPackPath(runDir), nil
+	}
+	rec, ok, err := composedRecord(runDir, baseSHA)
+	if err != nil || !ok {
+		return "", err
+	}
+	return engine.ComposedPackPath(runDir, rec.Key), nil
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,6 +23,10 @@ type composeFake struct {
 	cmpMu    sync.Mutex
 	composes []composeCall
 	ensured  []string
+	// wtRoot is the test-owned scratch directory every canned packet's
+	// worktree lives under: a replay test removes exactly this directory and
+	// nothing outside its own t.TempDir().
+	wtRoot string
 }
 
 type composeCall struct {
@@ -52,11 +57,19 @@ func fakeTree(path string) string {
 	return hex.EncodeToString(sum[:])[:40]
 }
 
-func (f *composeFake) EnsureComposed(_ context.Context, commitOID, packPath string) error {
+// EnsureComposed models the git layer's restore plus its tree binding: the
+// pack has to exist, and the commit the pack restores must still hash to the
+// tree the sidecar recorded, so a tampered record cannot authorize a commit.
+func (f *composeFake) EnsureComposed(_ context.Context, commitOID, treeOID, packPath string) error {
 	f.cmpMu.Lock()
 	defer f.cmpMu.Unlock()
-	if _, err := os.Stat(packPath); err != nil {
+	data, err := os.ReadFile(packPath)
+	if err != nil {
 		return err
+	}
+	path, ok := strings.CutPrefix(string(data), "PACK ")
+	if !ok || fakeCommit(path) != commitOID || fakeTree(path) != treeOID {
+		return fmt.Errorf("composed commit %s does not hash to tree %s (pack %q)", commitOID, treeOID, string(data))
 	}
 	f.ensured = append(f.ensured, commitOID)
 	return nil
@@ -84,15 +97,25 @@ func composeConfig(t *testing.T, f *composeFake, res Resolver) Config {
 }
 
 // newComposeFake builds a fake with two verified ok packets (run-a, run-b)
-// writing disjoint trees.
-func newComposeFake() *composeFake {
-	return &composeFake{fakeDirect: fakeDirect{outcomes: map[string]DirectOutcome{
-		"a": DirectOK("", "run-a", "/wt/a", VerifyReceipt{
+// writing disjoint trees. Every packet worktree is a real directory under the
+// fake's own t.TempDir(), so no test ever names a path outside it.
+func newComposeFake(t *testing.T) *composeFake {
+	t.Helper()
+	root := t.TempDir()
+	wt := func(name string) string {
+		dir := filepath.Join(root, name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	return &composeFake{wtRoot: root, fakeDirect: fakeDirect{outcomes: map[string]DirectOutcome{
+		"a": DirectOK("", "run-a", wt("a"), VerifyReceipt{
 			Verdict: "pass", ScopeOK: true,
 			Checks:       []CheckResult{{Cmd: "make a", ExitCode: intPtr(0), Passed: true}},
 			ChangedFiles: []string{"a/x.go"}, TreeOID: "tree-a-oid",
 		}),
-		"b": DirectOK("", "run-b", "/wt/b", VerifyReceipt{
+		"b": DirectOK("", "run-b", wt("b"), VerifyReceipt{
 			Verdict: "pass", ScopeOK: true,
 			Checks:       []CheckResult{{Cmd: "make b", ExitCode: intPtr(0), Passed: true}},
 			ChangedFiles: []string{"b/y.go"}, TreeOID: "tree-b-oid",
@@ -116,7 +139,7 @@ const composeScript = `def main():
 func TestComposeTreeResolvesFromJournalAndPersists(t *testing.T) {
 	t.Parallel()
 
-	fake := newComposeFake()
+	fake := newComposeFake(t)
 	cfg := composeConfig(t, fake, fakeResolver{})
 	result, err := runScript(t, cfg, composeScript, "")
 	if err != nil {
@@ -174,7 +197,7 @@ func TestComposeTreeResolvesFromJournalAndPersists(t *testing.T) {
 func TestComposeTreeReplayRestoresWithoutComposing(t *testing.T) {
 	t.Parallel()
 
-	fake := newComposeFake()
+	fake := newComposeFake(t)
 	cfg := composeConfig(t, fake, fakeResolver{})
 	script := `def main():
     rs = parallel([
@@ -207,11 +230,12 @@ func TestComposeTreeReplayRestoresWithoutComposing(t *testing.T) {
 	if reviewBase != fakeCommit("main/compose0") {
 		t.Errorf("downstream agent base = %q, want the composed commit", reviewBase)
 	}
-	// Remove every worktree: nothing on replay may read them.
-	if err := os.RemoveAll("/wt"); err != nil {
+	// Remove every worktree: nothing on replay may read them. Only the
+	// directory this test owns is ever removed.
+	if err := os.RemoveAll(fake.wtRoot); err != nil {
 		t.Fatal(err)
 	}
-	fake2 := newComposeFake()
+	fake2 := newComposeFake(t)
 	cfg.Exec = fake2
 	cfg.Compose, cfg.EnsureComposed = fake2.Compose, fake2.EnsureComposed
 	secondResult, err := runScript(t, cfg, script, "")
@@ -278,7 +302,7 @@ func (f *reviewCleanerFake) scope() []string {
 // so its base= is one this run's own journal produced.
 func reviewBaseSetup(t *testing.T, exec Executor) (Config, string) {
 	t.Helper()
-	seed := newComposeFake()
+	seed := newComposeFake(t)
 	cfg := composeConfig(t, seed, fakeResolver{})
 	if _, err := runScript(t, cfg, composeScript, ""); err != nil {
 		t.Fatalf("seed run: %v", err)
@@ -426,7 +450,7 @@ func TestCompositionFailClosed(t *testing.T) {
 	t.Run("mismatched source bases", func(t *testing.T) {
 		t.Parallel()
 
-		fake := newComposeFake()
+		fake := newComposeFake(t)
 		cfg := composeConfig(t, fake, fakeResolver{})
 		// Two journaled direct packets settled ok whose journaled direct
 		// bases disagree: compose_tree refuses to mix bases.
@@ -493,7 +517,7 @@ func TestCompositionFailClosed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			fake := newComposeFake()
+			fake := newComposeFake(t)
 			cfg := composeConfig(t, fake, fakeResolver{})
 			if tc.setup != nil {
 				tc.setup(fake, &cfg)
@@ -548,5 +572,225 @@ def main():
 		if got := ScriptUsesComposition([]byte(tc.script), nil); got != tc.want {
 			t.Errorf("ScriptUsesComposition(%q) = %v, want %v", tc.script, got, tc.want)
 		}
+	}
+}
+
+// composeRunner drives the compose_tree() resolution split out of the
+// builtin: the runner-level unit a stop-latch test can call without a Starlark
+// thread, so the ordering is established by the calls, not by timing. The
+// runner owns its own Config copy, which is what the stop tests mutate.
+func composeRunner(t *testing.T, fake *composeFake) (*runner, Config) {
+	t.Helper()
+	cfg := composeConfig(t, fake, fakeResolver{})
+	r, err := openRunner(context.Background(), cfg, 8)
+	if err != nil {
+		t.Fatalf("openRunner: %v", err)
+	}
+	return r, cfg
+}
+
+// TestComposeTreeRefusesStoppedRun (C1/C6): a stopped runner and a cancelled
+// context both refuse compose_tree() before Config.Compose runs and before any
+// compositions.json or pack is written.
+func TestComposeTreeRefusesStoppedRun(t *testing.T) {
+	t.Parallel()
+
+	sources := []ComposeSource{{
+		CallPath: "main/implement0", CallKey: strings.Repeat("a", 64), Attempt: 1,
+		HerderRunID: "run-a", BaseSHA: strings.Repeat("1", 40),
+		Worktree: "/wt/a", TreeOID: "tree-a-oid",
+	}}
+
+	t.Run("stopped runner", func(t *testing.T) {
+		t.Parallel()
+
+		fake := newComposeFake(t)
+		r, cfg := composeRunner(t, fake)
+		defer r.close()
+		r.stop(errors.New("sibling failed"))
+		if _, err := r.composeAndReplay(nil, "main/compose0", cfg.BaseSHA, sources); err == nil ||
+			!strings.Contains(err.Error(), "already stopping") {
+			t.Fatalf("composeAndReplay err = %v, want the stop-latch refusal", err)
+		}
+		if n := fake.numComposes(); n != 0 {
+			t.Errorf("Compose calls = %d, want 0 (a stopped run composes nothing)", n)
+		}
+		if _, err := os.Stat(compositionsPath(cfg.RunDir)); !os.IsNotExist(err) {
+			t.Errorf("compositions.json exists (err %v) after a refused composition", err)
+		}
+	})
+
+	t.Run("cancelled context", func(t *testing.T) {
+		t.Parallel()
+
+		fake := newComposeFake(t)
+		cfg := composeConfig(t, fake, fakeResolver{})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		r, err := openRunner(ctx, cfg, 8)
+		if err != nil {
+			t.Fatalf("openRunner: %v", err)
+		}
+		defer r.close()
+		if _, err := r.composeAndReplay(nil, "main/compose0", cfg.BaseSHA, sources); !errors.Is(err, context.Canceled) {
+			t.Fatalf("composeAndReplay err = %v, want context.Canceled", err)
+		}
+		if n := fake.numComposes(); n != 0 {
+			t.Errorf("Compose calls = %d, want 0 under a cancelled context", n)
+		}
+		if _, err := os.Stat(compositionsPath(cfg.RunDir)); !os.IsNotExist(err) {
+			t.Errorf("compositions.json exists (err %v) after a cancelled composition", err)
+		}
+	})
+
+	// The stop re-check under r.mu is the second gate: a stop that latches
+	// WHILE the git work runs must still leave no pack and no sidecar entry.
+	t.Run("stop latched during the git work", func(t *testing.T) {
+		t.Parallel()
+
+		fake := newComposeFake(t)
+		r, cfg := composeRunner(t, fake)
+		defer r.close()
+		// A composition that stops the run while it is in flight, exactly the
+		// ordering a sibling's failure produces.
+		stopping := func(ctx context.Context, path, baseSHA string, srcs []ComposeSource) (string, string, []byte, error) {
+			commit, tree, pack, err := fake.Compose(ctx, path, baseSHA, srcs)
+			r.stop(errors.New("sibling failed mid-compose"))
+			return commit, tree, pack, err
+		}
+		base := r.cfg.BaseSHA
+		r.cfg.Compose = stopping
+		if _, err := r.composeAndReplay(nil, "main/compose0", base, sources); err == nil ||
+			!strings.Contains(err.Error(), "already stopping") {
+			t.Fatalf("composeAndReplay err = %v, want the post-Compose stop refusal", err)
+		}
+		packPath := ComposedPackPath(cfg.RunDir, composeKey("main/compose0", base, sources))
+		if _, err := os.Stat(packPath); !os.IsNotExist(err) {
+			t.Errorf("pack %s exists (err %v) after a mid-compose stop", packPath, err)
+		}
+		if _, err := os.Stat(compositionsPath(cfg.RunDir)); !os.IsNotExist(err) {
+			t.Errorf("compositions.json exists (err %v) after a mid-compose stop", err)
+		}
+	})
+}
+
+// TestComposeTreeReplayRefusesTamperedSidecar (C9): a replayed record
+// authorizes its commit only when every field still matches the journal-derived
+// call, so an edited compositions.json can never pin a script's base= to a
+// commit this run did not produce.
+func TestComposeTreeReplayRefusesTamperedSidecar(t *testing.T) {
+	t.Parallel()
+
+	// One recorded composition, then a tampered copy per case.
+	tamper := []struct {
+		name   string
+		break_ func(*ComposedTree)
+		want   string
+	}{
+		{"mismatched base sha", func(rec *ComposedTree) { rec.BaseSHA = strings.Repeat("f", 40) }, "base_sha"},
+		{"mismatched commit oid", func(rec *ComposedTree) { rec.CommitOID = strings.Repeat("e", 40) }, "does not hash to tree"},
+		{"mismatched tree oid", func(rec *ComposedTree) { rec.TreeOID = strings.Repeat("d", 40) }, "does not hash to tree"},
+		{"short commit oid", func(rec *ComposedTree) { rec.CommitOID = "deadbeef" }, "not a pinned"},
+		{"mismatched source tree oid", func(rec *ComposedTree) { rec.Sources[0].TreeOID = "other-tree" }, "sources[0].tree_oid"},
+		{"mismatched source base sha", func(rec *ComposedTree) {
+			rec.Sources[0].BaseSHA = strings.Repeat("c", 40)
+		}, "sources[0].base_sha"},
+		{"mismatched source call key", func(rec *ComposedTree) { rec.Sources[0].CallKey = strings.Repeat("b", 64) }, "sources[0].call_key"},
+		{"mismatched source call path", func(rec *ComposedTree) { rec.Sources[0].CallPath = "main/other" }, "sources[0].call_path"},
+		{"mismatched source run id", func(rec *ComposedTree) { rec.Sources[0].HerderRunID = "run-other" }, "sources[0].herder_run_id"},
+		{"mismatched source attempt", func(rec *ComposedTree) { rec.Sources[0].Attempt = 7 }, "sources[0].attempt"},
+		{"dropped source", func(rec *ComposedTree) { rec.Sources = rec.Sources[:1] }, "sources 1, want 2"},
+		{"mismatched path", func(rec *ComposedTree) { rec.Path = "main/compose9" }, "path"},
+	}
+	for _, tc := range tamper {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			fake := newComposeFake(t)
+			cfg := composeConfig(t, fake, fakeResolver{})
+			if _, err := runScript(t, cfg, composeScript, ""); err != nil {
+				t.Fatalf("seed run: %v", err)
+			}
+			recs, err := ReadCompositions(cfg.RunDir)
+			if err != nil || len(recs) != 1 {
+				t.Fatalf("ReadCompositions = %v (err %v), want one record", recs, err)
+			}
+			tc.break_(&recs[0])
+			if err := writeCompositions(cfg.RunDir, recs); err != nil {
+				t.Fatal(err)
+			}
+			fake2 := newComposeFake(t)
+			cfg.Exec = fake2
+			cfg.Compose, cfg.EnsureComposed = fake2.Compose, fake2.EnsureComposed
+			_, err = runScript(t, cfg, composeScript, "")
+			if err == nil {
+				t.Fatalf("replay of a tampered sidecar succeeded, want a fail-closed refusal")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want it to contain %q", err, tc.want)
+			}
+			if n := fake2.numComposes(); n != 0 {
+				t.Errorf("Compose calls = %d, want 0 (a tampered record must not re-compose either)", n)
+			}
+			if got := fake2.ensuredCommits(); len(got) != 0 {
+				t.Errorf("EnsureComposed calls = %v, want none (the commit must never be authorized)", got)
+			}
+		})
+	}
+}
+
+// TestComposeTreeReplayRefusesSharedHerderRunID (C12): two distinct call keys
+// carrying the same herder run ID are ambiguous, so the source resolution
+// fails closed instead of picking whichever key the index scan reached first.
+func TestComposeTreeReplayRefusesSharedHerderRunID(t *testing.T) {
+	t.Parallel()
+
+	fake := newComposeFake(t)
+	cfg := composeConfig(t, fake, fakeResolver{})
+	const now = "2026-01-01T00:00:00Z"
+	craftDirectJournal(t, cfg.RunDir, []craftedDirect{
+		{Path: "main/implement0", Label: "a", RunID: "run-shared", Time: now, BaseSHA: cfg.BaseSHA},
+		{Path: "main/implement1", Label: "b", RunID: "run-shared", Time: now, BaseSHA: cfg.BaseSHA},
+	})
+	_, err := runScript(t, cfg, `def main():
+    return compose_tree(["run-shared"])
+`, "")
+	if err == nil || !strings.Contains(err.Error(), "share herder run") {
+		t.Fatalf("err = %v, want the ambiguous shared-run refusal", err)
+	}
+}
+
+// TestJournalRefusesBadTimeBeforeWriting (C3): appendDispatch and appendSettle
+// parse the line's timestamp BEFORE appending, so a bad time fails without
+// writing a line the in-memory index cannot mirror — which would leave
+// j.idx.keys permanently behind journal.jsonl for the rest of the run.
+func TestJournalRefusesBadTimeBeforeWriting(t *testing.T) {
+	t.Parallel()
+
+	j, err := openJournal(journalPath(t.TempDir()))
+	if err != nil {
+		t.Fatalf("openJournal: %v", err)
+	}
+	defer j.close()
+	const key = "k1"
+	if err := j.appendDispatch(&dispatchLine{Type: "dispatch", Time: now(), Key: key, Path: "main/implement0", Attempt: 1}); err != nil {
+		t.Fatalf("appendDispatch: %v", err)
+	}
+	written := j.end
+
+	if err := j.appendSettle(&settleLine{Type: "settle", Time: "not-a-time", Key: key, Path: "main/implement0", Attempt: 1, Status: StatusOK}); err == nil {
+		t.Fatal("appendSettle with a bad time succeeded, want the parse error")
+	}
+	if j.end != written {
+		t.Errorf("journal end = %d after a refused settle, want %d (no bytes written)", j.end, written)
+	}
+	if ks, ok := j.lookup(key); !ok || ks.settled() {
+		t.Errorf("index after a refused settle = %+v (ok %v), want the dispatch-only state", ks, ok)
+	}
+	if err := j.appendDispatch(&dispatchLine{Type: "dispatch", Time: "not-a-time", Key: "k2", Path: "main/implement1", Attempt: 1}); err == nil {
+		t.Fatal("appendDispatch with a bad time succeeded, want the parse error")
+	}
+	if _, ok := j.lookup("k2"); ok {
+		t.Error("index holds a key whose dispatch line was refused")
 	}
 }

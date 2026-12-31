@@ -436,7 +436,13 @@ func (j *journal) appendDispatch(d *dispatchLine) error {
 	if err != nil {
 		return err
 	}
-	at, terr := journalTime("dispatch", d.Time)
+	// Parse the timestamp BEFORE the append: a bad time must fail without
+	// writing a line whose parsed form the index cannot mirror, so
+	// j.idx.keys can never desync from journal.jsonl.
+	at, err := journalTime("dispatch", d.Time)
+	if err != nil {
+		return err
+	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if err := j.appendLine(b); err != nil {
@@ -447,11 +453,9 @@ func (j *journal) appendDispatch(d *dispatchLine) error {
 	// dispatched and settled in THIS run must read exactly like the same
 	// pair reloaded from disk (compose_tree resolves its sources from the
 	// index, and the gate's duplicate-dispatch no-op reads it too).
-	if terr == nil {
-		ks := j.idx.keys[d.Key]
-		ks.disp, ks.dispAt = *d, at
-		j.idx.keys[d.Key] = ks
-	}
+	ks := j.idx.keys[d.Key]
+	ks.disp, ks.dispAt = *d, at
+	j.idx.keys[d.Key] = ks
 	return nil
 }
 
@@ -461,7 +465,12 @@ func (j *journal) appendSettle(s *settleLine) error {
 	if err != nil {
 		return err
 	}
-	at, terr := journalTime("settle", s.Time)
+	// Like appendDispatch: parse before the append so a bad timestamp fails
+	// without writing a line the index cannot mirror.
+	at, err := journalTime("settle", s.Time)
+	if err != nil {
+		return err
+	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if err := j.appendLine(b); err != nil {
@@ -470,11 +479,9 @@ func (j *journal) appendSettle(s *settleLine) error {
 	j.idx.latest[s.Path] = s.Status
 	j.idx.deleteTurnUsage(s.Key, s.Attempt) // the settle replaces every turn's turn_usage
 	j.idx.usage.add(s.Usage)
-	if terr == nil {
-		ks := j.idx.keys[s.Key]
-		ks.sett, ks.settAt = s, at
-		j.idx.keys[s.Key] = ks
-	}
+	ks := j.idx.keys[s.Key]
+	ks.sett, ks.settAt = s, at
+	j.idx.keys[s.Key] = ks
 	return nil
 }
 

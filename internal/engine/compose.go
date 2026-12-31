@@ -46,10 +46,11 @@ type ComposedTree struct {
 // compositionsPath is the run's composition sidecar.
 func compositionsPath(runDir string) string { return filepath.Join(runDir, "compositions.json") }
 
-// composedPackPath is one composition's packfile: the commit, its trees and
+// ComposedPackPath is one composition's packfile: the commit, its trees and
 // its blobs, packed beside the run so `git gc --prune=now` cannot take the
-// unreferenced composed commit.
-func composedPackPath(runDir, key string) string {
+// unreferenced composed commit. cmd/drover reads the same path to restore or
+// read a composed base for `drover reverify` and the read-only diff views.
+func ComposedPackPath(runDir, key string) string {
 	short := key
 	if len(short) > 16 {
 		short = short[:16]
