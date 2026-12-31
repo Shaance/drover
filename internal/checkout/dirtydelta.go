@@ -179,6 +179,9 @@ func VerifyDirtyDeltaApplied(ctx context.Context, repo, snapshotCommit, finalTre
 	for _, d := range delta {
 		full := filepath.Join(repo, filepath.FromSlash(d.path))
 		fi, err := os.Lstat(full)
+		if err != nil && !deltaPathAbsent(err) {
+			return false, fmt.Errorf("checkout %s: inspecting %s: %w", repo, d.path, err)
+		}
 		if d.status == "D" {
 			if !deltaPathAbsent(err) && !(err == nil && fi.IsDir() && writeParents[d.path]) {
 				return false, nil
@@ -231,7 +234,7 @@ func deltaTreeOf(ctx context.Context, repo, snapshotCommit string, deleted, pres
 	}
 	if len(present) > 0 {
 		cmd := landGitCmd(ctx, repo, env, slices.Concat(fa,
-			[]string{"add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"})...)
+			[]string{"-c", "core.symlinks=true", "add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"})...)
 		cmd.Stdin = strings.NewReader(strings.Join(present, "\x00") + "\x00")
 		var errBuf bytes.Buffer
 		cmd.Stderr = &errBuf
@@ -314,7 +317,7 @@ func MaterializeDirtyDelta(ctx context.Context, repo, snapshotCommit, finalTree 
 		}
 		deletes[i] = full
 	}
-	if err := applyDirtyDelta(ctx, repo, deletes, writes); err != nil {
+	if err := applyDirtyDelta(ctx, repo, finalTree, deletes, writes); err != nil {
 		return err
 	}
 	return nil
@@ -403,12 +406,12 @@ func hasDeletedUnder(deleted map[string]bool, dir string) bool {
 // write atomically. Deletions run before the installs so a deleted file frees
 // the path a directory (or another file) takes over; materialization runs
 // before both so a failure leaves every user file exactly as it was.
-func applyDirtyDelta(ctx context.Context, repo string, deletes []string, writes []dirtyWrite) error {
+func applyDirtyDelta(ctx context.Context, repo, finalTree string, deletes []string, writes []dirtyWrite) error {
 	out := ""
 	if len(writes) > 0 {
 		var cleanup func()
 		var err error
-		if out, cleanup, err = stageDirtyWrites(ctx, repo, writes); err != nil {
+		if out, cleanup, err = stageDirtyWrites(ctx, repo, finalTree, writes); err != nil {
 			return err
 		}
 		defer cleanup()
@@ -456,7 +459,7 @@ func applyDirtyDelta(ctx context.Context, repo string, deletes []string, writes 
 // so the checkout rules (crlf/eol, working-tree-encoding, exact file modes,
 // symlinks) apply exactly as a real checkout would. Nothing in repo is touched
 // until every entry has materialized successfully.
-func stageDirtyWrites(ctx context.Context, repo string, writes []dirtyWrite) (out string, cleanup func(), err error) {
+func stageDirtyWrites(ctx context.Context, repo, finalTree string, writes []dirtyWrite) (out string, cleanup func(), err error) {
 	fa, drivers, err := filterArgs(ctx, repo)
 	if err != nil {
 		return "", nil, err
@@ -490,7 +493,7 @@ func stageDirtyWrites(ctx context.Context, repo string, writes []dirtyWrite) (ou
 	if err := os.MkdirAll(out, 0o755); err != nil {
 		return "", nil, err
 	}
-	co := landGitCmd(ctx, repo, env, slices.Concat(fa, smudge, []string{"-c", "core.symlinks=true", "checkout-index", "-a", "-f", "--prefix=" + out + string(filepath.Separator)})...)
+	co := landGitCmd(ctx, repo, env, slices.Concat(fa, smudge, []string{"--attr-source=" + finalTree, "-c", "core.symlinks=true", "checkout-index", "-a", "-f", "--prefix=" + out + string(filepath.Separator)})...)
 	errBuf.Reset()
 	co.Stderr = &errBuf
 	if err := co.Run(); err != nil {
