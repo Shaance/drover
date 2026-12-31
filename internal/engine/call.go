@@ -86,7 +86,7 @@ func (r *runner) answer(call Call) (json.RawMessage, bool, error) {
 // value returns (the review artifact publish, the direct path reservation)
 // and marks the path resolved. dispatch runs a fresh or re-attached attempt.
 func (r *runner) answerCall(h *attemptHeader, results []Status, onResult func(*settleLine) error, dispatch func() (json.RawMessage, bool, error)) (json.RawMessage, bool, error) {
-	ks, ok := r.j.idx.lookup(h.Key)
+	ks, ok := r.j.lookup(h.Key)
 	terminal := ok && ks.settled()
 	if r.isStopped() {
 		if terminal {
@@ -511,7 +511,21 @@ func (r *runner) finish(h *attemptHeader, call Call, out Outcome, sch *jsonschem
 		// Resolution tracking: fresh settlements via the journal's latest map,
 		// replay hits in answerCall.
 		if out.Status() == StatusOK || out.Status() == StatusSchemaNull {
-			return r.writeArtifact(call, report)
+			if err := r.writeArtifact(call, report); err != nil {
+				return err
+			}
+		}
+		// A base-pinned review ran in a temporary detached worktree of the
+		// composed commit: it is removed here, strictly AFTER the settle
+		// line landed, so a resumed RetryInfra or Correct still finds its
+		// run intact. Best-effort only: a failed clean warns and never
+		// undoes a settled call.
+		if call.Options.BaseSHA != "" && out.RunRef != "" {
+			if rc, ok := r.cfg.Exec.(ReviewCleaner); ok {
+				if err := rc.CleanReview(r.ctx, out.RunRef); err != nil {
+					r.prog.Printf("warning: cleaning review worktree for %s (%s): %v\n", call.Path, out.RunRef, err)
+				}
+			}
 		}
 		return nil
 	}); err != nil {

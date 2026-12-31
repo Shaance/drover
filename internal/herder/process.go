@@ -46,6 +46,7 @@ var (
 	opDispatch = op{"dispatch", Mutator}
 	opResume   = op{"resume", Mutator}
 	opStop     = op{"stop", Mutator}
+	opClean    = op{"clean", Mutator}
 	opWait     = op{"wait", Observer}
 	opStatus   = op{"status", Observer}
 	opReport   = op{"report", Observer}
@@ -53,7 +54,7 @@ var (
 )
 
 // ops lists every op drover starts; ProcessClass scans it for foreign argv.
-var ops = []op{opDispatch, opResume, opStop, opWait, opStatus, opReport, opVerify}
+var ops = []op{opDispatch, opResume, opStop, opClean, opWait, opStatus, opReport, opVerify}
 
 // limitWriter caps what it stores and reports whether more was written.
 type limitWriter struct {

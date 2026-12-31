@@ -91,6 +91,65 @@ func ScriptUsesAllowFallback(script []byte, modules map[string][]byte) bool {
 	return false
 }
 
+// ScriptUsesComposition reports whether the root script or any resolved
+// module uses the composition surface at all: a reference to the
+// compose_tree() builtin (which resolves to Predeclared, so a local shadow
+// never counts), or a base= keyword argument on any call. A caller gates the
+// v8 composition metaVersion on it, so an ordinary script never bumps past
+// its v1-v7 tier. Like ScriptUsesAllowFallback, the callee of a base=
+// argument is deliberately not checked: a pre-v8 binary rejects base as an
+// unknown option, so any use of the syntax stamps v8. A ** splat is
+// deliberately NOT counted here (it is for allow_fallback): every legacy
+// script using keyword splats would falsely stamp v8, and an indirect
+// base= a pre-v8 binary rejects loudly rather than mis-executes.
+func ScriptUsesComposition(script []byte, modules map[string][]byte) bool {
+	if fileUsesComposition(script, "script", isPredeclared) {
+		return true
+	}
+	for canonID, src := range modules {
+		if fileUsesComposition(src, canonID, isModulePredeclared) {
+			return true
+		}
+	}
+	return false
+}
+
+// fileUsesComposition compiles one file with its resolver surface and walks
+// the resolved AST for a compose_tree() reference or a base= keyword
+// argument.
+func fileUsesComposition(src []byte, filename string, predeclared func(string) bool) bool {
+	file, _, err := starlark.SourceProgramOptions(&syntax.FileOptions{}, filename, src, predeclared)
+	if err != nil {
+		return false
+	}
+	found := false
+	syntax.Walk(file, func(n syntax.Node) bool {
+		switch n := n.(type) {
+		case *syntax.Ident:
+			if n.Name == "compose_tree" && predeclaredBinding(n) {
+				found = true
+			}
+		case *syntax.CallExpr:
+			for _, a := range n.Args {
+				if b, ok := a.(*syntax.BinaryExpr); ok && b.Op == syntax.EQ {
+					if id, ok := b.X.(*syntax.Ident); ok && id.Name == "base" {
+						found = true
+					}
+				}
+			}
+		}
+		return !found
+	})
+	return found
+}
+
+// predeclaredBinding reports whether ident resolves to a predeclared name, so
+// a local shadow named compose_tree is never mistaken for the builtin.
+func predeclaredBinding(ident *syntax.Ident) bool {
+	b, ok := ident.Binding.(*resolve.Binding)
+	return ok && b.Scope == resolve.Predeclared
+}
+
 // fileUsesKeyword compiles one file with its resolver surface and walks the
 // resolved AST for any call that passes the named keyword argument, or that
 // splats a ** expression (whose dict can carry that keyword invisibly),

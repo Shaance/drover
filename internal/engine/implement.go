@@ -11,7 +11,7 @@ import (
 var implementOptions = map[string]bool{
 	"model": true, "effort": true, "paths": true, "checks": true,
 	"ignore_globs": true, "label": true, "phase": true, "allow_overlap": true,
-	"allow_fallback": true,
+	"allow_fallback": true, "base": true,
 }
 
 // checkImplementOptionName rejects an implement() option name, with a
@@ -115,14 +115,14 @@ func unpackImplementArgs(args starlark.Tuple, kwargs []starlark.Tuple) (string, 
 			return "", opts, nil, nil, nil, false, fmt.Errorf("implement: %w", err)
 		}
 	}
-	var prompt, model, effort, label, phase string
+	var prompt, model, effort, label, phase, base string
 	var pathsV, checksV, globsV starlark.Value
 	var allowOverlap, allowFallback bool
 	if err := starlark.UnpackArgs("implement", args, kwargs,
 		"prompt", &prompt, "model", &model, "paths", &pathsV, "checks", &checksV,
 		"effort?", &effort, "ignore_globs?", &globsV,
 		"label?", &label, "phase?", &phase, "allow_overlap?", &allowOverlap,
-		"allow_fallback?", &allowFallback); err != nil {
+		"allow_fallback?", &allowFallback, "base?", &base); err != nil {
 		return "", opts, nil, nil, nil, false, err
 	}
 	if prompt == "" {
@@ -148,6 +148,7 @@ func unpackImplementArgs(args starlark.Tuple, kwargs []starlark.Tuple) (string, 
 	opts.Model, opts.Effort = model, effort
 	opts.Label, opts.Phase = label, phase
 	opts.AllowFallback = allowFallback
+	opts.BaseSHA = base
 	return prompt, opts, paths, checks, globs, allowOverlap, nil
 }
 
@@ -165,15 +166,25 @@ func (h *host) implement(t *starlark.Thread, b *starlark.Builtin, args starlark.
 	if err != nil {
 		return nil, h.r.fail(err)
 	}
+	if err := h.r.composeBase("implement", opts.BaseSHA); err != nil {
+		return nil, h.r.fail(err)
+	}
 	if opts.Phase == "" {
 		// Inherit the thread's current phase() title, as agent() does.
 		// Phase is not part of the call key, so this cannot change replay.
 		opts.Phase = ts(t).phase
 	}
-	if h.r.cfg.BaseSHA == "" {
+	// base= replaces the run's configured base with a compose_tree() result
+	// from this run; the call key hashes the spec's base SHA, so a
+	// base-pinned call re-keys exactly like any other direct call.
+	baseSHA := h.r.cfg.BaseSHA
+	if opts.BaseSHA != "" {
+		baseSHA = opts.BaseSHA
+	}
+	if baseSHA == "" {
 		return nil, h.r.fail(fmt.Errorf("implement: no base SHA configured (engine Config.BaseSHA)"))
 	}
-	spec, err := NewDirectSpec(h.r.cfg.BaseSHA, paths, checks, ignoreGlobs, allowOverlap)
+	spec, err := NewDirectSpec(baseSHA, paths, checks, ignoreGlobs, allowOverlap)
 	if err != nil {
 		return nil, h.r.fail(fmt.Errorf("implement: %w", err))
 	}

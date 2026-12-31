@@ -15,6 +15,8 @@ import (
 // prompt, requested model and effort, canonicalized schema and resolved
 // route. Label, phase and artifact are deliberately excluded. The path names
 // the call's position in the call tree, so the key is timing-independent.
+// BaseSHA is the opt-in base= commit: omitempty keeps every call without
+// base= (the whole v1-v7 surface) byte-identical to the key it always had.
 func callKey(path, prompt string, o Options, route Route) (string, error) {
 	schema := json.RawMessage("null")
 	if o.Schema != nil {
@@ -25,13 +27,14 @@ func callKey(path, prompt string, o Options, route Route) (string, error) {
 		schema = canon
 	}
 	material := struct {
-		Path   string          `json:"path"`
-		Prompt string          `json:"prompt"`
-		Model  string          `json:"model"`
-		Effort string          `json:"effort"`
-		Schema json.RawMessage `json:"schema"`
-		Route  routeJSON       `json:"route"`
-	}{path, prompt, o.Model, o.Effort, schema, routeOf(route)}
+		Path    string          `json:"path"`
+		Prompt  string          `json:"prompt"`
+		Model   string          `json:"model"`
+		Effort  string          `json:"effort"`
+		Schema  json.RawMessage `json:"schema"`
+		Route   routeJSON       `json:"route"`
+		BaseSHA string          `json:"base_sha,omitempty"`
+	}{path, prompt, o.Model, o.Effort, schema, routeOf(route), o.BaseSHA}
 	b, err := json.Marshal(material)
 	if err != nil {
 		return "", err

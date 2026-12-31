@@ -401,11 +401,34 @@ func (idx *index) deleteTurnUsage(key string, attempt int) {
 	}
 }
 
-// lookup returns the loaded state for key. The index is read-only during a
-// Run, so no lock is needed.
+// lookup returns key's loaded state from the in-memory index. The index
+// itself is unsynchronized; a live journal (journal.lookup) holds j.mu, the
+// lock its own appends take, so a reader racing a sibling's append sees a
+// consistent index.
 func (idx *index) lookup(key string) (keyState, bool) {
 	ks, ok := idx.keys[key]
 	return ks, ok
+}
+
+// lookup returns key's loaded state under j.mu, the lock the journal's own
+// appends hold, so a reader racing a sibling's append sees a consistent index.
+func (j *journal) lookup(key string) (keyState, bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.idx.lookup(key)
+}
+
+// keysSnapshot returns a copy of every loaded key's state under j.mu, for the
+// compose_tree() resolution that must scan the whole index while sibling
+// threads append.
+func (j *journal) keysSnapshot() map[string]keyState {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	out := make(map[string]keyState, len(j.idx.keys))
+	for k, ks := range j.idx.keys {
+		out[k] = ks
+	}
+	return out
 }
 
 func (j *journal) appendDispatch(d *dispatchLine) error {
@@ -413,12 +436,22 @@ func (j *journal) appendDispatch(d *dispatchLine) error {
 	if err != nil {
 		return err
 	}
+	at, terr := journalTime("dispatch", d.Time)
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if err := j.appendLine(b); err != nil {
 		return err
 	}
 	j.idx.dispCount++
+	// Keep the in-memory index a complete mirror of the journal: a call
+	// dispatched and settled in THIS run must read exactly like the same
+	// pair reloaded from disk (compose_tree resolves its sources from the
+	// index, and the gate's duplicate-dispatch no-op reads it too).
+	if terr == nil {
+		ks := j.idx.keys[d.Key]
+		ks.disp, ks.dispAt = *d, at
+		j.idx.keys[d.Key] = ks
+	}
 	return nil
 }
 
@@ -428,6 +461,7 @@ func (j *journal) appendSettle(s *settleLine) error {
 	if err != nil {
 		return err
 	}
+	at, terr := journalTime("settle", s.Time)
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if err := j.appendLine(b); err != nil {
@@ -436,6 +470,11 @@ func (j *journal) appendSettle(s *settleLine) error {
 	j.idx.latest[s.Path] = s.Status
 	j.idx.deleteTurnUsage(s.Key, s.Attempt) // the settle replaces every turn's turn_usage
 	j.idx.usage.add(s.Usage)
+	if terr == nil {
+		ks := j.idx.keys[s.Key]
+		ks.sett, ks.settAt = s, at
+		j.idx.keys[s.Key] = ks
+	}
 	return nil
 }
 

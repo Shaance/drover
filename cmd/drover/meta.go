@@ -31,7 +31,12 @@ import (
 // carrying fallback spillover: their dispatch lines can carry a chosen_alias
 // and a route that differs from the call key's primary route, replay
 // semantics a pre-v6 drover would mis-execute, so it refuses them instead.
-const metaVersion = 7
+// Version 7 marks a dirty-base run (base_commit). Version 8 marks a run
+// using the composition surface: compose_tree() and the opt-in base= option
+// (base-pinned implement()/agent() calls re-key, base-pinned reviews run in
+// temporary worktrees and compositions persist in compositions.json), all
+// semantics a pre-v8 drover would silently mis-execute, so it refuses them.
+const metaVersion = 8
 
 // metaVersionDirectRepair is the version that introduced the one-turn
 // verify-repair lifecycle. Kept independent of metaVersion so a later bump
@@ -62,21 +67,32 @@ const metaVersionFallback = 6
 // changes which resumed runs keep a dirty base.
 const metaVersionFromDirty = 7
 
-// metaVersionFor returns the version a run writes: 7 for a dirty-base run
-// (its base_commit is a snapshot commit a pre-v7 binary would ignore), 6 when the script uses
-// the allow_fallback= keyword syntax at all (a pre-v6 binary rejects the
-// option as unknown, so it must refuse the run at readMeta instead of
-// mis-executing fallback dispatch lines), 5 when the engine-layer infra
-// retry is enabled (multi-turn attempts with /retry<k> resumes and
-// turn-keyed cumulative turn_usage lines), 4 when the script calls
-// implement() (one-turn verify repair), 3 when it loads modules
+// metaVersionComposed is the version that introduced compose_tree() and the
+// opt-in base= option: composed commits persisted in <runDir>/compositions.json
+// with their packs, base-pinned calls and review worktrees. A pre-v8 binary
+// would reject compose_tree and base as unknown, and would mis-execute a
+// v8 journal, so it refuses the run at readMeta instead. Kept independent of
+// metaVersion so a later bump never changes which resumed runs may compose.
+const metaVersionComposed = 8
+
+// metaVersionFor returns the version a run writes: 8 when the script uses the
+// composition surface (compose_tree() or base=), 7 for a dirty-base run (its
+// base_commit is a snapshot commit a pre-v7 binary would ignore), 6 when the
+// script uses the allow_fallback= keyword syntax at all (a pre-v6 binary
+// rejects the option as unknown, so it must refuse the run at readMeta
+// instead of mis-executing fallback dispatch lines), 5 when the
+// engine-layer infra retry is enabled (multi-turn attempts with /retry<k>
+// resumes and turn-keyed cumulative turn_usage lines), 4 when the script
+// calls implement() (one-turn verify repair), 3 when it loads modules
 // (snapshotted under <runDir>/modules/ with ModuleHashes pinning them), 2
 // when F1 budgets are set, 1 — byte-identical to pre-F1 — when none applies.
 // --no-retry passes infraRetry=false and preserves the lower tiers. Resume
 // never passes infraRetry=true: a legacy run never upgrades into the retry
 // lifecycle mid-run.
-func metaVersionFor(maxTokens int64, maxUSD float64, hasModules, hasDirectRepair, infraRetry, hasFallback, fromDirty bool) int {
+func metaVersionFor(maxTokens int64, maxUSD float64, hasModules, hasDirectRepair, infraRetry, hasFallback, fromDirty, hasComposition bool) int {
 	switch {
+	case hasComposition:
+		return metaVersionComposed
 	case fromDirty:
 		return metaVersionFromDirty
 	case hasFallback:
