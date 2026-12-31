@@ -2,10 +2,8 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/Shaance/drover/internal/checkout"
 )
@@ -71,34 +69,20 @@ func composeComposedGroup(ctx context.Context, m *meta, todo []landPacket, group
 	groupCur := base
 	for _, idx := range group {
 		p := &todo[idx]
-		tree, snap, err := checkout.Snapshot(ctx, checkout.LandPacket{ID: p.id, Worktree: p.worktree, BaseSHA: base, ChangedFiles: p.files})
+		merged, tree, err := composeMerge(ctx, m.Repo,
+			checkout.LandPacket{ID: p.id, Worktree: p.worktree, BaseSHA: base, ChangedFiles: p.files},
+			"packet", p.id, verifiedTreeOf(p.verify), groupCur, "the composed base")
 		if err != nil {
 			return "", err
 		}
 		p.treeOID = tree
-		if p.verify != nil && p.verify.TreeOID != "" && tree != p.verify.TreeOID {
-			return "", fmt.Errorf("packet %s: content changed after herder verify (tree %s, verified %s); refusing as tampered",
-				p.id, shortSHA(tree), shortSHA(p.verify.TreeOID))
-		}
-		merged, err := checkout.MergeOnto(ctx, m.Repo, base, groupCur, snap)
-		if err != nil {
-			var lc *checkout.LandConflict
-			if errors.As(err, &lc) {
-				return "", fmt.Errorf("packet %s conflicts with the composed base: %s", p.id, strings.Join(lc.Paths, ", "))
-			}
-			return "", err
-		}
 		if groupCur, err = checkout.CommitTree(ctx, m.Repo, merged, []string{groupCur}, "drover: land tmp "+p.id); err != nil {
 			return "", err
 		}
 	}
 	merged, err := checkout.MergeOnto(ctx, m.Repo, root, cur, groupCur)
 	if err != nil {
-		var lc *checkout.LandConflict
-		if errors.As(err, &lc) {
-			return "", fmt.Errorf("composed base %s conflicts with the target: %s", shortSHA(base), strings.Join(lc.Paths, ", "))
-		}
-		return "", err
+		return "", conflictRefusal("composed base "+shortSHA(base)+" conflicts with the target", err)
 	}
 	return merged, nil
 }

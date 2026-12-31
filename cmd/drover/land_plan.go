@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -79,6 +78,47 @@ func writeLanded(runDir string, recs []landedRecord) error {
 	return atomicfile.Write(landedPath(runDir), append(data, '\n'), 0o644)
 }
 
+// landedIndex is a run's landed records as every rule after the reconciliation
+// reads them: by construction it holds only landed rows, so no rule re-checks a
+// record's status, and it answers the two identities a packet has — its call
+// path and its legacy label — through one question instead of two maps a caller
+// had to keep in step.
+type landedIndex struct {
+	recs      []landedRecord
+	callPaths map[string]bool
+	labels    map[string]bool
+}
+
+// newLandedIndex indexes the post-reconcile records. reconcilePending resolves
+// or drops every pending row, so the list it returns holds only landed ones and
+// no row's status needs checking here: a pending intent never claims a packet
+// identity, because reconciliation already turned it into the landed rows it
+// produced or discarded it.
+func newLandedIndex(recs []landedRecord) landedIndex {
+	idx := landedIndex{recs: recs, callPaths: map[string]bool{}, labels: map[string]bool{}}
+	for _, r := range recs {
+		if r.CallPath != "" {
+			idx.callPaths[r.CallPath] = true
+		}
+		if r.PacketID != "" {
+			idx.labels[r.PacketID] = true
+		}
+	}
+	return idx
+}
+
+// done reports whether a packet with this call path or legacy label already
+// landed. The two namespaces stay apart — a label can never collide with a path
+// — because each is matched against its own set.
+func (idx landedIndex) done(callPath, label string) bool {
+	return idx.callPaths[callPath] || idx.labels[label]
+}
+
+// doneCall reports whether the call landed under either of its identities.
+func (idx landedIndex) doneCall(cs engine.CallState) bool {
+	return idx.done(cs.Path, packetID(cs))
+}
+
 // landPacket is one selected packet ready to land. origPacketID names the
 // packet this one replaces when a ship fix round landed fix-<id>; it carries
 // the superseded packet's identity so its commit_message still applies. It is
@@ -113,29 +153,16 @@ type landPacket struct {
 }
 
 // sharedPacketBase returns the one base commit every packet in todo agrees on,
-// or fallback when they disagree or carry none. It is the base the landing
-// reports; each packet's own base drives its snapshot and merge.
+// or fallback when they disagree. It is the base the landing reports; each
+// packet's own base drives its snapshot and merge.
 func sharedPacketBase(todo []landPacket, fallback string) string {
-	base := packetRootBase(todo[0])
-	if base == "" {
-		return fallback
-	}
+	base := todo[0].rootBase
 	for _, p := range todo[1:] {
-		if packetRootBase(p) != base {
+		if p.rootBase != base {
 			return fallback
 		}
 	}
 	return base
-}
-
-// packetRootBase is a packet's real repository base: its rootBase when the
-// selection resolved one, else its own baseSHA (a hand-built landPacket in a
-// test carries only one).
-func packetRootBase(p landPacket) string {
-	if p.rootBase != "" {
-		return p.rootBase
-	}
-	return p.baseSHA
 }
 
 // resolveLandBase returns the base ResolveTarget validates the target against
@@ -148,8 +175,8 @@ func packetRootBase(p landPacket) string {
 func resolveLandBase(ctx context.Context, repo string, todo []landPacket, into string, createBranch bool) (string, error) {
 	var uniq []string
 	for _, p := range todo {
-		if b := packetRootBase(p); !slices.Contains(uniq, b) {
-			uniq = append(uniq, b)
+		if !slices.Contains(uniq, p.rootBase) {
+			uniq = append(uniq, p.rootBase)
 		}
 	}
 	if len(uniq) == 1 {
@@ -186,7 +213,7 @@ func resolveLandBase(ctx context.Context, repo string, todo []landPacket, into s
 			return "", fmt.Errorf("mixed packets have incomparable bases; create branch %s explicitly before landing", into)
 		}
 	}
-	return packetRootBase(todo[0]), nil
+	return todo[0].rootBase, nil
 }
 
 func packetID(cs engine.CallState) string {
@@ -229,35 +256,20 @@ func landableErr(cs engine.CallState) error {
 }
 
 // selectPackets chooses the packets to land, refusing unknown, unlandable,
-// already-landed or duplicate ids, ambiguous duplicate labels, and — on the
-// final selection however chosen — overlapping file sets. Without explicit
-// --packet filters, a cleared ship fix recorded in result.json supersedes its
-// original (shipResultSupersession). Call-path and legacy-label identities live
-// in separate maps so a label can never collide with a path across namespaces.
-//
-// scriptName is the run's recorded script (meta.json script_name): it decides
-// whether this run is a ship run when result.json is itself missing, so a run
-// that never published its review verdicts still refuses to auto-land a
-// reverified packet.
-func selectPackets(runDir, metaStatus, scriptName string, states []engine.CallState, landed []landedRecord, want []string, fallbackBase string, dag *composeDAG) ([]landPacket, error) {
-	doneCallPaths := map[string]bool{}
-	doneLegacyLabels := map[string]bool{}
-	for _, r := range landed {
-		if r.Status != "pending" {
-			if r.CallPath != "" {
-				doneCallPaths[r.CallPath] = true
-			}
-			if r.PacketID != "" {
-				doneLegacyLabels[r.PacketID] = true
-			}
-		}
-	}
+// already-landed ids, ambiguous duplicate labels, and — on the final selection
+// however chosen — overlapping file sets. Without explicit --packet filters, a
+// cleared ship fix recorded in result.json supersedes its original
+// (shipResultSupersession). The run's metadata decides the rest: a running run
+// is never reverified (its journal is still being written), the fallback base
+// is the run's own, and its recorded script decides whether the run is a ship
+// run when result.json is missing.
+func selectPackets(m *meta, runDir string, states []engine.CallState, landed landedIndex, want []string, dag *composeDAG) ([]landPacket, error) {
 	// The post-run reverify sidecar promotes a failed direct packet to ok
 	// before any selection rule runs, so both automatic and explicit landings
 	// see the same effective state. A running run is never reverified: its
 	// journal is still being written.
 	rev := map[reverifyKey]reverifyRecord{}
-	if metaStatus != "running" {
+	if m.Status != "running" {
 		recs, err := readReverify(runDir)
 		if err != nil {
 			return nil, err
@@ -271,7 +283,7 @@ func selectPackets(runDir, metaStatus, scriptName string, states []engine.CallSt
 		if effStates[i].Kind != engine.CallKindDirect {
 			continue
 		}
-		if eff, ok := effectiveDirectState(effStates[i], fallbackBase, rev); ok {
+		if eff, ok := effectiveDirectState(effStates[i], m.baseSHA(), rev); ok {
 			effStates[i] = eff
 			reverified[eff.Key] = true
 		}
@@ -285,128 +297,183 @@ func selectPackets(runDir, metaStatus, scriptName string, states []engine.CallSt
 		}
 		byLabel[id] = cs
 	}
-	seen := map[string]bool{}
-	var chosen []engine.CallState
-	// origOf maps a chosen call's path to the packet it replaces, carrying the
-	// superseded packet's identity so its args.json commit_message still
-	// applies after a ship fix round lands fix-<id>.
-	origOf := map[string]string{}
-	if len(want) > 0 {
-		for _, id := range want {
-			if seen[id] {
-				return nil, fmt.Errorf("packet %s: duplicate --packet flag", id)
-			}
-			seen[id] = true
-			cs, ok := byLabel[id]
-			if !ok {
-				return nil, fmt.Errorf("packet %s: no such direct call in run", id)
-			}
-			if doneCallPaths[cs.Path] || doneLegacyLabels[id] {
-				return nil, fmt.Errorf("packet %s: already landed", id)
-			}
-			if err := landableErr(cs); err != nil {
-				return nil, err
-			}
-			chosen = append(chosen, cs)
-		}
-	} else {
-		// A ship-style fix pass re-implements a reviewed packet under the
-		// label "fix-<id>" in the "fix" phase while the original "<id>" sits
-		// in the "implement" phase, and the two touch the same files. The
-		// replacement relationship is determined from ALL direct heads and
-		// the landed records BEFORE the unlanded/passing filter below, so a
-		// re-land never resurrects a superseded original on top of its
-		// landed fix and a failed fix never falls back to landing the
-		// unfixed original. The relationship is structural, never name
-		// inference alone: unrelated packets that merely share a "fix-"
-		// prefix keep the pairwise overlap refusal below.
-		ship := readShipResult(runDir)
-		shipRun := isShipRun(scriptName, ship, states)
-		// A ship run that composed its batch and has no usable authoritative
-		// verdict must not auto-land anything: without result.json there is no
-		// record of which packets the integrated batch cleared, and landing a
-		// composed-base head would also consume its sources.
-		if err := shipResultsGate(ship, shipRun, metaStatus, runDir, dag); err != nil {
-			return nil, err
-		}
-		// Supersession matches the candidate pool: integrated runs resolve
-		// receipts from all direct states (matching integratedReadyHeads),
-		// while per-packet runs keep headline-only supersession so an earlier
-		// superseded route cannot hide a later unreviewed key at the same path.
-		supStates := heads
-		if ship != nil && ship.ReviewScope == "integrated" {
-			supStates = effStates
-		}
-		superseded, shipOrig, err := shipResultSupersession(ship, metaStatus, supStates, doneCallPaths, doneLegacyLabels)
-		if err != nil {
-			return nil, err
-		}
-		origOf = shipOrig
-		if heads, err = integratedReadyHeads(ship, metaStatus, heads, effStates); err != nil {
-			return nil, err
-		}
-		// A composed-base head supersedes every source its composed chain
-		// carries: landing the packet lands those siblings' changes for it, so
-		// auto-select must not land them a second time on top. A composed-base
-		// head that already landed supersedes them too — they are inside the
-		// landed tree already. A FAILED composed-base head supersedes nothing
-		// (it produced no tree to land), unless shipResultSupersession already
-		// blocked the run for it above.
-		if err := dagSupersession(dag, heads, doneCallPaths, doneLegacyLabels, superseded, fallbackBase); err != nil {
-			return nil, err
-		}
-		var skipped []string
-		for _, cs := range heads {
-			if doneCallPaths[cs.Path] || doneLegacyLabels[packetID(cs)] || landableErr(cs) != nil {
-				continue
-			}
-			if superseded[cs.Path] {
-				skipped = append(skipped, packetID(cs))
-				continue
-			}
-			// A reverified packet is never auto-landed while ship's own
-			// review results are missing or say it is blocked (e.g.
-			// implement_failed was never reviewed by the council): the
-			// operator must pass --packet.
-			if reverified[cs.Key] {
-				if err := reverifyShipGate(ship, shipRun, metaStatus, cs); err != nil {
-					return nil, err
-				}
-			}
-			chosen = append(chosen, cs)
-		}
-		if len(chosen) == 0 {
-			if len(skipped) > 0 {
-				return nil, fmt.Errorf("no unlanded passing direct packets in this run (superseded: %s)", strings.Join(skipped, ", "))
-			}
-			return nil, fmt.Errorf("no unlanded passing direct packets in this run")
-		}
+	chosen, origOf, err := choosePackets(m, runDir,
+		selection{states: states, effStates: effStates, heads: heads, byLabel: byLabel, landed: landed, reverified: reverified},
+		want, dag)
+	if err != nil {
+		return nil, err
 	}
 	out := make([]landPacket, 0, len(chosen))
 	for _, cs := range chosen {
-		files := slices.Clone(cs.Verify.ChangedFiles)
-		slices.Sort(files)
-		var checks []string
-		for _, c := range cs.Verify.Checks {
-			checks = append(checks, c.Cmd)
-		}
-		base := callBaseSHA(cs, fallbackBase)
-		if err := dag.unrecordedBase(packetID(cs), base); err != nil {
-			return nil, err
-		}
-		rootBase, covered, err := dag.ancestry(base)
+		p, err := selectedPacket(cs, origOf[cs.Path], m.baseSHA(), dag)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, landPacket{id: packetID(cs), origPacketID: origOf[cs.Path],
-			runRef: cs.RunRef, worktree: cs.Worktree,
-			callPath: cs.Path, files: files, checks: checks, verify: cs.Verify,
-			baseSHA: base, rootBase: rootBase, covered: covered})
+		out = append(out, p)
 	}
 	if err := checkSelection(out); err != nil {
 		return nil, err
 	}
 	return out, nil
+}
+
+// choosePackets decides WHICH direct calls land: the operator's explicit
+// --packet list, else the automatic selection with its ship-review gates and
+// supersession rules. origOf names the packet each chosen fix call replaces.
+func choosePackets(m *meta, runDir string, sel selection, want []string, dag *composeDAG) ([]engine.CallState, map[string]string, error) {
+	if len(want) > 0 {
+		chosen, err := explicitPackets(sel.byLabel, sel.landed, want)
+		return chosen, map[string]string{}, err
+	}
+	return autoPackets(m, runDir, sel, dag)
+}
+
+// explicitPackets validates an operator's --packet list: every id must name a
+// direct head, must not have landed already, and must be landable.
+func explicitPackets(byLabel map[string]engine.CallState, landed landedIndex, want []string) ([]engine.CallState, error) {
+	var chosen []engine.CallState
+	for _, id := range want {
+		cs, ok := byLabel[id]
+		if !ok {
+			return nil, fmt.Errorf("packet %s: no such direct call in run", id)
+		}
+		if landed.done(cs.Path, id) {
+			return nil, fmt.Errorf("packet %s: already landed", id)
+		}
+		if err := landableErr(cs); err != nil {
+			return nil, err
+		}
+		chosen = append(chosen, cs)
+	}
+	return chosen, nil
+}
+
+// selection is the candidate pool every land rule reads: the run's journal
+// states, the effective ones after the reverify sidecar, the headline direct
+// calls one per path, the label index over them, the post-reconcile landed
+// index and the keys the reverify sidecar promoted.
+type selection struct {
+	states, effStates, heads []engine.CallState
+	byLabel                  map[string]engine.CallState
+	landed                   landedIndex
+	reverified               map[string]bool
+}
+
+// autoPackets picks the packets a run lands when the operator named none: the
+// ship-review gates and supersession rules run first, so a re-land never
+// resurrects a superseded packet and a ship run with no usable verdict lands
+// nothing. A ship-style fix pass re-implements a reviewed packet under the label
+// "fix-<id>" in the "fix" phase while the original "<id>" sits in the
+// "implement" phase, and the two touch the same files; the replacement
+// relationship is determined from ALL direct heads and the landed records BEFORE
+// the unlanded/passing filter, and it is structural, never name inference alone:
+// unrelated packets that merely share a "fix-" prefix keep the pairwise overlap
+// refusal.
+func autoPackets(m *meta, runDir string, sel selection, dag *composeDAG) ([]engine.CallState, map[string]string, error) {
+	ship := readShipResult(runDir)
+	shipRun := isShipRun(m.ScriptName, ship, sel.states)
+	// A ship run that composed its batch and has no usable authoritative
+	// verdict must not auto-land anything: without result.json there is no
+	// record of which packets the integrated batch cleared, and landing a
+	// composed-base head would also consume its sources.
+	if err := shipResultsGate(ship, shipRun, m.Status, runDir, dag); err != nil {
+		return nil, nil, err
+	}
+	// Supersession matches the candidate pool: integrated runs resolve
+	// receipts from all direct states (matching integratedReadyHeads),
+	// while per-packet runs keep headline-only supersession so an earlier
+	// superseded route cannot hide a later unreviewed key at the same path.
+	supStates := sel.heads
+	if ship != nil && ship.ReviewScope == "integrated" {
+		supStates = sel.effStates
+	}
+	superseded, shipOrig, err := shipResultSupersession(ship, m.Status, supStates, sel.landed)
+	if err != nil {
+		return nil, nil, err
+	}
+	heads, err := integratedReadyHeads(ship, m.Status, sel.heads, sel.effStates)
+	if err != nil {
+		return nil, nil, err
+	}
+	// A composed-base head supersedes every source its composed chain
+	// carries: landing the packet lands those siblings' changes for it, so
+	// auto-select must not land them a second time on top. A composed-base
+	// head that already landed supersedes them too — they are inside the
+	// landed tree already. A FAILED composed-base head supersedes nothing
+	// (it produced no tree to land), unless shipResultSupersession already
+	// blocked the run for it above.
+	if err := dagSupersession(dag, heads, sel.landed, superseded, m.baseSHA()); err != nil {
+		return nil, nil, err
+	}
+	chosen, skipped, err := unlandedHeads(heads, sel, ship, shipRun, m.Status, superseded)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(chosen) == 0 {
+		if len(skipped) > 0 {
+			return nil, nil, fmt.Errorf("no unlanded passing direct packets in this run (superseded: %s)", strings.Join(skipped, ", "))
+		}
+		return nil, nil, fmt.Errorf("no unlanded passing direct packets in this run")
+	}
+	return chosen, shipOrig, nil
+}
+
+// unlandedHeads keeps the heads that may land: not already landed, landable,
+// not superseded (those are reported back for the refusal wording), and — when
+// the reverify sidecar promoted a packet — clearing the ship-review gate. A
+// reverified packet is never auto-landed while ship's own review results are
+// missing or say it is blocked (e.g. implement_failed was never reviewed by the
+// council): the operator must pass --packet.
+func unlandedHeads(heads []engine.CallState, sel selection, ship *shipResult, shipRun bool, metaStatus string, superseded map[string]bool) (chosen []engine.CallState, skipped []string, err error) {
+	for _, cs := range heads {
+		if sel.landed.doneCall(cs) || landableErr(cs) != nil {
+			continue
+		}
+		if superseded[cs.Path] {
+			skipped = append(skipped, packetID(cs))
+			continue
+		}
+		if sel.reverified[cs.Key] {
+			if err := reverifyShipGate(ship, shipRun, metaStatus, cs); err != nil {
+				return nil, nil, err
+			}
+		}
+		chosen = append(chosen, cs)
+	}
+	return chosen, skipped, nil
+}
+
+// selectedPacket projects one chosen call into the packet the landing composes:
+// its sorted changed files, its checks, and the base it was cut from resolved
+// through the run's composition DAG.
+func selectedPacket(cs engine.CallState, origID, fallbackBase string, dag *composeDAG) (landPacket, error) {
+	files := slices.Clone(cs.Verify.ChangedFiles)
+	slices.Sort(files)
+	var checks []string
+	for _, c := range cs.Verify.Checks {
+		checks = append(checks, c.Cmd)
+	}
+	base := callBaseSHA(cs, fallbackBase)
+	if err := dag.unrecordedBase(packetID(cs), base); err != nil {
+		return landPacket{}, err
+	}
+	rootBase, covered, err := dag.ancestry(base)
+	if err != nil {
+		return landPacket{}, err
+	}
+	return landPacket{id: packetID(cs), origPacketID: origID, runRef: cs.RunRef, worktree: cs.Worktree,
+		callPath: cs.Path, files: files, checks: checks, verify: cs.Verify,
+		baseSHA: base, rootBase: rootBase, covered: covered}, nil
+}
+
+// verifiedTreeOf is the tree a herder verify receipt certifies, "" when the
+// packet carries no receipt or no content binding: the tree the landing's
+// tamper check compares its fresh snapshot against.
+func verifiedTreeOf(v *engine.VerifyReceipt) string {
+	if v == nil {
+		return ""
+	}
+	return v.TreeOID
 }
 
 // shipResultPacket is one packet's ship review verdict as the run's
@@ -484,23 +551,18 @@ func readShipResult(runDir string) *shipResult {
 // superseded packet's id, from the final_receipt mapping in result.json, so a
 // fix-round land keeps the original packet's args.json commit_message without
 // guessing from names.
-func shipResultSupersession(ship *shipResult, metaStatus string, states []engine.CallState, doneCallPaths, doneLegacyLabels map[string]bool) (map[string]bool, map[string]string, error) {
+func shipResultSupersession(ship *shipResult, metaStatus string, states []engine.CallState, landed landedIndex) (map[string]bool, map[string]string, error) {
 	superseded := map[string]bool{}
 	origOf := map[string]string{}
 	if ship == nil || metaStatus != "ok" {
 		return superseded, origOf, nil
 	}
-	byRun := map[string]engine.CallState{}
-	for _, cs := range states {
-		if cs.Kind != engine.CallKindDirect || cs.RunRef == "" {
-			continue
-		}
-		if prev, ok := byRun[cs.RunRef]; ok && prev.Key != cs.Key {
-			return nil, nil, fmt.Errorf("herder run %s is journaled by two direct calls (%s, %s); pass --packet explicitly to land", cs.RunRef, prev.Path, cs.Path)
-		}
-		byRun[cs.RunRef] = cs
+	runs := newJournalRunIndex(states)
+	for _, runRef := range runs.ambiguous() {
+		claims := runs.claims[runRef]
+		return nil, nil, fmt.Errorf("herder run %s is journaled by two direct calls (%s, %s); pass --packet explicitly to land", runRef, claims[0].Path, claims[1].Path)
 	}
-	if err := integratedShipGate(ship, byRun, doneCallPaths, doneLegacyLabels); err != nil {
+	if err := integratedShipGate(ship, runs, landed); err != nil {
 		return nil, nil, err
 	}
 	for _, p := range ship.Packets {
@@ -508,8 +570,8 @@ func shipResultSupersession(ship *shipResult, metaStatus string, states []engine
 		if !p.Fixed || initID == "" || finalID == "" || initID == finalID {
 			continue
 		}
-		orig, hasOrig := byRun[initID]
-		fix, hasFix := byRun[finalID]
+		orig, hasOrig := runs.one(initID)
+		fix, hasFix := runs.one(finalID)
 		if !hasOrig || !hasFix {
 			continue
 		}
@@ -520,9 +582,7 @@ func shipResultSupersession(ship *shipResult, metaStatus string, states []engine
 			}
 			continue
 		}
-		origUnlanded := !doneCallPaths[orig.Path] && !doneLegacyLabels[packetID(orig)]
-		fixUnlanded := !doneCallPaths[fix.Path] && !doneLegacyLabels[packetID(fix)]
-		if origUnlanded || fixUnlanded {
+		if !landed.doneCall(orig) || !landed.doneCall(fix) {
 			return nil, nil, fmt.Errorf("packet %s is blocked by ship review (status %q); fix it or pass --packet explicitly", p.ID, p.Status)
 		}
 	}
@@ -627,7 +687,7 @@ func composeLand(ctx context.Context, m *meta, target *checkout.TargetInfo, todo
 			}
 			finalTree = merged
 			msg := composedGroupTempMsg(p.id, len(group))
-			if target.CommitMode && !o.squash {
+			if o.style.perPacketCommits(target) {
 				msg = composedGroupCommitMsg(o, *p, len(group), runID)
 			}
 			if cur, err = checkout.CommitTree(ctx, m.Repo, merged, []string{cur}, msg); err != nil {
@@ -641,26 +701,16 @@ func composeLand(ctx context.Context, m *meta, target *checkout.TargetInfo, todo
 		}
 		handled[i] = true
 		o.progressf("composing tree (%s)...", p.id)
-		tree, snap, err := checkout.Snapshot(ctx, checkout.LandPacket{ID: p.id, Worktree: p.worktree, BaseSHA: p.baseSHA, ChangedFiles: p.files})
+		merged, tree, err := composeMerge(ctx, m.Repo,
+			checkout.LandPacket{ID: p.id, Worktree: p.worktree, BaseSHA: p.baseSHA, ChangedFiles: p.files},
+			"packet", p.id, verifiedTreeOf(p.verify), cur, "the target")
 		if err != nil {
 			return nil, err
 		}
 		p.treeOID = tree
-		if p.verify != nil && p.verify.TreeOID != "" && tree != p.verify.TreeOID {
-			return nil, fmt.Errorf("packet %s: content changed after herder verify (tree %s, verified %s); refusing as tampered",
-				p.id, shortSHA(tree), shortSHA(p.verify.TreeOID))
-		}
-		merged, err := checkout.MergeOnto(ctx, m.Repo, p.baseSHA, cur, snap)
-		if err != nil {
-			var lc *checkout.LandConflict
-			if errors.As(err, &lc) {
-				return nil, fmt.Errorf("packet %s conflicts with the target: %s", p.id, strings.Join(lc.Paths, ", "))
-			}
-			return nil, err
-		}
 		finalTree = merged
 		msg := "drover: land tmp " + p.id
-		if target.CommitMode && !o.squash {
+		if o.style.perPacketCommits(target) {
 			msg = o.packetCommitMsg(*p, runID)
 		}
 		if cur, err = checkout.CommitTree(ctx, m.Repo, merged, []string{cur}, msg); err != nil {
@@ -669,7 +719,7 @@ func composeLand(ctx context.Context, m *meta, target *checkout.TargetInfo, todo
 		perPacket[i] = cur
 	}
 	plan := &landPlan{finalTree: finalTree, finalCommit: cur, perPacket: perPacket}
-	if o.squash {
+	if o.style == landSquash {
 		msg := landCommitMsg(fmt.Sprintf("squash of %d packets", len(todo)), runID)
 		if o.message != "" {
 			msg = o.message
@@ -682,7 +732,7 @@ func composeLand(ctx context.Context, m *meta, target *checkout.TargetInfo, todo
 		for i := range perPacket {
 			perPacket[i] = fc
 		}
-	} else if !target.CommitMode {
+	} else if !target.Mode.Commits() {
 		for i := range perPacket {
 			perPacket[i] = ""
 		}

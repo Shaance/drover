@@ -13,7 +13,7 @@
 # "recheck"), recheck, threat_model, deferred, check, check_mode,
 # artifact_dir, check_batch_size, check_all_p1: see workflows/council.star.
 #
-load("@drover/lib", "REVIEW_RUBRIC", "with_family")
+load("@drover/lib", "REVIEW_RUBRIC", "model_entries", "with_family")
 
 REVIEW = {
     "type": "object",
@@ -249,7 +249,7 @@ def _validate(cfg):
 # pairs to resolve plus a one-line summary. Pure: no flow builtins.
 def validate_council(cfg):
     roster, check, check_mode, batch_size, artifact_dir, check_all_p1, mode = _validate(cfg)
-    models = [{"model": m["model"], "effort": m["effort"]} if m["effort"] else m["model"] for m in roster]
+    models = model_entries([(m["model"], m["effort"]) for m in roster])
     return {"models": models, "summary": "council: " + str(len(roster)) + " member(s) valid"}
 
 def run_council(cfg):

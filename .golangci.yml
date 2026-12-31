@@ -18,6 +18,12 @@
 #   nolintlint    a bare //nolint is a suppression nobody can review, so it
 #                 needs a specific linter and a reason.
 #   depguard      the package layer boundary below.
+#   gocognit      a function whose nesting and branching has grown past what one
+#                 reader can hold: the complexity floor below keeps new and
+#                 edited functions flat, and --new-from-rev applies it to the
+#                 diff rather than to code this ratchet has not reached yet.
+#   nestif        deeply nested blocks: the shape a low-complexity function can
+#                 still hide a second invariant in.
 #
 # Requires golangci-lint v2 (this file is not valid v1 config). CI installs it
 # with golangci-lint-action, and v2.16.0 was verified to build and run on this
@@ -33,12 +39,24 @@ linters:
     - depguard
     - errorlint
     - exhaustive
+    - gocognit
+    - nestif
     - nilerr
     - nolintlint
     - unparam
     - unused
 
   settings:
+    gocognit:
+      # The Stage-2 ratchet: 25 is where a function stops fitting one screen
+      # and starts hiding its ordering. Applied from the rev being reviewed.
+      min-complexity: 25
+
+    nestif:
+      # Five levels of nesting: the depth at which a reader must scroll to see
+      # what a return belongs to.
+      min-complexity: 5
+
     exhaustive:
       # A `default:` arm that swallows a new enum member is the defect this
       # linter exists to catch, so it never counts as covering the switch.

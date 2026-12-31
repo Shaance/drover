@@ -23,17 +23,13 @@ import (
 // it already landed (its tree already holds them); a FAILING head — not
 // landable and not landed — supersedes nothing, so a broken composition still
 // leaves its sources eligible.
-func dagSupersession(dag *composeDAG, heads []engine.CallState, doneCallPaths, doneLegacyLabels, superseded map[string]bool, fallbackBase string) error {
-	if dag == nil {
-		return nil
-	}
+func dagSupersession(dag *composeDAG, heads []engine.CallState, landed landedIndex, superseded map[string]bool, fallbackBase string) error {
 	for _, cs := range heads {
 		base := callBaseSHA(cs, fallbackBase)
 		if !dag.isComposed(base) {
 			continue
 		}
-		landed := doneCallPaths[cs.Path] || doneLegacyLabels[packetID(cs)]
-		if !landed && landableErr(cs) != nil {
+		if !landed.doneCall(cs) && landableErr(cs) != nil {
 			continue
 		}
 		_, covered, err := dag.ancestry(base)
@@ -170,12 +166,12 @@ func shipResultsGate(ship *shipResult, shipRun bool, metaStatus, runDir string, 
 	if !shipRun || (ship != nil && metaStatus == "ok") {
 		return nil
 	}
-	v8 := dag != nil && dag.m != nil && dag.m.Version >= metaVersionComposed
+	v8 := dag.m.Version >= metaVersionComposed
 	integrated, err := argsIntegratedScope(runDir, v8)
 	if err != nil {
 		return err
 	}
-	composed := (dag != nil && len(dag.byCommit) > 0) || (ship != nil && ship.ReviewScope == "integrated") || integrated
+	composed := len(dag.composed) > 0 || (ship != nil && ship.ReviewScope == "integrated") || integrated
 	if !composed {
 		return nil
 	}
@@ -200,13 +196,7 @@ func integratedReadyHeads(ship *shipResult, metaStatus string, heads, states []e
 	if ship == nil || ship.ReviewScope != "integrated" || metaStatus != "ok" {
 		return heads, nil
 	}
-	byRun := map[string][]engine.CallState{}
-	for _, cs := range states {
-		if cs.Kind != engine.CallKindDirect || cs.RunRef == "" {
-			continue
-		}
-		byRun[cs.RunRef] = append(byRun[cs.RunRef], cs)
-	}
+	runs := newJournalRunIndex(states)
 	seenRun := map[string]bool{}
 	var out []engine.CallState
 	for _, p := range ship.Packets {
@@ -220,7 +210,7 @@ func integratedReadyHeads(ship *shipResult, metaStatus string, heads, states []e
 			continue
 		}
 		seenRun[p.FinalRunID] = true
-		match := byRun[p.FinalRunID]
+		match := runs.claims[p.FinalRunID]
 		switch len(match) {
 		case 0:
 			return nil, fmt.Errorf("ship review results name herder run %s for ready packet %s, but no direct call in the journal produced it; pass --packet explicitly to land", p.FinalRunID, p.ID)
@@ -255,7 +245,7 @@ func integratedReadyHeads(ship *shipResult, metaStatus string, heads, states []e
 // the verdict's ready receipts; the operator must name it with --packet.
 //
 // A per_packet run keeps its existing supersession rules untouched.
-func integratedShipGate(ship *shipResult, byRun map[string]engine.CallState, doneCallPaths, doneLegacyLabels map[string]bool) error {
+func integratedShipGate(ship *shipResult, runs journalRunIndex, landed landedIndex) error {
 	if ship == nil || ship.ReviewScope != "integrated" {
 		return nil
 	}
@@ -267,14 +257,11 @@ func integratedShipGate(ship *shipResult, byRun map[string]engine.CallState, don
 		// receipt when a fix round ran — the fix carries the whole batch, so
 		// either one still unlanded blocks the landing.
 		for _, runID := range []string{p.InitialRunID, p.FinalRunID} {
-			cs, ok := byRun[runID]
+			cs, ok := runs.one(runID)
 			if !ok || cs.Path == "" {
 				continue
 			}
-			if doneCallPaths[cs.Path] || doneLegacyLabels[packetID(cs)] {
-				continue
-			}
-			if landableErr(cs) != nil {
+			if landed.doneCall(cs) || landableErr(cs) != nil {
 				continue
 			}
 			return fmt.Errorf("packet %s is blocked by integrated ship review (status %q); fix it or pass --packet explicitly",
@@ -300,27 +287,14 @@ type landedEntry struct {
 // sources its composed chain carried that no landed record already names. A
 // source already recorded landed is left out, so a re-land never duplicates a
 // row.
-func landedEntries(todo []landPacket, landed []landedRecord) []landedEntry {
-	doneCallPaths := map[string]bool{}
-	doneLegacyLabels := map[string]bool{}
-	for _, r := range landed {
-		if r.Status == "pending" {
-			continue
-		}
-		if r.CallPath != "" {
-			doneCallPaths[r.CallPath] = true
-		}
-		if r.PacketID != "" {
-			doneLegacyLabels[r.PacketID] = true
-		}
-	}
+func landedEntries(todo []landPacket, landed landedIndex) []landedEntry {
 	seen := map[string]bool{}
 	var out []landedEntry
 	for i, p := range todo {
 		out = append(out, landedEntry{packetID: p.id, callPath: p.callPath, runRef: p.runRef, treeOID: p.treeOID, packetIdx: i})
 		seen[p.callPath] = true
 		for _, src := range p.covered {
-			if seen[src.CallPath] || doneCallPaths[src.CallPath] || doneLegacyLabels[src.PacketID] {
+			if seen[src.CallPath] || landed.done(src.CallPath, src.PacketID) {
 				continue
 			}
 			seen[src.CallPath] = true

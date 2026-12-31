@@ -16,9 +16,9 @@ const (
 	StatusUnresolved   Status = "unresolved"
 )
 
-// Statused is the one method both settled outcome types share, so the infra
+// statused is the one method both settled outcome types share, so the infra
 // retry loop can read the status of either kind's retry reply.
-type Statused interface {
+type statused interface {
 	Status() Status
 }
 

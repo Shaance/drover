@@ -685,7 +685,7 @@ func (s *webServer) handleDiff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := diffResponse{CallPath: c.Path, Worktree: wt, WorktreeSource: source, BaseHead: base, TrackedDiff: string(diff), Untracked: []untrackedFile{}}
-	out, err := gitReadOnly(wt, "ls-files", "--others", "--exclude-standard", "-z")
+	out, err := checkout.UntrackedFiles(r.Context(), wt)
 	if err != nil {
 		respondErr(w, http.StatusBadGateway, err.Error())
 		return
