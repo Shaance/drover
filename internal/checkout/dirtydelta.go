@@ -23,11 +23,37 @@ import (
 // directory first, so any refusal or cancellation leaves the checkout exactly
 // as it was.
 
+// deltaStatus is the letter git diff-tree --no-renames reports for a delta
+// entry: typed so no consumer compares against a literal no producer emits, and
+// validated once at parse time so consumers switch with no fallback arm.
+type deltaStatus byte
+
+const (
+	deltaAdded    deltaStatus = 'A'
+	deltaDeleted  deltaStatus = 'D'
+	deltaModified deltaStatus = 'M'
+	deltaTypeChg  deltaStatus = 'T'
+)
+
+// parseDeltaStatus reads diff-tree's status letter, refusing anything outside
+// the set: a future git status this package does not handle must fail the
+// landing rather than fall into a consumer's wrong branch.
+func parseDeltaStatus(repo, letter string) (deltaStatus, error) {
+	if len(letter) == 1 {
+		switch s := deltaStatus(letter[0]); s {
+		case deltaAdded, deltaDeleted, deltaModified, deltaTypeChg:
+			return s, nil
+		}
+	}
+	return 0, fmt.Errorf("checkout %s: unsupported diff-tree status %q", repo, letter)
+}
+
 // dirtyDelta is one entry of the diff between the snapshot commit and the
 // final composed tree. mode and oid describe the destination (the composed)
 // side, srcMode the source (the snapshot) side.
 type dirtyDelta struct {
-	status, srcMode, mode, oid, path string
+	status                   deltaStatus
+	srcMode, mode, oid, path string
 }
 
 // dirtyDeltaEntries parses `git diff-tree -r -z --no-renames <from> <to>` into
@@ -37,7 +63,7 @@ type dirtyDelta struct {
 // destination mode are kept: a gitlink on either side (a submodule deleted,
 // added, moved or swapped for a file) is refused before anything is written.
 func dirtyDeltaEntries(ctx context.Context, repo, from, to string) ([]dirtyDelta, error) {
-	out, err := landGitOut(ctx, repo, nil, "diff-tree", "-r", "-z", "--no-renames", from, to)
+	out, err := gitOut(ctx, repo, nil, "diff-tree", "-r", "-z", "--no-renames", from, to)
 	if err != nil {
 		return nil, fmt.Errorf("checkout %s: %w", repo, err)
 	}
@@ -53,7 +79,11 @@ func dirtyDeltaEntries(ctx context.Context, repo, from, to string) ([]dirtyDelta
 		if len(parts) != 5 {
 			return nil, fmt.Errorf("checkout %s: unexpected diff entry %q", repo, meta)
 		}
-		entries = append(entries, dirtyDelta{status: parts[4], srcMode: parts[0], mode: parts[1], oid: parts[3], path: p})
+		status, err := parseDeltaStatus(repo, parts[4])
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, dirtyDelta{status: status, srcMode: parts[0], mode: parts[1], oid: parts[3], path: p})
 	}
 	return entries, nil
 }
@@ -74,36 +104,57 @@ func isCaseInsensitiveRepo(ctx context.Context, repo string) bool {
 }
 
 // deltaPathCollides reports whether p equals any listed path or is a file or
-// directory ancestor of one (in either direction): the exact-or-prefix test a
-// landing collision must use, so a path can never replace a directory of
-// another path or nest inside a file. With fold set — a case-insensitive
-// filesystem — both sides are case-folded first, so `readme.md` collides with
-// an ignored `README.md` instead of slipping past as a different path.
+// directory ancestor of one (either direction): the exact-or-prefix test a
+// landing collision must use, so a path can never replace a directory of another
+// path or nest inside a file. With fold set, both sides are case-folded, so
+// `readme.md` collides with an ignored `README.md` on a case-insensitive
+// filesystem.
 func deltaPathCollides(list []string, p string, fold bool) bool {
-	if fold {
-		p = strings.ToLower(p)
-	}
-	for _, q := range list {
+	return slices.ContainsFunc(list, func(q string) bool {
 		if fold {
-			q = strings.ToLower(q)
+			p, q = strings.ToLower(p), strings.ToLower(q)
 		}
-		if q == p || strings.HasPrefix(p, q+"/") || strings.HasPrefix(q, p+"/") {
-			return true
+		return q == p || strings.HasPrefix(p, q+"/") || strings.HasPrefix(q, p+"/")
+	})
+}
+
+// landWrite is one path a landing would write: its path, and whether the landing
+// deletes it (a deletion leaves nothing on disk to overwrite).
+type landWrite struct {
+	path   string
+	delete bool
+}
+
+// refuseClashes refuses a landing whose writes collide with a staged path or
+// with may (which the refusal names what): the one owner of the collision rule
+// — exact path or an ancestor transition either way, case-folded on a
+// case-insensitive filesystem — for both landing shapes.
+func refuseClashes(ctx context.Context, repo string, writes []landWrite, staged, may []string, what string) error {
+	if len(writes) == 0 {
+		return nil
+	}
+	fold := isCaseInsensitiveRepo(ctx, repo)
+	var clashes []string
+	for _, w := range writes {
+		if deltaPathCollides(staged, w.path, fold) {
+			return fmt.Errorf("cannot land onto staged path %q; unstage or commit staged changes first", w.path)
+		}
+		if !w.delete && deltaPathCollides(may, w.path, fold) {
+			clashes = append(clashes, w.path)
 		}
 	}
-	return false
+	if len(clashes) > 0 {
+		return fmt.Errorf("target has %s files landing would overwrite: %s", what, strings.Join(clashes, ", "))
+	}
+	return nil
 }
 
 // CheckDirtyDeltaCollisions refuses a dirty-delta landing that would write over
 // a staged or ignored path. A staged path refuses outright — the landing must
 // never conflate the user's staged work with the packet's delta. An ignored
-// path refuses when the delta adds or modifies it. A non-ignored untracked
-// file the snapshot commit already captured is not in the delta at all, so it
-// never false-collides.
-//
-// On a case-insensitive filesystem the comparison is case-folded: writing
-// `readme.md` over an ignored `README.md` would clobber the user's file while
-// the two names differ as strings.
+// path refuses when the delta adds or modifies it. A non-ignored untracked file
+// the snapshot commit already captured is not in the delta at all, so it never
+// false-collides.
 func CheckDirtyDeltaCollisions(ctx context.Context, repo, snapshotCommit, finalTree string) error {
 	delta, err := dirtyDeltaEntries(ctx, repo, snapshotCommit, finalTree)
 	if err != nil {
@@ -112,37 +163,19 @@ func CheckDirtyDeltaCollisions(ctx context.Context, repo, snapshotCommit, finalT
 	if len(delta) == 0 {
 		return nil
 	}
-	fold := isCaseInsensitiveRepo(ctx, repo)
-	paths := make([]string, 0, len(delta))
-	for _, d := range delta {
-		paths = append(paths, d.path)
-	}
 	staged, err := StagedPaths(ctx, repo)
 	if err != nil {
 		return err
-	}
-	for _, p := range paths {
-		if deltaPathCollides(staged, p, fold) {
-			return fmt.Errorf("cannot land onto staged path %q; unstage or commit staged changes first", p)
-		}
 	}
 	ignored, err := IgnoredPaths(ctx, repo)
 	if err != nil {
 		return err
 	}
-	var clashes []string
+	writes := make([]landWrite, 0, len(delta))
 	for _, d := range delta {
-		if d.status == "D" {
-			continue
-		}
-		if deltaPathCollides(ignored, d.path, fold) {
-			clashes = append(clashes, d.path)
-		}
+		writes = append(writes, landWrite{path: d.path, delete: d.status == deltaDeleted})
 	}
-	if len(clashes) > 0 {
-		return fmt.Errorf("target has ignored files landing would overwrite: %s", strings.Join(clashes, ", "))
-	}
-	return nil
+	return refuseClashes(ctx, repo, writes, staged, ignored, "ignored")
 }
 
 // VerifyDirtyDeltaApplied reports whether the working tree already carries the
@@ -168,7 +201,7 @@ func VerifyDirtyDeltaApplied(ctx context.Context, repo, snapshotCommit, finalTre
 	// directory at foo proves the deletion applied, not that it failed.
 	writeParents := map[string]bool{}
 	for _, d := range delta {
-		if d.status == "D" {
+		if d.status == deltaDeleted {
 			continue
 		}
 		for dir := path.Dir(d.path); dir != "." && dir != "/"; dir = path.Dir(dir) {
@@ -177,14 +210,16 @@ func VerifyDirtyDeltaApplied(ctx context.Context, repo, snapshotCommit, finalTre
 	}
 	var deleted, present []string
 	for _, d := range delta {
-		full := filepath.Join(repo, filepath.FromSlash(d.path))
-		fi, err := os.Lstat(full)
-		if err != nil && !deltaPathAbsent(err) {
-			return false, fmt.Errorf("checkout %s: inspecting %s: %w", repo, d.path, err)
+		fi, gone, err := deltaPathAt(repo, d.path)
+		if err != nil {
+			return false, err
 		}
-		if d.status == "D" {
-			if !deltaPathAbsent(err) && !(err == nil && fi.IsDir() && writeParents[d.path]) {
-				return false, nil
+		if d.status == deltaDeleted {
+			// A `D foo` whose path now holds a directory is the
+			// file-to-directory half of the same delta (`A foo/bar.txt`), so
+			// that directory proves the deletion applied.
+			if !gone && !(fi.IsDir() && writeParents[d.path]) {
+				return false, nil // the path the delta deletes is still there
 			}
 			deleted = append(deleted, d.path)
 			continue
@@ -192,7 +227,7 @@ func VerifyDirtyDeltaApplied(ctx context.Context, repo, snapshotCommit, finalTre
 		// An added, modified or type-changed path must be a file on disk: a
 		// directory there is not something the delta wrote, and `git add -f`
 		// would pull its whole subtree into the compared tree.
-		if err != nil || fi.IsDir() {
+		if gone || fi.IsDir() {
 			return false, nil
 		}
 		present = append(present, d.path)
@@ -214,22 +249,26 @@ func deltaTreeOf(ctx context.Context, repo, snapshotCommit, finalTree string, de
 	if err != nil {
 		return "", err
 	}
-	dir, err := os.MkdirTemp("", dirtyIndexPrefix)
+	var tree string
+	err = withScratchIndex(ctx, repo, "", snapshotCommit, func(s scratchIdx) error {
+		return buildDeltaTree(ctx, repo, s.env(), fa, finalTree, deleted, present, &tree)
+	})
 	if err != nil {
 		return "", err
 	}
-	defer os.RemoveAll(dir)
-	env := []string{"GIT_INDEX_FILE=" + filepath.Join(dir, "index")}
-	if _, err := landGitOut(ctx, repo, env, slices.Concat(fa, []string{"read-tree", snapshotCommit})...); err != nil {
-		return "", fmt.Errorf("checkout %s: read-tree: %w", repo, err)
-	}
+	return tree, nil
+}
+
+// buildDeltaTree writes the compared tree of the delta into *tree: the deleted
+// paths dropped from the scratch index, the present ones added on disk.
+func buildDeltaTree(ctx context.Context, repo string, env, fa []string, finalTree string, deleted, present []string, tree *string) error {
 	if len(deleted) > 0 {
-		cmd := landGitCmd(ctx, repo, env, slices.Concat(fa, []string{"update-index", "-z", "--force-remove", "--stdin"})...)
+		cmd := gitCmd(ctx, repo, env, slices.Concat(fa, []string{"update-index", "-z", "--force-remove", "--stdin"})...)
 		cmd.Stdin = strings.NewReader(strings.Join(deleted, "\x00") + "\x00")
 		var errBuf bytes.Buffer
 		cmd.Stderr = &errBuf
 		if err := cmd.Run(); err != nil {
-			return "", fmt.Errorf("checkout %s: git update-index: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
+			return fmt.Errorf("checkout %s: git update-index: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
 		}
 	}
 	if len(present) > 0 {
@@ -238,20 +277,21 @@ func deltaTreeOf(ctx context.Context, repo, snapshotCommit, finalTree string, de
 		// path with the rules the composed tree carries, not the rules of the
 		// checkout being compared, or a landing that moves .gitattributes
 		// would compare its own result against a differently-normalized tree.
-		cmd := landGitCmd(ctx, repo, env, slices.Concat(fa,
+		cmd := gitCmd(ctx, repo, env, slices.Concat(fa,
 			[]string{"--attr-source=" + finalTree, "-c", "core.symlinks=true", "add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"})...)
 		cmd.Stdin = strings.NewReader(strings.Join(present, "\x00") + "\x00")
 		var errBuf bytes.Buffer
 		cmd.Stderr = &errBuf
 		if err := cmd.Run(); err != nil {
-			return "", fmt.Errorf("checkout %s: git add: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
+			return fmt.Errorf("checkout %s: git add: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
 		}
 	}
-	out, err := landGitOut(ctx, repo, env, slices.Concat(fa, []string{"write-tree"})...)
+	out, err := gitOut(ctx, repo, env, slices.Concat(fa, []string{"write-tree"})...)
 	if err != nil {
-		return "", fmt.Errorf("checkout %s: write-tree: %w", repo, err)
+		return fmt.Errorf("checkout %s: write-tree: %w", repo, err)
 	}
-	return strings.TrimSpace(out), nil
+	*tree = strings.TrimSpace(out)
+	return nil
 }
 
 // dirtyWrite is one validated delta write, held back until every path of the
@@ -317,13 +357,11 @@ func PrepareDirtyDelta(ctx context.Context, repo, snapshotCommit, finalTree stri
 	var writes []dirtyWrite
 	for _, d := range delta {
 		switch d.status {
-		case "D":
+		case deltaDeleted:
 			deleted[d.path] = true
 			deletes = append(deletes, d.path)
-		case "A", "M", "T":
+		case deltaAdded, deltaModified, deltaTypeChg:
 			writes = append(writes, dirtyWrite{mode: d.mode, srcMode: d.srcMode, oid: d.oid, path: d.path})
-		default:
-			return nil, fmt.Errorf("checkout %s: unsupported delta status %q for %q", repo, d.status, d.path)
 		}
 	}
 	// Validate every path before touching anything. A file the delta deletes
@@ -450,6 +488,21 @@ func checkDirReplaceable(repo, full, rel string, deleted map[string]bool) error 
 	return nil
 }
 
+// deltaPathAt lstats one delta path inside repo: its FileInfo, whether nothing
+// is there (a parent replaced by a file turns paths under it ENOTDIR, as absent
+// as ENOENT), and an error for any other failure.
+func deltaPathAt(repo, rel string) (fs.FileInfo, bool, error) {
+	fi, err := os.Lstat(filepath.Join(repo, filepath.FromSlash(rel)))
+	switch {
+	case err == nil:
+		return fi, false, nil
+	case deltaPathAbsent(err):
+		return nil, true, nil
+	default:
+		return nil, false, fmt.Errorf("checkout %s: inspecting %s: %w", repo, rel, err)
+	}
+}
+
 // deltaPathAbsent reports whether an Lstat error means nothing is at the path.
 // A parent that has itself been replaced by a file turns every path under it
 // into ENOTDIR, which is as absent as ENOENT for the delta's purposes: the
@@ -535,12 +588,12 @@ func stageDirtyWrites(ctx context.Context, repo, finalTree string, writes []dirt
 			os.RemoveAll(dir)
 		}
 	}()
-	env := []string{"GIT_INDEX_FILE=" + filepath.Join(dir, "index")}
+	env := scratchIdx{dir: dir}.env()
 	var info bytes.Buffer
 	for _, w := range writes {
 		fmt.Fprintf(&info, "%s %s\t%s\x00", w.mode, w.oid, w.path)
 	}
-	upd := landGitCmd(ctx, repo, env, slices.Concat(fa, []string{"update-index", "-z", "--index-info"})...)
+	upd := gitCmd(ctx, repo, env, slices.Concat(fa, []string{"update-index", "-z", "--index-info"})...)
 	upd.Stdin = &info
 	var errBuf bytes.Buffer
 	upd.Stderr = &errBuf
@@ -551,7 +604,7 @@ func stageDirtyWrites(ctx context.Context, repo, finalTree string, writes []dirt
 	if err := os.MkdirAll(out, 0o755); err != nil {
 		return "", nil, err
 	}
-	co := landGitCmd(ctx, repo, env, slices.Concat(fa, smudge, []string{"--attr-source=" + finalTree, "-c", "core.symlinks=true", "checkout-index", "-a", "-f", "--prefix=" + out + string(filepath.Separator)})...)
+	co := gitCmd(ctx, repo, env, slices.Concat(fa, smudge, []string{"--attr-source=" + finalTree, "-c", "core.symlinks=true", "checkout-index", "-a", "-f", "--prefix=" + out + string(filepath.Separator)})...)
 	errBuf.Reset()
 	co.Stderr = &errBuf
 	if err := co.Run(); err != nil {

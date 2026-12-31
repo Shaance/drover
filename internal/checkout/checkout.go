@@ -13,7 +13,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 )
 
@@ -82,13 +81,36 @@ func stripGitEnv(env []string) []string {
 	})
 }
 
-// gitCmd builds a read-only git invocation: no optional locks, no fsmonitor
-// hook, no repo-configured programs, no ambient repo-selecting GIT_* vars.
+// gitHookEvents lists every hook event git's config-driven hook system can
+// fire. core.hooksPath=/dev/null only disables the traditional .git/hooks
+// scripts: probed on git 2.56.1, a named post-index-change hook fired under it
+// while a read-only `git diff` refreshed the stat cache, and only
+// hook.<event>.enabled=false stopped it. Every event is listed, not just the
+// ones today's commands happen to fire, so a new git command here cannot
+// reopen the hole (git accepts unknown event names silently).
+var gitHookEvents = strings.Fields(`
+	applypatch-msg commit-msg fsmonitor-watchman p4-changelist p4-post-changelist
+	p4-pre-submit p4-prepare-changelist post-applypatch post-checkout post-commit
+	post-index-change post-merge post-receive post-rewrite post-update pre-applypatch
+	pre-auto-gc pre-commit pre-merge-commit pre-push pre-rebase pre-receive
+	prepare-commit-msg proc-receive push-to-checkout reference-transaction
+	sendemail-validate update`)
+
+var gitIsolationArgs = func() []string {
+	args := []string{"-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "--literal-pathspecs"}
+	for _, ev := range gitHookEvents {
+		args = append(args, "-c", "hook."+ev+".enabled=false")
+	}
+	return args
+}()
+
+// gitCmd is the one git invocation builder in this package: isolation argv,
+// ambient repo-selecting and config-injecting GIT_* stripped, no optional
+// locks, then env. Pinning, landing and dirty snapshots all go through it, so
+// the invariants REVIEW.md gates on have one owner.
 func gitCmd(ctx context.Context, repo string, env []string, args ...string) *exec.Cmd {
-	argv := append([]string{"-C", repo, "-c", "core.fsmonitor=false"}, args...)
-	cmd := exec.CommandContext(ctx, "git", argv...)
-	cmd.Env = append(stripGitEnv(os.Environ()), "GIT_OPTIONAL_LOCKS=0")
-	cmd.Env = append(cmd.Env, env...)
+	cmd := exec.CommandContext(ctx, "git", slices.Concat([]string{"-C", repo}, gitIsolationArgs, args)...)
+	cmd.Env = append(append(stripGitEnv(os.Environ()), "GIT_OPTIONAL_LOCKS=0"), env...)
 	return cmd
 }
 
@@ -103,31 +125,79 @@ func gitOut(ctx context.Context, repo string, env []string, args ...string) (str
 	return out.String(), nil
 }
 
-// scratchIndex copies the repo's index into a scratch directory and returns
-// the GIT_INDEX_FILE entry for the copy plus a cleanup func: git diff writes
-// the refreshed stat cache back even with GIT_OPTIONAL_LOCKS=0, so commands
-// run against the copy and the repo's index is never opened for writing. A
-// repo without an index gets a nonexistent path, which git treats as empty.
-func scratchIndex(gitDir string) ([]string, func(), error) {
+// ReadOnlyGitOut runs one read-only git command in dir under this package's
+// isolation and returns its stdout, for read-only inspection outside the
+// package rather than a hand-rolled argv that drifts from these rules.
+func ReadOnlyGitOut(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	out, err := gitOut(ctx, dir, nil, args...)
+	return []byte(out), err
+}
+
+// errExitCode reports the status git exited with, and 0 when err is not an exit
+// status at all (git missing, cancelled context, write error), so git's "exit 1
+// means no such key / not an ancestor / nothing to report" convention has one
+// implementation.
+func errExitCode(err error) int {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode()
+	}
+	return 0
+}
+
+// nulPaths splits NUL-delimited git listings (-z) into distinct non-empty
+// sorted paths, untrimmed: quoted, UTF-8 or newline-bearing paths survive.
+func nulPaths(listings ...string) []string {
+	paths := strings.Split(strings.Join(listings, "\x00"), "\x00")
+	paths = slices.DeleteFunc(paths, func(p string) bool { return p == "" })
+	slices.Sort(paths)
+	return slices.Compact(paths)
+}
+
+// scratchIdx is a private index in a scratch directory: the one owner of "no
+// command ever opens <repo>/.git/index for writing" (git diff writes the
+// refreshed stat cache back even with GIT_OPTIONAL_LOCKS=0).
+type scratchIdx struct{ dir string }
+
+// env points git at the scratch index.
+func (s scratchIdx) env() []string { return []string{"GIT_INDEX_FILE=" + s.path()} }
+
+func (s scratchIdx) path() string { return filepath.Join(s.dir, "index") }
+
+// withScratchIndex creates a scratch index, calls fn with it, and removes the
+// directory when fn returns. seedTree, when set, is the tree OID the index is
+// seeded from via read-tree (liveGitDir is then unread); otherwise the index is
+// a copy of the live one. The distinction is load-bearing: a landing refusal
+// must never depend on a same-second, same-size edit's stat entry, while
+// pinning trusts the checkout's own entries.
+func withScratchIndex(ctx context.Context, repo, liveGitDir, seedTree string, fn func(scratchIdx) error) error {
 	dir, err := os.MkdirTemp("", "checkout-index-")
 	if err != nil {
-		return nil, nil, err
+		return fmt.Errorf("checkout %s: %w", repo, err)
 	}
-	cleanup := func() { os.RemoveAll(dir) }
-	tmp := filepath.Join(dir, "index")
-	data, err := os.ReadFile(filepath.Join(gitDir, "index"))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return []string{"GIT_INDEX_FILE=" + tmp}, cleanup, nil
+	defer os.RemoveAll(dir)
+	s := scratchIdx{dir: dir}
+	if seedTree != "" {
+		// A fresh index seeded with read-tree: no stat cache, so every
+		// comparison hashes the worktree files.
+		if _, err := gitOut(ctx, repo, s.env(), "read-tree", seedTree); err != nil {
+			return fmt.Errorf("checkout %s: %w", repo, err)
 		}
-		cleanup()
-		return nil, nil, err
+		return fn(s)
 	}
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
-		cleanup()
-		return nil, nil, err
+	// A copy of the live index, stat cache included. A repo with no index
+	// keeps a nonexistent path, which git treats as an empty index.
+	data, err := os.ReadFile(filepath.Join(liveGitDir, "index"))
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
+		return fmt.Errorf("checkout %s: %w", repo, err)
+	default:
+		if err := os.WriteFile(s.path(), data, 0o600); err != nil {
+			return fmt.Errorf("checkout %s: %w", repo, err)
+		}
 	}
-	return []string{"GIT_INDEX_FILE=" + tmp}, cleanup, nil
+	return fn(s)
 }
 
 // filterDriver is a configured git filter driver: any filter.<name>.* key
@@ -142,8 +212,7 @@ type filterDriver struct{ clean, process bool }
 func filterArgs(ctx context.Context, repo string) ([]string, map[string]filterDriver, error) {
 	out, err := gitOut(ctx, repo, nil, "config", "-z", "--get-regexp", `^filter\.`)
 	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		if errExitCode(err) == 1 {
 			return nil, nil, nil // no driver configured
 		}
 		return nil, nil, fmt.Errorf("checkout %s: %w", repo, err)
@@ -169,7 +238,7 @@ func filterArgs(ctx context.Context, repo string) ([]string, map[string]filterDr
 	for name := range drivers {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	var args []string
 	for _, name := range names {
 		if drivers[name].clean {
@@ -186,12 +255,12 @@ func filterArgs(ctx context.Context, repo string) ([]string, map[string]filterDr
 // attribute names a configured driver, naming the driver and the first such
 // path in ls-files order; unused drivers are ignored, required or not.
 // check-attr reads attribute files only and runs no programs.
-func checkFilteredPaths(ctx context.Context, repo string, env, fa []string, drivers map[string]filterDriver) error {
-	out, err := gitOut(ctx, repo, env, slices.Concat(fa, []string{"ls-files", "-z"})...)
+func checkFilteredPaths(ctx context.Context, repo string, ro *readOnly) error {
+	out, err := gitOut(ctx, repo, ro.env, slices.Concat(ro.fa, []string{"ls-files", "-z"})...)
 	if err != nil {
 		return fmt.Errorf("checkout %s: %w", repo, err)
 	}
-	ca := gitCmd(ctx, repo, env, slices.Concat(fa, []string{"check-attr", "--stdin", "-z", "filter"})...)
+	ca := ro.git(ctx, repo, "check-attr", "--stdin", "-z", "filter")
 	ca.Stdin = strings.NewReader(out)
 	var attr, errBuf bytes.Buffer
 	ca.Stdout = &attr
@@ -202,7 +271,7 @@ func checkFilteredPaths(ctx context.Context, repo string, env, fa []string, driv
 	// Triples of path, attribute, value, NUL-separated, in ls-files order.
 	f := strings.Split(attr.String(), "\x00")
 	for i := 0; i+2 < len(f); i += 3 {
-		if _, ok := drivers[f[i+2]]; ok {
+		if _, ok := ro.drivers[f[i+2]]; ok {
 			return fmt.Errorf("checkout %s: tracked path %q uses configured filter driver %q: %w", repo, f[i], f[i+2], ErrFilteredPath)
 		}
 	}
@@ -214,7 +283,7 @@ func checkFilteredPaths(ctx context.Context, repo string, env, fa []string, driv
 func notWorkTree(repo string, err error) error {
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
-		return fmt.Errorf("checkout %s: %v: %w", repo, err, ErrNotWorkTree)
+		return fmt.Errorf("checkout %s: %w: %w", repo, err, ErrNotWorkTree)
 	}
 	return err
 }
@@ -235,28 +304,33 @@ func splitRevParse(out string) (dir, head string, ok bool) {
 	return strings.TrimSuffix(out[:i], "\r"), out[i+1:], true
 }
 
-// readOnly is an open read-only git session on a repo: the filter overrides
-// every later git call carries so no repo-configured clean/process program
-// runs, the configured drivers, the verified HEAD, and the scratch-index
-// environment, plus the cleanup that drops the scratch directory.
+// readOnly is an open read-only git session: the filter overrides every later
+// git call carries, the configured drivers, the verified HEAD, and the
+// scratch-index env git calls run against. withReadOnly hands it to a callback
+// rather than returning it, so no caller can outlive the scratch directory.
 type readOnly struct {
 	fa      []string
 	drivers map[string]filterDriver
 	head    string
 	env     []string
-	cleanup func()
 }
 
-// openReadOnly sets up a read-only git session on repo: it enumerates the
-// configured filter drivers and their argv overrides, resolves the git
-// directory and verifies HEAD in one batched rev-parse carrying the
-// overrides in argv (never the environment), and copies the index to a
-// scratch file so no diff ever writes the repo's index. A non-repo or an
-// unborn HEAD fails as ErrNotWorkTree. The caller must call cleanup.
-func openReadOnly(ctx context.Context, repo string) (*readOnly, error) {
+// git runs one read-only git command on repo with the session's filter
+// overrides in argv, which keeps a repo-configured clean/process program from
+// running even if attributes changed since the session opened.
+func (ro *readOnly) git(ctx context.Context, repo string, args ...string) *exec.Cmd {
+	return gitCmd(ctx, repo, ro.env, slices.Concat(ro.fa, args)...)
+}
+
+// withReadOnly opens a read-only git session on repo and calls fn with it: the
+// filter overrides go in argv (never the environment), the git directory and
+// HEAD are resolved in one batched rev-parse, and the index is cloned to a
+// scratch file so no diff writes the repo's index. A non-repo or an unborn HEAD
+// fails as ErrNotWorkTree. seedTree chooses the scratch index's seed.
+func withReadOnly(ctx context.Context, repo, seedTree string, fn func(ro *readOnly) error) error {
 	fa, drivers, err := filterArgs(ctx, repo)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	// One rev-parse for the git dir and HEAD, carrying the filter overrides
 	// in argv: an unborn HEAD still fails as ErrNotWorkTree. rev-parse prints
@@ -264,26 +338,21 @@ func openReadOnly(ctx context.Context, repo string) (*readOnly, error) {
 	// dir line comes first.
 	rev, err := gitOut(ctx, repo, nil, slices.Concat(fa, []string{"rev-parse", "--absolute-git-dir", "--verify", "HEAD"})...)
 	if err != nil {
-		return nil, notWorkTree(repo, err)
+		return notWorkTree(repo, err)
 	}
 	gitDir, head, ok := splitRevParse(rev)
 	if !ok {
-		return nil, fmt.Errorf("checkout %s: unexpected rev-parse output %q", repo, rev)
+		return fmt.Errorf("checkout %s: unexpected rev-parse output %q", repo, rev)
 	}
-	env, cleanup, err := scratchIndex(gitDir)
-	if err != nil {
-		return nil, fmt.Errorf("checkout %s: %w", repo, err)
-	}
-	return &readOnly{fa: fa, drivers: drivers, head: head, env: env, cleanup: cleanup}, nil
+	return withScratchIndex(ctx, repo, gitDir, seedTree, func(s scratchIdx) error {
+		return fn(&readOnly{fa: fa, drivers: drivers, head: head, env: s.env()})
+	})
 }
 
 // Read pins the checkout at repo: it never writes to the repo, never runs
 // configured programs (external diff, textconv, fsmonitor, clean/process
-// filters), and refuses tracked paths using a configured driver.
+// filters, hooks), and refuses tracked paths using a configured driver.
 func Read(ctx context.Context, repo string) (Pin, error) {
-	if err := ctx.Err(); err != nil {
-		return Pin{}, err
-	}
 	out, err := gitOut(ctx, repo, nil, "rev-parse", "--is-inside-work-tree", "--show-toplevel")
 	if err != nil {
 		return Pin{}, notWorkTree(repo, err)
@@ -303,50 +372,43 @@ func Read(ctx context.Context, repo string) (Pin, error) {
 	if !os.SameFile(rootInfo, argInfo) {
 		return Pin{}, &notRootError{repo: repo, root: root}
 	}
-	ro, err := openReadOnly(ctx, repo)
+	var pin Pin
+	err = withReadOnly(ctx, repo, "", func(ro *readOnly) error {
+		if len(ro.drivers) > 0 {
+			if err := checkFilteredPaths(ctx, repo, ro); err != nil {
+				return err
+			}
+		}
+		pin.Head = ro.head
+		h := sha256.New()
+		// The diff streams straight into the hash; it is never buffered whole.
+		cmd := ro.git(ctx, repo, "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD")
+		cmd.Stdout = h
+		var errBuf bytes.Buffer
+		cmd.Stderr = &errBuf
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("checkout %s: git diff: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
+		}
+		out, err := gitOut(ctx, repo, ro.env, slices.Concat(ro.fa, []string{"ls-files", "--others", "--exclude-standard", "-z"})...)
+		if err != nil {
+			return fmt.Errorf("checkout %s: %w", repo, err)
+		}
+		for _, p := range nulPaths(out) {
+			h.Write([]byte(p))
+			h.Write([]byte{0})
+			sum, err := entryHash(filepath.Join(repo, filepath.FromSlash(p)))
+			if err != nil {
+				return fmt.Errorf("checkout %s: %w", repo, err)
+			}
+			h.Write([]byte(sum))
+			h.Write([]byte{0})
+		}
+		pin.Changes = hex.EncodeToString(h.Sum(nil))
+		return nil
+	})
 	if err != nil {
 		return Pin{}, err
 	}
-	defer ro.cleanup()
-	if len(ro.drivers) > 0 {
-		if err := checkFilteredPaths(ctx, repo, ro.env, ro.fa, ro.drivers); err != nil {
-			return Pin{}, err
-		}
-	}
-	pin := Pin{Head: ro.head}
-
-	h := sha256.New()
-	// The diff streams straight into the hash; it is never buffered whole.
-	cmd := gitCmd(ctx, repo, ro.env, slices.Concat(ro.fa, []string{"diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD"})...)
-	cmd.Stdout = h
-	var errBuf bytes.Buffer
-	cmd.Stderr = &errBuf
-	if err := cmd.Run(); err != nil {
-		return Pin{}, fmt.Errorf("checkout %s: git diff: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
-	}
-
-	out, err = gitOut(ctx, repo, ro.env, slices.Concat(ro.fa, []string{"ls-files", "--others", "--exclude-standard", "-z"})...)
-	if err != nil {
-		return Pin{}, fmt.Errorf("checkout %s: %w", repo, err)
-	}
-	var paths []string
-	for _, p := range strings.Split(out, "\x00") {
-		if p != "" {
-			paths = append(paths, p)
-		}
-	}
-	sort.Strings(paths)
-	for _, p := range paths {
-		h.Write([]byte(p))
-		h.Write([]byte{0})
-		sum, err := entryHash(filepath.Join(repo, filepath.FromSlash(p)))
-		if err != nil {
-			return Pin{}, fmt.Errorf("checkout %s: %w", repo, err)
-		}
-		h.Write([]byte(sum))
-		h.Write([]byte{0})
-	}
-	pin.Changes = hex.EncodeToString(h.Sum(nil))
 	return pin, nil
 }
 
@@ -406,34 +468,31 @@ func Verify(ctx context.Context, repo string, want Pin) error {
 // repo-configured clean/process program ever runs, and the diffs run against
 // a scratch index, so the repo's index is never written.
 func RequireCleanTracked(ctx context.Context, repo string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	ro, err := openReadOnly(ctx, repo)
-	if err != nil {
-		return err
-	}
-	defer ro.cleanup()
-	// Staged: scratch index vs HEAD. Unstaged: worktree vs scratch index.
-	for _, args := range [][]string{
-		{"diff", "--cached", "--no-ext-diff", "--no-textconv", "--quiet", "HEAD", "--"},
-		{"diff", "--no-ext-diff", "--no-textconv", "--quiet", "--"},
-	} {
-		cmd := gitCmd(ctx, repo, ro.env, slices.Concat(ro.fa, args)...)
-		var errBuf bytes.Buffer
-		cmd.Stderr = &errBuf
-		err = cmd.Run()
-		var exitErr *exec.ExitError
-		switch {
-		case err == nil:
-			continue
-		case errors.As(err, &exitErr) && exitErr.ExitCode() == 1:
-			return fmt.Errorf("checkout %s: tracked files have uncommitted changes; commit or stash them before a run with implement() calls", repo)
-		default:
-			return fmt.Errorf("checkout %s: git %s: %w: %s", repo, strings.Join(args, " "), err, strings.TrimSpace(errBuf.String()))
+	return withReadOnly(ctx, repo, "", func(ro *readOnly) error {
+		// Staged: scratch index vs HEAD. Unstaged: worktree vs scratch index.
+		for _, args := range [][]string{
+			{"diff", "--cached", "--no-ext-diff", "--no-textconv", "--quiet", "HEAD", "--"},
+			{"diff", "--no-ext-diff", "--no-textconv", "--quiet", "--"},
+		} {
+			cmd := ro.git(ctx, repo, args...)
+			var errBuf bytes.Buffer
+			cmd.Stderr = &errBuf
+			err := cmd.Run()
+			switch errExitCode(err) {
+			case 0:
+				if err == nil {
+					continue
+				}
+				// Not a status: git never ran (missing binary, cancelled ctx).
+				return fmt.Errorf("checkout %s: git %s: %w: %s", repo, strings.Join(args, " "), err, strings.TrimSpace(errBuf.String()))
+			case 1:
+				return fmt.Errorf("checkout %s: tracked files have uncommitted changes; commit or stash them before a run with implement() calls", repo)
+			default:
+				return fmt.Errorf("checkout %s: git %s: %w: %s", repo, strings.Join(args, " "), err, strings.TrimSpace(errBuf.String()))
+			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // DiffTracked returns the tracked diff of repo's worktree against base, read-only.
@@ -445,23 +504,22 @@ func DiffTracked(ctx context.Context, repo, base string) ([]byte, error) {
 // read-only, with extra environment entries appended (an alternate object
 // directory for a base the repo's own object database no longer holds).
 func diffTracked(ctx context.Context, repo, base string, extra []string) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	ro, err := openReadOnly(ctx, repo)
+	var out []byte
+	err := withReadOnly(ctx, repo, "", func(ro *readOnly) error {
+		cmd := gitCmd(ctx, repo, slices.Concat(ro.env, extra),
+			slices.Concat(ro.fa, []string{"diff", "--no-ext-diff", "--no-textconv", "--no-color", base, "--"})...)
+		var stdout, errBuf bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &errBuf
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("checkout %s: git diff: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
+		}
+		out = stdout.Bytes()
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer ro.cleanup()
-	args := slices.Concat([]string{"-c", "core.hooksPath=/dev/null", "--literal-pathspecs"}, ro.fa,
-		[]string{"diff", "--no-ext-diff", "--no-textconv", "--no-color", base, "--"})
-	cmd := gitCmd(ctx, repo, slices.Concat(ro.env, extra), args...)
-	var out, errBuf bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errBuf
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("checkout %s: git diff: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
-	}
-	return out.Bytes(), nil
+	return out, nil
 }
 
 // ChangedFiles lists the worktree's changes against baseSHA, read-only:
@@ -473,37 +531,35 @@ func diffTracked(ctx context.Context, repo, base string, extra []string) ([]byte
 // clean/process program runs and the repo's index is never written. An
 // empty dir (no managed worktree was published) lists nothing.
 func ChangedFiles(ctx context.Context, dir, baseSHA string) ([]string, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	if dir == "" {
 		return nil, nil
 	}
-	ro, err := openReadOnly(ctx, dir)
-	if err != nil {
-		return nil, err
-	}
-	defer ro.cleanup()
-	seen := map[string]bool{}
+	return listChangedFiles(ctx, dir, baseSHA, "")
+}
+
+// listChangedFiles is the one listing owner for ChangedFiles and
+// LandChangedFiles: tracked differences against baseSHA plus untracked files,
+// deduplicated and sorted. The two entrypoints differ only in the scratch
+// index seed they pass — a clone of the live index, or a fresh index
+// initialized from baseSHA — and that difference is load-bearing:
+// LandChangedFiles must not trust a same-second, same-size edit's stat entry,
+// because a landing refusal may never depend on that race.
+func listChangedFiles(ctx context.Context, dir, baseSHA, seedTree string) ([]string, error) {
 	var out []string
-	add := func(listing string) {
-		for _, p := range strings.Split(listing, "\x00") {
-			if p != "" && !seen[p] {
-				seen[p] = true
-				out = append(out, p)
-			}
+	err := withReadOnly(ctx, dir, seedTree, func(ro *readOnly) error {
+		diff, err := gitOut(ctx, dir, ro.env, slices.Concat(ro.fa, []string{"diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "--no-renames", baseSHA, "--"})...)
+		if err != nil {
+			return err
 		}
-	}
-	diff, err := gitOut(ctx, dir, ro.env, slices.Concat(ro.fa, []string{"diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "--no-renames", baseSHA, "--"})...)
+		others, err := gitOut(ctx, dir, ro.env, slices.Concat(ro.fa, []string{"ls-files", "--others", "--exclude-standard", "-z"})...)
+		if err != nil {
+			return err
+		}
+		out = nulPaths(diff, others)
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	add(diff)
-	others, err := gitOut(ctx, dir, ro.env, slices.Concat(ro.fa, []string{"ls-files", "--others", "--exclude-standard", "-z"})...)
-	if err != nil {
-		return nil, err
-	}
-	add(others)
-	slices.Sort(out)
 	return out, nil
 }

@@ -3,11 +3,9 @@ package checkout
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -20,10 +18,11 @@ import (
 // back onto the checkout as a delta that leaves the live index untouched (see
 // dirtydelta.go for the application side).
 //
-// Every git call runs through landGitCmd or gitCmd, so hooks, fsmonitor,
-// ambient repo-selecting GIT_* variables and repo-configured clean/process
-// filters are neutralized, and no call ever opens <repo>/.git/index for
-// writing: every index-reading command runs against a scratch copy.
+// Every git call goes through gitCmd, so hooks (including repo-configured named
+// hooks), fsmonitor, ambient repo-selecting GIT_* variables and
+// repo-configured clean/process filters are neutralized, and no call ever opens
+// <repo>/.git/index for writing: every index-reading command runs against a
+// scratch index.
 
 // dirtyIdentEnv pins the identity and the commit timestamps, so the same
 // snapshot tree and parents always produce the same commit OID regardless of
@@ -43,9 +42,6 @@ const dirtySnapshotMsg = "drover: dirty snapshot"
 
 // gitlinkMode is the tree entry mode of a submodule (gitlink) entry.
 const gitlinkMode = "160000"
-
-// dirtyIndexPrefix names the scratch index directory a dirty snapshot uses.
-const dirtyIndexPrefix = "drover-dirty-idx-"
 
 // snapshotSpecialModes lists the directory-entry type bits of the special
 // files a tree can never record: a FIFO, a socket or a device node.
@@ -68,39 +64,39 @@ const snapshotSpecialModes = fs.ModeNamedPipe | fs.ModeSocket | fs.ModeDevice | 
 // and a dirty tracked submodule (gitlink) refuse instead of hanging the add or
 // silently dropping content a tree cannot record.
 func SnapshotWorkingTree(ctx context.Context, repo, head string) (string, error) {
-	fa, _, err := filterArgs(ctx, repo)
+	var tree string
+	err := withScratchIndex(ctx, repo, "", head, func(s scratchIdx) error {
+		fa, _, err := filterArgs(ctx, repo)
+		if err != nil {
+			return err
+		}
+		env := s.env()
+		if err := dropStagedDeletions(ctx, repo, env, fa); err != nil {
+			return err
+		}
+		if err := checkSnapshotSafe(ctx, repo, env, fa); err != nil {
+			return err
+		}
+		cmd := gitCmd(ctx, repo, env, slices.Concat(fa, []string{"add", "-A", "--", "."})...)
+		var errBuf bytes.Buffer
+		cmd.Stderr = &errBuf
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("checkout %s: git add: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
+		}
+		if err := seedForceStagedIgnored(ctx, repo, env, fa); err != nil {
+			return err
+		}
+		out, err := gitOut(ctx, repo, env, slices.Concat(fa, []string{"write-tree"})...)
+		if err != nil {
+			return fmt.Errorf("checkout %s: write-tree: %w", repo, err)
+		}
+		tree = strings.TrimSpace(out)
+		return nil
+	})
 	if err != nil {
 		return "", err
 	}
-	dir, err := os.MkdirTemp("", dirtyIndexPrefix)
-	if err != nil {
-		return "", err
-	}
-	defer os.RemoveAll(dir)
-	env := []string{"GIT_INDEX_FILE=" + filepath.Join(dir, "index")}
-	if _, err := landGitOut(ctx, repo, env, slices.Concat(fa, []string{"read-tree", head})...); err != nil {
-		return "", fmt.Errorf("checkout %s: read-tree: %w", repo, err)
-	}
-	if err := dropStagedDeletions(ctx, repo, env, fa); err != nil {
-		return "", err
-	}
-	if err := checkSnapshotSafe(ctx, repo, env, fa); err != nil {
-		return "", err
-	}
-	cmd := landGitCmd(ctx, repo, env, slices.Concat(fa, []string{"add", "-A", "--", "."})...)
-	var errBuf bytes.Buffer
-	cmd.Stderr = &errBuf
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("checkout %s: git add: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
-	}
-	if err := seedForceStagedIgnored(ctx, repo, env, fa); err != nil {
-		return "", err
-	}
-	out, err := landGitOut(ctx, repo, env, slices.Concat(fa, []string{"write-tree"})...)
-	if err != nil {
-		return "", fmt.Errorf("checkout %s: write-tree: %w", repo, err)
-	}
-	return strings.TrimSpace(out), nil
+	return tree, nil
 }
 
 // dropStagedDeletions removes the paths the live index no longer tracks from
@@ -110,7 +106,7 @@ func SnapshotWorkingTree(ctx context.Context, repo, head string) (string, error)
 // there, typically an ignored one — would otherwise be resurrected into the
 // snapshot tree and look like content the landing must preserve.
 func dropStagedDeletions(ctx context.Context, repo string, env, fa []string) error {
-	out, err := landGitOut(ctx, repo, nil, slices.Concat(fa, []string{"diff", "--cached", "--diff-filter=D",
+	out, err := gitOut(ctx, repo, nil, slices.Concat(fa, []string{"diff", "--cached", "--diff-filter=D",
 		"--name-only", "-z", "--no-renames", "HEAD", "--"})...)
 	if err != nil {
 		return fmt.Errorf("checkout %s: %w", repo, err)
@@ -118,7 +114,7 @@ func dropStagedDeletions(ctx context.Context, repo string, env, fa []string) err
 	if out == "" {
 		return nil
 	}
-	cmd := landGitCmd(ctx, repo, env, slices.Concat(fa, []string{"update-index", "-z", "--force-remove", "--stdin"})...)
+	cmd := gitCmd(ctx, repo, env, slices.Concat(fa, []string{"update-index", "-z", "--force-remove", "--stdin"})...)
 	cmd.Stdin = strings.NewReader(out)
 	var errBuf bytes.Buffer
 	cmd.Stderr = &errBuf
@@ -136,16 +132,13 @@ func dropStagedDeletions(ctx context.Context, repo string, env, fa []string) err
 // by the ignore rules is force-added; the ignore rules are consulted with
 // --no-index because check-ignore otherwise hides every path the index tracks.
 func seedForceStagedIgnored(ctx context.Context, repo string, env, fa []string) error {
-	out, err := landGitOut(ctx, repo, nil, slices.Concat(fa, []string{"diff", "--cached", "--diff-filter=AM",
+	out, err := gitOut(ctx, repo, nil, slices.Concat(fa, []string{"diff", "--cached", "--diff-filter=AM",
 		"--name-only", "-z", "--no-renames", "HEAD", "--"})...)
 	if err != nil {
 		return fmt.Errorf("checkout %s: %w", repo, err)
 	}
 	var forced []string
-	for _, p := range strings.Split(out, "\x00") {
-		if p == "" {
-			continue
-		}
+	for _, p := range nulPaths(out) {
 		fi, err := os.Lstat(filepath.Join(repo, filepath.FromSlash(p)))
 		// Nothing on disk to re-add, or a directory where the staged file used
 		// to be: force-adding a path that is now a directory would recurse and
@@ -153,7 +146,7 @@ func seedForceStagedIgnored(ctx context.Context, repo string, env, fa []string) 
 		if err != nil || fi.IsDir() {
 			continue
 		}
-		ignored, err := gitIgnored(ctx, repo, p, "--no-index")
+		ignored, err := gitIgnored(ctx, repo, p, true)
 		if err != nil {
 			return err
 		}
@@ -164,7 +157,7 @@ func seedForceStagedIgnored(ctx context.Context, repo string, env, fa []string) 
 	if len(forced) == 0 {
 		return nil
 	}
-	cmd := landGitCmd(ctx, repo, env, slices.Concat(fa, append([]string{"add", "-f", "--"}, forced...))...)
+	cmd := gitCmd(ctx, repo, env, slices.Concat(fa, append([]string{"add", "-f", "--"}, forced...))...)
 	var errBuf bytes.Buffer
 	cmd.Stderr = &errBuf
 	if err := cmd.Run(); err != nil {
@@ -199,7 +192,7 @@ func checkSnapshotSafe(ctx context.Context, repo string, env, fa []string) error
 	// submodule, whose content the snapshot tree cannot record. It runs only
 	// once a gitlink exists, because status refreshes the index it is given;
 	// the scratch index absorbs that refresh and the repo's index is untouched.
-	status, err := landGitOut(ctx, repo, env, slices.Concat(fa, []string{"status", "--porcelain=v1", "-z", "--no-renames",
+	status, err := gitOut(ctx, repo, env, slices.Concat(fa, []string{"status", "--porcelain=v1", "-z", "--no-renames",
 		"--ignore-submodules=none", "--", "."})...)
 	if err != nil {
 		return fmt.Errorf("checkout %s: %w", repo, err)
@@ -250,7 +243,7 @@ func checkNoSpecialFiles(ctx context.Context, repo string, submodules map[string
 		if d.Type()&snapshotSpecialModes == 0 {
 			return nil
 		}
-		ignored, err := gitIgnored(ctx, repo, rel)
+		ignored, err := gitIgnored(ctx, repo, rel, false)
 		if err != nil {
 			return err
 		}
@@ -265,28 +258,31 @@ func checkNoSpecialFiles(ctx context.Context, repo string, submodules map[string
 	return refusal
 }
 
-// gitIgnored reports whether repo's ignore rules exclude rel.
+// gitIgnored reports whether repo's ignore rules exclude rel. noIndex asks
+// about the ignore rules alone, where the default also hides every path the
+// index tracks.
 //
-// It runs through gitCmd rather than landGitCmd: check-ignore refuses the
-// --literal-pathspecs global flag ("pathspec magic not supported by this
-// command"). The path is passed with a leading "./" instead, which stops a
-// leading ':' from being read as pathspec magic — without it a file named
-// ":foo" is silently reported as not ignored — and reads ignore rules only.
-// extra carries check-ignore options a caller needs: --no-index asks about
-// the ignore rules alone, where the default also hides every path the index
-// tracks.
-func gitIgnored(ctx context.Context, repo, rel string, extra ...string) (bool, error) {
-	args := append([]string{"-c", "core.hooksPath=/dev/null", "check-ignore", "-q"}, extra...)
+// check-ignore is the one command that refuses this package's
+// --literal-pathspecs isolation flag ("pathspec magic not supported by this
+// command"), so it cancels the flag with --no-literal-pathspecs and passes the
+// path with a leading "./" instead, which stops a leading ':' from being read
+// as pathspec magic — without it a file named ":foo" is silently reported as
+// not ignored. Everything else about the invocation is gitCmd's, and the
+// command reads ignore rules only.
+func gitIgnored(ctx context.Context, repo, rel string, noIndex bool) (bool, error) {
+	args := []string{"--no-literal-pathspecs", "check-ignore", "-q"}
+	if noIndex {
+		args = append(args, "--no-index")
+	}
 	args = append(args, "--", "./"+rel)
 	cmd := gitCmd(ctx, repo, nil, args...)
 	var errBuf bytes.Buffer
 	cmd.Stderr = &errBuf
 	err := cmd.Run()
-	var exitErr *exec.ExitError
 	switch {
 	case err == nil:
 		return true, nil
-	case errors.As(err, &exitErr) && exitErr.ExitCode() == 1:
+	case errExitCode(err) == 1:
 		return false, nil
 	default:
 		return false, fmt.Errorf("checkout %s: git check-ignore %s: %w: %s", repo, rel, err, strings.TrimSpace(errBuf.String()))
@@ -295,7 +291,7 @@ func gitIgnored(ctx context.Context, repo, rel string, extra ...string) (bool, e
 
 // trackedGitlinks returns the set of tracked gitlink (mode 160000) paths.
 func trackedGitlinks(ctx context.Context, repo string, env, fa []string) (map[string]bool, error) {
-	out, err := landGitOut(ctx, repo, env, slices.Concat(fa, []string{"ls-files", "--stage", "-z", "--", "."})...)
+	out, err := gitOut(ctx, repo, env, slices.Concat(fa, []string{"ls-files", "--stage", "-z", "--", "."})...)
 	if err != nil {
 		return nil, fmt.Errorf("checkout %s: %w", repo, err)
 	}
@@ -323,7 +319,7 @@ func CommitTreeDeterministic(ctx context.Context, repo, treeOID string, parents 
 		args = append(args, "-p", p)
 	}
 	args = append(args, "-m", msg)
-	out, err := landGitOut(ctx, repo, dirtyIdentEnv, args...)
+	out, err := gitOut(ctx, repo, dirtyIdentEnv, args...)
 	if err != nil {
 		return "", fmt.Errorf("checkout %s: %w", repo, err)
 	}
@@ -353,7 +349,7 @@ func deterministicCommitPayload(treeOID, parentOID, msg string) string {
 // writing the object: `git hash-object -t commit` on stdin hashes only, and
 // runs in repo so the repository's hash algorithm decides the answer.
 func hashCommitPayload(ctx context.Context, repo, payload string) (string, error) {
-	cmd := landGitCmd(ctx, repo, nil, "hash-object", "-t", "commit", "--stdin")
+	cmd := gitCmd(ctx, repo, nil, "hash-object", "-t", "commit", "--stdin")
 	cmd.Stdin = strings.NewReader(payload)
 	var out, errBuf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errBuf
@@ -368,7 +364,8 @@ func hashCommitPayload(ctx context.Context, repo, payload string) (string, error
 // component on the way — composed/, say — nor the packfile itself may be a
 // symlink, and the packfile must be a regular file. A link planted in the run
 // directory can therefore never redirect a pack read outside it, or swap the
-// packfile a run trusts for another file.
+// packfile a run trusts for another file. A FIFO named like the pack is
+// refused by the same regular-file check instead of blocking ReadFile.
 func readPackFile(rootDir, packPath string) ([]byte, error) {
 	rel, err := filepath.Rel(rootDir, packPath)
 	if err != nil || !filepath.IsLocal(rel) {
@@ -379,7 +376,10 @@ func readPackFile(rootDir, packPath string) ([]byte, error) {
 		return nil, fmt.Errorf("pack %s: %w", packPath, err)
 	}
 	defer root.Close()
-	if dir := filepath.Dir(rel); dir != "." {
+	// os.OpenRoot refuses a parent component that escapes rootDir, but it
+	// follows one that stays inside, so every parent is inspected here: no
+	// component of the path may be a symlink.
+	for dir := filepath.Dir(rel); dir != "."; dir = filepath.Dir(dir) {
 		fi, err := root.Lstat(dir)
 		if err != nil {
 			return nil, fmt.Errorf("pack %s: %w", packPath, err)
@@ -392,7 +392,8 @@ func readPackFile(rootDir, packPath string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("pack %s: %w", packPath, err)
 	}
-	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+	if !fi.Mode().IsRegular() {
+		// A symlink's own mode is ModeSymlink, so it is refused here too.
 		return nil, fmt.Errorf("pack %s is not a regular file (%s); refusing", packPath, fi.Mode())
 	}
 	return root.ReadFile(rel)
@@ -420,10 +421,10 @@ func packContainsCommit(ctx context.Context, repo, rootDir, packPath, commitOID 
 		return err
 	}
 	idx := filepath.Join(dir, "pack.idx")
-	if _, err := landGitOut(ctx, repo, nil, "index-pack", "-o", idx, pack); err != nil {
+	if _, err := gitOut(ctx, repo, nil, "index-pack", "-o", idx, pack); err != nil {
 		return fmt.Errorf("checkout %s: composition pack %s is unreadable: %w", repo, packPath, err)
 	}
-	cmd := landGitCmd(ctx, repo, nil, "show-index")
+	cmd := gitCmd(ctx, repo, nil, "show-index")
 	index, err := os.ReadFile(idx)
 	if err != nil {
 		return fmt.Errorf("checkout %s: reading pack index for %s: %w", repo, packPath, err)
@@ -521,7 +522,7 @@ func SnapshotDirty(ctx context.Context, repo, head string) (commitOID, treeOID s
 
 // TreeOID resolves the tree OID of a commit, read-only.
 func TreeOID(ctx context.Context, repo, commit string) (string, error) {
-	out, err := landGitOut(ctx, repo, nil, "rev-parse", "--verify", commit+"^{tree}")
+	out, err := gitOut(ctx, repo, nil, "rev-parse", "--verify", commit+"^{tree}")
 	if err != nil {
 		return "", fmt.Errorf("checkout %s: %w", repo, err)
 	}
@@ -534,11 +535,11 @@ func TreeOID(ctx context.Context, repo, commit string) (string, error) {
 // as it was and the objects are unreachable local objects until the pack is
 // unpacked back into a repository whose object database lost them.
 func PackCommitRange(ctx context.Context, repo, baseHead, tipCommit string) ([]byte, error) {
-	revs, err := landGitOut(ctx, repo, nil, "rev-list", "--objects", baseHead+".."+tipCommit)
+	revs, err := gitOut(ctx, repo, nil, "rev-list", "--objects", baseHead+".."+tipCommit)
 	if err != nil {
 		return nil, fmt.Errorf("checkout %s: %w", repo, err)
 	}
-	cmd := landGitCmd(ctx, repo, nil, "pack-objects", "--stdout", "--quiet")
+	cmd := gitCmd(ctx, repo, nil, "pack-objects", "--stdout", "--quiet")
 	cmd.Stdin = strings.NewReader(revs)
 	var out, errBuf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errBuf
@@ -574,7 +575,7 @@ func EnsureCommit(ctx context.Context, repo, rootDir, commitOID, packPath string
 	}
 	// The pack is unpacked straight into the repo's object database, which is
 	// what makes this the mutating-path helper.
-	cmd := landGitCmd(ctx, repo, nil, "unpack-objects", "-q")
+	cmd := gitCmd(ctx, repo, nil, "unpack-objects", "-q")
 	cmd.Stdin = bytes.NewReader(data)
 	var errBuf bytes.Buffer
 	cmd.Stderr = &errBuf
@@ -590,7 +591,7 @@ func EnsureCommit(ctx context.Context, repo, rootDir, commitOID, packPath string
 // CommitPresent reports whether repo's object database can resolve commitOID
 // as a commit.
 func CommitPresent(ctx context.Context, repo, commitOID string) bool {
-	_, err := landGitOut(ctx, repo, nil, "cat-file", "-e", commitOID+"^{commit}")
+	_, err := gitOut(ctx, repo, nil, "cat-file", "-e", commitOID+"^{commit}")
 	return err == nil
 }
 
@@ -609,11 +610,11 @@ func unpackInto(ctx context.Context, repo, rootDir, packPath string) (objDir str
 		return "", nil, err
 	}
 	cleanup = func() { os.RemoveAll(dir) }
-	if _, err := landGitOut(ctx, dir, nil, "init", "--bare", "-q"); err != nil {
+	if _, err := gitOut(ctx, dir, nil, "init", "--bare", "-q"); err != nil {
 		cleanup()
 		return "", nil, fmt.Errorf("checkout %s: %w", repo, err)
 	}
-	cmd := landGitCmd(ctx, dir, nil, "unpack-objects", "-q")
+	cmd := gitCmd(ctx, dir, nil, "unpack-objects", "-q")
 	cmd.Stdin = bytes.NewReader(data)
 	var errBuf bytes.Buffer
 	cmd.Stderr = &errBuf
@@ -628,29 +629,22 @@ func unpackInto(ctx context.Context, repo, rootDir, packPath string) (objDir str
 // paths a dirty-delta landing must never touch, because writing there would
 // conflate the user's staged work with the landing.
 func StagedPaths(ctx context.Context, repo string) ([]string, error) {
-	return nulPaths(landGitOut(ctx, repo, nil, "diff", "--cached", "--name-only", "-z", "--no-renames", "HEAD", "--"))
+	return listedPaths(ctx, repo, "diff", "--cached", "--name-only", "-z", "--no-renames", "HEAD", "--")
 }
 
 // IgnoredPaths lists the worktree's ignored untracked paths: a landing may
 // never write over one, even though no pin counts it.
 func IgnoredPaths(ctx context.Context, repo string) ([]string, error) {
-	return nulPaths(landGitOut(ctx, repo, nil, "ls-files", "--others", "--ignored", "--exclude-standard", "-z"))
+	return listedPaths(ctx, repo, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
 }
 
-// nulPaths splits a git listing on NUL without trimming, so quoted, UTF-8 or
-// newline-bearing paths survive verbatim, and sorts it.
-func nulPaths(out string, err error) ([]string, error) {
+// listedPaths runs one NUL-delimited git listing and returns its paths.
+func listedPaths(ctx context.Context, repo string, args ...string) ([]string, error) {
+	out, err := gitOut(ctx, repo, nil, args...)
 	if err != nil {
 		return nil, err
 	}
-	var paths []string
-	for _, p := range strings.Split(out, "\x00") {
-		if p != "" {
-			paths = append(paths, p)
-		}
-	}
-	slices.Sort(paths)
-	return paths, nil
+	return nulPaths(out), nil
 }
 
 // ReadOnlyDiffTracked returns the tracked diff of worktree against base without
@@ -662,9 +656,6 @@ func nulPaths(out string, err error) ([]string, error) {
 // <repo>/.git/objects. The pack is read through rootDir's os.OpenRoot (see
 // readPackFile), and a missing, unreadable or escaping pack fails closed.
 func ReadOnlyDiffTracked(ctx context.Context, worktree, base, rootDir, packPath string) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	if CommitPresent(ctx, worktree, base) {
 		return DiffTracked(ctx, worktree, base)
 	}

@@ -427,24 +427,11 @@ func logsDiff(m *meta, c *callView, runDir, base string, stdout, stderr io.Write
 }
 
 // gitReadOnly runs one read-only git command in dir: inherited GIT_* variables
-// stripped, optional locks off, hooks and fsmonitor disabled (internal/checkout's
-// read-only conventions).
+// stripped, optional locks off, hooks (including repo-configured named hooks)
+// and fsmonitor disabled, literal pathspecs, all owned by internal/checkout so
+// this package cannot drift from its read-only conventions.
 func gitReadOnly(dir string, args ...string) ([]byte, error) {
-	env := make([]string, 0, len(os.Environ())+1)
-	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "GIT_") {
-			env = append(env, kv)
-		}
-	}
-	argv := append([]string{"-C", dir, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"}, args...)
-	cmd := exec.Command("git", argv...)
-	cmd.Env = append(env, "GIT_OPTIONAL_LOCKS=0")
-	var out, errBuf bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errBuf
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(errBuf.String()))
-	}
-	return out.Bytes(), nil
+	return checkout.ReadOnlyGitOut(context.Background(), dir, args...)
 }
 
 // writeBytesLine writes data plus a trailing newline when not already
