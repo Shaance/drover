@@ -490,11 +490,30 @@ func stageDirtyWrites(ctx context.Context, repo string, writes []dirtyWrite) (ou
 	if err := os.MkdirAll(out, 0o755); err != nil {
 		return "", nil, err
 	}
-	co := landGitCmd(ctx, repo, env, slices.Concat(fa, smudge, []string{"checkout-index", "-a", "-f", "--prefix=" + out + string(filepath.Separator)})...)
+	co := landGitCmd(ctx, repo, env, slices.Concat(fa, smudge, []string{"-c", "core.symlinks=true", "checkout-index", "-a", "-f", "--prefix=" + out + string(filepath.Separator)})...)
 	errBuf.Reset()
 	co.Stderr = &errBuf
 	if err := co.Run(); err != nil {
 		return "", nil, fmt.Errorf("checkout %s: git checkout-index: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
+	}
+	// Verify every staged entry's type (and symlink target readability) before
+	// returning so any mismatch aborts before the deletion pass touches repo.
+	for _, w := range writes {
+		staged := filepath.Join(out, filepath.FromSlash(w.path))
+		fi, err := os.Lstat(staged)
+		if err != nil {
+			return "", nil, fmt.Errorf("checkout %s: verifying materialized %s: %w", repo, w.path, err)
+		}
+		if w.mode == "120000" {
+			if fi.Mode()&os.ModeSymlink == 0 {
+				return "", nil, fmt.Errorf("checkout %s: materialized symlink %s is %s, want symlink", repo, w.path, fi.Mode().Type())
+			}
+			if _, err := os.Readlink(staged); err != nil {
+				return "", nil, fmt.Errorf("checkout %s: reading materialized symlink %s: %w", repo, w.path, err)
+			}
+		} else if !fi.Mode().IsRegular() {
+			return "", nil, fmt.Errorf("checkout %s: materialized %s is %s, want a regular file", repo, w.path, fi.Mode().Type())
+		}
 	}
 	return out, func() { os.RemoveAll(dir) }, nil
 }
