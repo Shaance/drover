@@ -3,10 +3,12 @@ package checkout
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -128,42 +130,81 @@ func TestGitCmdCarriesIsolationArgs(t *testing.T) {
 // developer machines run) does not honor hook.<event>.enabled=false. Probed
 // with a configured [hook "mine"] post-index-change hook: `git add` under all
 // 28 event-level disables still ran the hook, and only
-// -c hook.mine.enabled=false stopped it. withHookIsolation therefore spells out
-// a disable per named hook the repo configures.
+// hook.<name>.enabled=false with the hook's own name stopped it. The disable
+// travels as GIT_CONFIG_COUNT, not -c, because -c splits its argument at the
+// first '=' and so cannot name a hook called `a=b` (probed: that hook kept
+// running under `-c hook.a=b.enabled=false`).
 func TestGitCmdCarriesNamedHookDisables(t *testing.T) {
 	t.Parallel()
 
 	repo := newRepo(t)
-	git(t, repo, "config", "hook.alpha.command", "/bin/false")
+	// A plain name, a name containing '=', and the empty name: all three are
+	// legal and none may be dropped.
+	for _, cfg := range [][2]string{
+		{"hook.alpha.command", "/bin/false"},
+		{"hook.a=b.command", "/bin/false"},
+		{"hook..command", "/bin/false"},
+	} {
+		git(t, repo, "config", cfg[0], cfg[1])
+	}
 	git(t, repo, "config", "--add", "hook.alpha.event", "post-index-change")
-	git(t, repo, "config", "hook.zeta.command", "/bin/false")
-	git(t, repo, "config", "--add", "hook.zeta.event", "post-checkout")
-	// Keys that are not friendly-names: the keyless hook.jobs and an
-	// event-level enable are covered by gitIsolationArgs, not by name.
+	git(t, repo, "config", "--add", "hook.a=b.event", "post-index-change")
+	git(t, repo, "config", "--add", "hook..event", "post-index-change")
+	// A key that is not a friendly-name: git's keyless hook.jobs.
 	git(t, repo, "config", "hook.jobs", "1")
 
-	argv := gitCmd(withHookIsolation(context.Background(), repo), repo, nil, "status").Args
-	for _, name := range []string{"alpha", "zeta"} {
-		if !hasSubslice(argv, []string{"-c", "hook." + name + ".enabled=false"}) {
-			t.Errorf("withHookIsolation argv is missing the %s disable: %q", name, argv)
+	env := gitCmd(withHookIsolation(context.Background(), repo), repo, nil, "status").Env
+	count := envValue(env, "GIT_CONFIG_COUNT")
+	if count == "" {
+		t.Fatalf("withHookIsolation set no GIT_CONFIG_COUNT; config entries: %v", configEntries(env))
+	}
+	keys := map[string]string{}
+	for i := range 20 {
+		k, v := envValue(env, "GIT_CONFIG_KEY_"+strconv.Itoa(i)), envValue(env, "GIT_CONFIG_VALUE_"+strconv.Itoa(i))
+		if k == "" {
+			break
+		}
+		keys[k] = v
+	}
+	for _, want := range []string{"hook.alpha.enabled", "hook.a=b.enabled", "hook..enabled"} {
+		if v, ok := keys[want]; !ok || v != "false" {
+			t.Errorf("withHookIsolation env is missing %s=false (got %q); config entries: %v", want, v, configEntries(env))
 		}
 	}
-	if hasSubslice(argv, []string{"-c", "hook.jobs.enabled=false"}) {
-		t.Errorf("withHookIsolation treated hook.jobs as a named hook: %q", argv)
+	if _, ok := keys["hook.jobs.enabled"]; ok {
+		t.Errorf("withHookIsolation treated hook.jobs as a named hook: %v", configEntries(env))
 	}
-	// A repo configuring no named hook carries no name disable: the event
-	// disables gitIsolationArgs always adds are the only hook.* args left.
+	if strconv.Itoa(len(keys)) != count {
+		t.Errorf("GIT_CONFIG_COUNT = %q but %d key/value pairs were set", count, len(keys))
+	}
+	// A repo configuring no named hook counts nothing: gitIsolationArgs's 28
+	// event disables are on the argv, not in the env.
 	plain := newRepo(t)
-	argv = gitCmd(withHookIsolation(context.Background(), plain), plain, nil, "status").Args
-	for _, a := range argv {
-		name, ok := strings.CutPrefix(a, "hook.")
-		if !ok {
-			continue
-		}
-		if name = strings.TrimSuffix(name, ".enabled=false"); name != a && !slices.Contains(gitHookEvents, name) {
-			t.Errorf("withHookIsolation invented hook name %q for a repo configuring none: %q", name, argv)
+	if env := gitCmd(withHookIsolation(context.Background(), plain), plain, nil, "status").Env; envValue(env, "GIT_CONFIG_COUNT") != "" {
+		t.Errorf("withHookIsolation set GIT_CONFIG_COUNT for a repo configuring no hook: %v", configEntries(env))
+	}
+}
+
+// configEntries returns the git config entries of an environment, for a
+// readable failure instead of dumping the whole inherited environment.
+func configEntries(env []string) []string {
+	var out []string
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "GIT_CONFIG_") {
+			out = append(out, kv)
 		}
 	}
+	return out
+}
+
+// envValue returns the value of key in an environment slice, or "".
+func envValue(env []string, key string) string {
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok && k == key {
+			return v
+		}
+	}
+	return ""
 }
 
 // TestWithHookIsolationReReadsPerRepo: the named-hook disables belong to the
@@ -181,12 +222,12 @@ func TestWithHookIsolationReReadsPerRepo(t *testing.T) {
 	git(t, beta, "config", "--add", "hook.onlybeta.event", "post-index-change")
 
 	fromAlpha := withHookIsolation(context.Background(), alpha)
-	argv := gitCmd(withHookIsolation(fromAlpha, beta), beta, nil, "status").Args
-	if hasSubslice(argv, []string{"-c", "hook.onlyalpha.enabled=false"}) {
-		t.Errorf("beta's argv carries alpha's named-hook disable: %q", argv)
+	env := gitCmd(withHookIsolation(fromAlpha, beta), beta, nil, "status").Env
+	if envValue(env, "GIT_CONFIG_KEY_0") != "hook.onlybeta.enabled" {
+		t.Errorf("beta's config entries = %v, want its own hook.onlybeta.enabled", configEntries(env))
 	}
-	if !hasSubslice(argv, []string{"-c", "hook.onlybeta.enabled=false"}) {
-		t.Errorf("beta's argv is missing its own named-hook disable: %q", argv)
+	if slices.ContainsFunc(env, func(kv string) bool { return strings.Contains(kv, "onlyalpha") }) {
+		t.Errorf("beta's config entries carry alpha's named-hook disable: %v", configEntries(env))
 	}
 	// The same repo reuses the session instead of reading its config again.
 	if again := withHookIsolation(fromAlpha, alpha); again != fromAlpha {
@@ -196,57 +237,77 @@ func TestWithHookIsolationReReadsPerRepo(t *testing.T) {
 
 // TestNamedHookIsNeutralizedOnThisGit: the same claim end to end on the git
 // binary the tests run, which on macOS is Apple Git 2.54 — the version that
-// ignores hook.<event>.enabled=false. A configured [hook "mine"]
-// post-index-change hook must not fire during a read-only pin, and /usr/bin/git
-// (when present) is asked what it would still run.
+// ignores hook.<event>.enabled=false. Each subcase configures one named
+// post-index-change hook and asserts the marker it writes is never created
+// during a read-only pin. The names include `a=b` and the empty name, which
+// `-c hook.<name>.enabled=false` cannot express (git splits -c at '='), and
+// `hook.`-prefixed config keys must survive that.
 func TestNamedHookIsNeutralizedOnThisGit(t *testing.T) {
 	t.Parallel()
 
-	repo := newRepo(t)
-	marker := filepath.Join(t.TempDir(), "named-hook-fired")
-	hook := filepath.Join(t.TempDir(), "hook.sh")
-	writeFile(t, hook, "#!/bin/sh\ntouch '"+marker+"'\n")
-	if err := os.Chmod(hook, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	git(t, repo, "config", "hook.drover-probe.command", hook)
-	git(t, repo, "config", "--add", "hook.drover-probe.event", "post-index-change")
-	// Stat-dirty the tracked file: `git diff` then refreshes the index, which
-	// is what fires post-index-change.
-	stale := filepath.Join(repo, "tracked.txt")
-	writeFile(t, stale, "hello\n")
-	if err := os.Chtimes(stale, testStatTime, testStatTime); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Read(context.Background(), repo); err != nil {
-		t.Fatalf("Read: %v", err)
-	}
-	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("named post-index-change hook ran during Read")
-	}
+	for _, name := range []string{"drover-probe", "a=b", ""} {
+		t.Run(fmt.Sprintf("name=%q", name), func(t *testing.T) {
+			t.Parallel()
 
-	// /usr/bin/git is a second, older git on macOS: ask it which hooks it
-	// would still run under the argv gitCmd builds. An empty list is the
-	// postcondition the event-level disable cannot give on 2.54.
-	apple := "/usr/bin/git"
-	if _, err := os.Stat(apple); err != nil {
-		t.Skipf("no %s on this host: %v", apple, err)
+			repo := newRepo(t)
+			marker := filepath.Join(t.TempDir(), "named-hook-fired")
+			hook := filepath.Join(t.TempDir(), "hook.sh")
+			writeFile(t, hook, "#!/bin/sh\ntouch '"+marker+"'\n")
+			if err := os.Chmod(hook, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			git(t, repo, "config", "hook."+name+".command", hook)
+			git(t, repo, "config", "--add", "hook."+name+".event", "post-index-change")
+			// Stat-dirty the tracked file: `git diff` then refreshes the
+			// index, which is what fires post-index-change.
+			stale := filepath.Join(repo, "tracked.txt")
+			writeFile(t, stale, "hello\n")
+			if err := os.Chtimes(stale, testStatTime, testStatTime); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Read(context.Background(), repo); err != nil {
+				t.Fatalf("Read: %v", err)
+			}
+			if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("named post-index-change hook ran during Read")
+			}
+			checkHookListAnswersNo(t, repo)
+		})
 	}
-	argv := gitCmd(withHookIsolation(context.Background(), repo), repo, nil, "hook", "list", "post-index-change").Args
-	argv[0] = apple
-	cmd := exec.Command(argv[0], argv[1:]...)
-	out, err := cmd.CombinedOutput()
+}
+
+// checkHookListAnswersNo asks git — /usr/bin/git when present, since it is the
+// older git on macOS — which hooks it would still run for post-index-change
+// under the command gitCmd builds, env included. It is supplementary: the
+// marker assertion above is the real one, so a git without `git hook list`
+// skips this rather than failing.
+func checkHookListAnswersNo(t *testing.T, repo string) {
+	t.Helper()
+	gitBin := "git"
+	if _, err := os.Stat("/usr/bin/git"); err == nil {
+		gitBin = "/usr/bin/git"
+	}
+	built := gitCmd(withHookIsolation(context.Background(), repo), repo, nil, "hook", "list", "post-index-change")
+	probe := exec.Command(gitBin, built.Args[1:]...)
+	probe.Env = built.Env
+	out, err := probe.CombinedOutput()
 	if err != nil {
-		t.Fatalf("%s hook list: %v\n%s", apple, err, out)
+		if strings.Contains(string(out), "is not a git command") {
+			t.Skipf("%s has no `git hook list`: %v", gitBin, err)
+		}
+		t.Fatalf("%s hook list: %v\n%s", gitBin, err, out)
 	}
 	// hook list prints a status column for a hook it will not run: probed,
 	// "disabled\t<name>" when the name is disabled and "event-disabled\t<name>"
-	// when the event is, and a bare "<name>" for one it would run. On Apple
-	// Git 2.54 the event-level disable alone leaves a bare "mine", which is
-	// exactly the gap the named disables close.
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+	// when the event is, and a bare "<name>" for one it would run. A row's
+	// name may be empty (`[hook ""]`), so only the trailing newline is
+	// stripped: TrimSpace would eat the tab that ends a disabled empty name.
+	//
+	// On Apple Git 2.54 the event-level disable alone leaves a bare name,
+	// which is exactly the gap the named disables close.
+	for _, line := range strings.Split(strings.TrimSuffix(string(out), "\n"), "\n") {
 		if line != "" && !strings.Contains(line, "\t") {
-			t.Errorf("%s would still run hook %q for post-index-change: %q", apple, line, out)
+			t.Errorf("%s would still run hook %q for post-index-change: %q", gitBin, line, out)
 		}
 	}
 }

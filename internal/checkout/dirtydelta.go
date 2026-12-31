@@ -144,8 +144,8 @@ func refuseClashes(ctx context.Context, repo string, writes []landWrite, staged,
 	seen := map[string]bool{}
 	var clashes []string
 	for _, w := range writes {
-		if _, ok := clashPath(staged, w.path, fold); ok {
-			return fmt.Errorf("cannot land onto staged path %q; unstage or commit staged changes first", w.path)
+		if existing, ok := clashPath(staged, w.path, fold); ok {
+			return fmt.Errorf("cannot land onto staged path %q; unstage or commit staged changes first", existing)
 		}
 		if w.delete {
 			continue

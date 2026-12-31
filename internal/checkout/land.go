@@ -232,10 +232,10 @@ func mergeTreeEnv(ctx context.Context, repo string) (string, []string, func(), e
 // miss it; a landing refusal must never depend on that race. Read-only: the
 // repo's index is never opened for writing.
 func LandChangedFiles(ctx context.Context, dir, baseSHA string) ([]string, error) {
-	ctx = withHookIsolation(ctx, dir)
 	if dir == "" {
 		return nil, nil
 	}
+	ctx = withHookIsolation(ctx, dir)
 	return listChangedFiles(ctx, dir, baseSHA, baseSHA)
 }
 

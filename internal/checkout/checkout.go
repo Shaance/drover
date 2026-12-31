@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -105,65 +106,80 @@ var gitIsolationArgs = func() []string {
 }()
 
 // hookIsolation is the per-repo half of the hook deny: the hook.<name> keys
-// the repo configures, already spelled as -c arguments. It rides on the
+// the repo configures, already spelled as environment entries. It rides on the
 // context because the names are only knowable per repo (see
 // withHookIsolation), while gitCmd is handed the context it was called with.
 type hookIsolation struct {
 	repo string
-	args []string
+	env  []string
 }
 
 type hookIsolationKey struct{}
 
-// withHookIsolation returns ctx whose gitCmd also carries
-// -c hook.<name>.enabled=false for every named hook the repo configures.
+// withHookIsolation returns ctx whose gitCmd also disables every named hook
+// the repo configures.
 //
 // The event-level disable in gitIsolationArgs is not enough on Apple Git 2.54
 // (the git the tests and the developer machines run): probed with a configured
 // [hook "mine"] post-index-change hook, `git add` under all 28
 // hook.<event>.enabled=false keys still ran the hook, and only
-// -c hook.mine.enabled=false stopped it. The names are arbitrary, so they come
-// from the repo's config; a repo with no hook.* key spends one config read and
-// every later call in the session reuses the answer, and a session that
-// already carries the disable for this repo is left as it is.
+// hook.<name>.enabled=false with the hook's own name stopped it. The names are
+// arbitrary, so they come from the repo's config; a repo with no hook.* key
+// spends one config read and every later call in the session reuses the
+// answer, and a session that already carries the disable for this repo is left
+// as it is.
+//
+// The disables go through GIT_CONFIG_COUNT rather than -c because git splits a
+// -c argument at its first '=': for a hook named `a=b`, `-c hook.a=b.enabled=false`
+// sets key `hook.a` to `b.enabled=false` and the hook still runs (probed).
+// GIT_CONFIG_KEY_<i> carries the key whole, so `hook.a=b.enabled` and the
+// empty-name `hook..enabled` are both expressible.
 func withHookIsolation(ctx context.Context, repo string) context.Context {
 	if h, ok := ctx.Value(hookIsolationKey{}).(hookIsolation); ok && h.repo == repo {
 		return ctx
 	}
 	// A session opened on a different repo must not ride on this config read:
-	// its -c args would be listed as this repo's and its names read as ours.
+	// its config entries would be listed as this repo's, and its names read as
+	// ours.
 	names := configuredHookNames(context.WithValue(ctx, hookIsolationKey{}, hookIsolation{}), repo)
-	args := make([]string, 0, 2*len(names))
-	for _, name := range names {
-		args = append(args, "-c", "hook."+name+".enabled=false")
+	env := make([]string, 0, 1+2*len(names))
+	if len(names) > 0 {
+		env = append(env, "GIT_CONFIG_COUNT="+strconv.Itoa(len(names)))
 	}
-	return context.WithValue(ctx, hookIsolationKey{}, hookIsolation{repo: repo, args: args})
+	for i, name := range names {
+		env = append(env, "GIT_CONFIG_KEY_"+strconv.Itoa(i)+"=hook."+name+".enabled",
+			"GIT_CONFIG_VALUE_"+strconv.Itoa(i)+"=false")
+	}
+	return context.WithValue(ctx, hookIsolationKey{}, hookIsolation{repo: repo, env: env})
 }
 
 // configuredHookNames lists the friendly-names of the named hooks repo's
 // config defines: the hook.<name>.<key> subsections with a key after the name.
-// --get-regexp exits 1 when no hook key exists at all, which is the common case
-// and needs no names.
+//
+// The read is `config --name-only -z`, not `--get-regexp`: name-only is the
+// only form that never splits a key at a '=' inside it (a name may contain
+// one) and never drops a key whose bytes are not UTF-8.
 //
 // Two kinds of key are not names: the event-level hook.<event>.enabled that
 // gitIsolationArgs already carries, and the keyless hook.jobs. The event names
 // must be filtered out explicitly because gitIsolationArgs rides on this very
-// config read, so its 28 -c entries are part of what --get-regexp reports; and
-// git says a friendly-name may not equal an event name anyway.
+// config read, so its 28 entries are part of what the listing reports; and git
+// says a friendly-name may not equal an event name anyway. An empty name is a
+// name: git accepts `[hook ""]` (keys `hook..command`, `hook..event`), which is
+// why the dot index is `>= 0` and not `> 0`.
 func configuredHookNames(ctx context.Context, repo string) []string {
-	out, err := gitOut(ctx, repo, nil, "config", "-z", "--get-regexp", `^hook\.`)
+	out, err := gitOut(ctx, repo, nil, "config", "--list", "--name-only", "-z")
 	if err != nil {
 		return nil
 	}
 	names := map[string]bool{}
-	for _, entry := range strings.Split(out, "\x00") {
-		key, _, _ := strings.Cut(entry, "\n")
+	for _, key := range strings.Split(out, "\x00") {
 		rest, ok := strings.CutPrefix(key, "hook.")
 		if !ok {
 			continue
 		}
 		i := strings.LastIndex(rest, ".")
-		if i <= 0 || rest[i+1:] == "enabled" && slices.Contains(gitHookEvents, rest[:i]) {
+		if i < 0 || rest[i+1:] == "enabled" && slices.Contains(gitHookEvents, rest[:i]) {
 			continue
 		}
 		names[rest[:i]] = true
@@ -182,12 +198,15 @@ func configuredHookNames(ctx context.Context, repo string) []string {
 // env. Pinning, landing and dirty snapshots all go through it, so the
 // invariants REVIEW.md gates on have one owner.
 func gitCmd(ctx context.Context, repo string, env []string, args ...string) *exec.Cmd {
-	argv := slices.Concat([]string{"-C", repo}, gitIsolationArgs)
+	cmd := exec.CommandContext(ctx, "git", slices.Concat([]string{"-C", repo}, gitIsolationArgs, args)...)
+	out := append(append(stripGitEnv(os.Environ()), "GIT_OPTIONAL_LOCKS=0"), env...)
+	// After stripGitEnv, which strips an inherited GIT_CONFIG_COUNT: the
+	// session's own hook disables are the only config-count entries a git call
+	// carries.
 	if h, ok := ctx.Value(hookIsolationKey{}).(hookIsolation); ok {
-		argv = slices.Concat(argv, h.args)
+		out = append(out, h.env...)
 	}
-	cmd := exec.CommandContext(ctx, "git", slices.Concat(argv, args)...)
-	cmd.Env = append(append(stripGitEnv(os.Environ()), "GIT_OPTIONAL_LOCKS=0"), env...)
+	cmd.Env = out
 	return cmd
 }
 
@@ -619,10 +638,10 @@ func diffTracked(ctx context.Context, repo, base string, extra []string) ([]byte
 // clean/process program runs and the repo's index is never written. An
 // empty dir (no managed worktree was published) lists nothing.
 func ChangedFiles(ctx context.Context, dir, baseSHA string) ([]string, error) {
-	ctx = withHookIsolation(ctx, dir)
 	if dir == "" {
 		return nil, nil
 	}
+	ctx = withHookIsolation(ctx, dir)
 	return listChangedFiles(ctx, dir, baseSHA, "")
 }
 
