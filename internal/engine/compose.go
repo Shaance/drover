@@ -47,7 +47,7 @@ type ComposedTree struct {
 func compositionsPath(runDir string) string { return filepath.Join(runDir, "compositions.json") }
 
 // isSHA256Hex reports whether s is exactly 64 lowercase hex characters, the
-// shape composeKey produces. A composition key names a packfile under the run
+// shape ComposeKey produces. A composition key names a packfile under the run
 // directory, so anything else — a traversal, an uppercase hex string, a short
 // prefix — is refused before it becomes a path.
 func isSHA256Hex(s string) bool {
@@ -156,12 +156,17 @@ func ComposedCommitMessage(path, key string) string {
 	return "drover: compose " + path + " " + key
 }
 
-// composeKey is the deterministic identity of one compose_tree() result: the
+// ComposeKey is the deterministic identity of one compose_tree() result: the
 // hex sha256 over the canonical JSON of the call-tree path, the shared base
 // commit and the ordered sources' (call_key, attempt, tree_oid) triples. It
 // names the run's sidecar entry and its packfile, so a resume recomputes the
 // same key without reading any worktree.
-func composeKey(path, baseSHA string, sources []ComposeSource) string {
+//
+// Exported so cmd/drover can recompute a sidecar record's key from the record's
+// own path, base and sources before trusting it: a hand-edited record whose
+// fields disagree with the key it claims fails that check instead of
+// authorizing a composed commit as a landing base.
+func ComposeKey(path, baseSHA string, sources []ComposeSource) string {
 	type source struct {
 		CallKey string `json:"call_key"`
 		Attempt int    `json:"attempt"`

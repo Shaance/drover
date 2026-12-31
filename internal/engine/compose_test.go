@@ -743,7 +743,7 @@ func TestComposeTreeRefusesStoppedRun(t *testing.T) {
 			!strings.Contains(err.Error(), "already stopping") {
 			t.Fatalf("composeAndReplay err = %v, want the post-Compose stop refusal", err)
 		}
-		packPath, err := ComposedPackPath(cfg.RunDir, composeKey("main/compose0", base, sources))
+		packPath, err := ComposedPackPath(cfg.RunDir, ComposeKey("main/compose0", base, sources))
 		if err != nil {
 			t.Fatalf("ComposedPackPath: %v", err)
 		}

@@ -358,7 +358,7 @@ func TestLandBaseSHAResolution(t *testing.T) {
 		{Path: "main/implement1", Label: "b", Kind: engine.CallKindDirect, Status: engine.StatusOK, RunRef: "h-b", Worktree: "/wt/b",
 			Verify: verify("b.txt")},
 	}
-	got, err := selectPackets("", "finished", "", states, nil, nil, baseB)
+	got, err := selectPackets("", "finished", "", states, nil, nil, baseB, nil)
 	if err != nil {
 		t.Fatalf("selectPackets: %v", err)
 	}

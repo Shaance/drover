@@ -697,6 +697,7 @@ func TestLandMergeOntoIgnoresAmbientConfigInjection(t *testing.T) {
 	repo := newRepo(t)
 	writeFile(t, filepath.Join(repo, "a.txt"), "one\ntwo\nthree\n")
 	writeFile(t, filepath.Join(repo, "b.dat"), "alpha\nbeta\ngamma\n")
+	writeFile(t, filepath.Join(repo, "c.txt"), "x\ny\nz\n")
 	git(t, repo, "add", "-A")
 	git(t, repo, "commit", "-q", "-m", "base")
 	base := strings.TrimSpace(git(t, repo, "rev-parse", "HEAD"))
@@ -704,13 +705,19 @@ func TestLandMergeOntoIgnoresAmbientConfigInjection(t *testing.T) {
 	git(t, repo, "worktree", "add", "--detach", wt, base)
 	writeFile(t, filepath.Join(wt, "a.txt"), "one\ntwo\nTHREE packet\n")
 	writeFile(t, filepath.Join(wt, "b.dat"), "alpha\nbeta\nGAMMA packet\n")
-	_, snap, err := Snapshot(context.Background(), LandPacket{ID: "i", Worktree: wt, BaseSHA: base, ChangedFiles: []string{"a.txt", "b.dat"}})
+	writeFile(t, filepath.Join(wt, "c.txt"), "x\ny\nZ packet\n")
+	_, snap, err := Snapshot(context.Background(), LandPacket{ID: "i", Worktree: wt, BaseSHA: base, ChangedFiles: []string{"a.txt", "b.dat", "c.txt"}})
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}
 	writeFile(t, filepath.Join(repo, "a.txt"), "ONE target\ntwo\nthree\n")
 	writeFile(t, filepath.Join(repo, "b.dat"), "ALPHA target\nbeta\ngamma\n")
-	writeFile(t, filepath.Join(repo, ".gitattributes"), "*.txt binary\n*.dat merge=ambient\n")
+	writeFile(t, filepath.Join(repo, "c.txt"), "X target\ny\nz\n")
+	// .gitattributes marks a.txt binary (a real conflict) and b.dat with a
+	// driver no config defines; c.txt carries NO attribute at all, so its
+	// disjoint edits merge cleanly unless an ambient attribute file marks it
+	// binary — which is exactly what the XDG attributes below do.
+	writeFile(t, filepath.Join(repo, ".gitattributes"), "a.txt binary\n*.dat merge=ambient\n")
 	git(t, repo, "add", "-A")
 	git(t, repo, "commit", "-q", "-m", "drift")
 	cur := strings.TrimSpace(git(t, repo, "rev-parse", "HEAD"))
@@ -728,13 +735,17 @@ func TestLandMergeOntoIgnoresAmbientConfigInjection(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(xdg, "git"), 0o755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
 	}
-	writeFile(t, filepath.Join(xdg, "git", "attributes"), "*.dat binary\n*.txt merge=union\n")
+	// A user-level XDG gitattributes marks c.txt binary, which would turn its
+	// CLEAN disjoint edit into a spurious conflict. Only core.attributesFile
+	// being forced to /dev/null keeps the attribute source the merged tree's
+	// own .gitattributes, so lc.Paths stays exactly [a.txt].
+	writeFile(t, filepath.Join(xdg, "git", "attributes"), "*.dat binary\n*.txt merge=union\nc.txt binary\n")
 	t.Setenv("XDG_CONFIG_HOME", xdg)
 
 	_, err = MergeOnto(context.Background(), repo, base, cur, snap)
 	var lc *LandConflict
-	if !errors.As(err, &lc) || len(lc.Paths) != 1 || lc.Paths[0] != "a.txt" {
-		t.Fatalf("MergeOnto err = %v, want a *LandConflict naming [a.txt]", err)
+	if !errors.As(err, &lc) || !slices.Equal(lc.Paths, []string{"a.txt"}) {
+		t.Fatalf("MergeOnto err = %v, want a *LandConflict naming exactly [a.txt] (c.txt's disjoint edits are no conflict)", err)
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Errorf("GIT_CONFIG_COUNT injected a merge driver that ran (marker %s)", marker)

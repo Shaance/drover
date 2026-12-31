@@ -35,7 +35,7 @@ func (r *runner) composeAndReplay(t *starlark.Thread, path, rootBase string, sou
 	if err := r.composeStop(); err != nil {
 		return nil, err
 	}
-	key := composeKey(path, rootBase, sources)
+	key := ComposeKey(path, rootBase, sources)
 	recs, err := ReadCompositions(r.cfg.RunDir)
 	if err != nil {
 		return nil, r.fail(fmt.Errorf("compose_tree: %w", err))
