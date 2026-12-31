@@ -312,10 +312,13 @@ func trackedGitlinks(ctx context.Context, repo string, env, fa []string) (map[st
 
 // CommitTreeDeterministic writes a commit of treeOID with the given parents
 // and message into repo's object database, pinning the identity, the
-// timestamps and signing off, so the same tree and parents always yield the
-// same commit OID.
+// timestamps, signing off and the commit encoding, so the same tree and
+// parents always yield the same commit OID. i18n.commitEncoding is pinned to
+// UTF-8 because a repo- or globally-configured other encoding makes
+// commit-tree write an `encoding` header that deterministicCommitPayload does
+// not carry, so the commit OID would no longer reproduce from the payload.
 func CommitTreeDeterministic(ctx context.Context, repo, treeOID string, parents []string, msg string) (string, error) {
-	args := []string{"-c", "commit.gpgsign=false", "commit-tree", treeOID}
+	args := []string{"-c", "commit.gpgsign=false", "-c", "i18n.commitEncoding=utf-8", "commit-tree", treeOID}
 	for _, p := range parents {
 		args = append(args, "-p", p)
 	}
@@ -360,34 +363,72 @@ func hashCommitPayload(ctx context.Context, repo, payload string) (string, error
 	return strings.TrimSpace(out.String()), nil
 }
 
-// packContainsCommit reports whether packPath is a regular file (never a
-// symlink) whose packfile really holds commitOID. The pack is indexed into a
-// scratch directory and read back with `git show-index`, so the check touches
-// no repository's object database: a missing, unreadable or corrupt pack, or
-// one that simply does not carry the commit, fails closed.
-func packContainsCommit(ctx context.Context, repo, packPath, commitOID string) error {
-	fi, err := os.Lstat(packPath)
+// readPackFile reads the packfile at packPath, which must lie inside rootDir
+// (the run directory), through os.OpenRoot: the path may not leave rootDir, no
+// component on the way — composed/, say — nor the packfile itself may be a
+// symlink, and the packfile must be a regular file. A link planted in the run
+// directory can therefore never redirect a pack read outside it, or swap the
+// packfile a run trusts for another file.
+func readPackFile(rootDir, packPath string) ([]byte, error) {
+	rel, err := filepath.Rel(rootDir, packPath)
+	if err != nil || !filepath.IsLocal(rel) {
+		return nil, fmt.Errorf("pack %s is not inside %s; refusing", packPath, rootDir)
+	}
+	root, err := os.OpenRoot(rootDir)
 	if err != nil {
-		return fmt.Errorf("checkout %s: composition pack %s: %w", repo, packPath, err)
+		return nil, fmt.Errorf("pack %s: %w", packPath, err)
+	}
+	defer root.Close()
+	if dir := filepath.Dir(rel); dir != "." {
+		fi, err := root.Lstat(dir)
+		if err != nil {
+			return nil, fmt.Errorf("pack %s: %w", packPath, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return nil, fmt.Errorf("pack %s: %s is not a real directory (%s); refusing", packPath, filepath.Join(rootDir, dir), fi.Mode())
+		}
+	}
+	fi, err := root.Lstat(rel)
+	if err != nil {
+		return nil, fmt.Errorf("pack %s: %w", packPath, err)
 	}
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return fmt.Errorf("checkout %s: composition pack %s is not a regular file (%s); refusing", repo, packPath, fi.Mode())
+		return nil, fmt.Errorf("pack %s is not a regular file (%s); refusing", packPath, fi.Mode())
+	}
+	return root.ReadFile(rel)
+}
+
+// packContainsCommit reports whether the packfile at packPath (read through
+// rootDir's os.OpenRoot, so it is a regular file inside the run directory and
+// never a symlink) really holds commitOID. The pack is indexed into a scratch
+// directory — under the repository's -C, so git reads the repository's object
+// format instead of assuming SHA-1 — and read back with `git show-index`, so
+// the check touches no repository's object database: a missing, unreadable or
+// corrupt pack, or one that simply does not carry the commit, fails closed.
+func packContainsCommit(ctx context.Context, repo, rootDir, packPath, commitOID string) error {
+	data, err := readPackFile(rootDir, packPath)
+	if err != nil {
+		return fmt.Errorf("checkout %s: composition pack: %w", repo, err)
 	}
 	dir, err := os.MkdirTemp("", "drover-pack-idx-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(dir)
+	pack := filepath.Join(dir, "pack.pack")
+	if err := os.WriteFile(pack, data, 0o600); err != nil {
+		return err
+	}
 	idx := filepath.Join(dir, "pack.idx")
-	if _, err := landGitOut(ctx, dir, nil, "index-pack", "-o", idx, packPath); err != nil {
+	if _, err := landGitOut(ctx, repo, nil, "index-pack", "-o", idx, pack); err != nil {
 		return fmt.Errorf("checkout %s: composition pack %s is unreadable: %w", repo, packPath, err)
 	}
-	cmd := landGitCmd(ctx, dir, nil, "show-index")
-	data, err := os.ReadFile(idx)
+	cmd := landGitCmd(ctx, repo, nil, "show-index")
+	index, err := os.ReadFile(idx)
 	if err != nil {
 		return fmt.Errorf("checkout %s: reading pack index for %s: %w", repo, packPath, err)
 	}
-	cmd.Stdin = bytes.NewReader(data)
+	cmd.Stdin = bytes.NewReader(index)
 	var out, errBuf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errBuf
 	if err := cmd.Run(); err != nil {
@@ -414,8 +455,10 @@ func packContainsCommit(ctx context.Context, repo, packPath, commitOID string) e
 // SHA must reproduce from the recorded tree, parent and message — one
 // hash-object call over the exact payload commit-tree writes, covering tree,
 // parent, identity, message and OID together. Both checks run BEFORE the
-// unpack, so a record that fails them never reaches the object database.
-func EnsureComposedCommit(ctx context.Context, repo, packPath, commitOID, treeOID, parentOID, msg string) error {
+// unpack, so a record that fails them never reaches the object database. The
+// pack is read through rootDir's os.OpenRoot (see readPackFile), so no symlink
+// in the run directory can redirect it outside rootDir.
+func EnsureComposedCommit(ctx context.Context, repo, rootDir, packPath, commitOID, treeOID, parentOID, msg string) error {
 	switch {
 	case commitOID == "":
 		return fmt.Errorf("checkout %s: ensure composed commit: empty commit OID", repo)
@@ -426,7 +469,7 @@ func EnsureComposedCommit(ctx context.Context, repo, packPath, commitOID, treeOI
 	case msg == "":
 		return fmt.Errorf("checkout %s: composed commit %s: no recorded message", repo, commitOID)
 	}
-	if err := packContainsCommit(ctx, repo, packPath, commitOID); err != nil {
+	if err := packContainsCommit(ctx, repo, rootDir, packPath, commitOID); err != nil {
 		return err
 	}
 	want, err := hashCommitPayload(ctx, repo, deterministicCommitPayload(treeOID, parentOID, msg))
@@ -437,7 +480,7 @@ func EnsureComposedCommit(ctx context.Context, repo, packPath, commitOID, treeOI
 		return fmt.Errorf("checkout %s: commit %s is not the deterministic composed commit for tree %s, parent %s and message %q (that commit is %s); refusing the commit",
 			repo, commitOID, treeOID, parentOID, msg, want)
 	}
-	return EnsureCommit(ctx, repo, commitOID, packPath)
+	return EnsureCommit(ctx, repo, rootDir, commitOID, packPath)
 }
 
 // SnapshotDirty snapshots repo's working tree at head into the object
@@ -510,20 +553,24 @@ func PackCommitRange(ctx context.Context, repo, baseHead, tipCommit string) ([]b
 // resume, a diff or a landing would otherwise take the unreferenced snapshot
 // commit with it. A missing, corrupt or ineffective pack fails closed.
 //
+// The packfile is read through rootDir's os.OpenRoot (see readPackFile), so a
+// pack outside rootDir — or reached through a symlinked directory or a symlink
+// of its own — is refused rather than unpacked.
+//
 // This writes into <repo>/.git/objects, so it belongs to the commands that
 // mutate the run or the checkout. Read-only inspection (logs --diff, the web
 // diff view) uses ReadOnlyDiffTracked instead, which unpacks into a temporary
 // object directory and leaves the repository's object database untouched.
-func EnsureCommit(ctx context.Context, repo, commitOID, packPath string) error {
+func EnsureCommit(ctx context.Context, repo, rootDir, commitOID, packPath string) error {
 	if commitOID == "" {
 		return fmt.Errorf("checkout %s: ensure commit: empty commit OID", repo)
 	}
 	if CommitPresent(ctx, repo, commitOID) {
 		return nil
 	}
-	data, err := os.ReadFile(packPath)
+	data, err := readPackFile(rootDir, packPath)
 	if err != nil {
-		return fmt.Errorf("checkout %s: snapshot pack %s: %w", repo, packPath, err)
+		return fmt.Errorf("checkout %s: snapshot pack: %w", repo, err)
 	}
 	// The pack is unpacked straight into the repo's object database, which is
 	// what makes this the mutating-path helper.
@@ -547,14 +594,15 @@ func CommitPresent(ctx context.Context, repo, commitOID string) bool {
 	return err == nil
 }
 
-// unpackInto unpacks packPath into a fresh temporary bare object directory and
-// returns that directory's objects path plus the cleanup removing it. Nothing
-// is written to any repository's object database; the caller points git at the
-// result with an alternate object directory.
-func unpackInto(ctx context.Context, repo, packPath string) (objDir string, cleanup func(), err error) {
-	data, err := os.ReadFile(packPath)
+// unpackInto unpacks the packfile at packPath, read through rootDir's
+// os.OpenRoot (see readPackFile), into a fresh temporary bare object directory
+// and returns that directory's objects path plus the cleanup removing it.
+// Nothing is written to any repository's object database; the caller points
+// git at the result with an alternate object directory.
+func unpackInto(ctx context.Context, repo, rootDir, packPath string) (objDir string, cleanup func(), err error) {
+	data, err := readPackFile(rootDir, packPath)
 	if err != nil {
-		return "", nil, fmt.Errorf("checkout %s: snapshot pack %s: %w", repo, packPath, err)
+		return "", nil, fmt.Errorf("checkout %s: snapshot pack: %w", repo, err)
 	}
 	dir, err := os.MkdirTemp("", "drover-ro-odb-")
 	if err != nil {
@@ -611,15 +659,16 @@ func nulPaths(out string, err error) ([]string, error) {
 // DiffTracked. When `git gc --prune=now` has taken an unreferenced snapshot
 // commit, the run's pack is unpacked into a temporary object directory exposed
 // as an alternate, so the diff reads the snapshot without restoring it into
-// <repo>/.git/objects. A missing or unreadable pack fails closed.
-func ReadOnlyDiffTracked(ctx context.Context, worktree, base, packPath string) ([]byte, error) {
+// <repo>/.git/objects. The pack is read through rootDir's os.OpenRoot (see
+// readPackFile), and a missing, unreadable or escaping pack fails closed.
+func ReadOnlyDiffTracked(ctx context.Context, worktree, base, rootDir, packPath string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if CommitPresent(ctx, worktree, base) {
 		return DiffTracked(ctx, worktree, base)
 	}
-	objDir, cleanup, err := unpackInto(ctx, worktree, packPath)
+	objDir, cleanup, err := unpackInto(ctx, worktree, rootDir, packPath)
 	if err != nil {
 		return nil, err
 	}

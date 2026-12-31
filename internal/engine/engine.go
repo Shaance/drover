@@ -387,9 +387,10 @@ type Config struct {
 	// snapshots every source worktree against its base (verifying the
 	// recorded TreeOID), composes the trees onto baseSHA, commits
 	// deterministically and returns the commit and tree OIDs plus the
-	// baseSHA..commit packfile. cmd/drover wires it to internal/checkout so
-	// this package stays decoupled from the git layer.
-	Compose func(ctx context.Context, path, baseSHA string, sources []ComposeSource) (commitOID, treeOID string, pack []byte, err error)
+	// self-contained packfile for m.Pin.Head..commit (see ComposedCommitMessage
+	// for the message, which binds the commit OID to key). cmd/drover wires it
+	// to internal/checkout so this package stays decoupled from the git layer.
+	Compose func(ctx context.Context, key, path, baseSHA string, sources []ComposeSource) (commitOID, treeOID string, pack []byte, err error)
 	// EnsureComposed makes sure rec's composed commit is in the repository
 	// object database and is exactly the commit rec records — dropping the run's
 	// packfile onto the object database when `git gc --prune=now` took the

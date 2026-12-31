@@ -193,7 +193,7 @@ func TestSnapshotDirtyContent(t *testing.T) {
 		t.Fatal(err)
 	}
 	git(t, repo, "gc", "--prune=now", "--quiet")
-	if err := EnsureCommit(context.Background(), repo, commit, packPath); err != nil {
+	if err := EnsureCommit(context.Background(), repo, filepath.Dir(packPath), commit, packPath); err != nil {
 		t.Fatalf("EnsureCommit after gc: %v", err)
 	}
 	if got, err := gitTries(t, repo, "rev-parse", "--verify", commit+"^{commit}"); err != nil {
@@ -204,7 +204,7 @@ func TestSnapshotDirtyContent(t *testing.T) {
 	if err := os.WriteFile(empty, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := EnsureCommit(context.Background(), repo, strings.Repeat("0", 40), empty); err == nil {
+	if err := EnsureCommit(context.Background(), repo, filepath.Dir(empty), strings.Repeat("0", 40), empty); err == nil {
 		t.Error("EnsureCommit accepted a commit absent from an empty pack")
 	}
 }
@@ -792,6 +792,156 @@ func mustCommitTree(t *testing.T, repo, treeOID, parent string) string {
 	return oid
 }
 
+// TestPackReadsRefuseSymlinks (C7/C5): every packfile read goes through
+// os.OpenRoot(runDir), so a symlinked composed/ directory, a symlinked
+// <prefix>.pack, a symlinked snapshot.pack and a packfile that simply lives
+// outside the run directory are all refused by EnsureComposedCommit,
+// EnsureCommit and ReadOnlyDiffTracked — a link planted in the run directory
+// can never redirect a read outside it, or swap the packfile a run trusts for
+// another file.
+func TestPackReadsRefuseSymlinks(t *testing.T) {
+	t.Parallel()
+
+	repo := newRepo(t)
+	head := dirtyHead(t, repo)
+	tree := treeWith(t, repo, head, map[string]string{"a.txt": "100644:composed\n"})
+	const msg = "drover: compose main/compose0 key"
+	commit, err := CommitTreeDeterministic(context.Background(), repo, tree, []string{head}, msg)
+	if err != nil {
+		t.Fatalf("CommitTreeDeterministic: %v", err)
+	}
+	pack, err := PackCommitRange(context.Background(), repo, head, commit)
+	if err != nil {
+		t.Fatalf("PackCommitRange: %v", err)
+	}
+	// A real pack in an outside directory: neither a symlink to it nor a
+	// symlinked composed/ pointing at it may be followed.
+	outside := t.TempDir()
+	realPack := filepath.Join(outside, "real.pack")
+	if err := os.WriteFile(realPack, pack, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// gc takes the unreferenced commit so every reader has to reach the pack;
+	// a commit that already resolves short-circuits before reading anything.
+	git(t, repo, "gc", "--prune=now", "--quiet")
+	if CommitPresent(context.Background(), repo, commit) {
+		t.Fatal("gc kept the composed commit; the pack reads would short-circuit")
+	}
+	// Each shape plants one link in a fresh run directory and returns the
+	// packfile path the reader should be refused.
+	cases := []struct {
+		name  string
+		plant func(t *testing.T, runDir string) string
+	}{
+		{"symlinked composed dir", func(t *testing.T, runDir string) string {
+			if err := os.Symlink(outside, filepath.Join(runDir, "composed")); err != nil {
+				t.Skipf("symlink: %v", err)
+			}
+			return filepath.Join(runDir, "composed", "real.pack")
+		}},
+		{"symlinked pack file", func(t *testing.T, runDir string) string {
+			return symlinkedPack(t, runDir, filepath.Join("composed", "abc.pack"), realPack)
+		}},
+		{"symlinked snapshot.pack", func(t *testing.T, runDir string) string {
+			return symlinkedPack(t, runDir, "snapshot.pack", realPack)
+		}},
+		{"pack outside run dir", func(t *testing.T, runDir string) string {
+			return realPack
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runDir := t.TempDir()
+			packPath := tc.plant(t, runDir)
+			if err := EnsureComposedCommit(context.Background(), repo, runDir, packPath, commit, tree, head, msg); err == nil {
+				t.Errorf("EnsureComposedCommit accepted %s", tc.name)
+			}
+			if err := EnsureCommit(context.Background(), repo, runDir, commit, packPath); err == nil {
+				t.Errorf("EnsureCommit accepted %s", tc.name)
+			}
+			if _, err := ReadOnlyDiffTracked(context.Background(), repo, commit, runDir, packPath); err == nil {
+				t.Errorf("ReadOnlyDiffTracked accepted %s", tc.name)
+			}
+		})
+	}
+	// A symlink that stays INSIDE the run directory is refused too: os.OpenRoot
+	// would follow it, and the packfile a run trusts must be the run's own.
+	inside := filepath.Join(t.TempDir(), "inside.pack")
+	if err := os.WriteFile(inside, pack, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runDir := t.TempDir()
+	packPath := symlinkedPack(t, runDir, "snapshot.pack", inside)
+	if err := EnsureCommit(context.Background(), repo, runDir, commit, packPath); err == nil {
+		t.Error("EnsureCommit followed an intra-run symlink to another packfile")
+	}
+}
+
+// symlinkedPack plants a symlink at <runDir>/<rel> pointing at target and
+// returns the symlink's path.
+func symlinkedPack(t *testing.T, runDir, rel, target string) string {
+	t.Helper()
+	packPath := filepath.Join(runDir, rel)
+	if err := os.MkdirAll(filepath.Dir(packPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, packPath); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	return packPath
+}
+
+// TestDeterministicCommitPinsUTF8Encoding (C1): a repo (or global) config of
+// i18n.commitEncoding=latin1 makes `git commit-tree` write an `encoding`
+// header that deterministicCommitPayload does not carry, so the commit OID
+// would stop reproducing from the recorded tree, parent and message and every
+// composed commit would fail EnsureComposedCommit. Pinning the encoding keeps
+// the payload exact, so the commit hashes to the recorded OID and both
+// CommitTreeDeterministic and EnsureComposedCommit succeed.
+func TestDeterministicCommitPinsUTF8Encoding(t *testing.T) {
+	t.Parallel()
+
+	repo := newRepo(t)
+	head := dirtyHead(t, repo)
+	git(t, repo, "config", "i18n.commitEncoding", "latin1")
+	tree := treeWith(t, repo, head, map[string]string{"a.txt": "100644:composed\n"})
+	commit, err := CommitTreeDeterministic(context.Background(), repo, tree, []string{head}, "drover: compose main/compose0 key")
+	if err != nil {
+		t.Fatalf("CommitTreeDeterministic under i18n.commitEncoding=latin1: %v", err)
+	}
+	if raw := git(t, repo, "cat-file", "commit", commit); strings.Contains(raw, "encoding ") {
+		t.Errorf("composed commit carries an encoding header:\n%s", raw)
+	}
+	want, err := hashCommitPayload(context.Background(), repo,
+		deterministicCommitPayload(tree, head, "drover: compose main/compose0 key"))
+	if err != nil {
+		t.Fatalf("hashCommitPayload: %v", err)
+	}
+	if commit != want {
+		t.Fatalf("commit %s != deterministic payload commit %s", commit, want)
+	}
+	pack, err := PackCommitRange(context.Background(), repo, head, commit)
+	if err != nil {
+		t.Fatalf("PackCommitRange: %v", err)
+	}
+	runDir := t.TempDir()
+	packPath := filepath.Join(runDir, "composed", "pack.pack")
+	if err := os.MkdirAll(filepath.Dir(packPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(packPath, pack, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "gc", "--prune=now", "--quiet")
+	if err := EnsureComposedCommit(context.Background(), repo, runDir, packPath, commit, tree, head,
+		"drover: compose main/compose0 key"); err != nil {
+		t.Errorf("EnsureComposedCommit under i18n.commitEncoding=latin1: %v", err)
+	}
+	if got, err := gitTries(t, repo, "rev-parse", "--verify", commit+"^{commit}"); err != nil {
+		t.Errorf("commit absent after EnsureComposedCommit: %v\n%s", err, got)
+	}
+}
+
 // TestMaterializeDirtyDeltaAppliesGitEOL: the delta's bytes are materialized
 // through git's own checkout-index, so an eol=crlf attribute yields the CRLF
 // working-tree bytes git would write, not the blob's LF bytes.
@@ -1223,7 +1373,7 @@ func TestReadOnlyDiffTrackedAfterGC(t *testing.T) {
 	}
 	writeFile(t, filepath.Join(repo, "tracked.txt"), "worktree edit\n")
 	before := objectCount(t, repo)
-	diff, err := ReadOnlyDiffTracked(context.Background(), repo, commit, packPath)
+	diff, err := ReadOnlyDiffTracked(context.Background(), repo, commit, filepath.Dir(packPath), packPath)
 	if err != nil {
 		t.Fatalf("ReadOnlyDiffTracked: %v", err)
 	}
@@ -1237,7 +1387,8 @@ func TestReadOnlyDiffTrackedAfterGC(t *testing.T) {
 		t.Error("read-only diff restored the snapshot commit into the repo's object database")
 	}
 	// A missing pack fails closed rather than diffing against nothing.
-	if _, err := ReadOnlyDiffTracked(context.Background(), repo, commit, filepath.Join(t.TempDir(), "absent.pack")); err == nil {
+	absent := filepath.Join(t.TempDir(), "absent.pack")
+	if _, err := ReadOnlyDiffTracked(context.Background(), repo, commit, filepath.Dir(absent), absent); err == nil {
 		t.Error("ReadOnlyDiffTracked accepted a missing pack")
 	}
 }

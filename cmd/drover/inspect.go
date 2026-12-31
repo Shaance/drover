@@ -357,7 +357,7 @@ func logsDiff(m *meta, c *callView, runDir, base string, stdout, stderr io.Write
 	if err != nil {
 		return fail(stderr, 1, "%v", err)
 	}
-	diff, err := checkout.ReadOnlyDiffTracked(context.Background(), wt, base, packPath)
+	diff, err := checkout.ReadOnlyDiffTracked(context.Background(), wt, base, runDir, packPath)
 	if err != nil {
 		return fail(stderr, 1, "%v", err)
 	}

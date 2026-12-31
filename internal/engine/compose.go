@@ -77,14 +77,38 @@ func ComposedPackPath(runDir, key string) (string, error) {
 	return filepath.Join(runDir, "composed", key[:16]+".pack"), nil
 }
 
-// ReadCompositions reads the run's composition sidecar. A missing file reads
-// as an empty list; malformed JSON fails closed so a reader never composes or
-// lands from a corrupt record. Every record's key and OIDs are validated here,
-// the one door every reader (compose replay, the landing guard, reverify, the
-// diff views) goes through, so a record edited by hand can name neither a
-// packfile outside the run directory nor a non-SHA commit.
+// ReadCompositions reads the run's composition sidecar through
+// os.OpenRoot(runDir), so a symlinked compositions.json (or a symlink on any
+// path component) can never redirect the read outside the run directory: an
+// escape fails closed instead of loading a record the run never wrote. A
+// missing run directory or sidecar reads as an empty list; malformed JSON
+// fails closed so a reader never composes or lands from a corrupt record.
+// Every record's key and OIDs are validated here, the one door every reader
+// (compose replay, the landing guard, reverify, the diff views) goes through,
+// so a record edited by hand can name neither a packfile outside the run
+// directory nor a non-SHA commit.
 func ReadCompositions(runDir string) ([]ComposedTree, error) {
-	data, err := os.ReadFile(compositionsPath(runDir))
+	root, err := os.OpenRoot(runDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer root.Close()
+	// The sidecar must be a regular file: os.OpenRoot refuses a link that
+	// leaves runDir, and Lstat refuses one that stays inside it.
+	fi, err := root.Lstat("compositions.json")
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("compositions.json is not a regular file (%s); refusing", fi.Mode())
+	}
+	data, err := root.ReadFile("compositions.json")
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -117,6 +141,19 @@ func writeCompositions(runDir string, recs []ComposedTree) error {
 		return err
 	}
 	return atomicfile.Write(compositionsPath(runDir), append(data, '\n'), 0o644)
+}
+
+// ComposedCommitMessage is the one deterministic commit message of a
+// composition: it names the call-tree path AND the composition key, so a
+// composed commit's OID is bound to the exact journal-derived source identity
+// the key hashes (path, base_sha and the ordered (call_key, attempt, tree_oid)
+// triples). The composer writes this message and every reader re-derives the
+// commit from it, so swapping a record's CommitOID, TreeOID or packfile for
+// another composition — even one sharing the same path and base — fails the
+// deterministic-identity check instead of authorizing a commit this run never
+// produced.
+func ComposedCommitMessage(path, key string) string {
+	return "drover: compose " + path + " " + key
 }
 
 // composeKey is the deterministic identity of one compose_tree() result: the

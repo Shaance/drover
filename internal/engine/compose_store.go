@@ -26,6 +26,11 @@ import (
 // workflow never writes a composed object) and again under r.mu immediately
 // before the pack and the sidecar are written (so a stop that latched while
 // the git work was running is never persisted).
+//
+// key is passed through to cfg.Compose and, like path, is part of the
+// deterministic commit message the composer writes (ComposedCommitMessage), so
+// the composed commit OID is bound to the journal-derived source identity the
+// key hashes.
 func (r *runner) composeAndReplay(t *starlark.Thread, path, rootBase string, sources []ComposeSource) (starlark.Value, error) {
 	if err := r.composeStop(); err != nil {
 		return nil, err
@@ -54,7 +59,7 @@ func (r *runner) composeAndReplay(t *starlark.Thread, path, rootBase string, sou
 	}
 	// Fresh composition: the git work runs outside r.mu so concurrent
 	// script threads are not blocked while the object database is written.
-	commitOID, treeOID, pack, err := r.cfg.Compose(r.ctx, path, rootBase, sources)
+	commitOID, treeOID, pack, err := r.cfg.Compose(r.ctx, key, path, rootBase, sources)
 	if err != nil {
 		return nil, r.fail(fmt.Errorf("compose_tree: %w", err))
 	}

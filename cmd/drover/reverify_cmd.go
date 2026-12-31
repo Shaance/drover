@@ -151,7 +151,7 @@ func cmdReverify(args []string, stdout, stderr io.Writer) int {
 	// re-verified against C, which is unreferenced and so may have been taken
 	// by a `git gc --prune=now` since: restore it from the run's own pack
 	// first, verifying the commit still hashes to the recorded tree.
-	if err := ensureComposedCommit(ctx, m.Repo, runDir, baseSHA); err != nil {
+	if err := ensureComposedCommit(ctx, m.Repo, runDir, m, baseSHA); err != nil {
 		return fail(stderr, 1, "reverify: %v", err)
 	}
 	if verifyDeadline == 0 {

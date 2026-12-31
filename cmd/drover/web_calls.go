@@ -655,7 +655,7 @@ func (s *webServer) handleDiff(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	diff, err := checkout.ReadOnlyDiffTracked(r.Context(), wt, base, packPath)
+	diff, err := checkout.ReadOnlyDiffTracked(r.Context(), wt, base, wr.dir, packPath)
 	if err != nil {
 		respondErr(w, http.StatusBadGateway, err.Error())
 		return

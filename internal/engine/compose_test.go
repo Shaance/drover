@@ -30,15 +30,16 @@ type composeFake struct {
 }
 
 type composeCall struct {
+	Key     string
 	Path    string
 	BaseSHA string
 	Sources []ComposeSource
 }
 
-func (f *composeFake) Compose(_ context.Context, path, baseSHA string, sources []ComposeSource) (string, string, []byte, error) {
+func (f *composeFake) Compose(_ context.Context, key, path, baseSHA string, sources []ComposeSource) (string, string, []byte, error) {
 	f.cmpMu.Lock()
 	defer f.cmpMu.Unlock()
-	f.composes = append(f.composes, composeCall{path, baseSHA, sources})
+	f.composes = append(f.composes, composeCall{key, path, baseSHA, sources})
 	// A deterministic fake commit/tree keyed by the path (40-char hex, the
 	// shape NewDirectSpec accepts for base=), so replay assertions can prove
 	// the same commit comes back.
@@ -622,13 +623,21 @@ def main():
 	})
 
 	// ScriptUsesComposition detects the composition surface for the v8 gate.
+	// A base= passed to a statically known user function (a local def or a
+	// lambda bound to a local) never reaches a drover builtin, so it must not
+	// bump an ordinary script to v8; a call to the agent/implement builtins or
+	// a non-Ident dynamic callee is still counted.
 	for _, tc := range []struct {
 		script string
 		want   bool
 	}{
 		{"def main():\n    return compose_tree([])\n", true},
 		{"def main():\n    return agent(\"p\", model=\"m\", base=\"abc\")\n", true},
+		{"def main():\n    b = \"abc\"\n    return implement(\"p\", model=\"m\", base=b)\n", true},
+		{"def main():\n    return (getattr(agent, \"x\"))(base=\"abc\")\n", true},
 		{"def main():\n    return agent(\"p\", model=\"m\")\n", false},
+		{"def helper(base=1):\n    return base\n\ndef main():\n    return helper(base=2)\n", false},
+		{"def main():\n    f = lambda base=0: base\n    return f(base=1)\n", false},
 	} {
 		if got := ScriptUsesComposition([]byte(tc.script), nil); got != tc.want {
 			t.Errorf("ScriptUsesComposition(%q) = %v, want %v", tc.script, got, tc.want)
@@ -714,8 +723,8 @@ func TestComposeTreeRefusesStoppedRun(t *testing.T) {
 		defer r.close()
 		// A composition that stops the run while it is in flight, exactly the
 		// ordering a sibling's failure produces.
-		stopping := func(ctx context.Context, path, baseSHA string, srcs []ComposeSource) (string, string, []byte, error) {
-			commit, tree, pack, err := fake.Compose(ctx, path, baseSHA, srcs)
+		stopping := func(ctx context.Context, key, path, baseSHA string, srcs []ComposeSource) (string, string, []byte, error) {
+			commit, tree, pack, err := fake.Compose(ctx, key, path, baseSHA, srcs)
 			r.stop(errors.New("sibling failed mid-compose"))
 			return commit, tree, pack, err
 		}
@@ -920,6 +929,46 @@ func TestCompositionKeyValidation(t *testing.T) {
 	}
 	if _, err := ReadCompositions(runDir); err != nil {
 		t.Errorf("ReadCompositions with an empty base_sha: %v, want it allowed", err)
+	}
+}
+
+// TestReadCompositionsRefusesSymlink (C7): the sidecar is read through
+// os.OpenRoot(runDir), so a symlinked compositions.json — whether it points
+// outside the run directory or at another run's sidecar inside it — fails
+// closed instead of loading a record the run never wrote.
+func TestReadCompositionsRefusesSymlink(t *testing.T) {
+	t.Parallel()
+
+	rec := ComposedTree{
+		Key: strings.Repeat("ab", 32), Path: "main/compose0", BaseSHA: strings.Repeat("1", 40),
+		CommitOID: strings.Repeat("2", 40), TreeOID: strings.Repeat("3", 40),
+	}
+	outside := t.TempDir()
+	if err := writeCompositions(outside, []ComposedTree{rec}); err != nil {
+		t.Fatal(err)
+	}
+	// One link pointing outside the run directory, one pointing at another
+	// run's sidecar inside it: os.OpenRoot stops the first, the Lstat check the
+	// second.
+	inside := t.TempDir()
+	if err := writeCompositions(inside, []ComposedTree{rec}); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]string{
+		"outside run dir": filepath.Join(outside, "compositions.json"),
+		"inside run dir":  filepath.Join(inside, "compositions.json"),
+	} {
+		runDir := t.TempDir()
+		if err := os.Symlink(target, filepath.Join(runDir, "compositions.json")); err != nil {
+			t.Skipf("symlink: %v", err)
+		}
+		if got, err := ReadCompositions(runDir); err == nil {
+			t.Errorf("ReadCompositions followed a compositions.json symlink %s: got %+v, want a refusal", name, got)
+		}
+	}
+	// A missing run directory still reads as no compositions.
+	if got, err := ReadCompositions(filepath.Join(t.TempDir(), "absent")); err != nil || got != nil {
+		t.Errorf("ReadCompositions(absent run dir) = %+v (err %v), want nil, nil", got, err)
 	}
 }
 

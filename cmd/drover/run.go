@@ -532,7 +532,7 @@ func ensureSnapshotCommit(ctx context.Context, m *meta, runDir string) error {
 	if !m.isDirtyBase() {
 		return nil
 	}
-	return checkout.EnsureCommit(ctx, m.Repo, m.BaseCommit, snapshotPackPath(runDir))
+	return checkout.EnsureCommit(ctx, m.Repo, runDir, m.BaseCommit, snapshotPackPath(runDir))
 }
 
 func cmdResume(args []string, stdout, stderr io.Writer) int {
@@ -1015,7 +1015,7 @@ func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDead
 		DisableComposition: m.Version < metaVersionComposed,
 		Compose:            composeTree(m),
 		EnsureComposed: func(ctx context.Context, rec engine.ComposedTree, packPath string) error {
-			return ensureComposedInRepo(ctx, m.Repo, rec, packPath)
+			return ensureComposedInRepo(ctx, m.Repo, runDir, rec, packPath)
 		},
 	}
 	if m.Version >= metaVersionInfraRetry && !m.NoRetry && !noRetry {

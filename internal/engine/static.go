@@ -94,14 +94,18 @@ func ScriptUsesAllowFallback(script []byte, modules map[string][]byte) bool {
 // ScriptUsesComposition reports whether the root script or any resolved
 // module uses the composition surface at all: a reference to the
 // compose_tree() builtin (which resolves to Predeclared, so a local shadow
-// never counts), or a base= keyword argument on any call. A caller gates the
-// v8 composition metaVersion on it, so an ordinary script never bumps past
-// its v1-v7 tier. Like ScriptUsesAllowFallback, the callee of a base=
-// argument is deliberately not checked: a pre-v8 binary rejects base as an
-// unknown option, so any use of the syntax stamps v8. A ** splat is
-// deliberately NOT counted here (it is for allow_fallback): every legacy
-// script using keyword splats would falsely stamp v8, and an indirect
-// base= a pre-v8 binary rejects loudly rather than mis-executes.
+// never counts), or a base= keyword argument on a call to a predeclared
+// builtin (agent, implement, compose_tree) or to a dynamic callee that cannot
+// be resolved statically. A caller gates the v8 composition metaVersion on
+// it, so an ordinary script never bumps past its v1-v7 tier. A base= passed to
+// a statically known user function — a `def` helper, a lambda, a parameter, a
+// loaded module function — never reaches a drover builtin's option parser (the
+// call goes to the user function's own parameters), so it does NOT stamp v8:
+// the v8 gate exists to keep legacy scripts at their old tier, and a user
+// helper's base= argument is one. A ** splat is deliberately NOT counted here
+// (it is for allow_fallback): every legacy script using keyword splats would
+// falsely stamp v8, and an indirect base= a pre-v8 binary rejects loudly
+// rather than mis-executes.
 func ScriptUsesComposition(script []byte, modules map[string][]byte) bool {
 	if fileUsesComposition(script, "script", isPredeclared) {
 		return true
@@ -115,8 +119,8 @@ func ScriptUsesComposition(script []byte, modules map[string][]byte) bool {
 }
 
 // fileUsesComposition compiles one file with its resolver surface and walks
-// the resolved AST for a compose_tree() reference or a base= keyword
-// argument.
+// the resolved AST for a compose_tree() reference or a base= keyword argument
+// on a call that can reach a drover builtin.
 func fileUsesComposition(src []byte, filename string, predeclared func(string) bool) bool {
 	file, _, err := starlark.SourceProgramOptions(&syntax.FileOptions{}, filename, src, predeclared)
 	if err != nil {
@@ -130,6 +134,9 @@ func fileUsesComposition(src []byte, filename string, predeclared func(string) b
 				found = true
 			}
 		case *syntax.CallExpr:
+			if !callAcceptsBaseOption(n.Fn) {
+				return true
+			}
 			for _, a := range n.Args {
 				if b, ok := a.(*syntax.BinaryExpr); ok && b.Op == syntax.EQ {
 					if id, ok := b.X.(*syntax.Ident); ok && id.Name == "base" {
@@ -141,6 +148,22 @@ func fileUsesComposition(src []byte, filename string, predeclared func(string) b
 		return !found
 	})
 	return found
+}
+
+// callAcceptsBaseOption reports whether a base= keyword argument on a call to
+// fn can reach a drover builtin that accepts it: a non-Ident callee (a call
+// result, an index, an attribute) is dynamic, so the callee is unknown and
+// counted, while a plain name counts only when it resolves to a predeclared
+// builtin (agent, implement, compose_tree, …). A name bound to a user `def`,
+// a parameter, a load() or a module global is statically a user function whose
+// own parameters may take base=, so its call never reaches a drover builtin's
+// option parser and must not stamp a v8 run.
+func callAcceptsBaseOption(fn syntax.Expr) bool {
+	ident, ok := unparen(fn).(*syntax.Ident)
+	if !ok {
+		return true
+	}
+	return predeclaredBinding(ident)
 }
 
 // predeclaredBinding reports whether ident resolves to a predeclared name, so

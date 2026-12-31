@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -466,6 +467,31 @@ func TestSubstitutedComposedCommitFailsClosed(t *testing.T) {
 		}
 	})
 
+	// With the sidecar deleted, a composed-base packet is unverifiable at all:
+	// the run is v8 and its base differs from the run's own base, which only a
+	// composed commit can, so reverify fails closed instead of verifying the
+	// packet against a commit nothing records (C8).
+	t.Run("reverify without sidecar", func(t *testing.T) {
+		t.Parallel()
+
+		e := newCLIEnv(t, herdertest.Scenario{})
+		runID, runDir, composed, _ := composedBaseRun(t, e)
+		if err := os.Remove(filepath.Join(runDir, "compositions.json")); err != nil {
+			t.Fatalf("removing the sidecar: %v", err)
+		}
+		gcPrunesSnapshot(t, e.repo, composed)
+		_, stderr, code := e.run("reverify", runID, "--packet", "p3", "--add-path", "file.txt")
+		if code == 0 {
+			t.Fatalf("reverify accepted a composed-base packet with no sidecar (exit 0)\n%s", stderr)
+		}
+		if !strings.Contains(stderr, "is not recorded in compositions.json") {
+			t.Errorf("reverify stderr = %q, want the unrecorded-base refusal", stderr)
+		}
+		if _, err := gitTry(t, e.repo, "cat-file", "-e", composed+"^{commit}"); err == nil {
+			t.Error("reverify restored the composed commit with no sidecar naming it")
+		}
+	})
+
 	// The right commit with a substituted tree, still in the object database
 	// (no gc): the deterministic-identity check hashes the expected commit
 	// payload rather than trusting a commit that merely exists.
@@ -496,6 +522,70 @@ func TestSubstitutedComposedCommitFailsClosed(t *testing.T) {
 			t.Errorf("reverify did not restore the composed commit from its pack: %v %s", err, out)
 		}
 	})
+}
+
+// TestSwappedCompositionFailsClosed (C6): the composed commit message binds
+// the composition key, so a sidecar record whose commit OID, tree OID and
+// packfile were swapped for another composition's — one with the SAME call
+// path and the SAME base commit, so the message without the key would
+// reproduce — fails closed on resume instead of restoring and authorizing a
+// commit this run never produced.
+func TestSwappedCompositionFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	runID, runDir, composed, _ := composedBaseRun(t, e)
+	recs, err := engine.ReadCompositions(runDir)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("ReadCompositions = %v (err %v), want one record", recs, err)
+	}
+	rec := recs[0]
+	head := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
+	if rec.BaseSHA != head {
+		t.Fatalf("composition base = %s, want %s", rec.BaseSHA, head)
+	}
+	// A second composition of the same call path over the same base, with a
+	// different source tree: its key (and so its composed commit) differs,
+	// which is the entire reason the key has to be in the commit message.
+	treeB := composedTree(t, e.repo, head, map[string]string{"b/two.txt": "b\n"})
+	keyB := strings.Repeat("b", 64)
+	commitB, err := checkout.CommitTreeDeterministic(context.Background(), e.repo, treeB, []string{head},
+		engine.ComposedCommitMessage(rec.Path, keyB))
+	if err != nil {
+		t.Fatalf("CommitTreeDeterministic: %v", err)
+	}
+	packB, err := checkout.PackCommitRange(context.Background(), e.repo, head, commitB)
+	if err != nil {
+		t.Fatalf("PackCommitRange: %v", err)
+	}
+	// Swap the triple: B's commit and tree into A's record, B's packfile at
+	// A's pack path, keeping A's key, path, base and sources so the record
+	// still passes journal validation.
+	packPath := filepath.Join(runDir, "composed", rec.Key[:16]+".pack")
+	mustWrite(t, packPath, packB)
+	rec.CommitOID, rec.TreeOID = commitB, treeB
+	data, err := json.MarshalIndent([]engine.ComposedTree{rec}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(runDir, "compositions.json"), append(data, '\n'))
+	gcPrunesSnapshot(t, e.repo, commitB)
+
+	_, stderr, code := e.run("resume", runID)
+	if code == 0 {
+		t.Fatalf("resume accepted a swapped composition (exit 0)\n%s", stderr)
+	}
+	if !strings.Contains(stderr, "deterministic composed commit") {
+		t.Errorf("resume stderr = %q, want the deterministic-identity refusal", stderr)
+	}
+	if _, err := gitTry(t, e.repo, "cat-file", "-e", commitB+"^{commit}"); err == nil {
+		t.Error("resume restored the swapped composed commit into .git/objects")
+	}
+	// The run's own composition is untouched: its commit is still recorded in
+	// the journal, and nothing above was restored under its name.
+	if _, err := gitTry(t, e.repo, "cat-file", "-e", composed+"^{commit}"); err == nil {
+		t.Error("resume restored the run's own composed commit from a refused record")
+	}
 }
 
 // TestFromDirtyComposeTreeSurvivesGC (C1/C3/C8): a compose_tree() whose base is
