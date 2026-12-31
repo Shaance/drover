@@ -1,6 +1,9 @@
 package engine
 
-import "time"
+import (
+	"fmt"
+	"time"
+)
 
 // Status is the settle status of a call.
 type Status string
@@ -12,6 +15,12 @@ const (
 	StatusVerifyFailed Status = "verify_failed"
 	StatusUnresolved   Status = "unresolved"
 )
+
+// Statused is the one method both settled outcome types share, so the infra
+// retry loop can read the status of either kind's retry reply.
+type Statused interface {
+	Status() Status
+}
 
 // Outcome is what an Executor returns for one review attempt. Backends
 // return ok, failed or unresolved; the engine decides schema_null. The
@@ -57,6 +66,18 @@ type Outcome struct {
 
 // Status is the outcome's settle status; "" on the zero Outcome.
 func (o Outcome) Status() Status { return o.status }
+
+// checkStatus fails closed on an outcome no constructor built: every status the
+// engine settles is set by a constructor, so an empty one means the executor
+// returned a zero outcome. It is checked once per executor reply, so every
+// later reader holds a built outcome. kind is the call kind and reply names the
+// reply it came from ("executor", "correction", "infra retry 1").
+func checkStatus(status Status, kind, path, reply string) error {
+	if status == "" {
+		return fmt.Errorf("%s %s: %s returned unknown status %q", kind, path, reply, status)
+	}
+	return nil
+}
 
 // WithUsage returns the outcome carrying u as its reported spend.
 func (o Outcome) WithUsage(u *Usage) Outcome { o.Usage = u; return o }

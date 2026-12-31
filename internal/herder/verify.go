@@ -251,6 +251,117 @@ func directRepairOutput(v verification) string {
 	return sb.String()
 }
 
+// verifyWording is what the two verify callers differ on: the error wording
+// (a direct call reopens the attempt, a reverify refuses), whether the verify
+// reply must still name the worktree the status reply did, and whether a
+// top-level data.verification naming another attempt fails closed before the
+// scan.
+type verifyWording struct {
+	reopen         string // "; the attempt stays open" or "; cannot reverify"
+	turnRef        string // "this attempt's turn" or "this run's attempt"
+	requested      string // "this call requested" or "requested"
+	checkReplyRepo bool
+	topRowCheck    bool
+}
+
+var (
+	directVerifyWording = verifyWording{reopen: "the attempt stays open", turnRef: "this attempt's turn", requested: "this call requested", topRowCheck: true}
+	reverifyWording     = verifyWording{reopen: "cannot reverify", turnRef: "this run's attempt", requested: "requested", checkReplyRepo: true}
+)
+
+// verifyStageInput is one gated verify's inputs: the run, the contract to
+// verify, the pre-verify verification count, the record path the verify
+// process writes its PGID to, and the worktree a reverify reply must name.
+type verifyStageInput struct {
+	runID, recordPath string
+	spec              engine.DirectSpec
+	worktree          string // the worktree a verify reply must name, checked when wording asks
+	turn, prevCount   int
+	wording           verifyWording
+}
+
+// verifyStage runs the gated herder verify both callers share: herder's verify
+// args from spec, the bounded process, the decoded reply, and the verification
+// validated into a verifiedTurn whose check list is exactly spec's.
+// errVerifyTimeout is the caller's to settle; any other error leaves the
+// attempt open.
+func (b *Backend) verifyStage(ctx context.Context, in verifyStageInput) (verification, runReply, error) {
+	args := []string{in.runID}
+	for _, p := range in.spec.Paths() {
+		args = append(args, "--path", p)
+	}
+	for _, c := range in.spec.Checks() {
+		args = append(args, "--check", c)
+	}
+	for _, g := range in.spec.IgnoreGlobs() {
+		args = append(args, "--ignore-glob", g)
+	}
+	// NO --repo flag: drover omits it and validates data.run.source_repo
+	// from the reply instead. cli.rs:185 declares `requires = "accept_with"`
+	// on verify's --repo, but the built 0.14.0 binary does not enforce it
+	// (verified against the installed binary and a fresh build of a6322dc) —
+	// --repo would silently scope the lookup, so the reply validation is the
+	// real guard. NO --timeout flag either: runVerifyProcess already bounds
+	// the verify by b.verifyDeadline() and kills its process group, so a
+	// second herder-side timeout only duplicates that bound.
+	out, verr := b.runVerifyProcess(ctx, in.recordPath, in.runID, args...)
+	if errors.Is(verr, errVerifyTimeout) {
+		return verification{}, runReply{}, errVerifyTimeout
+	}
+	if verr != nil && !errors.Is(verr, errVerifyExit) {
+		// Cancelled context or a start failure: the attempt stays open.
+		return verification{}, runReply{}, verr
+	}
+	env, perr := parseEnvelope(out)
+	if perr != nil {
+		return verification{}, runReply{}, fmt.Errorf("herder verify %s: %w", in.runID, perr)
+	}
+	var reply runReply
+	if derr := observerData(env, verr, "verify", in.runID, &reply); derr != nil {
+		return verification{}, runReply{}, derr
+	}
+	msg := reply.Message
+	if msg == "" {
+		msg = env.Error
+	}
+	if err := b.checkDirectRun(opVerify, in.runID, "", in.turn, reply.Run, msg); err != nil {
+		return verification{}, runReply{}, err
+	}
+	// The verify reply must still name the same worktree the status reply did
+	// (an absent repo field on an older herder leaves the status path's own
+	// check as the guard).
+	if in.wording.checkReplyRepo && reply.Run.Repo != "" && reply.Run.Repo != in.worktree {
+		return verification{}, runReply{}, fmt.Errorf("herder verify %s names worktree %s, want %s; refusing (fail closed)", in.runID, reply.Run.Repo, in.worktree)
+	}
+	// Herder PR A carries the fresh verification as top-level data.verification;
+	// prefer it, validating the same row shape the scanned path checks. Herder
+	// 0.14.0 omits it and the scan answers. PR #60's VerifySummary always
+	// serializes attempt, so a top-level verification naming a different turn
+	// is an explicit mismatch, never a fall-through to the scan.
+	w := in.wording
+	var v verification
+	if reply.Verification != nil {
+		if w.topRowCheck && reply.Verification.Attempt != in.turn {
+			return verification{}, runReply{}, fmt.Errorf("herder verify %s returned a verification for attempt %d, want %s %d; %s",
+				in.runID, reply.Verification.Attempt, w.turnRef, in.turn, w.reopen)
+		}
+		v = *reply.Verification
+	} else {
+		if len(reply.Run.Verifications) <= in.prevCount {
+			return verification{}, runReply{}, fmt.Errorf("herder verify %s appended no fresh verification (have %d, want more than %d); %s",
+				in.runID, len(reply.Run.Verifications), in.prevCount, w.reopen)
+		}
+		v = reply.Run.Verifications[len(reply.Run.Verifications)-1]
+	}
+	if v.Attempt != in.turn {
+		return verification{}, runReply{}, fmt.Errorf("herder verify %s recorded attempt %d, want %s %d; %s", in.runID, v.Attempt, w.turnRef, in.turn, w.reopen)
+	}
+	if !checksMatch(v, in.spec.Checks()) {
+		return verification{}, runReply{}, fmt.Errorf("herder verify %s recorded different check commands than %s; %s", in.runID, w.requested, w.reopen)
+	}
+	return v, reply, nil
+}
+
 // verifyDirect runs the verify stage of a direct call whose writer finished:
 // the pre-verify status read and reuse check, the gated herder verify, and
 // the settlement. text is the writer's report text, kept on the outcome;
@@ -289,7 +400,7 @@ func (b *Backend) verifyDirect(ctx context.Context, call engine.DirectCall, laun
 			// the fresh-verify path; fall back to the writer's report-time
 			// spend when the reply carries none (Herder 0.14.0). A launch
 			// recovering a /retry<k> turn reads the summed spend so prior
-			// turns are never overwritten by the recovered turn's delta.
+			// turns are not overwritten by the recovered turn's delta.
 			usage := attemptUsageFor(launch, st.Run.AttemptUsage, turn)
 			if usage == nil {
 				usage = writerUsage
@@ -299,24 +410,11 @@ func (b *Backend) verifyDirect(ctx context.Context, call engine.DirectCall, laun
 			return out, err
 		}
 	}
-	verifyArgs := []string{runID}
-	for _, p := range call.Direct.Paths() {
-		verifyArgs = append(verifyArgs, "--path", p)
-	}
-	for _, c := range call.Direct.Checks() {
-		verifyArgs = append(verifyArgs, "--check", c)
-	}
-	for _, g := range call.Direct.IgnoreGlobs() {
-		verifyArgs = append(verifyArgs, "--ignore-glob", g)
-	}
-	// NO --repo flag: drover omits it and validates data.run.source_repo
-	// from the reply instead. cli.rs:185 declares `requires = "accept_with"`
-	// on verify's --repo, but the built 0.14.0 binary does not enforce it
-	// (verified against the installed binary and a fresh build of a6322dc) —
-	// --repo would silently scope the lookup, so the reply validation is the
-	// real guard.
 	recordPath := filepath.Join(VerifyPGIDDir(b.cfg.RunDir), fmt.Sprintf("%s-%d-t%d.json", key16(call.Key), call.Attempt, turn))
-	out, verr := b.runVerifyProcess(ctx, recordPath, runID, verifyArgs...)
+	v, reply, verr := b.verifyStage(ctx, verifyStageInput{
+		runID: runID, worktree: worktree, recordPath: recordPath, spec: call.Direct,
+		turn: turn, prevCount: prevCount, wording: directVerifyWording,
+	})
 	if errors.Is(verr, errVerifyTimeout) {
 		// Deadline expiry with the parent alive: the pin is verified, then
 		// the attempt settles verify_failed (terminal, never retried).
@@ -328,53 +426,12 @@ func (b *Backend) verifyDirect(ctx context.Context, call engine.DirectCall, laun
 		out.Turn = turn
 		return out, nil
 	}
-	if verr != nil && !errors.Is(verr, errVerifyExit) {
-		// Cancelled context or a start failure: the attempt stays open.
+	if verr != nil {
 		return engine.DirectOutcome{}, verr
 	}
-	env, perr := parseEnvelope(out)
-	if perr != nil {
-		return engine.DirectOutcome{}, fmt.Errorf("herder verify %s: %w", runID, perr)
-	}
-	var reply runReply
-	if derr := observerData(env, verr, "verify", runID, &reply); derr != nil {
-		return engine.DirectOutcome{}, derr
-	}
-	msg := reply.Message
-	if msg == "" {
-		msg = env.Error
-	}
-	if err := b.checkDirectRun(opVerify, runID, "", turn, reply.Run, msg); err != nil {
-		return engine.DirectOutcome{}, err
-	}
-	// Herder PR A carries the fresh verification as top-level data.verification;
-	// prefer it, validating the same row shape the scanned path checks.
-	// Herder 0.14.0 omits it and the scan below answers. PR #60's
-	// VerifySummary always serializes attempt, so a top-level verification
-	// naming a different turn is an explicit mismatch: fail closed
-	// immediately instead of falling through to the scan.
-	var v verification
-	if reply.Verification != nil {
-		if reply.Verification.Attempt != turn {
-			return engine.DirectOutcome{}, fmt.Errorf("herder verify %s returned a verification for attempt %d, want this attempt's turn %d; the attempt stays open", runID, reply.Verification.Attempt, turn)
-		}
-		v = *reply.Verification
-	} else {
-		if len(reply.Run.Verifications) <= prevCount {
-			return engine.DirectOutcome{}, fmt.Errorf("herder verify %s appended no fresh verification (have %d, want more than %d); the attempt stays open",
-				runID, len(reply.Run.Verifications), prevCount)
-		}
-		v = reply.Run.Verifications[len(reply.Run.Verifications)-1]
-		if v.Attempt != turn {
-			return engine.DirectOutcome{}, fmt.Errorf("herder verify %s recorded attempt %d, want this attempt's turn %d; the attempt stays open", runID, v.Attempt, turn)
-		}
-	}
-	if !checksMatch(v, call.Direct.Checks()) {
-		return engine.DirectOutcome{}, fmt.Errorf("herder verify %s recorded different check commands than this call requested; the attempt stays open", runID)
-	}
-	// The verify reply's own attempt_usage (PR B) wins over the writer
-	// turn's report-time spend; either may be absent (Herder 0.14.0). A
-	// launch recovering a /retry<k> turn reads the summed spend.
+	// The verify reply's own attempt_usage (PR B) wins over the writer turn's
+	// report-time spend; either may be absent (Herder 0.14.0). A launch
+	// recovering a /retry<k> turn reads the summed spend.
 	usage := attemptUsageFor(launch, reply.Run.AttemptUsage, turn)
 	if usage == nil {
 		usage = writerUsage
@@ -564,22 +621,6 @@ func (b *Backend) Reverify(ctx context.Context, runID string, spec engine.Direct
 		return "", engine.VerifyReceipt{}, false, fmt.Errorf("herder run %s records attempt %d; cannot reverify", runID, turn)
 	}
 	prevCount := len(st.Run.Verifications)
-	verifyArgs := []string{runID}
-	for _, p := range spec.Paths() {
-		verifyArgs = append(verifyArgs, "--path", p)
-	}
-	for _, c := range spec.Checks() {
-		verifyArgs = append(verifyArgs, "--check", c)
-	}
-	for _, g := range spec.IgnoreGlobs() {
-		verifyArgs = append(verifyArgs, "--ignore-glob", g)
-	}
-	// NO --timeout flag, exactly like verifyDirect: runVerifyProcess already
-	// bounds the verify by b.verifyDeadline() and kills its process group, so
-	// a second herder-side timeout only duplicates that bound.
-	// NO --repo flag, exactly like verifyDirect: herder verify's --repo
-	// declares requires = "accept_with", so the reply's data.run.source_repo
-	// is the real guard and runVerifyProcess bounds the deadline.
 	// Bound the worktree content BEFORE herder verify runs: the receipt's
 	// TreeOID is minted from the post-verify live worktree, so without a
 	// pre-verify snapshot a check command that edits an already-changed file
@@ -599,52 +640,15 @@ func (b *Backend) Reverify(ctx context.Context, runID string, spec engine.Direct
 		preTree = tree
 	}
 	recordPath := filepath.Join(VerifyPGIDDir(b.cfg.RunDir), fmt.Sprintf("reverify-%s-t%d.json", key16(runID), turn))
-	out, verr := b.runVerifyProcess(ctx, recordPath, runID, verifyArgs...)
+	v, reply, verr := b.verifyStage(ctx, verifyStageInput{
+		runID: runID, worktree: worktree, recordPath: recordPath, spec: spec,
+		turn: turn, prevCount: prevCount, wording: reverifyWording,
+	})
 	if errors.Is(verr, errVerifyTimeout) {
 		return "", engine.VerifyReceipt{}, false, fmt.Errorf("herder verify %s exceeded the %s verify deadline", runID, b.verifyDeadline())
 	}
-	if verr != nil && !errors.Is(verr, errVerifyExit) {
+	if verr != nil {
 		return "", engine.VerifyReceipt{}, false, verr
-	}
-	env, perr := parseEnvelope(out)
-	if perr != nil {
-		return "", engine.VerifyReceipt{}, false, fmt.Errorf("herder verify %s: %w", runID, perr)
-	}
-	var reply runReply
-	if derr := observerData(env, verr, "verify", runID, &reply); derr != nil {
-		return "", engine.VerifyReceipt{}, false, derr
-	}
-	msg := reply.Message
-	if msg == "" {
-		msg = env.Error
-	}
-	if err := b.checkDirectRun(opVerify, runID, "", turn, reply.Run, msg); err != nil {
-		return "", engine.VerifyReceipt{}, false, err
-	}
-	// The verify reply must still name the same worktree the status reply did
-	// (an absent repo field on an older herder leaves the status path's own
-	// check as the guard).
-	if reply.Run.Repo != "" && reply.Run.Repo != worktree {
-		return "", engine.VerifyReceipt{}, false, fmt.Errorf("herder verify %s names worktree %s, want %s; refusing (fail closed)", runID, reply.Run.Repo, worktree)
-	}
-	// Herder PR A carries the fresh verification as top-level
-	// data.verification; prefer it. Herder 0.14.0 omits it and the newly
-	// appended entry answers.
-	var v verification
-	if reply.Verification != nil {
-		v = *reply.Verification
-	} else {
-		if len(reply.Run.Verifications) <= prevCount {
-			return "", engine.VerifyReceipt{}, false, fmt.Errorf("herder verify %s appended no fresh verification (have %d, want more than %d); cannot reverify",
-				runID, len(reply.Run.Verifications), prevCount)
-		}
-		v = reply.Run.Verifications[len(reply.Run.Verifications)-1]
-	}
-	if v.Attempt != turn {
-		return "", engine.VerifyReceipt{}, false, fmt.Errorf("herder verify %s recorded attempt %d, want this run's attempt %d; cannot reverify", runID, v.Attempt, turn)
-	}
-	if !checksMatch(v, spec.Checks()) {
-		return "", engine.VerifyReceipt{}, false, fmt.Errorf("herder verify %s recorded different check commands than requested; cannot reverify", runID)
 	}
 	receipt, rerr := verifiedReceipt(ctx, spec, runID, worktree, v, reply.ChangedFiles)
 	if rerr != nil {

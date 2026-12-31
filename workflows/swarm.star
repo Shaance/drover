@@ -42,7 +42,7 @@
 #
 # Example args:
 # {"default_model": "model-a", "tasks": [{"id": "t1", "prompt": "Audit the auth module."}, {"id": "t2", "prompt": "Audit the billing module."}]}
-load("@drover/lib", "check_name")
+load("@drover/lib", "check_name", "flat_key_mix", "model_entries")
 
 def task_prompt(t):
     prompt = t["prompt"]
@@ -84,7 +84,10 @@ def _default_pool(raw):
         pool.append([e["model"], effort, weight])
     return pool
 
-FLAT_KEYS = ["prompt", "id", "model", "models", "effort"]
+# SWARM_FLAT_KEYS is swarm's own flat one-liner surface: unlike a packets
+# workflow it broadcasts one prompt across a model list, so it is not lib's
+# FLAT_KEYS.
+SWARM_FLAT_KEYS = ["prompt", "id", "model", "models", "effort"]
 
 # _slugify turns a model name into a task id that is safe for check_name and
 # artifact paths: anything outside [A-Za-z0-9._-] becomes "-", ".." collapses
@@ -159,10 +162,8 @@ def _flat_tasks():
     return [t]
 
 def _resolve_tasks():
-    flat = [k for k in FLAT_KEYS if k in args]
+    flat_key_mix("swarm", args, SWARM_FLAT_KEYS, "tasks")
     if "tasks" in args:
-        if flat:
-            fail("swarm: flat keys (" + ", ".join(flat) + ") cannot be mixed with tasks; pass either tasks or a flat prompt")
         tasks = args.get("tasks")
         if not tasks:
             fail("swarm: args needs a non-empty tasks list")
@@ -262,7 +263,7 @@ def _validate():
 # plus a one-line summary. No flow builtins.
 def validate():
     resolved, syn, require_complete, models = _validate()
-    return {"models": [{"model": m, "effort": e} if e else m for m, e in models], "summary": "swarm: " + str(len(resolved)) + " task(s) valid"}
+    return {"models": model_entries(models), "summary": "swarm: " + str(len(resolved)) + " task(s) valid"}
 
 def main():
     p = args.get("phase") or "swarm"

@@ -116,8 +116,8 @@ func (r *runner) dispatchDirect(h *attemptHeader, prompt string, spec DirectSpec
 	if err != nil {
 		return nil, false, r.fail(fmt.Errorf("implement %s: executor: %w", h.Path, err))
 	}
-	if out.Status() == "" {
-		return nil, false, r.fail(fmt.Errorf("implement %s: executor returned unknown status %q", h.Path, out.Status()))
+	if err := checkStatus(out.Status(), "implement", h.Path, "executor"); err != nil {
+		return nil, false, r.fail(err)
 	}
 	if out, err = r.infraRetryDirect(h, &call, out, slots); err != nil {
 		return nil, false, r.fail(err)
@@ -223,8 +223,8 @@ func (r *runner) repairDirect(h *attemptHeader, call DirectCall, out DirectOutco
 	if err != nil {
 		return out, fmt.Errorf("implement %s: repair: %w", h.Path, err)
 	}
-	if corr.Status() == "" {
-		return out, fmt.Errorf("implement %s: repair returned unknown status %q", h.Path, corr.Status())
+	if err := checkStatus(corr.Status(), "implement", h.Path, "repair"); err != nil {
+		return out, err
 	}
 	return mergeDirectOutcome(out, corr), nil
 }
