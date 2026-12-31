@@ -338,6 +338,9 @@ func checkDirReplaceable(repo, full, rel string, deleted map[string]bool) error 
 		return fmt.Errorf("checkout %s: inspecting %s: %w", repo, rel, err)
 	}
 	if !fi.IsDir() {
+		if !fi.Mode().IsRegular() && fi.Mode()&os.ModeSymlink == 0 {
+			return fmt.Errorf("checkout %s: refusing to overwrite special file %q (%s)", repo, rel, fi.Mode().Type())
+		}
 		return nil
 	}
 	var subdirs []string
@@ -539,14 +542,21 @@ func applyDirtyWrite(repo string, w dirtyWrite, staged string) error {
 		return fmt.Errorf("checkout %s: reading materialized %s: %w", repo, w.path, err)
 	}
 	// git checkout-index already applied the process umask to staged. When
-	// replacing an existing regular file, preserve its narrower permissions
-	// (e.g. 0600) instead of widening them, toggling exec bits only for
-	// classes that already have read access.
+	// replacing an existing regular file whose executable class matches
+	// w.mode, keep its exact permissions verbatim (so 0744 stays 0744 and
+	// 0600 stays 0600). Only when the Git executable class actually changes
+	// do we clear or grant exec bits for classes that already have read access.
 	perm := fi.Mode().Perm()
 	if cur, cerr := os.Lstat(w.full); cerr == nil && cur.Mode().IsRegular() {
-		perm = cur.Mode().Perm() &^ 0o111
-		if w.mode == "100755" {
-			perm |= (perm & 0o444) >> 2
+		curPerm := cur.Mode().Perm()
+		wantExec := w.mode == "100755"
+		if (curPerm&0o100 != 0) == wantExec {
+			perm = curPerm
+		} else {
+			perm = curPerm &^ 0o111
+			if wantExec {
+				perm |= (perm & 0o444) >> 2
+			}
 		}
 	}
 	if err := atomicfile.Write(w.full, data, perm); err != nil {
