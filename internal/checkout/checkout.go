@@ -61,15 +61,20 @@ func (e *ChangedError) Error() string {
 	return "checkout changed: " + strings.Join(what, " and ")
 }
 
-// gitEnvVars lists repo-selecting GIT_* variables that must not leak from
-// the caller's environment into any git subprocess.
+// gitEnvVars lists repo-selecting and config-injecting GIT_* variables that
+// must not leak from the caller's environment into any git subprocess.
+// GIT_CONFIG_COUNT is what makes git read the GIT_CONFIG_KEY_*/VALUE_* pairs,
+// so stripping it disables that whole injection. GIT_ATTR_SOURCE overrides
+// attr.tree, so an inherited value would pick a merge's attribute source.
 var gitEnvVars = []string{
 	"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
 	"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
 	"GIT_NAMESPACE", "GIT_PREFIX",
+	"GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_ATTR_SOURCE",
 }
 
-// stripGitEnv returns env without the repo-selecting GIT_* variables.
+// stripGitEnv returns env without the repo-selecting and config-injecting
+// GIT_* variables.
 func stripGitEnv(env []string) []string {
 	return slices.DeleteFunc(slices.Clone(env), func(kv string) bool {
 		key, _, _ := strings.Cut(kv, "=")

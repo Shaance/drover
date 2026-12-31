@@ -302,18 +302,31 @@ func (r *runner) isComposedCommit(commit string) bool {
 }
 
 // composeBase validates a script's opt-in base= argument: an empty base is
-// the ordinary behavior; a non-empty one must be a commit compose_tree()
-// produced in this run, so a script can never pin a call to an arbitrary or
-// unverified git ref.
-func (r *runner) composeBase(kind, base string) error {
+// the ordinary behavior, but an explicit base= (even an empty one) is
+// composition syntax a pre-v8 run must refuse, so explicit is checked before
+// the empty case; a non-empty base must be a commit compose_tree() produced
+// in this run, so a script can never pin a call to an arbitrary or unverified
+// git ref.
+func (r *runner) composeBase(kind, base string, explicit bool) error {
+	if explicit && r.cfg.DisableComposition {
+		return fmt.Errorf("%s: base= is disabled for this run (pre-v8 run)", kind)
+	}
 	if base == "" {
 		return nil
-	}
-	if r.cfg.DisableComposition {
-		return fmt.Errorf("%s: base= is disabled for this run (pre-v8 run)", kind)
 	}
 	if !r.isComposedCommit(base) {
 		return fmt.Errorf("%s: base %q was not produced by compose_tree() in this run", kind, base)
 	}
 	return nil
+}
+
+// baseSet reports whether kwargs passes the named keyword at all: an explicit
+// base="" is a base= for the pre-v8 gate, distinct from omitting the option.
+func baseSet(kwargs []starlark.Tuple, name string) bool {
+	for _, kv := range kwargs {
+		if s, ok := starlark.AsString(kv[0]); ok && s == name {
+			return true
+		}
+	}
+	return false
 }

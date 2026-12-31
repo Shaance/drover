@@ -75,7 +75,7 @@ func (h *host) agent(t *starlark.Thread, b *starlark.Builtin, args starlark.Tupl
 	if err != nil {
 		return nil, h.r.fail(err)
 	}
-	if err := h.r.composeBase("agent", opts.BaseSHA); err != nil {
+	if err := h.r.composeBase("agent", opts.BaseSHA, baseSet(kwargs, "base")); err != nil {
 		return nil, h.r.fail(err)
 	}
 	if opts.Phase == "" {

@@ -865,13 +865,13 @@ func TestPackReadsRefuseSymlinks(t *testing.T) {
 		})
 	}
 	// A symlink that stays INSIDE the run directory is refused too: os.OpenRoot
-	// would follow it, and the packfile a run trusts must be the run's own.
-	inside := filepath.Join(t.TempDir(), "inside.pack")
-	if err := os.WriteFile(inside, pack, 0o600); err != nil {
+	// would follow it, so only the explicit root.Lstat guard refuses it. The
+	// target lives in the same run directory, reached by a relative link.
+	runDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(runDir, "real-target"), pack, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runDir := t.TempDir()
-	packPath := symlinkedPack(t, runDir, "snapshot.pack", inside)
+	packPath := symlinkedPack(t, runDir, "snapshot.pack", "real-target")
 	if err := EnsureCommit(context.Background(), repo, runDir, commit, packPath); err == nil {
 		t.Error("EnsureCommit followed an intra-run symlink to another packfile")
 	}

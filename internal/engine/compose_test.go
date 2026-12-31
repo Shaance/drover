@@ -17,12 +17,12 @@ import (
 
 // composeFake is the engine-side test double for compose_tree(): fakeDirect's
 // canned direct calls plus the Compose/EnsureComposed callbacks, counting
-// compositions and recording every restore.
+// compositions and recording every restore attempt, refused or not.
 type composeFake struct {
 	fakeDirect
-	cmpMu    sync.Mutex
-	composes []composeCall
-	ensured  []string
+	cmpMu       sync.Mutex
+	composes    []composeCall
+	ensureCalls []string
 	// wtRoot is the test-owned scratch directory every canned packet's
 	// worktree lives under: a replay test removes exactly this directory and
 	// nothing outside its own t.TempDir().
@@ -65,6 +65,9 @@ func fakeTree(path string) string {
 func (f *composeFake) EnsureComposed(_ context.Context, rec ComposedTree, packPath string) error {
 	f.cmpMu.Lock()
 	defer f.cmpMu.Unlock()
+	// Recorded before the checks, so a test can tell an attempted restore
+	// that refused from one that never ran.
+	f.ensureCalls = append(f.ensureCalls, rec.CommitOID)
 	data, err := os.ReadFile(packPath)
 	if err != nil {
 		return err
@@ -73,7 +76,6 @@ func (f *composeFake) EnsureComposed(_ context.Context, rec ComposedTree, packPa
 	if !ok || fakeCommit(path) != rec.CommitOID || fakeTree(path) != rec.TreeOID || rec.Path != path {
 		return fmt.Errorf("composed commit %s does not hash to tree %s (pack %q)", rec.CommitOID, rec.TreeOID, string(data))
 	}
-	f.ensured = append(f.ensured, rec.CommitOID)
 	return nil
 }
 
@@ -83,10 +85,10 @@ func (f *composeFake) numComposes() int {
 	return len(f.composes)
 }
 
-func (f *composeFake) ensuredCommits() []string {
+func (f *composeFake) ensureCallsMade() []string {
 	f.cmpMu.Lock()
 	defer f.cmpMu.Unlock()
-	return append([]string(nil), f.ensured...)
+	return append([]string(nil), f.ensureCalls...)
 }
 
 // composeConfig is a directConfig with the composition callbacks wired.
@@ -247,7 +249,7 @@ func TestComposeTreeReplayRestoresWithoutComposing(t *testing.T) {
 	if n := fake2.numComposes(); n != 0 {
 		t.Errorf("resume Compose calls = %d, want 0 (replayed from the sidecar)", n)
 	}
-	if got := fake2.ensuredCommits(); len(got) != 1 || got[0] != fakeCommit("main/compose0") {
+	if got := fake2.ensureCallsMade(); len(got) != 1 || got[0] != fakeCommit("main/compose0") {
 		t.Errorf("EnsureComposed calls = %v, want [commit of main/compose0]", got)
 	}
 	if n := len(fake2.directs) + len(fake2.calls); n != 0 {
@@ -272,15 +274,11 @@ type reviewCleanerFake struct {
 	// per CleanReview call naming whether that call's settle line was on disk.
 	runDir        string
 	settleDurable []bool
-	// settleSeen holds, per CleanReview call, the journaled settle run ref
-	// the call was for, so a test can name the line it looked for.
-	settleRunRefs []string
 }
 
 func (f *reviewCleanerFake) CleanReview(_ context.Context, runRef string) error {
 	f.mu.Lock()
 	f.events = append(f.events, "clean:"+runRef)
-	f.settleRunRefs = append(f.settleRunRefs, runRef)
 	runDir := f.runDir
 	f.mu.Unlock()
 	var durable bool
@@ -566,6 +564,12 @@ func TestCompositionFailClosed(t *testing.T) {
 		{"base= disabled", `def main():
     return agent("r", model="m", label="rv", base="` + base + `")
 `, func(_ *composeFake, c *Config) { c.DisableComposition = true }, "base= is disabled for this run"},
+		{"empty base= disabled", `def main():
+    return agent("r", model="m", label="rv", base="")
+`, func(_ *composeFake, c *Config) { c.DisableComposition = true }, "base= is disabled for this run"},
+		{"empty implement base= disabled", `def main():
+    return implement("do a", model="m", paths=["a"], checks=["make a"], label="a", base="")
+`, func(_ *composeFake, c *Config) { c.DisableComposition = true }, "base= is disabled for this run"},
 		{"empty receipts", `def main():
     return compose_tree([])
 `, nil, "non-empty list"},
@@ -623,10 +627,12 @@ def main():
 	})
 
 	// ScriptUsesComposition detects the composition surface for the v8 gate.
-	// A base= passed to a statically known user function (a local def or a
-	// lambda bound to a local) never reaches a drover builtin, so it must not
-	// bump an ordinary script to v8; a call to the agent/implement builtins or
-	// a non-Ident dynamic callee is still counted.
+	// A base= passed to a user `def` declared in the file, or to a builtin
+	// other than agent/implement, never reaches a drover option parser and
+	// must not bump an ordinary script to v8. A call through a variable that
+	// can alias agent()/implement() (an assignment, a lambda bound to a name)
+	// or any dynamic callee is counted: such a call carries a base= a pre-v8
+	// binary rejects, so the run has to stamp v8.
 	for _, tc := range []struct {
 		script string
 		want   bool
@@ -635,9 +641,12 @@ def main():
 		{"def main():\n    return agent(\"p\", model=\"m\", base=\"abc\")\n", true},
 		{"def main():\n    b = \"abc\"\n    return implement(\"p\", model=\"m\", base=b)\n", true},
 		{"def main():\n    return (getattr(agent, \"x\"))(base=\"abc\")\n", true},
+		{"def main():\n    f = agent\n    return f(\"p\", model=\"m\", base=\"\")\n", true},
+		{"f = agent\n\ndef main():\n    return f(\"p\", model=\"m\", base=\"\")\n", true},
 		{"def main():\n    return agent(\"p\", model=\"m\")\n", false},
 		{"def helper(base=1):\n    return base\n\ndef main():\n    return helper(base=2)\n", false},
-		{"def main():\n    f = lambda base=0: base\n    return f(base=1)\n", false},
+		{"def main():\n    return dict(base=1)\n", false},
+		{"def main():\n    f = lambda base=0: base\n    return f(base=1)\n", true},
 	} {
 		if got := ScriptUsesComposition([]byte(tc.script), nil); got != tc.want {
 			t.Errorf("ScriptUsesComposition(%q) = %v, want %v", tc.script, got, tc.want)
@@ -810,8 +819,15 @@ func TestComposeTreeReplayRefusesTamperedSidecar(t *testing.T) {
 			if n := fake2.numComposes(); n != 0 {
 				t.Errorf("Compose calls = %d, want 0 (a tampered record must not re-compose either)", n)
 			}
-			if got := fake2.ensuredCommits(); len(got) != 0 {
-				t.Errorf("EnsureComposed calls = %v, want none (the commit must never be authorized)", got)
+			// The two git-identity rows pass the record validation and are
+			// then refused by the restore itself; every other row fails
+			// before the restore is attempted.
+			wantRestores := 0
+			if tc.want == "does not hash to tree" {
+				wantRestores = 1
+			}
+			if got := fake2.ensureCallsMade(); len(got) != wantRestores {
+				t.Errorf("restore attempts = %v, want %d (a tampered record must never be authorized)", got, wantRestores)
 			}
 		})
 	}
@@ -947,18 +963,12 @@ func TestReadCompositionsRefusesSymlink(t *testing.T) {
 	if err := writeCompositions(outside, []ComposedTree{rec}); err != nil {
 		t.Fatal(err)
 	}
-	// One link pointing outside the run directory, one pointing at another
-	// run's sidecar inside it: os.OpenRoot stops the first, the Lstat check the
-	// second.
-	inside := t.TempDir()
-	if err := writeCompositions(inside, []ComposedTree{rec}); err != nil {
-		t.Fatal(err)
-	}
-	for name, target := range map[string]string{
-		"outside run dir": filepath.Join(outside, "compositions.json"),
-		"inside run dir":  filepath.Join(inside, "compositions.json"),
-	} {
-		runDir := t.TempDir()
+	// One link pointing outside the run directory (which os.OpenRoot itself
+	// refuses), one pointing at another sidecar inside the same run directory:
+	// that second link is relative, so os.OpenRoot would follow it and only
+	// the explicit root.Lstat guard refuses it.
+	refused := func(name, runDir, target string) {
+		t.Helper()
 		if err := os.Symlink(target, filepath.Join(runDir, "compositions.json")); err != nil {
 			t.Skipf("symlink: %v", err)
 		}
@@ -966,6 +976,15 @@ func TestReadCompositionsRefusesSymlink(t *testing.T) {
 			t.Errorf("ReadCompositions followed a compositions.json symlink %s: got %+v, want a refusal", name, got)
 		}
 	}
+	refused("outside run dir", t.TempDir(), filepath.Join(outside, "compositions.json"))
+	runDir := t.TempDir()
+	if err := writeCompositions(runDir, []ComposedTree{rec}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(runDir, "compositions.json"), filepath.Join(runDir, "real-target")); err != nil {
+		t.Fatal(err)
+	}
+	refused("inside run dir", runDir, "real-target")
 	// A missing run directory still reads as no compositions.
 	if got, err := ReadCompositions(filepath.Join(t.TempDir(), "absent")); err != nil || got != nil {
 		t.Errorf("ReadCompositions(absent run dir) = %+v (err %v), want nil, nil", got, err)

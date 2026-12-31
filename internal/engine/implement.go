@@ -166,7 +166,7 @@ func (h *host) implement(t *starlark.Thread, b *starlark.Builtin, args starlark.
 	if err != nil {
 		return nil, h.r.fail(err)
 	}
-	if err := h.r.composeBase("implement", opts.BaseSHA); err != nil {
+	if err := h.r.composeBase("implement", opts.BaseSHA, baseSet(kwargs, "base")); err != nil {
 		return nil, h.r.fail(err)
 	}
 	if opts.Phase == "" {
