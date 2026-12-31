@@ -14,7 +14,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,15 +39,22 @@ var (
 // optimisation over legacy runs, never a correctness store.
 const phaseCacheCap = 512
 
-// phaseCacheKey fingerprints one legacy finished run's phase projection by the
+// phaseFingerprint identifies one legacy finished run's phase projection by the
 // stat identity of the two files it derives from, so any rewrite of meta.json
 // or journal.jsonl invalidates the entry.
-type phaseCacheKey struct {
-	runID       string
+type phaseFingerprint struct {
 	metaMod     int64
 	metaSize    int64
 	journalMod  int64
 	journalSize int64
+}
+
+// phaseCacheEntry is one cached run: the fingerprint the entry was computed
+// from and the rollup itself. Keying the map by run ID, not by fingerprint,
+// makes stale-key accumulation unrepresentable: one run has at most one entry.
+type phaseCacheEntry struct {
+	fingerprint phaseFingerprint
+	phases      []metaPhase
 }
 
 // webServer is the read-only localhost dashboard over the run store.
@@ -56,44 +62,35 @@ type webServer struct {
 	stateDir string
 
 	phaseMu    sync.RWMutex
-	phaseCache map[phaseCacheKey][]metaPhase
+	phaseCache map[string]phaseCacheEntry
 }
 
-// cachedPhases returns the cached phase projection for key; the copy keeps the
-// caller's pointers off the shared slice.
-func (s *webServer) cachedPhases(key phaseCacheKey) ([]metaPhase, bool) {
+// cachedPhases returns the cached phase projection for runID when it was
+// computed from exactly this fingerprint.
+func (s *webServer) cachedPhases(runID string, fp phaseFingerprint) ([]metaPhase, bool) {
 	s.phaseMu.RLock()
 	defer s.phaseMu.RUnlock()
-	phases, ok := s.phaseCache[key]
-	if !ok {
+	e, ok := s.phaseCache[runID]
+	if !ok || e.fingerprint != fp {
 		return nil, false
 	}
-	return slices.Clone(phases), true
+	return e.phases, true
 }
 
-// storePhases records one run's phase projection. A cached entry for the same
-// run is replaced in place (its key moved with a rewrite of meta.json or
-// journal.jsonl); a brand-new run at the cap is skipped so the warmed entries
-// stay served instead of every scan thrashing into misses.
-func (s *webServer) storePhases(key phaseCacheKey, phases []metaPhase) {
+// storePhases records one run's phase projection under its fingerprint,
+// replacing the run's own entry in place. A brand-new run at the cap is
+// skipped so the warmed entries stay served instead of every scan thrashing
+// into misses.
+func (s *webServer) storePhases(runID string, fp phaseFingerprint, phases []metaPhase) {
 	s.phaseMu.Lock()
 	defer s.phaseMu.Unlock()
 	if s.phaseCache == nil {
-		s.phaseCache = map[phaseCacheKey][]metaPhase{}
+		s.phaseCache = map[string]phaseCacheEntry{}
 	}
-	if _, ok := s.phaseCache[key]; !ok && len(s.phaseCache) >= phaseCacheCap {
-		replaced := false
-		for k := range s.phaseCache {
-			if k.runID == key.runID {
-				delete(s.phaseCache, k)
-				replaced = true
-			}
-		}
-		if !replaced {
-			return
-		}
+	if _, seen := s.phaseCache[runID]; !seen && len(s.phaseCache) >= phaseCacheCap {
+		return
 	}
-	s.phaseCache[key] = slices.Clone(phases)
+	s.phaseCache[runID] = phaseCacheEntry{fingerprint: fp, phases: phases}
 }
 
 func newWebHandler(stateDir string) http.Handler {
@@ -224,8 +221,62 @@ func openBrowser(url string, stderr io.Writer) {
 	}
 }
 
+// resultLstat refuses a missing, symlinked or otherwise non-regular
+// result.json inside root. It is the one owner of that rule: the metadata-only
+// probe and the served read both ask it.
+func resultLstat(root *os.Root) error {
+	li, err := root.Lstat("result.json")
+	if err != nil {
+		return err
+	}
+	if !li.Mode().IsRegular() {
+		return errResultNotRegular
+	}
+	return nil
+}
+
+// resultFileOpen is the one owner of the result.json lookup: the file is opened
+// inside dir (os.OpenRoot, so no path escapes it) and resultLstat's rule holds
+// on both the entry and the opened descriptor. It reads no bytes, so a
+// metadata-only caller pays no body read.
+func resultFileOpen(dir string) (*os.File, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	if lerr := resultLstat(root); lerr != nil {
+		return nil, lerr
+	}
+	f, err := root.Open("result.json")
+	if err != nil {
+		return nil, err
+	}
+	if fi, serr := f.Stat(); serr != nil || !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, errResultNotRegular
+	}
+	return f, nil
+}
+
+// resultFile is resultFileOpen plus its contents: the bytes a served
+// result.json must keep verbatim. A missing file reports os.ErrNotExist so
+// each caller can choose its own wording.
+func resultFile(dir string) ([]byte, error) {
+	f, err := resultFileOpen(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
+}
+
+// errResultNotRegular is resultLstat's refusal of a result.json that is not a
+// plain file: a directory, a device, a symlink.
+var errResultNotRegular = errors.New("result.json is not a regular file")
+
 // handleResult serves a finished ok run's result.json verbatim; a live or
-// non-ok run gets 409, a missing or symlinked file 404 (os.OpenInRoot).
+// non-ok run gets 409, a missing or symlinked file 404 (see resultFile).
 func (s *webServer) handleResult(w http.ResponseWriter, r *http.Request) {
 	m, dir, err := s.loadMeta(r.PathValue("id"))
 	if err != nil {
@@ -237,35 +288,12 @@ func (s *webServer) handleResult(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusConflict, fmt.Sprintf("run %s is %s; result.json is served for finished ok runs only", m.RunID, m.Status))
 		return
 	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		respondErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	defer root.Close()
-	if li, err := root.Lstat("result.json"); err != nil {
-		code := http.StatusInternalServerError
-		if os.IsNotExist(err) {
-			code = http.StatusNotFound
-		}
-		respondErr(w, code, err.Error())
-		return
-	} else if !li.Mode().IsRegular() {
-		respondErr(w, http.StatusNotFound, "result.json is not a regular file")
-		return
-	}
-	f, err := root.Open("result.json")
-	if err != nil {
+	data, err := resultFile(dir)
+	switch {
+	case errors.Is(err, errResultNotRegular), errors.Is(err, os.ErrNotExist):
 		respondErr(w, http.StatusNotFound, err.Error())
 		return
-	}
-	defer f.Close()
-	if fi, serr := f.Stat(); serr != nil || !fi.Mode().IsRegular() {
-		respondErr(w, http.StatusNotFound, "result.json is not a regular file")
-		return
-	}
-	data, err := io.ReadAll(f)
-	if err != nil {
+	case err != nil:
 		respondErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -308,14 +336,16 @@ func (s *webServer) runsPayload(now time.Time) runsPayload {
 	return runsPayload{GeneratedAt: now.UTC().Format(time.RFC3339Nano), Runs: runs}
 }
 
+// hasResultFile reports whether dir holds a regular result.json the dashboard
+// may serve. It is a metadata probe only — one Lstat under os.OpenRoot, no open
+// and no body read — so the overview's 1s SSE tick stays a tier-1 scan.
 func hasResultFile(dir string) bool {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return false
 	}
 	defer root.Close()
-	li, err := root.Lstat("result.json")
-	return err == nil && li.Mode().IsRegular()
+	return resultLstat(root) == nil
 }
 
 func respondJSON(w http.ResponseWriter, v any) {

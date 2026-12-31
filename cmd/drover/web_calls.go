@@ -90,6 +90,39 @@ func (s *webServer) handleTail(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, s.buildTail(wr, c, n))
 }
 
+// herderTail is one herder `status --tail` data.tail payload. Events is a
+// pointer so an explicitly empty array (every row was hook plumbing) is
+// distinguishable from an older herder that emitted no events key at all.
+type herderTail struct {
+	Lines       []string
+	Events      *[]tailEvent
+	HooksHidden int `json:"hooks_hidden"`
+}
+
+// decodeHerderTail reads the data.tail block of one herder status reply, nil
+// when the reply does not decode or carries no tail.
+func decodeHerderTail(data json.RawMessage) *herderTail {
+	var env struct{ Tail *herderTail }
+	if json.Unmarshal(data, &env) != nil {
+		return nil
+	}
+	return env.Tail
+}
+
+// decodeHerderReport reads the report markdown out of one herder report reply,
+// "" when the reply carries no report.
+func decodeHerderReport(data json.RawMessage) string {
+	var env struct {
+		Report *struct {
+			Content string `json:"content"`
+		} `json:"report"`
+	}
+	if json.Unmarshal(data, &env) != nil || env.Report == nil {
+		return ""
+	}
+	return env.Report.Content
+}
+
 // buildTail answers one call's bounded live tail through the run's recorded
 // herder; a queued call or empty stream is a clean no_stream. Herder's
 // structured tail.events pass straight through; an older herder that emits
@@ -108,27 +141,21 @@ func (s *webServer) buildTail(wr *webRun, c *callView, lines int) tailResponse {
 		resp.NoStream, resp.Message = true, err.Error()
 		return resp
 	}
-	var d struct {
-		Tail *struct {
-			Lines       []string
-			Events      *[]tailEvent
-			HooksHidden int `json:"hooks_hidden"`
-		}
-	}
-	if json.Unmarshal(data, &d) != nil || d.Tail == nil {
+	tail := decodeHerderTail(data)
+	if tail == nil {
 		resp.NoStream, resp.Message = true, "no output recorded yet"
 		return resp
 	}
-	resp.Lines = append(resp.Lines, d.Tail.Lines...)
-	resp.HooksHidden = d.Tail.HooksHidden
-	if d.Tail.Events != nil {
+	resp.Lines = append(resp.Lines, tail.Lines...)
+	resp.HooksHidden = tail.HooksHidden
+	if tail.Events != nil {
 		// Modern herder: tail.events is authoritative, even when explicitly
 		// empty (every row was hook plumbing counted in hooks_hidden), so the
 		// raw lines are never re-parsed over it and hooks_hidden stands.
-		resp.Events = append(resp.Events, (*d.Tail.Events)...)
-	} else if len(d.Tail.Lines) > 0 {
+		resp.Events = append(resp.Events, (*tail.Events)...)
+	} else if len(tail.Lines) > 0 {
 		// Legacy herder emitted no events key: parse the raw lines here.
-		resp.Events, resp.HooksHidden = parseTailLines(d.Tail.Lines)
+		resp.Events, resp.HooksHidden = parseTailLines(tail.Lines)
 	}
 	if len(resp.Events) == 0 && len(resp.Lines) == 0 && resp.HooksHidden == 0 {
 		resp.NoStream, resp.Message = true, "no output recorded yet"
@@ -574,11 +601,8 @@ func (s *webServer) buildReport(wr *webRun, c *callView) reportResponse {
 	case repMsg != "":
 		resp.Message = repMsg
 	default:
-		var d struct {
-			Report *struct{ Content string }
-		}
-		if json.Unmarshal(data, &d) == nil && d.Report != nil && d.Report.Content != "" {
-			resp.Source, resp.Markdown = "herder", d.Report.Content
+		if content := decodeHerderReport(data); content != "" {
+			resp.Source, resp.Markdown = "herder", content
 		} else {
 			resp.Message = "no report recorded yet"
 		}

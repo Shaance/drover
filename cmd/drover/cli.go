@@ -188,35 +188,58 @@ func newKong(target any, cmdName string, stdout, stderr io.Writer) (*kong.Kong, 
 	)
 }
 
-// flagMeta holds the parsing metadata derived from a kong model.
+// flagKind classifies how one declared flag is parsed; it comes from the kong
+// model, never a hand-maintained list.
+type flagKind uint8
+
+const (
+	flagUnknown flagKind = iota
+	flagBool             // --flag, --flag=true|false
+	flagValue            // a value flag that may be given once
+	flagRepeat           // a slice value flag that may repeat
+)
+
+func (k flagKind) takesValue() bool { return k == flagValue || k == flagRepeat }
+
+// flagMeta is the one parsing-metadata owner, read straight off the kong model:
+// each declared flag's kind, and each short flag character's canonical name.
 type flagMeta struct {
-	valueFlags map[string]bool   // flags taking a separate value
-	repeatable map[string]bool   // slice flags that may repeat
-	boolFlags  map[string]bool   // bool flags (--flag, --flag=true|false)
-	shortFlags map[string]string // short char -> canonical long flag name
+	flags map[string]flagKind
+	short map[string]string
+}
+
+// kind reports an undeclared flag as flagUnknown.
+func (m *flagMeta) kind(name string) flagKind { return m.flags[name] }
+
+// shortValueFlag reports the canonical long name of a short flag token whose
+// first char is a known short value flag (a short alias of a value flag).
+func (m *flagMeta) shortValueFlag(arg string) (string, bool) {
+	if len(arg) < 2 || arg[0] != '-' || arg[1] == '-' {
+		return "", false
+	}
+	canon, ok := m.short[arg[1:2]]
+	if !ok || !m.flags[canon].takesValue() {
+		return "", false
+	}
+	return canon, true
 }
 
 // buildFlagMeta extracts parsing metadata from a kong model's root node.
 // For a per-command parser the command struct IS the root, so its flags are
 // directly on k.Model.Node.
 func buildFlagMeta(k *kong.Kong) *flagMeta {
-	m := &flagMeta{
-		valueFlags: map[string]bool{},
-		repeatable: map[string]bool{},
-		boolFlags:  map[string]bool{},
-		shortFlags: map[string]string{},
-	}
+	m := &flagMeta{flags: map[string]flagKind{}, short: map[string]string{}}
 	for _, f := range k.Model.Node.Flags {
 		if f.Short != 0 {
-			m.shortFlags[string(f.Short)] = f.Name
+			m.short[string(f.Short)] = f.Name
 		}
-		if f.IsBool() {
-			m.boolFlags[f.Name] = true
-		} else {
-			m.valueFlags[f.Name] = true
-			if f.IsSlice() {
-				m.repeatable[f.Name] = true
-			}
+		switch {
+		case f.IsBool():
+			m.flags[f.Name] = flagBool
+		case f.IsSlice():
+			m.flags[f.Name] = flagRepeat
+		default:
+			m.flags[f.Name] = flagValue
 		}
 	}
 	return m
@@ -234,8 +257,7 @@ func detectHelp(args []string, meta *flagMeta) bool {
 			return true
 		}
 		if strings.HasPrefix(a, "--") && !strings.Contains(a, "=") {
-			name := strings.TrimPrefix(a, "--")
-			if meta.valueFlags[name] && i+1 < len(args) {
+			if meta.kind(strings.TrimPrefix(a, "--")).takesValue() && i+1 < len(args) {
 				i++ // next arg is this flag's value, not a help request
 			}
 			continue
@@ -243,24 +265,11 @@ func detectHelp(args []string, meta *flagMeta) bool {
 		// A short value flag (-m) consumes the next argument as its value,
 		// so `-m --help` is a message, not a help request. An attached value
 		// (-m=... or -m<val>) consumes nothing.
-		if _, ok := shortValueFlag(a, meta); ok && len(a) == 2 && i+1 < len(args) {
+		if _, ok := meta.shortValueFlag(a); ok && len(a) == 2 && i+1 < len(args) {
 			i++
 		}
 	}
 	return false
-}
-
-// shortValueFlag reports the canonical long name of a short flag token whose
-// first char is a known short value flag (a short alias of a value flag).
-func shortValueFlag(arg string, meta *flagMeta) (string, bool) {
-	if len(arg) < 2 || arg[0] != '-' || arg[1] == '-' {
-		return "", false
-	}
-	canon, ok := meta.shortFlags[arg[1:2]]
-	if !ok || !meta.valueFlags[canon] {
-		return "", false
-	}
-	return canon, true
 }
 
 // --- Arg pre-processing ---
@@ -284,7 +293,7 @@ func preProcessArgs(args []string, meta *flagMeta) ([]string, error) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if !strings.HasPrefix(a, "--") {
-			if canon, ok := shortValueFlag(a, meta); ok {
+			if canon, ok := meta.shortValueFlag(a); ok {
 				rewritten, consumed, err := rewriteShortValue(a, canon, args[i+1:], meta, seen)
 				if err != nil {
 					return nil, err
@@ -302,7 +311,12 @@ func preProcessArgs(args []string, meta *flagMeta) ([]string, error) {
 			continue
 		}
 		name, value, hasValue := strings.Cut(strings.TrimPrefix(a, "--"), "=")
-		if meta.boolFlags[name] {
+		switch meta.kind(name) {
+		case flagUnknown:
+			// Unknown flag: leave for kong to reject with its own error.
+			out = append(out, a)
+			continue
+		case flagBool:
 			if hasValue && value != "true" && value != "false" {
 				return nil, fmt.Errorf("flag --%s wants true or false", name)
 			}
@@ -312,14 +326,10 @@ func preProcessArgs(args []string, meta *flagMeta) ([]string, error) {
 			seen[name] = true
 			out = append(out, a)
 			continue
-		}
-		if !meta.valueFlags[name] {
-			// Unknown flag: leave for kong to reject with its own error.
-			out = append(out, a)
-			continue
-		}
-		if seen[name] && !meta.repeatable[name] {
-			return nil, fmt.Errorf("flag --%s given more than once", name)
+		case flagValue:
+			if seen[name] {
+				return nil, fmt.Errorf("flag --%s given more than once", name)
+			}
 		}
 		seen[name] = true
 		if !hasValue {
@@ -342,7 +352,7 @@ func preProcessArgs(args []string, meta *flagMeta) ([]string, error) {
 // repeat and empty-value rules as the long spelling. It returns the rewritten
 // token and how many following arguments it consumed.
 func rewriteShortValue(a, canon string, rest []string, meta *flagMeta, seen map[string]bool) (string, int, error) {
-	if seen[canon] && !meta.repeatable[canon] {
+	if seen[canon] && meta.kind(canon) != flagRepeat {
 		return "", 0, fmt.Errorf("flag --%s given more than once", canon)
 	}
 	seen[canon] = true
@@ -369,9 +379,9 @@ func rewriteShortValue(a, canon string, rest []string, meta *flagMeta, seen map[
 func trackShortFlags(chars string, meta *flagMeta, seen map[string]bool) error {
 	canonicals := make([]string, 0, len(chars))
 	for _, r := range chars {
-		canon, ok := meta.shortFlags[string(r)]
-		if !ok || !meta.boolFlags[canon] {
-			return nil
+		canon, ok := meta.short[string(r)]
+		if !ok || meta.kind(canon) != flagBool {
+			return nil // not a known bool short flag: kong rejects the token
 		}
 		canonicals = append(canonicals, canon)
 	}
@@ -391,8 +401,9 @@ func trackShortFlags(chars string, meta *flagMeta, seen map[string]bool) error {
 // (0 for help, 2 for usage errors). Help text goes to stdout; errors to
 // stderr. When helpAppender is non-nil and help is detected, it runs after
 // the generic help text, letting a command append context-specific docs
-// (drover run <builtin> --help appends the workflow's header contract).
-func parseCommandArgs(cmdName string, args []string, target any, stdout, stderr io.Writer, helpAppender ...func(args []string, w io.Writer)) int {
+// (drover run <builtin> --help appends the workflow's header contract). It
+// receives the command's own flag metadata, so it never re-lexes argv.
+func parseCommandArgs(cmdName string, args []string, target any, stdout, stderr io.Writer, helpAppender ...func(args []string, meta *flagMeta, w io.Writer)) int {
 	k, err := newKong(target, cmdName, stdout, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "drover: %v\n", err)
@@ -402,7 +413,7 @@ func parseCommandArgs(cmdName string, args []string, target any, stdout, stderr 
 	if detectHelp(args, meta) {
 		printCommandHelp(k, stdout)
 		if len(helpAppender) > 0 && helpAppender[0] != nil {
-			helpAppender[0](args, stdout)
+			helpAppender[0](args, meta, stdout)
 		}
 		return 0
 	}

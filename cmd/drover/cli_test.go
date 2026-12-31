@@ -2069,7 +2069,7 @@ func TestEngineForInfraRetryGate(t *testing.T) {
 				Version: tc.version, RunID: "r1", Repo: "/repo", HerderBin: "/bin/true",
 				HerderStateDir: t.TempDir(), MaxCalls: 200, Cap: 8, Deadline: "30m0s",
 			}
-			_, cfg := engineFor(m, t.TempDir(), table, 30*time.Minute, 10*time.Minute, nil, "", nil, tc.noRetry)
+			_, cfg := engineFor(invocation{m: m, runDir: t.TempDir(), table: table, runLim: runLimits{deadline: 30 * time.Minute, verifyDeadline: 10 * time.Minute}, noRetry: tc.noRetry})
 			if cfg.MaxInfraRetries != tc.wantRetries {
 				t.Errorf("MaxInfraRetries = %d, want %d", cfg.MaxInfraRetries, tc.wantRetries)
 			}
@@ -2125,7 +2125,7 @@ func TestRunMetaVersion5Default(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, cfg3 := engineFor(m3, e3.runDir(), table, 30*time.Minute, 10*time.Minute, nil, "", nil, false)
+	_, cfg3 := engineFor(invocation{m: m3, runDir: e3.runDir(), table: table, runLim: runLimits{deadline: 30 * time.Minute, verifyDeadline: 10 * time.Minute}})
 	if cfg3.MaxInfraRetries != 0 || cfg3.DirectRepair {
 		t.Errorf("engineFor(m3) = (retries=%d repair=%v), want (0, false)", cfg3.MaxInfraRetries, cfg3.DirectRepair)
 	}
@@ -2148,7 +2148,7 @@ func TestRunMetaVersion5Default(t *testing.T) {
 	if m2.Version != 5 || !m2.NoRetry || !m2.NoDirectRepair {
 		t.Errorf("resumed legacy run m2 = (v=%d noRetry=%v noDirectRepair=%v), want (5, true, true)", m2.Version, m2.NoRetry, m2.NoDirectRepair)
 	}
-	_, cfg2 := engineFor(m2, e2.runDir(), table, 30*time.Minute, 10*time.Minute, nil, "", nil, false)
+	_, cfg2 := engineFor(invocation{m: m2, runDir: e2.runDir(), table: table, runLim: runLimits{deadline: 30 * time.Minute, verifyDeadline: 10 * time.Minute}})
 	if cfg2.MaxInfraRetries != 0 || cfg2.DirectRepair {
 		t.Errorf("engineFor(m2) = (retries=%d repair=%v), want (0, false)", cfg2.MaxInfraRetries, cfg2.DirectRepair)
 	}
@@ -2219,7 +2219,7 @@ func TestRunMetaVersion6AllowFallback(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, cfg := engineFor(m, e.runDir(), table, 30*time.Minute, 10*time.Minute, nil, "", nil, false)
+		_, cfg := engineFor(invocation{m: m, runDir: e.runDir(), table: table, runLim: runLimits{deadline: 30 * time.Minute, verifyDeadline: 10 * time.Minute}})
 		if cfg.MaxInfraRetries != 0 || cfg.DirectRepair {
 			t.Errorf("engineFor = (retries=%d repair=%v), want (0, false)", cfg.MaxInfraRetries, cfg.DirectRepair)
 		}
@@ -2252,7 +2252,7 @@ func TestRunMetaVersion6AllowFallback(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, cfg := engineFor(m, e.runDir(), table, 30*time.Minute, 10*time.Minute, nil, "", nil, false)
+		_, cfg := engineFor(invocation{m: m, runDir: e.runDir(), table: table, runLim: runLimits{deadline: 30 * time.Minute, verifyDeadline: 10 * time.Minute}})
 		if !cfg.DisableFallbacks {
 			t.Errorf("engineFor DisableFallbacks = false for a v%d run, want true", m.Version)
 		}
@@ -2341,7 +2341,7 @@ func TestRunMetaVersion6AllowFallback(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, cfg := engineFor(m2, runDir, table, 30*time.Minute, 10*time.Minute, nil, "", nil, false)
+			_, cfg := engineFor(invocation{m: m2, runDir: runDir, table: table, runLim: runLimits{deadline: 30 * time.Minute, verifyDeadline: 10 * time.Minute}})
 			if cfg.MaxInfraRetries != 0 {
 				t.Errorf("MaxInfraRetries = %d, want 0 (a legacy run never gains the retry mid-run)", cfg.MaxInfraRetries)
 			}

@@ -27,72 +27,79 @@ const (
 	stUnresolved   callState = "unresolved"
 )
 
+// stateInfo is one callState's whole classification. Every per-state question
+// the package asks — label, rank, glyph, in-flight/settled/success — reads
+// this table, so a new state is one row rather than a new case in eight
+// switches.
+type stateInfo struct {
+	label    string // plain-English rendering for humans
+	glyph    string // compact TTY width-1 status glyph
+	rank     int    // row order within a phase: bad news first, ok last
+	inFlight bool   // an open attempt the executor is working on
+	settled  bool   // reached a terminal state; its settle may date a duration
+	success  bool   // settled with a usable result
+}
+
+// callStateInfo is the authoritative classification of the closed callState
+// domain.
+var callStateInfo = map[callState]stateInfo{
+	stQueued:       {label: string(stQueued), glyph: "…", rank: 4},
+	stRunning:      {label: string(stRunning), glyph: "●", rank: 3, inFlight: true},
+	stCorrecting:   {label: string(stCorrecting), glyph: "◐", rank: 2, inFlight: true},
+	stOK:           {label: string(stOK), glyph: "✓", rank: 5, settled: true, success: true},
+	stSchemaNull:   {label: "null after retry", glyph: "◌", rank: 6, settled: true, success: true},
+	stFailed:       {label: string(stFailed), glyph: "✗", rank: 1, settled: true},
+	stVerifyFailed: {label: "verify failed (terminal)", glyph: "✗", rank: 1, settled: true},
+	stUnresolved:   {label: "needs check (interrupted launch)", glyph: "!", rank: 0, settled: true},
+}
+
 // allCallStates lists every callState for table-completeness testing.
 var allCallStates = []callState{stQueued, stRunning, stCorrecting, stOK, stSchemaNull, stFailed, stVerifyFailed, stUnresolved}
 
+// info returns the state's table row. An unknown state — a wire value from a
+// newer producer — reads as no classification at all, so it can never be
+// mistaken for a live attempt or a usable result.
+func (s callState) info() stateInfo {
+	if i, ok := callStateInfo[s]; ok {
+		return i
+	}
+	return stateInfo{rank: stateInfoFallbackRank}
+}
+
+// stateInfoFallbackRank is the row order an unclassified state takes: last,
+// behind every known state.
+const stateInfoFallbackRank = 7
+
 // label is the plain-English rendering of a state for humans.
 func (s callState) label() string {
-	switch s {
-	case stSchemaNull:
-		return "null after retry"
-	case stVerifyFailed:
-		return "verify failed (terminal)"
-	case stUnresolved:
-		return "needs check (interrupted launch)"
-	default:
-		return string(s)
+	if i := s.info(); i.label != "" {
+		return i.label
 	}
+	return string(s)
 }
 
 // isInFlight reports whether the call is actively running or correcting.
-func (s callState) isInFlight() bool {
-	return s == stRunning || s == stCorrecting
-}
+func (s callState) isInFlight() bool { return s.info().inFlight }
 
 // isOpen reports whether the call has not settled yet: queued, running or
 // correcting.
-func (s callState) isOpen() bool {
-	return s == stQueued || s == stRunning || s == stCorrecting
-}
+func (s callState) isOpen() bool { return s == stQueued || s.isInFlight() }
 
 // isSettled reports the closed set of settled call states. A key's Settled
 // time keeps a prior attempt's settle while a newer attempt is open, so only
 // settled states may contribute their settle to durations.
-func (s callState) isSettled() bool {
-	switch s {
-	case stOK, stSchemaNull, stFailed, stVerifyFailed, stUnresolved:
-		return true
-	}
-	return false
-}
+func (s callState) isSettled() bool { return s.info().settled }
 
 // isSuccess reports whether the call settled with a usable result: ok or
 // null after retry.
-func (s callState) isSuccess() bool {
-	return s == stOK || s == stSchemaNull
-}
+func (s callState) isSuccess() bool { return s.info().success }
 
 // rank orders rows within a phase: needs-check and failed first, then
 // correcting, running (oldest first), queued, and settled ok last.
-func (s callState) rank() int {
-	switch s {
-	case stUnresolved:
-		return 0
-	case stFailed, stVerifyFailed:
-		return 1
-	case stCorrecting:
-		return 2
-	case stRunning:
-		return 3
-	case stQueued:
-		return 4
-	case stOK:
-		return 5
-	case stSchemaNull:
-		return 6
-	}
-	return 6 // unreachable for allCallStates
-}
+func (s callState) rank() int { return s.info().rank }
+
+// glyph is the state's width-1 status glyph for the compact TTY view.
+func (s callState) glyph() string { return s.info().glyph }
 
 type routeView struct {
 	Executor string `json:"executor"`
@@ -237,6 +244,19 @@ type snapshot struct {
 // the lock is not held.
 func (s *snapshot) isOrphaned() bool {
 	return s.hasMeta && s.Status == "running" && !s.Alive
+}
+
+// classifyRun is the one owner of "what is this run's status right now?": a run
+// whose meta says running while its lock is free is orphaned, not live. The ls
+// scan and the web run loader both read it.
+func classifyRun(status string, held bool) (display string, live bool) {
+	if status != "running" {
+		return status, false
+	}
+	if held {
+		return status, true
+	}
+	return "orphaned", false
 }
 
 // buildSnapshot reads one frame of runDir. inProcess marks the caller as the

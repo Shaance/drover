@@ -1310,26 +1310,27 @@ func TestWebRunsPhasesCacheCapKeepsWarm(t *testing.T) {
 	t.Parallel()
 
 	s := &webServer{}
-	first := phaseCacheKey{runID: "run-0", metaMod: 1}
-	s.storePhases(first, []metaPhase{{Name: "implement", Done: 1, Seen: 1, Complete: true}})
+	first := phaseFingerprint{metaMod: 1}
+	s.storePhases("run-0", first, []metaPhase{{Name: "implement", Done: 1, Seen: 1, Complete: true}})
 	for i := 1; i < phaseCacheCap; i++ {
-		s.storePhases(phaseCacheKey{runID: fmt.Sprintf("run-%d", i), metaMod: 1}, []metaPhase{{Name: "p"}})
+		s.storePhases(fmt.Sprintf("run-%d", i), phaseFingerprint{metaMod: 1}, []metaPhase{{Name: "p"}})
 	}
 	// At the cap: a new run is skipped, the warmed entry stays served.
-	s.storePhases(phaseCacheKey{runID: "run-overflow", metaMod: 1}, []metaPhase{{Name: "overflow"}})
-	if got, ok := s.cachedPhases(first); !ok || len(got) != 1 || got[0].Name != "implement" {
+	s.storePhases("run-overflow", phaseFingerprint{metaMod: 1}, []metaPhase{{Name: "overflow"}})
+	if got, ok := s.cachedPhases("run-0", first); !ok || len(got) != 1 || got[0].Name != "implement" {
 		t.Errorf("cachedPhases(run-0) = %+v (ok=%v), want the warmed entry to survive the cap", got, ok)
 	}
-	if _, ok := s.cachedPhases(phaseCacheKey{runID: "run-overflow", metaMod: 1}); ok {
+	if _, ok := s.cachedPhases("run-overflow", phaseFingerprint{metaMod: 1}); ok {
 		t.Error("run-overflow was admitted past the cap")
 	}
-	// An already-cached run still replaces its entry when the key changes.
-	s.storePhases(phaseCacheKey{runID: "run-0", metaMod: 2}, []metaPhase{{Name: "review", Done: 2, Seen: 2, Complete: true}})
-	if got := s.phaseCache[phaseCacheKey{runID: "run-0", metaMod: 2}]; len(got) != 1 || got[0].Name != "review" {
-		t.Errorf("replaced entry = %+v, want the review phase under the new key", got)
+	// An already-cached run still replaces its entry when its fingerprint
+	// changes, and the old fingerprint never serves again.
+	s.storePhases("run-0", phaseFingerprint{metaMod: 2}, []metaPhase{{Name: "review", Done: 2, Seen: 2, Complete: true}})
+	if got, ok := s.cachedPhases("run-0", phaseFingerprint{metaMod: 2}); !ok || len(got) != 1 || got[0].Name != "review" {
+		t.Errorf("replaced entry = %+v (ok=%v), want the review phase under the new fingerprint", got, ok)
 	}
-	if _, stale := s.cachedPhases(first); stale {
-		t.Error("stale key for run-0 survived the in-place replacement")
+	if _, stale := s.cachedPhases("run-0", first); stale {
+		t.Error("stale fingerprint for run-0 survived the in-place replacement")
 	}
 }
 

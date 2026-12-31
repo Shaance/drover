@@ -20,6 +20,25 @@ import (
 // verify against one failed direct packet's existing managed worktree and, on
 // a pass, records the fresh receipt in the sidecar drover land reads.
 
+// normalizedAddPaths validates every --add-path through the engine's own path
+// rules and drops duplicates, keeping first-seen order.
+func normalizedAddPaths(raw []string) ([]string, error) {
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, p := range raw {
+		norm, err := engine.NormalizeRelPath(p)
+		if err != nil {
+			return nil, err
+		}
+		if seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		out = append(out, norm)
+	}
+	return out, nil
+}
+
 func cmdReverify(args []string, stdout, stderr io.Writer) int {
 	var cli reverifyCLI
 	if code := parseCommandArgs("reverify", args, &cli, stdout, stderr); code >= 0 {
@@ -38,17 +57,9 @@ func cmdReverify(args []string, stdout, stderr io.Writer) int {
 	}
 	// Validate every --add-path upfront with the engine's own path rules so a
 	// bad path is a usage error before any herder invocation.
-	addPaths := make([]string, 0, len(cli.AddPath))
-	seenAdd := map[string]bool{}
-	for _, p := range cli.AddPath {
-		norm, err := engine.NormalizeRelPath(p)
-		if err != nil {
-			return fail(stderr, 2, "reverify: bad --add-path: %v", err)
-		}
-		if !seenAdd[norm] {
-			seenAdd[norm] = true
-			addPaths = append(addPaths, norm)
-		}
+	addPaths, err := normalizedAddPaths(cli.AddPath)
+	if err != nil {
+		return fail(stderr, 2, "reverify: bad --add-path: %v", err)
 	}
 	var verifyDeadline time.Duration
 	if cli.VerifyDeadline != "" {
@@ -172,11 +183,12 @@ func cmdReverify(args []string, stdout, stderr io.Writer) int {
 	if err := clearReverifyRecord(runDir, keyOfCall(cs)); err != nil {
 		return fail(stderr, 1, "reverify: clearing stale reverify.json record: %v", err)
 	}
-	worktree, receipt, passed, err := backend.Reverify(ctx, cs.RunRef, spec)
+	worktree, receipt, _, err := backend.Reverify(ctx, cs.RunRef, spec)
 	if err != nil {
 		return fail(stderr, 1, "reverify: %v", err)
 	}
-	if !passed {
+	// verifyPassed is the one owner of "this receipt passed".
+	if !verifyPassed(&receipt) {
 		return printReverifyFailure(stdout, stderr, cli.JSON, cs, reverifyReport{
 			BaseSHA: baseSHA, Worktree: worktree, AddedPaths: addPaths, ChecksOverride: cli.Check,
 			Verify: receipt,

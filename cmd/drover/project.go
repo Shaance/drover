@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -31,7 +30,10 @@ func (s *snapshot) projectCall(cs engine.CallState, events []engine.ProgressEven
 	}
 	switch {
 	case cs.Status != "":
-		c.State = callStateFromStatus(cs.Status)
+		// The wire strings of engine.Status and callState are identical, so an
+		// unrecognized status keeps its own spelling and stays unclassified —
+		// never silently rendered as an in-flight attempt.
+		c.State = callState(cs.Status)
 		c.HerderRunID = cs.RunRef
 	case superseded:
 		// An open superseded attempt reads as interrupted work; the
@@ -96,25 +98,6 @@ func usageUnknownText(u *engine.Usage) string {
 	default:
 		return "cost not reported"
 	}
-}
-
-// callStateFromStatus maps a settled engine status to its callState. Open
-// attempts (empty status) never reach this function; the caller sets
-// stRunning/stCorrecting directly.
-func callStateFromStatus(st engine.Status) callState {
-	switch st {
-	case engine.StatusOK:
-		return stOK
-	case engine.StatusSchemaNull:
-		return stSchemaNull
-	case engine.StatusFailed:
-		return stFailed
-	case engine.StatusVerifyFailed:
-		return stVerifyFailed
-	case engine.StatusUnresolved:
-		return stUnresolved
-	}
-	return stRunning
 }
 
 // projectQueued builds the view of a call that only progress.jsonl knows.
@@ -186,134 +169,30 @@ func (s *snapshot) readActivity(c *callView, now time.Time) {
 }
 
 const (
-	// eventTailCap bounds the backward tail scan of one events.jsonl;
-	// eventTailChunk is the read granularity.
-	eventTailCap   = 256 * 1024
-	eventTailChunk = 8 * 1024
+	// eventTailCap bounds the backward tail scan of one events.jsonl.
+	eventTailCap = 256 * 1024
 )
 
-// scanEventTail reads backwards from EOF in bounded chunks, at most
-// eventTailCap bytes total, and returns the kind of the last complete line
-// that parses as JSON with a non-empty eventKind. A line that does not fit
-// the remaining budget is skipped whole, never cut mid-line; a single line
-// larger than the cap yields no kind rather than a truncated parse. io.EOF
-// from a concurrent shrink ends the scan with the bytes read so far.
-//
-// Chunks are kept as read (descending offsets) and a segment's bytes are
-// assembled only when that segment is parsed, so the scan is linear in the
-// bytes read: newline offsets are tracked absolutely, each complete segment
-// is parsed at most once from the EOF side leftward, and nothing is
-// re-copied or re-scanned.
+// scanEventTail reads at most eventTailCap bytes from the end of f and returns
+// the kind of the last line that parses as JSON with a non-empty eventKind. A
+// line cut by the cap yields no kind rather than a truncated parse, and a
+// shrunk file (size past EOF) reads only the bytes actually present.
 func scanEventTail(f *os.File, size int64) string {
 	if size <= 0 {
 		return ""
 	}
-	type chunk struct {
-		off  int64
-		data []byte
+	off := max(int64(0), size-eventTailCap)
+	buf := make([]byte, size-off)
+	read, _ := f.ReadAt(buf, off)
+	buf = buf[:read]
+	lines := bytes.Split(buf, []byte{'\n'})
+	if off > 0 {
+		// The chunk starts mid-line, so its leading fragment is not a line.
+		lines = lines[1:]
 	}
-	var chunks []chunk // descending offsets, together covering [off, actualEnd)
-	var bounds []int64 // absolute offsets of '\n' inside the coverage, descending
-	off := size
-	tried := 0 // rightmost complete segments already rejected
-	total := int64(0)
-	var actualEnd int64 // highest byte offset actually read, clamped on shrink
-	var scratch []byte
-	// assemble copies [L, R) out of the chunks into scratch.
-	assemble := func(L, R int64) []byte {
-		need := int(R - L)
-		if cap(scratch) < need {
-			scratch = make([]byte, need)
-		}
-		scratch = scratch[:need]
-		pos := L
-		for i := len(chunks) - 1; i >= 0 && pos < R; i-- {
-			c := chunks[i]
-			cs, ce := c.off, c.off+int64(len(c.data))
-			if ce <= pos {
-				continue
-			}
-			if cs >= R {
-				break
-			}
-			from := pos
-			if from < cs {
-				from = cs
-			}
-			to := R
-			if to > ce {
-				to = ce
-			}
-			copy(scratch[from-L:to-L], c.data[from-cs:to-cs])
-			pos = to
-		}
-		return scratch
-	}
-	for off > 0 && total < eventTailCap {
-		n := int64(eventTailChunk)
-		if off < n {
-			n = off
-		}
-		off -= n
-		data := make([]byte, n)
-		read, err := f.ReadAt(data, off)
-		if read > 0 {
-			data = data[:read]
-			total += int64(read)
-			if end := off + int64(read); end > actualEnd {
-				actualEnd = end
-			}
-			// New offsets are smaller than all recorded ones (we read
-			// backwards), so they append to keep bounds descending.
-			for i := len(data) - 1; i >= 0; i-- {
-				if data[i] == '\n' {
-					bounds = append(bounds, off+int64(i))
-				}
-			}
-			chunks = append(chunks, chunk{off, data})
-		}
-		if err != nil && err != io.EOF {
-			break // real read error: scan what we have
-		}
-		if len(chunks) == 0 {
-			break // nothing read yet: a concurrent shrink moved EOF past us
-		}
-		// Try complete segments from the EOF side leftward. Segment j is
-		// bounded right by R_j and left by L_j; the leftmost segment
-		// (L == off) is cut mid-line unless off == 0 and is skipped.
-		for j := tried; ; j++ {
-			if j > len(bounds) {
-				break
-			}
-			var L, R int64
-			if j == 0 {
-				// The rightmost segment ends at the highest byte actually
-				// read, never at the stale size: a concurrent shrink must
-				// not zero-pad unread bytes past EOF into the parse.
-				R = actualEnd
-				if len(bounds) == 0 {
-					L = off
-				} else {
-					L = bounds[0] + 1
-				}
-			} else {
-				R = bounds[j-1]
-				if j == len(bounds) {
-					L = off
-				} else {
-					L = bounds[j] + 1
-				}
-			}
-			if L == off && off > 0 {
-				break // cut mid-line: wait for its start in a later chunk
-			}
-			if kind := parseEventLine(assemble(L, R)); kind != "" {
-				return kind
-			}
-			tried = j + 1
-		}
-		if err == io.EOF || int64(read) < n {
-			break // concurrent shrink: no reliable bytes behind us
+	for i := len(lines) - 1; i >= 0; i-- {
+		if kind := parseEventLine(lines[i]); kind != "" {
+			return kind
 		}
 	}
 	return ""
