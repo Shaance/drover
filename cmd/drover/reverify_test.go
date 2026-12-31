@@ -621,7 +621,7 @@ func TestReverifyReconcilesPendingLanding(t *testing.T) {
 				// Never published: a real commit object unrelated to the
 				// target ref's history, so neither the ref comparison nor the
 				// ancestry check can resolve the pending landing.
-				pending.PlannedCommit = strings.TrimSpace(git(t, e.repo, "commit-tree", "HEAD^{tree}", "-m", "never published"))
+				pending.PlannedCommit = strings.TrimSpace(git(t, e.repo, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit-tree", "HEAD^{tree}", "-m", "never published"))
 			}
 			if err := writeLanded(runDir, []landedRecord{pending}); err != nil {
 				t.Fatal(err)
