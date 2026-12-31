@@ -526,9 +526,16 @@ func applyDirtyWrite(repo string, w dirtyWrite, staged string) error {
 	if err != nil {
 		return fmt.Errorf("checkout %s: reading materialized %s: %w", repo, w.path, err)
 	}
-	perm := fs.FileMode(0o644)
-	if w.mode == "100755" {
-		perm = 0o755
+	// git checkout-index already applied the process umask to staged. When
+	// replacing an existing regular file, preserve its narrower permissions
+	// (e.g. 0600) instead of widening them, toggling exec bits only for
+	// classes that already have read access.
+	perm := fi.Mode().Perm()
+	if cur, cerr := os.Lstat(w.full); cerr == nil && cur.Mode().IsRegular() {
+		perm = cur.Mode().Perm() &^ 0o111
+		if w.mode == "100755" {
+			perm |= (perm & 0o444) >> 2
+		}
 	}
 	if err := atomicfile.Write(w.full, data, perm); err != nil {
 		return fmt.Errorf("checkout %s: writing %s: %w", repo, w.path, err)
