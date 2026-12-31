@@ -409,6 +409,70 @@ func TestFromDirtyReconcilePending(t *testing.T) {
 	}
 }
 
+// TestFromDirtyReconcilePendingPartialLanding: a crash between the individual
+// writes of a dirty delta leaves a checkout that matches neither the snapshot
+// the delta started from nor the composed tree. Reconcile must fail closed:
+// the packet is not reported landed and neither the pending record in
+// landed.json nor the composed tree's pending-land.pack is dropped, so an
+// operator still has both the record and the tree to restore against.
+func TestFromDirtyReconcilePendingPartialLanding(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, fromDirtyRules())
+	makeDirty(t, e)
+	script := e.writeScript("impl.star", fromDirtyImplementScript)
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:v1", "--from-dirty"); code != 0 {
+		t.Fatalf("run --from-dirty exit %d\n%s", code, stderr)
+	}
+	runDir := e.runDir()
+	m, err := readMeta(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := ensureSnapshotCommit(ctx, m, runDir); err != nil {
+		t.Fatal(err)
+	}
+	// The landing's delta touches two files; only a/one.txt reached the disk
+	// before the crash, so a/two.txt is missing from a checkout that also
+	// stopped being the snapshot.
+	composed := composedTree(t, e.repo, m.BaseCommit, map[string]string{
+		"a/one.txt": "packet\n",
+		"a/two.txt": "packet\n",
+	})
+	planned, err := checkout.CommitTreeDeterministic(ctx, e.repo, composed, []string{m.BaseCommit}, "drover: land tmp p1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writePendingLandPack(ctx, m.Repo, runDir, m.BaseCommit, planned); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(e.repo, "a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(e.repo, "a", "one.txt"), "packet\n")
+	recs := []landedRecord{{
+		Status: "pending", TargetRef: "HEAD", OldOID: m.BaseCommit, PlannedCommit: planned, TreeOID: composed,
+		DirtyDelta: true, LandedAt: "2026-01-01T00:00:00Z",
+		PendingPackets: []pendingPacket{{PacketID: "p1", CallPath: "main/implement-p1", HerderRunID: "herder-p1"}},
+	}}
+	if err := writeLanded(runDir, recs); err != nil {
+		t.Fatal(err)
+	}
+	landedBefore := readFileString(t, filepath.Join(runDir, "landed.json"))
+	if _, err := reconcilePending(ctx, m, runDir, recs, false, &strings.Builder{}); err == nil {
+		t.Fatal("reconcilePending accepted a partially applied dirty landing")
+	} else if !strings.Contains(err.Error(), "partially applied") {
+		t.Errorf("error = %q, want it to name the partial landing", err)
+	}
+	if got := readFileString(t, filepath.Join(runDir, "landed.json")); got != landedBefore {
+		t.Errorf("landed.json was rewritten:\n%s\nwant:\n%s", got, landedBefore)
+	}
+	if _, err := os.Stat(pendingLandPackPath(runDir)); err != nil {
+		t.Errorf("pending-land.pack was dropped by the refused reconciliation: %v", err)
+	}
+}
+
 // TestFromDirtyReconcilePendingAfterGC: the composed commit of a dirty landing
 // is unreferenced, so a `git gc --prune=now` after the crash takes its tree
 // with it. The pending pack the landing wrote beside the run restores it, and

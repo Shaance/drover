@@ -914,6 +914,41 @@ func TestMaterializeDirtyDeltaPreservesPermissions(t *testing.T) {
 			}
 		}
 	})
+	t.Run("content-only edit keeps the physical mode", func(t *testing.T) {
+		t.Parallel()
+
+		// core.fileMode=false: git records 100644 for a file the user chmod'ed
+		// 0744, so the delta is 100644 -> 100644 for a content-only edit.
+		// Reading only the destination mode would classify the file as
+		// non-executable and strip the exec bit the user set.
+		repo := newRepo(t)
+		git(t, repo, "config", "core.fileMode", "false")
+		if err := os.WriteFile(filepath.Join(repo, "tool.txt"), []byte("before\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(filepath.Join(repo, "tool.txt"), 0o744); err != nil {
+			t.Fatal(err)
+		}
+		head := dirtyHead(t, repo)
+		commit, _, dirty, err := SnapshotDirty(context.Background(), repo, head)
+		if err != nil || !dirty {
+			t.Fatalf("SnapshotDirty: dirty=%v err=%v", dirty, err)
+		}
+		finalTree := treeWith(t, repo, commit, map[string]string{"tool.txt": "100644:after\n"})
+		if err := MaterializeDirtyDelta(context.Background(), repo, commit, finalTree); err != nil {
+			t.Fatalf("MaterializeDirtyDelta: %v", err)
+		}
+		fi, err := os.Lstat(filepath.Join(repo, "tool.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o744 {
+			t.Errorf("tool.txt mode = %o, want 744: a content-only edit must not move physical permissions", fi.Mode().Perm())
+		}
+		if got := mustReadFile(t, filepath.Join(repo, "tool.txt")); got != "after\n" {
+			t.Errorf("tool.txt = %q, want the new content", got)
+		}
+	})
 	t.Run("private directory survives a delete and add inside it", func(t *testing.T) {
 		t.Parallel()
 

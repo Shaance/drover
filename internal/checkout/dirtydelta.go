@@ -197,7 +197,7 @@ func VerifyDirtyDeltaApplied(ctx context.Context, repo, snapshotCommit, finalTre
 		}
 		present = append(present, d.path)
 	}
-	got, err := deltaTreeOf(ctx, repo, snapshotCommit, deleted, present)
+	got, err := deltaTreeOf(ctx, repo, snapshotCommit, finalTree, deleted, present)
 	if err != nil {
 		return false, err
 	}
@@ -209,7 +209,7 @@ func VerifyDirtyDeltaApplied(ctx context.Context, repo, snapshotCommit, finalTre
 // runs against a scratch index and names its paths literally, so the checkout's
 // own index is untouched and no ignore rule can pull an unrelated file into the
 // result.
-func deltaTreeOf(ctx context.Context, repo, snapshotCommit string, deleted, present []string) (string, error) {
+func deltaTreeOf(ctx context.Context, repo, snapshotCommit, finalTree string, deleted, present []string) (string, error) {
 	fa, _, err := filterArgs(ctx, repo)
 	if err != nil {
 		return "", err
@@ -233,8 +233,13 @@ func deltaTreeOf(ctx context.Context, repo, snapshotCommit string, deleted, pres
 		}
 	}
 	if len(present) > 0 {
+		// The attributes come from finalTree, exactly as stageDirtyWrites
+		// reads them for checkout-index: `git add` must eol-normalize each
+		// path with the rules the composed tree carries, not the rules of the
+		// checkout being compared, or a landing that moves .gitattributes
+		// would compare its own result against a differently-normalized tree.
 		cmd := landGitCmd(ctx, repo, env, slices.Concat(fa,
-			[]string{"-c", "core.symlinks=true", "add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"})...)
+			[]string{"--attr-source=" + finalTree, "-c", "core.symlinks=true", "add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"})...)
 		cmd.Stdin = strings.NewReader(strings.Join(present, "\x00") + "\x00")
 		var errBuf bytes.Buffer
 		cmd.Stderr = &errBuf
@@ -250,9 +255,12 @@ func deltaTreeOf(ctx context.Context, repo, snapshotCommit string, deleted, pres
 }
 
 // dirtyWrite is one validated delta write, held back until every path of the
-// landing has been checked.
+// landing has been checked. mode and oid describe the destination (composed)
+// side, srcMode the source (snapshot) side: a modification that leaves the
+// mode alone is a content-only edit, which must not move physical permissions
+// in a checkout whose core.fileMode is false.
 type dirtyWrite struct {
-	mode, oid, path, full string
+	mode, srcMode, oid, path, full string
 }
 
 // MaterializeDirtyDelta applies only the delta between the snapshot commit and
@@ -291,7 +299,7 @@ func MaterializeDirtyDelta(ctx context.Context, repo, snapshotCommit, finalTree 
 			deleted[d.path] = true
 			deletes = append(deletes, d.path)
 		case "A", "M", "T":
-			writes = append(writes, dirtyWrite{mode: d.mode, oid: d.oid, path: d.path})
+			writes = append(writes, dirtyWrite{mode: d.mode, srcMode: d.srcMode, oid: d.oid, path: d.path})
 		default:
 			return fmt.Errorf("checkout %s: unsupported delta status %q for %q", repo, d.status, d.path)
 		}
@@ -564,15 +572,19 @@ func applyDirtyWrite(repo string, w dirtyWrite, staged string) error {
 		return fmt.Errorf("checkout %s: reading materialized %s: %w", repo, w.path, err)
 	}
 	// git checkout-index already applied the process umask to staged. When
-	// replacing an existing regular file whose executable class matches
-	// w.mode, keep its exact permissions verbatim (so 0744 stays 0744 and
-	// 0600 stays 0600). Only when the Git executable class actually changes
-	// do we clear or grant exec bits for classes that already have read access.
+	// replacing an existing regular file, keep its exact permissions verbatim
+	// (so 0744 stays 0744 and 0600 stays 0600) unless the Git executable class
+	// actually moves the file. The class is the delta's, not only w.mode:
+	// under core.fileMode=false a content-only modification arrives as
+	// 100644 -> 100644 whatever the physical mode, so reading w.mode alone
+	// would strip the exec bit of a 0744 file the user chmod'ed. A delta that
+	// does change the class clears or grants exec bits for the classes that
+	// already have read access.
 	perm := fi.Mode().Perm()
 	if cur, cerr := os.Lstat(w.full); cerr == nil && cur.Mode().IsRegular() {
 		curPerm := cur.Mode().Perm()
 		wantExec := w.mode == "100755"
-		if (curPerm&0o100 != 0) == wantExec {
+		if w.srcMode == w.mode || (curPerm&0o100 != 0) == wantExec {
 			perm = curPerm
 		} else {
 			perm = curPerm &^ 0o111
