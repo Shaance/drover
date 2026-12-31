@@ -185,9 +185,9 @@ def _validate(cfg):
             fail("council: args.check=false conflicts with check_mode=\"" + check_mode + "\"")
     else:
         check_mode = "all" if check else "off"
-    # mode defaults to "review" only when absent or null: an explicit "" or a
+    # mode defaults to "review" only when absent: an explicit null, "" or
     # non-string is a caller error, not a silent fallback.
-    mode = "review" if cfg.get("mode") == None else cfg["mode"]
+    mode = cfg["mode"] if "mode" in cfg else "review"
     if type(mode) != "string" or mode not in ("review", "recheck"):
         fail("council: args.mode must be one of \"review\", \"recheck\"")
     batch_size = cfg.get("check_batch_size")
@@ -226,8 +226,8 @@ def _validate(cfg):
             for key in ["cid", "severity", "location", "summary"]:
                 if type(f.get(key)) != "string" or not f[key]:
                     fail("council: every args.recheck.findings entry needs a non-empty " + key)
-        if rc.get("delta_ref") != None and type(rc["delta_ref"]) != "string":
-            fail("council: args.recheck.delta_ref must be a string")
+        if "delta_ref" in rc and (type(rc["delta_ref"]) != "string" or not rc["delta_ref"]):
+            fail("council: args.recheck.delta_ref must be a non-empty string")
     if type(cfg.get("members")) != "list" or not cfg["members"]:
         fail("council: args needs a non-empty members list")
     roster = []
