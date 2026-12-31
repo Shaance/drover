@@ -66,6 +66,14 @@ type dispatchLine struct {
 	// calls keep their exact dispatch bytes and legacy journals decode nil.
 	// Additive: replay never reads it.
 	Direct *DirectSpecJSON `json:"direct,omitempty"`
+	// BaseSHA is the composed commit a base-pinned review (agent(..., base=C))
+	// ran its temporary detached worktree in, omitempty so ordinary reviews
+	// keep their exact dispatch bytes and legacy journals decode "". Direct
+	// calls carry their base in Direct.BaseSHA instead. Additive: replay
+	// never reads it — the read-only diff views do, so an in-flight or
+	// uncleaned base-pinned review worktree diffs against the composed commit
+	// instead of the run's pinned HEAD.
+	BaseSHA string `json:"base_sha,omitempty"`
 }
 
 type settleLine struct {
@@ -181,7 +189,8 @@ func (ks keyState) callState(key string) CallState {
 		Kind: ks.disp.Kind, ChosenAlias: ks.disp.ChosenAlias,
 		// A defensive deep copy: a reader mutating its projection can
 		// neither corrupt the loaded index nor another reading of it.
-		Direct: ks.disp.Direct.clone()}
+		Direct:  ks.disp.Direct.clone(),
+		BaseSHA: ks.disp.BaseSHA}
 	if ks.settled() {
 		cs.Path, cs.Attempt = ks.sett.Path, ks.sett.Attempt
 		cs.Status, cs.RunRef = ks.sett.Status, ks.sett.RunRef

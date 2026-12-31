@@ -46,21 +46,43 @@ type ComposedTree struct {
 // compositionsPath is the run's composition sidecar.
 func compositionsPath(runDir string) string { return filepath.Join(runDir, "compositions.json") }
 
+// isSHA256Hex reports whether s is exactly 64 lowercase hex characters, the
+// shape composeKey produces. A composition key names a packfile under the run
+// directory, so anything else — a traversal, an uppercase hex string, a short
+// prefix — is refused before it becomes a path.
+func isSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // ComposedPackPath is one composition's packfile: the commit, its trees and
 // its blobs, packed beside the run so `git gc --prune=now` cannot take the
 // unreferenced composed commit. cmd/drover reads the same path to restore or
 // read a composed base for `drover reverify` and the read-only diff views.
-func ComposedPackPath(runDir, key string) string {
-	short := key
-	if len(short) > 16 {
-		short = short[:16]
+//
+// key must be a full sha256 hex digest: the key is the only untrusted input
+// that reaches a filesystem path here, so a record carrying anything else is
+// refused instead of resolving a packfile outside the run directory.
+func ComposedPackPath(runDir, key string) (string, error) {
+	if !isSHA256Hex(key) {
+		return "", fmt.Errorf("composition key %q is not a 64-char lowercase hex digest", key)
 	}
-	return filepath.Join(runDir, "composed", short+".pack")
+	return filepath.Join(runDir, "composed", key[:16]+".pack"), nil
 }
 
 // ReadCompositions reads the run's composition sidecar. A missing file reads
 // as an empty list; malformed JSON fails closed so a reader never composes or
-// lands from a corrupt record.
+// lands from a corrupt record. Every record's key and OIDs are validated here,
+// the one door every reader (compose replay, the landing guard, reverify, the
+// diff views) goes through, so a record edited by hand can name neither a
+// packfile outside the run directory nor a non-SHA commit.
 func ReadCompositions(runDir string) ([]ComposedTree, error) {
 	data, err := os.ReadFile(compositionsPath(runDir))
 	if err != nil {
@@ -72,6 +94,18 @@ func ReadCompositions(runDir string) ([]ComposedTree, error) {
 	var recs []ComposedTree
 	if err := json.Unmarshal(data, &recs); err != nil {
 		return nil, fmt.Errorf("compositions.json: %w", err)
+	}
+	for i, rec := range recs {
+		switch {
+		case !isSHA256Hex(rec.Key):
+			return nil, fmt.Errorf("compositions.json record %d: key %q is not a 64-char lowercase hex digest", i, rec.Key)
+		case !isPinnedSHA(rec.CommitOID):
+			return nil, fmt.Errorf("compositions.json record %d: commit_oid %q is not a pinned 40-char commit", i, rec.CommitOID)
+		case !isPinnedSHA(rec.TreeOID):
+			return nil, fmt.Errorf("compositions.json record %d: tree_oid %q is not a pinned 40-char tree", i, rec.TreeOID)
+		case rec.BaseSHA != "" && !isPinnedSHA(rec.BaseSHA):
+			return nil, fmt.Errorf("compositions.json record %d: base_sha %q is not a pinned 40-char commit", i, rec.BaseSHA)
+		}
 	}
 	return recs, nil
 }

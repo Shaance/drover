@@ -327,6 +327,119 @@ func CommitTreeDeterministic(ctx context.Context, repo, treeOID string, parents 
 	return strings.TrimSpace(out), nil
 }
 
+// deterministicCommitPayload builds the exact commit object body
+// CommitTreeDeterministic writes for the same tree, single parent and message:
+// the header lines pinned to dirtyIdentEnv's identity (a zero timestamp in
+// +0000, whose git ident date format is "0 +0000"), the blank separator and
+// the message with its single trailing newline. Hashing the payload with
+// `git hash-object -t commit --stdin` reproduces the commit OID, so a reader
+// can check that a commit really is the deterministic one a record names
+// without writing anything: tree, parent, identity and message are all covered
+// by the one SHA.
+func deterministicCommitPayload(treeOID, parentOID, msg string) string {
+	var b strings.Builder
+	b.WriteString("tree " + treeOID + "\n")
+	b.WriteString("parent " + parentOID + "\n")
+	b.WriteString("author drover <drover@local> 0 +0000\n")
+	b.WriteString("committer drover <drover@local> 0 +0000\n\n")
+	b.WriteString(msg + "\n")
+	return b.String()
+}
+
+// hashCommitPayload returns the commit OID git computes over payload, without
+// writing the object: `git hash-object -t commit` on stdin hashes only, and
+// runs in repo so the repository's hash algorithm decides the answer.
+func hashCommitPayload(ctx context.Context, repo, payload string) (string, error) {
+	cmd := landGitCmd(ctx, repo, nil, "hash-object", "-t", "commit", "--stdin")
+	cmd.Stdin = strings.NewReader(payload)
+	var out, errBuf bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errBuf
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("checkout %s: git hash-object: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
+	}
+	return strings.TrimSpace(out.String()), nil
+}
+
+// packContainsCommit reports whether packPath is a regular file (never a
+// symlink) whose packfile really holds commitOID. The pack is indexed into a
+// scratch directory and read back with `git show-index`, so the check touches
+// no repository's object database: a missing, unreadable or corrupt pack, or
+// one that simply does not carry the commit, fails closed.
+func packContainsCommit(ctx context.Context, repo, packPath, commitOID string) error {
+	fi, err := os.Lstat(packPath)
+	if err != nil {
+		return fmt.Errorf("checkout %s: composition pack %s: %w", repo, packPath, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return fmt.Errorf("checkout %s: composition pack %s is not a regular file (%s); refusing", repo, packPath, fi.Mode())
+	}
+	dir, err := os.MkdirTemp("", "drover-pack-idx-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	idx := filepath.Join(dir, "pack.idx")
+	if _, err := landGitOut(ctx, dir, nil, "index-pack", "-o", idx, packPath); err != nil {
+		return fmt.Errorf("checkout %s: composition pack %s is unreadable: %w", repo, packPath, err)
+	}
+	cmd := landGitCmd(ctx, dir, nil, "show-index")
+	data, err := os.ReadFile(idx)
+	if err != nil {
+		return fmt.Errorf("checkout %s: reading pack index for %s: %w", repo, packPath, err)
+	}
+	cmd.Stdin = bytes.NewReader(data)
+	var out, errBuf bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errBuf
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("checkout %s: git show-index %s: %w: %s", repo, packPath, err, strings.TrimSpace(errBuf.String()))
+	}
+	for _, line := range strings.Split(out.String(), "\n") {
+		if f := strings.Fields(line); len(f) >= 2 && f[1] == commitOID {
+			return nil
+		}
+	}
+	return fmt.Errorf("checkout %s: composition pack %s does not contain commit %s; refusing", repo, packPath, commitOID)
+}
+
+// EnsureComposedCommit makes sure commitOID exists in repo's object database
+// AND is exactly the deterministic composed commit a run's compositions.json
+// recorded — tree treeOID, the single parent parentOID, the pinned drover
+// identity and the message — restoring it from the run's pack when
+// `git gc --prune=now` took it.
+//
+// EnsureCommit alone is not enough here: it returns immediately when the
+// commit OID already resolves, so a hand-edited sidecar naming any commit the
+// repository happens to hold would be accepted unchecked. The pack must carry
+// the commit whatever the object database already holds, and the commit's own
+// SHA must reproduce from the recorded tree, parent and message — one
+// hash-object call over the exact payload commit-tree writes, covering tree,
+// parent, identity, message and OID together. Both checks run BEFORE the
+// unpack, so a record that fails them never reaches the object database.
+func EnsureComposedCommit(ctx context.Context, repo, packPath, commitOID, treeOID, parentOID, msg string) error {
+	switch {
+	case commitOID == "":
+		return fmt.Errorf("checkout %s: ensure composed commit: empty commit OID", repo)
+	case treeOID == "":
+		return fmt.Errorf("checkout %s: composed commit %s: no recorded tree OID", repo, commitOID)
+	case parentOID == "":
+		return fmt.Errorf("checkout %s: composed commit %s: no recorded base commit", repo, commitOID)
+	case msg == "":
+		return fmt.Errorf("checkout %s: composed commit %s: no recorded message", repo, commitOID)
+	}
+	if err := packContainsCommit(ctx, repo, packPath, commitOID); err != nil {
+		return err
+	}
+	want, err := hashCommitPayload(ctx, repo, deterministicCommitPayload(treeOID, parentOID, msg))
+	if err != nil {
+		return err
+	}
+	if want != commitOID {
+		return fmt.Errorf("checkout %s: commit %s is not the deterministic composed commit for tree %s, parent %s and message %q (that commit is %s); refusing the commit",
+			repo, commitOID, treeOID, parentOID, msg, want)
+	}
+	return EnsureCommit(ctx, repo, commitOID, packPath)
+}
+
 // SnapshotDirty snapshots repo's working tree at head into the object
 // database. A checkout with nothing uncommitted — its whole working tree
 // matches head's tree and nothing is staged — returns (head, tree, false, nil)

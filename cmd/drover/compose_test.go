@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/Shaance/drover/internal/checkout"
 	"github.com/Shaance/drover/internal/engine"
 	"github.com/Shaance/drover/internal/herdertest"
 )
@@ -341,5 +344,333 @@ func TestLandRefusesComposedBasePacket(t *testing.T) {
 	}
 	if recs := readLandedFile(t, e, runID); len(recs) != 0 {
 		t.Errorf("refused land recorded %d landed packet(s), want none", len(recs))
+	}
+}
+
+// TestLandRefusesComposedBaseWithoutSidecar (C5): the composition sidecar is
+// a file the operator or a crash can delete, and a composed commit is
+// indistinguishable from an ordinary one once the record naming it is gone —
+// so the guard must not depend on it. With compositions.json removed, a v8
+// run's packet whose base differs from the run's own base is still refused,
+// before anything creates the branch a --create-branch landing would seed.
+func TestLandRefusesComposedBaseWithoutSidecar(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	runID, runDir, composed, _ := composedBaseRun(t, e)
+	if _, stderr, code := e.run("reverify", runID, "--packet", "p3", "--add-path", "file.txt"); code != 0 {
+		t.Fatalf("reverify exit %d\n%s", code, stderr)
+	}
+	if err := os.Remove(filepath.Join(runDir, "compositions.json")); err != nil {
+		t.Fatalf("removing the sidecar: %v", err)
+	}
+	head := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
+	refsBefore := git(t, e.repo, "for-each-ref")
+
+	_, stderr, code := e.run("land", runID, "--into", "new-branch", "--create-branch")
+	if code != 1 {
+		t.Fatalf("land exit %d, want 1\n%s", code, stderr)
+	}
+	if !strings.Contains(stderr, "was built on composed commit "+shortSHA(composed)) ||
+		!strings.Contains(stderr, "whole-tree composed landing is not yet supported") {
+		t.Fatalf("land stderr = %q, want the composed-base refusal naming %s", stderr, shortSHA(composed))
+	}
+	if out, err := gitTry(t, e.repo, "rev-parse", "--verify", "new-branch"); err == nil {
+		t.Errorf("refused land created branch new-branch at %s", strings.TrimSpace(out))
+	}
+	if got := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD")); got != head {
+		t.Errorf("refused land moved HEAD from %s to %s", head, got)
+	}
+	if after := git(t, e.repo, "for-each-ref"); after != refsBefore {
+		t.Errorf("refused land changed refs:\nbefore: %s\nafter:  %s", refsBefore, after)
+	}
+	if recs := readLandedFile(t, e, runID); len(recs) != 0 {
+		t.Errorf("refused land recorded %d landed packet(s), want none", len(recs))
+	}
+}
+
+// substituteComposedRecord rewrites the run's compositions.json so every
+// record names the repository's pinned HEAD and HEAD's tree — a commit and
+// tree that ALREADY resolve in the object database — while keeping each
+// record's key, path, base and sources, so a replay still finds the record.
+// When rebase is true the packet's journaled direct base is pointed at that
+// commit too, which is the shape `drover reverify` resolves the record
+// through.
+func substituteComposedRecord(t *testing.T, repo, runDir string, rebase bool) {
+	t.Helper()
+	head := strings.TrimSpace(git(t, repo, "rev-parse", "HEAD"))
+	headTree := strings.TrimSpace(git(t, repo, "rev-parse", "HEAD^{tree}"))
+	recs, err := engine.ReadCompositions(runDir)
+	if err != nil || len(recs) == 0 {
+		t.Fatalf("ReadCompositions = %v (err %v), want records", recs, err)
+	}
+	old := recs[0].CommitOID
+	for i := range recs {
+		recs[i].CommitOID, recs[i].TreeOID = head, headTree
+	}
+	data, err := json.MarshalIndent(recs, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(runDir, "compositions.json"), append(data, '\n'))
+	if !rebase {
+		return
+	}
+	journal := filepath.Join(runDir, "journal.jsonl")
+	mustWrite(t, journal, bytes.ReplaceAll(mustRead(t, journal), []byte(old), []byte(head)))
+}
+
+// TestSubstitutedComposedCommitFailsClosed (C4): a hand-edited
+// compositions.json naming an existing repository commit and that commit's own
+// tree must fail closed on resume and reverify. The named commit ALREADY
+// resolves in .git/objects, so a restore that only asks "does this commit
+// exist" would authorize it as a base and verify a packet against a tree the
+// run never composed.
+func TestSubstitutedComposedCommitFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	t.Run("resume", func(t *testing.T) {
+		t.Parallel()
+
+		e := newCLIEnv(t, herdertest.Scenario{})
+		runID, runDir, composed, _ := composedBaseRun(t, e)
+		gcPrunesSnapshot(t, e.repo, composed)
+		substituteComposedRecord(t, e.repo, runDir, false)
+
+		_, stderr, code := e.run("resume", runID)
+		if code == 0 {
+			t.Fatalf("resume accepted a substituted composed commit (exit 0)\n%s", stderr)
+		}
+		if !strings.Contains(stderr, "composition pack") && !strings.Contains(stderr, "composed commit") {
+			t.Errorf("resume stderr = %q, want a composition-pack refusal", stderr)
+		}
+	})
+
+	t.Run("reverify substituted commit", func(t *testing.T) {
+		t.Parallel()
+
+		e := newCLIEnv(t, herdertest.Scenario{})
+		runID, runDir, composed, _ := composedBaseRun(t, e)
+		gcPrunesSnapshot(t, e.repo, composed)
+		substituteComposedRecord(t, e.repo, runDir, true)
+
+		_, stderr, code := e.run("reverify", runID, "--packet", "p3", "--add-path", "file.txt")
+		if code == 0 {
+			t.Fatalf("reverify accepted a substituted composed commit (exit 0)\n%s", stderr)
+		}
+		if !strings.Contains(stderr, "composed commit") && !strings.Contains(stderr, "composition pack") {
+			t.Errorf("reverify stderr = %q, want a composed-commit refusal", stderr)
+		}
+		if _, err := gitTry(t, e.repo, "cat-file", "-e", composed+"^{commit}"); err == nil {
+			t.Error("reverify restored a composed commit the sidecar no longer names")
+		}
+	})
+
+	// The right commit with a substituted tree, still in the object database
+	// (no gc): the deterministic-identity check hashes the expected commit
+	// payload rather than trusting a commit that merely exists.
+	t.Run("reverify substituted tree", func(t *testing.T) {
+		t.Parallel()
+
+		e := newCLIEnv(t, herdertest.Scenario{})
+		runID, runDir, composed, _ := composedBaseRun(t, e)
+		recs, err := engine.ReadCompositions(runDir)
+		if err != nil || len(recs) != 1 {
+			t.Fatalf("ReadCompositions = %v (err %v), want one record", recs, err)
+		}
+		recs[0].TreeOID = strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD^{tree}"))
+		data, err := json.MarshalIndent(recs, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, filepath.Join(runDir, "compositions.json"), append(data, '\n'))
+
+		_, stderr, code := e.run("reverify", runID, "--packet", "p3", "--add-path", "file.txt")
+		if code == 0 {
+			t.Fatalf("reverify accepted a composed commit with a substituted tree (exit 0)\n%s", stderr)
+		}
+		if !strings.Contains(stderr, "deterministic composed commit") {
+			t.Errorf("reverify stderr = %q, want the deterministic-identity refusal", stderr)
+		}
+		if out, err := gitTry(t, e.repo, "cat-file", "-e", composed+"^{commit}"); err != nil {
+			t.Errorf("reverify did not restore the composed commit from its pack: %v %s", err, out)
+		}
+	})
+}
+
+// TestFromDirtyComposeTreeSurvivesGC (C1/C3/C8): a compose_tree() whose base is
+// an unreferenced `--from-dirty` snapshot commit must pack its composed commit
+// against the pinned repo HEAD, not against that base. `git rev-list --objects
+// base..commit` would omit every object the composed commit shares with the
+// base, so after `git gc --prune=now` took both the snapshot and the composed
+// commit the run's own pack could not restore the composed commit: the
+// read-only diff, reverify and resume would all read a half-restored tree.
+func TestFromDirtyComposeTreeSurvivesGC(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	makeDirty(t, e)
+	changedA := []string{"a/one.txt"}
+	changedB := []string{"b/two.txt"}
+	changedDown := []string{"file.txt"}
+	e.scenario = herdertest.WriteScenario(t, t.TempDir(), herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "dispatch", Match: map[string]string{"executor": "vibe"}, Limit: 1,
+			CreateRun: true, SetState: "finished",
+			WorktreeEdits: []herdertest.FileEdit{{Path: "a/one.txt", Content: "a\n"}}},
+		{Cmd: "dispatch", Match: map[string]string{"executor": "codex"},
+			CreateRun: true, SetState: "finished",
+			WorktreeEdits: []herdertest.FileEdit{{Path: "b/two.txt", Content: "b\n"}}},
+		{Cmd: "dispatch", CreateRun: true, SetState: "finished",
+			WorktreeEdits: []herdertest.FileEdit{{Path: "file.txt", Content: "reworked\n"}}},
+		{Cmd: "wait", SetState: "finished", SetReport: stubReport},
+		{Cmd: "verify", Limit: 1, ChangedFiles: &changedA},
+		{Cmd: "verify", Limit: 1, ChangedFiles: &changedB},
+		{Cmd: "verify", ChangedFiles: &changedDown},
+	}})
+	script := e.writeScript("dirtycompose.star", `def main():
+    a = implement("add a", model="m1", paths=["a"], checks=["test -f a/one.txt"], label="p1")
+    b = implement("add b", model="m2", paths=["b"], checks=["test -f b/two.txt"], label="p2")
+    c = compose_tree([a, b])
+    d = implement("edit the root file", model="m1", paths=["a"], checks=["test -f file.txt"], label="p3", base=c["commit"])
+    return {"compose": c, "down": d}
+`)
+	_, stderr, code := e.run("run", script, "--repo", e.repo,
+		"--route", "m1=vibe:v1", "--route", "m2=codex:c1", "--from-dirty")
+	if code != 3 || !strings.Contains(stderr, "verify_failed") {
+		t.Fatalf("run exit %d stderr %q, want 3 with the scope-failed downstream packet\n%s", code, stderr, stderr)
+	}
+	runID := runIDFrom(t, stderr)
+	runDir := runDirPath(e.stateDir, runID)
+	m, err := readMeta(runDir)
+	if err != nil {
+		t.Fatalf("readMeta: %v", err)
+	}
+	if m.BaseCommit == "" || m.BaseCommit == m.Pin.Head {
+		t.Fatalf("run recorded base_commit %q, want a --from-dirty snapshot distinct from the pin %s", m.BaseCommit, m.Pin.Head)
+	}
+	recs, err := engine.ReadCompositions(runDir)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("ReadCompositions = %v (err %v), want one record", recs, err)
+	}
+	composed := recs[0].CommitOID
+	if recs[0].BaseSHA != m.BaseCommit {
+		t.Fatalf("composition base = %s, want the dirty snapshot base %s", recs[0].BaseSHA, m.BaseCommit)
+	}
+
+	// `git gc --prune=now` takes BOTH unreferenced commits: the snapshot base
+	// and the composed commit built on it.
+	gcPrunesSnapshot(t, e.repo, composed)
+	if _, err := gitTry(t, e.repo, "cat-file", "-e", m.BaseCommit+"^{commit}"); err == nil {
+		t.Fatalf("the snapshot base %s survived gc; the test cannot prove a restore", m.BaseCommit)
+	}
+
+	// (1) `drover logs --diff` on the base-pinned packet reads the composed
+	// base straight from the run's pack, writing nothing into .git/objects.
+	objectsBefore := countObjects(t, e.repo)
+	stdout, stderr, code := e.run("logs", runID, "--call", "p3", "--diff")
+	if code != 0 {
+		t.Fatalf("logs --diff exit %d\n%s", code, stderr)
+	}
+	if !strings.Contains(stdout, "tracked diff vs "+composed) {
+		t.Errorf("logs --diff stdout missing the composed base header\n%s", stdout)
+	}
+	if !strings.Contains(stdout, "+reworked") {
+		t.Errorf("logs --diff stdout missing the packet delta\n%s", stdout)
+	}
+	if after := countObjects(t, e.repo); after != objectsBefore {
+		t.Errorf("read-only diff wrote %d object(s) into .git/objects", after-objectsBefore)
+	}
+	if _, err := gitTry(t, e.repo, "cat-file", "-e", composed+"^{commit}"); err == nil {
+		t.Error("the read-only diff restored the composed commit into .git/objects")
+	}
+
+	// (2) reverify restores the composed base from the same pack and verifies
+	// the packet against it.
+	if _, stderr, code := e.run("reverify", runID, "--packet", "p3", "--add-path", "file.txt"); code != 0 {
+		t.Fatalf("reverify exit %d\n%s", code, stderr)
+	}
+	if out, err := gitTry(t, e.repo, "cat-file", "-e", composed+"^{commit}"); err != nil {
+		t.Fatalf("reverify did not restore the composed base %s: %v\n%s", composed, err, out)
+	}
+	// The restored composed commit really is complete: its tree lists every
+	// entry, including the dirty-base content the old base-relative pack lost.
+	files := git(t, e.repo, "ls-tree", "-r", "--name-only", composed)
+	for _, want := range []string{"a/one.txt", "b/two.txt", "file.txt"} {
+		if !strings.Contains(files, want) {
+			t.Errorf("restored composed tree missing %s:\n%s", want, files)
+		}
+	}
+
+	// (3) resume after another gc replays the composition from the sidecar,
+	// restoring the commit from the run's pack again with zero dispatches.
+	gcPrunesSnapshot(t, e.repo, composed)
+	dispatchesBefore := e.logCount("dispatch")
+	if _, stderr, code := e.run("resume", runID); code == 0 {
+		t.Fatalf("resume exit 0 after gc; the verify_failed packet must still refuse the run\n%s", stderr)
+	}
+	if got := e.logCount("dispatch"); got != dispatchesBefore {
+		t.Errorf("resume dispatched %d times, want 0 new dispatches", got-dispatchesBefore)
+	}
+	if out, err := gitTry(t, e.repo, "cat-file", "-e", composed+"^{commit}"); err != nil {
+		t.Fatalf("resume did not restore the composed commit from its pack: %v\n%s", err, out)
+	}
+}
+
+// TestBasePinnedReviewDiffUsesComposedBase (C7): a base-pinned review's
+// temporary worktree sits at the composed commit C. Both diff views must
+// compare it against C, not the run's pinned HEAD: an uncleaned review
+// worktree with no edits is an empty diff, where diffing against HEAD would
+// falsely report the whole composition as the reviewer's changes.
+func TestBasePinnedReviewDiffUsesComposedBase(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	head := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
+	// A composed-shaped commit: HEAD's child carrying the composed content.
+	mustMkdir(t, filepath.Join(e.repo, "a"))
+	mustWrite(t, filepath.Join(e.repo, "a", "one.txt"), []byte("a\n"))
+	git(t, e.repo, "add", "a/one.txt")
+	git(t, e.repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-q", "-m", "composed")
+	composed := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
+	wt := filepath.Join(t.TempDir(), "review-wt")
+	git(t, e.repo, "worktree", "add", "--detach", wt, composed)
+	// Put the repo back on the pinned HEAD so the pin and the composed commit
+	// really differ, which is what the two diff bases have to be.
+	git(t, e.repo, "reset", "--hard", head)
+
+	const now = "2026-01-01T00:00:00Z"
+	const key = "rvkey"
+	runID := "run-rv-diff"
+	craftRun(t, e, runID, &meta{Status: "ok", Repo: e.repo, Pin: checkout.Pin{Head: head}},
+		fmt.Sprintf(`{"type":"dispatch","time":%q,"key":%q,"path":"main/agent0","attempt":1,`+
+			`"route":{"executor":"claude","model":"m","effort":"","profile":""},"label":"rv","base_sha":%q}`,
+			now, key, composed),
+		obsSettle(key, "main/agent0", now, 1, "ok", "h-rv", `,"worktree":`+fmt.Sprintf("%q", wt)),
+	)
+
+	stdout, stderr, code := e.run("logs", runID, "--call", "rv", "--diff")
+	if code != 0 {
+		t.Fatalf("logs --diff exit %d\n%s", code, stderr)
+	}
+	if !strings.Contains(stdout, "tracked diff vs "+composed) {
+		t.Errorf("logs --diff diffed against the wrong base\n%s", stdout)
+	}
+	if !strings.Contains(stdout, "(no tracked changes)") {
+		t.Errorf("an untouched base-pinned review worktree reported changes:\n%s", stdout)
+	}
+	srv := webTestServer(t, e)
+	if code, _, body := webGet(t, srv, "/api/runs/"+runID+"/calls/main%2Fagent0/diff"); code != 200 {
+		t.Fatalf("web diff: status %d\n%s", code, body)
+	} else {
+		var d diffResponse
+		if err := json.Unmarshal(body, &d); err != nil {
+			t.Fatalf("decode: %v\n%s", err, body)
+		}
+		if d.BaseHead != composed {
+			t.Errorf("base_head = %q, want the composed commit %s", d.BaseHead, composed)
+		}
+		if strings.TrimSpace(d.TrackedDiff) != "" {
+			t.Errorf("an untouched base-pinned review worktree reported a tracked diff:\n%s", d.TrackedDiff)
+		}
 	}
 }

@@ -101,20 +101,29 @@ type landPacket struct {
 // at a synthetic composed commit, and silently omit the source packets'
 // changes. The sidecar is read here, not in the selection, so a corrupt
 // compositions.json refuses the landing instead of being ignored.
-func refuseComposedBase(runDir string, sel []landPacket) error {
+//
+// The sidecar is not the only witness: it is a file the operator (or a crash)
+// can delete or truncate, and a composed commit is indistinguishable from an
+// ordinary one once the record naming it is gone. A v8+ run therefore also
+// refuses any packet whose base differs from the run's own base — the only
+// other way a packet base can differ is compose_tree() — so the guard holds
+// with the sidecar missing too.
+func refuseComposedBase(runDir string, m *meta, sel []landPacket) error {
 	recs, err := engine.ReadCompositions(runDir)
 	if err != nil {
 		return fmt.Errorf("land: %w", err)
-	}
-	if len(recs) == 0 {
-		return nil
 	}
 	composed := make(map[string]bool, len(recs))
 	for _, rec := range recs {
 		composed[rec.CommitOID] = true
 	}
 	for _, p := range sel {
-		if p.baseSHA != "" && composed[p.baseSHA] {
+		switch {
+		case p.baseSHA == "":
+			continue
+		case composed[p.baseSHA]:
+			return fmt.Errorf("land: packet %s was built on composed commit %s; whole-tree composed landing is not yet supported", p.id, shortSHA(p.baseSHA))
+		case m != nil && m.Version >= metaVersionComposed && p.baseSHA != m.baseSHA():
 			return fmt.Errorf("land: packet %s was built on composed commit %s; whole-tree composed landing is not yet supported", p.id, shortSHA(p.baseSHA))
 		}
 	}

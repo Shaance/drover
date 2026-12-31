@@ -21,8 +21,20 @@ import (
 // in-place edit after herder verify fails closed as tampered), composes the
 // trees onto the shared base inside the object database, commits once,
 // deterministically, with the base as its only parent, and packs
-// base..commit so the unreferenced composed commit survives `git gc
+// m.Pin.Head..commit so the unreferenced composed commit survives `git gc
 // --prune=now`. No ref and no checkout is touched.
+//
+// The pack range starts at the pinned repo HEAD, never at baseSHA: a
+// compose_tree() base is frequently not reachable from any ref — an
+// unreferenced `--from-dirty` snapshot commit (m.BaseCommit), or a prior
+// composed commit C1 in a chained composition (compose_tree -> implement(...,
+// base=C1) -> compose_tree). `git rev-list --objects base..commit` would then
+// omit every object the two bases share, so the pack alone could not restore
+// the composed commit after `git gc --prune=now` took the base: the pack must
+// carry every object the composed commit needs that the pinned HEAD does not
+// already have. Packing m.Pin.Head..commit makes each composed commit
+// self-contained relative to HEAD, so ReadOnlyDiffTracked, reverify and resume
+// all work from that single pack.
 func composeTree(m *meta) func(ctx context.Context, path, baseSHA string, sources []engine.ComposeSource) (commitOID, treeOID string, pack []byte, err error) {
 	return func(ctx context.Context, path, baseSHA string, sources []engine.ComposeSource) (string, string, []byte, error) {
 		cur := baseSHA
@@ -51,7 +63,7 @@ func composeTree(m *meta) func(ctx context.Context, path, baseSHA string, source
 		if err != nil {
 			return "", "", nil, err
 		}
-		pack, err := checkout.PackCommitRange(ctx, m.Repo, baseSHA, commit)
+		pack, err := checkout.PackCommitRange(ctx, m.Repo, m.Pin.Head, commit)
 		if err != nil {
 			return "", "", nil, err
 		}
@@ -79,27 +91,15 @@ func composedRecord(runDir, commitOID string) (engine.ComposedTree, bool, error)
 	return engine.ComposedTree{}, false, nil
 }
 
-// ensureComposedInRepo makes sure commitOID exists in repo's object database
-// and still hashes to the tree the composition sidecar recorded: the pack is
-// unpacked when `git gc --prune=now` took the unreferenced composed commit,
-// and a commit whose tree disagrees with treeOID fails closed. This writes
+// ensureComposedInRepo makes sure rec's composed commit exists in repo's
+// object database and is exactly the deterministic commit rec records: the
+// pack is unpacked when `git gc --prune=now` took the unreferenced composed
+// commit, and a commit whose tree, base or message disagree with the record
+// fails closed even when the object database already holds it. This writes
 // into <repo>/.git/objects, so only the commands that mutate the run or the
 // checkout call it.
-func ensureComposedInRepo(ctx context.Context, repo, commitOID, treeOID, packPath string) error {
-	if err := checkout.EnsureCommit(ctx, repo, commitOID, packPath); err != nil {
-		return err
-	}
-	if treeOID == "" {
-		return fmt.Errorf("checkout %s: composed commit %s: no recorded tree OID", repo, commitOID)
-	}
-	got, err := checkout.TreeOID(ctx, repo, commitOID)
-	if err != nil {
-		return err
-	}
-	if got != treeOID {
-		return fmt.Errorf("checkout %s: composed commit %s has tree %s, but compositions.json records %s; refusing the commit", repo, commitOID, shortSHA(got), shortSHA(treeOID))
-	}
-	return nil
+func ensureComposedInRepo(ctx context.Context, repo string, rec engine.ComposedTree, packPath string) error {
+	return checkout.EnsureComposedCommit(ctx, repo, packPath, rec.CommitOID, rec.TreeOID, rec.BaseSHA, "drover: compose "+rec.Path)
 }
 
 // ensureComposedCommit restores a composed base commit from the run's own
@@ -112,7 +112,11 @@ func ensureComposedCommit(ctx context.Context, repo, runDir, baseSHA string) err
 	if err != nil || !ok {
 		return err
 	}
-	return ensureComposedInRepo(ctx, repo, rec.CommitOID, rec.TreeOID, engine.ComposedPackPath(runDir, rec.Key))
+	packPath, err := engine.ComposedPackPath(runDir, rec.Key)
+	if err != nil {
+		return err
+	}
+	return ensureComposedInRepo(ctx, repo, rec, packPath)
 }
 
 // packPathForBase returns the packfile holding baseSHA for a read-only diff:
@@ -128,5 +132,5 @@ func packPathForBase(runDir string, m *meta, baseSHA string) (string, error) {
 	if err != nil || !ok {
 		return "", err
 	}
-	return engine.ComposedPackPath(runDir, rec.Key), nil
+	return engine.ComposedPackPath(runDir, rec.Key)
 }

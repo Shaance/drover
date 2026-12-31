@@ -45,6 +45,12 @@ type attemptHeader struct {
 	// the commit it was actually cut from. Nil for review calls. Additive:
 	// replay never reads it.
 	Direct *DirectSpecJSON
+	// BaseSHA is the composed commit a base-pinned review (agent(..., base=C))
+	// runs its temporary detached worktree in, journaled on the dispatch line
+	// (omitempty) so a reader can diff that worktree against C instead of the
+	// run's pinned HEAD. Empty for ordinary reviews, whose dispatch bytes stay
+	// exactly as they were. Additive: replay never reads it.
+	BaseSHA string
 	// reserved marks the attempt's reservation slot: set when gate admitted
 	// a fresh dispatch or admitCorrection admitted a re-attached attempt's
 	// corrective turn, cleared exactly once by appendSettle's success or by
@@ -68,7 +74,7 @@ type settleOutcome struct {
 // settled lines, otherwise by dispatching to the Executor. It returns the
 // value as JSON, whether the script should see None, and a workflow error.
 func (r *runner) answer(call Call) (json.RawMessage, bool, error) {
-	h := &attemptHeader{Key: call.Key, Path: call.Path, Label: call.Options.Label, Phase: call.Options.Phase, Model: call.Options.Model, Route: call.Route, Kind: CallKindReview, AllowFallback: call.Options.AllowFallback, RequestedEffort: call.Options.Effort}
+	h := &attemptHeader{Key: call.Key, Path: call.Path, Label: call.Options.Label, Phase: call.Options.Phase, Model: call.Options.Model, Route: call.Route, Kind: CallKindReview, AllowFallback: call.Options.AllowFallback, RequestedEffort: call.Options.Effort, BaseSHA: call.Options.BaseSHA}
 	return r.answerCall(h, []Status{StatusOK, StatusSchemaNull}, func(s *settleLine) error {
 		if err := r.writeArtifact(call, s.Report); err != nil {
 			return r.fail(err)
@@ -207,6 +213,7 @@ func (r *runner) startAttempt(h *attemptHeader) (*attemptSlots, error) {
 		Type: "dispatch", Time: t.Format(time.RFC3339Nano), Key: h.Key, Path: h.Path,
 		Attempt: h.Attempt, Route: routeOf(h.Route), Label: h.Label, Phase: h.Phase,
 		Kind: h.Kind, ChosenAlias: h.ChosenAlias, Direct: h.Direct,
+		BaseSHA: h.BaseSHA,
 	}
 	dispatchedAt, fresh, err := r.gate(d, t)
 	if err != nil {

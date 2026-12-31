@@ -57,10 +57,11 @@ func fakeTree(path string) string {
 	return hex.EncodeToString(sum[:])[:40]
 }
 
-// EnsureComposed models the git layer's restore plus its tree binding: the
-// pack has to exist, and the commit the pack restores must still hash to the
-// tree the sidecar recorded, so a tampered record cannot authorize a commit.
-func (f *composeFake) EnsureComposed(_ context.Context, commitOID, treeOID, packPath string) error {
+// EnsureComposed models the git layer's restore plus its record binding: the
+// pack has to exist and name the same call path, and the commit the pack
+// restores must still reproduce from the record's tree, base and message, so
+// a tampered record cannot authorize a commit.
+func (f *composeFake) EnsureComposed(_ context.Context, rec ComposedTree, packPath string) error {
 	f.cmpMu.Lock()
 	defer f.cmpMu.Unlock()
 	data, err := os.ReadFile(packPath)
@@ -68,10 +69,10 @@ func (f *composeFake) EnsureComposed(_ context.Context, commitOID, treeOID, pack
 		return err
 	}
 	path, ok := strings.CutPrefix(string(data), "PACK ")
-	if !ok || fakeCommit(path) != commitOID || fakeTree(path) != treeOID {
-		return fmt.Errorf("composed commit %s does not hash to tree %s (pack %q)", commitOID, treeOID, string(data))
+	if !ok || fakeCommit(path) != rec.CommitOID || fakeTree(path) != rec.TreeOID || rec.Path != path {
+		return fmt.Errorf("composed commit %s does not hash to tree %s (pack %q)", rec.CommitOID, rec.TreeOID, string(data))
 	}
-	f.ensured = append(f.ensured, commitOID)
+	f.ensured = append(f.ensured, rec.CommitOID)
 	return nil
 }
 
@@ -256,20 +257,68 @@ func TestComposeTreeReplayRestoresWithoutComposing(t *testing.T) {
 
 // reviewCleanerFake adds the optional ReviewCleaner surface and records the
 // order Correct/RetryInfra and CleanReview ran in, so a test can prove the
-// clean happens strictly AFTER the attempt settled.
+// clean happens strictly AFTER the attempt settled. It also reads the journal
+// off disk at the moment CleanReview is invoked and records whether the call's
+// settle line was already durable there: the ordering that matters is the
+// one on disk, so a CleanReview moved before appendSettle fails this check
+// even when the in-memory event order still looks right.
 type reviewCleanerFake struct {
 	fakeExec
 	mu       sync.Mutex
 	events   []string
 	cleanErr error
+	// runDir is the journal this spy inspects; settleDurable holds one entry
+	// per CleanReview call naming whether that call's settle line was on disk.
+	runDir        string
+	settleDurable []bool
+	// settleSeen holds, per CleanReview call, the journaled settle run ref
+	// the call was for, so a test can name the line it looked for.
+	settleRunRefs []string
 }
 
 func (f *reviewCleanerFake) CleanReview(_ context.Context, runRef string) error {
 	f.mu.Lock()
 	f.events = append(f.events, "clean:"+runRef)
+	f.settleRunRefs = append(f.settleRunRefs, runRef)
+	runDir := f.runDir
+	f.mu.Unlock()
+	var durable bool
+	if runDir != "" {
+		if data, err := os.ReadFile(journalPath(runDir)); err == nil {
+			durable = journalHasSettleFor(data, runRef)
+		}
+	}
+	f.mu.Lock()
+	f.settleDurable = append(f.settleDurable, durable)
 	err := f.cleanErr
 	f.mu.Unlock()
 	return err
+}
+
+// journalHasSettleFor reports whether the journal bytes hold a durable settle
+// line for the herder run ref.
+func journalHasSettleFor(data []byte, runRef string) bool {
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var sl settleLine
+		if json.Unmarshal([]byte(line), &sl) != nil {
+			continue
+		}
+		if sl.Type == "settle" && sl.RunRef == runRef {
+			return true
+		}
+	}
+	return false
+}
+
+// settledBeforeClean returns, per CleanReview call, whether the settle line was
+// already durable on disk when the clean was invoked.
+func (f *reviewCleanerFake) settledBeforeClean() []bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]bool(nil), f.settleDurable...)
 }
 
 func (f *reviewCleanerFake) Correct(_ context.Context, call Call, prev Outcome, problem string) (Outcome, error) {
@@ -337,11 +386,15 @@ func TestAgentBaseKeyAndCleanAfterSettle(t *testing.T) {
 	// (a) base= hashes into the key and CleanReview runs post-settle.
 	sc := newReviewCleanerFake()
 	cfg, _ := reviewBaseSetup(t, sc)
+	sc.runDir = cfg.RunDir
 	if _, err := runScript(t, cfg, baseReviewScript(`agent("review it", model="m", label="rv", base=c["commit"])`), ""); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	if got := sc.scope(); len(got) != 1 || got[0] != "clean:run-rv" {
 		t.Fatalf("cleaner events = %v, want [clean:run-rv]", got)
+	}
+	if got := sc.settledBeforeClean(); len(got) != 1 || !got[0] {
+		t.Errorf("journaled settle present when CleanReview ran = %v, want [true]: the settle line must be durable before the worktree is cleaned", got)
 	}
 	baseKey := sc.calls[len(sc.calls)-1].Key
 	plain := &composeFake{fakeDirect: fakeDirect{outcomes: map[string]DirectOutcome{}}}
@@ -361,6 +414,7 @@ func TestAgentBaseKeyAndCleanAfterSettle(t *testing.T) {
 	corr.invalidFor["rv"] = true
 	corr.correctText["rv"] = "Fixed.\n\n```json\n{\"x\": 1}\n```\n"
 	cfg2, _ := reviewBaseSetup(t, corr)
+	corr.runDir = cfg2.RunDir
 	schema := `{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}`
 	if _, err := runScript(t, cfg2, baseReviewScript(`agent("review it", model="m", label="rv", schema=`+schema+`, base=c["commit"])`), ""); err != nil {
 		t.Fatalf("corrective run: %v", err)
@@ -368,11 +422,15 @@ func TestAgentBaseKeyAndCleanAfterSettle(t *testing.T) {
 	if ev := corr.scope(); len(ev) < 2 || ev[0] != "correct" || ev[1] != "clean:run-rv" {
 		t.Errorf("events = %v, want Correct before CleanReview", ev)
 	}
+	if got := corr.settledBeforeClean(); len(got) != 1 || !got[0] {
+		t.Errorf("journaled settle present when CleanReview ran = %v, want [true]", got)
+	}
 
 	// (c) an infra retry runs BEFORE the clean too.
 	infra := newReviewCleanerFake()
 	infra.outcomeFor = map[string]Outcome{"rv": retryableFail("rv", 1, nil)}
 	cfg3, _ := reviewBaseSetup(t, infra)
+	infra.runDir = cfg3.RunDir
 	cfg3.MaxInfraRetries = 2
 	cfg3.CallDeadline = time.Hour
 	cfg3.InfraRetryBackoff = func(int, time.Duration) time.Duration { return 0 }
@@ -381,6 +439,9 @@ func TestAgentBaseKeyAndCleanAfterSettle(t *testing.T) {
 	}
 	if ev := infra.scope(); len(ev) < 2 || ev[0] != "retry" || ev[1] != "clean:run-rv" {
 		t.Errorf("events = %v, want RetryInfra before CleanReview", ev)
+	}
+	if got := infra.settledBeforeClean(); len(got) != 1 || !got[0] {
+		t.Errorf("journaled settle present when CleanReview ran = %v, want [true]", got)
 	}
 
 	// (d) a failed clean only warns: the settled call stays ok.
@@ -664,7 +725,10 @@ func TestComposeTreeRefusesStoppedRun(t *testing.T) {
 			!strings.Contains(err.Error(), "already stopping") {
 			t.Fatalf("composeAndReplay err = %v, want the post-Compose stop refusal", err)
 		}
-		packPath := ComposedPackPath(cfg.RunDir, composeKey("main/compose0", base, sources))
+		packPath, err := ComposedPackPath(cfg.RunDir, composeKey("main/compose0", base, sources))
+		if err != nil {
+			t.Fatalf("ComposedPackPath: %v", err)
+		}
 		if _, err := os.Stat(packPath); !os.IsNotExist(err) {
 			t.Errorf("pack %s exists (err %v) after a mid-compose stop", packPath, err)
 		}
@@ -701,6 +765,11 @@ func TestComposeTreeReplayRefusesTamperedSidecar(t *testing.T) {
 		{"mismatched source attempt", func(rec *ComposedTree) { rec.Sources[0].Attempt = 7 }, "sources[0].attempt"},
 		{"dropped source", func(rec *ComposedTree) { rec.Sources = rec.Sources[:1] }, "sources 1, want 2"},
 		{"mismatched path", func(rec *ComposedTree) { rec.Path = "main/compose9" }, "path"},
+		{"mismatched source worktree", func(rec *ComposedTree) { rec.Sources[0].Worktree = "/wt/other" }, "sources[0].worktree"},
+		{"mismatched source changed files", func(rec *ComposedTree) {
+			rec.Sources[0].ChangedFiles = []string{"a/other.go"}
+		}, "sources[0].changed_files"},
+		{"mismatched source checks", func(rec *ComposedTree) { rec.Sources[0].Checks = []string{"make other"} }, "sources[0].checks"},
 	}
 	for _, tc := range tamper {
 		t.Run(tc.name, func(t *testing.T) {
@@ -793,4 +862,182 @@ func TestJournalRefusesBadTimeBeforeWriting(t *testing.T) {
 	if _, ok := j.lookup("k2"); ok {
 		t.Error("index holds a key whose dispatch line was refused")
 	}
+}
+
+// TestCompositionKeyValidation (C6): a composition key names a packfile under
+// the run directory, so a record carrying a traversal (or any non-sha256 key)
+// is refused by ReadCompositions — the one door every reader goes through —
+// and ComposedPackPath refuses it again for a direct caller.
+func TestCompositionKeyValidation(t *testing.T) {
+	t.Parallel()
+
+	good := strings.Repeat("ab", 32)
+	if p, err := ComposedPackPath("/run", good); err != nil || p != filepath.Join("/run", "composed", good[:16]+".pack") {
+		t.Errorf("ComposedPackPath(good) = %q (err %v), want the composed pack path", p, err)
+	}
+	for _, key := range []string{
+		"../../other", "", "abc", strings.ToUpper(good), strings.Repeat("g", 64),
+		strings.Repeat("a", 63), strings.Repeat("a", 65), good + "/x", "../" + strings.Repeat("a", 61),
+	} {
+		if p, err := ComposedPackPath("/run", key); err == nil {
+			t.Errorf("ComposedPackPath(%q) = %q, want a refusal", key, p)
+		}
+	}
+
+	// A sidecar record whose key is a traversal fails closed at read time,
+	// before any path is derived from it.
+	runDir := t.TempDir()
+	rec := ComposedTree{
+		Key: "../../other", Path: "main/compose0", BaseSHA: strings.Repeat("1", 40),
+		CommitOID: strings.Repeat("2", 40), TreeOID: strings.Repeat("3", 40),
+	}
+	if err := writeCompositions(runDir, []ComposedTree{rec}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadCompositions(runDir); err == nil || !strings.Contains(err.Error(), "key") {
+		t.Errorf("ReadCompositions with a traversal key: err = %v, want a key refusal", err)
+	}
+	// Every other malformed OID is refused the same way.
+	for name, break_ := range map[string]func(*ComposedTree){
+		"commit oid": func(r *ComposedTree) { r.Key = good; r.CommitOID = "deadbeef" },
+		"tree oid":   func(r *ComposedTree) { r.Key = good; r.TreeOID = strings.Repeat("z", 40) },
+		"base sha":   func(r *ComposedTree) { r.Key = good; r.BaseSHA = "short" },
+	} {
+		bad := rec
+		break_(&bad)
+		if err := writeCompositions(runDir, []ComposedTree{bad}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadCompositions(runDir); err == nil {
+			t.Errorf("ReadCompositions with a malformed %s succeeded, want a refusal", name)
+		}
+	}
+	// An empty base_sha is still allowed: a composition record may carry none.
+	emptyBase := rec
+	emptyBase.Key, emptyBase.BaseSHA = good, ""
+	if err := writeCompositions(runDir, []ComposedTree{emptyBase}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadCompositions(runDir); err != nil {
+		t.Errorf("ReadCompositions with an empty base_sha: %v, want it allowed", err)
+	}
+}
+
+// TestComposeTreeRefusesSymlinkedComposedDir (C6): a symlink planted at
+// <runDir>/composed must be refused before any pack is written, so a
+// compose_tree() run can never write composed content outside the run
+// directory — and the symlink's target stays untouched.
+func TestComposeTreeRefusesSymlinkedComposedDir(t *testing.T) {
+	t.Parallel()
+
+	fake := newComposeFake(t)
+	cfg := composeConfig(t, fake, fakeResolver{})
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(cfg.RunDir, "composed")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	_, err := runScript(t, cfg, composeScript, "")
+	if err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("compose_tree err = %v, want a symlink refusal", err)
+	}
+	if n := fake.numComposes(); n != 1 {
+		t.Errorf("Compose calls = %d, want 1 (the git work precedes the pack write)", n)
+	}
+	ents, rerr := os.ReadDir(outside)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if len(ents) != 0 {
+		t.Errorf("symlinked composed dir received %d entries (%v), want none", len(ents), ents)
+	}
+	if _, err := os.Stat(compositionsPath(cfg.RunDir)); !os.IsNotExist(err) {
+		t.Errorf("compositions.json exists (err %v) after a refused composition", err)
+	}
+}
+
+// TestBasePinnedReviewProjectsBaseSHA (C7): a base-pinned review's dispatch
+// line journals the composed commit it ran in, and the read-only CallState
+// projects it — so `drover logs --diff` and the web diff view diff that
+// review's worktree against C instead of the run's pinned HEAD. An ordinary
+// review's dispatch line still carries no base_sha at all.
+func TestBasePinnedReviewProjectsBaseSHA(t *testing.T) {
+	t.Parallel()
+
+	sc := newReviewCleanerFake()
+	cfg, composed := reviewBaseSetup(t, sc)
+	if _, err := runScript(t, cfg, baseReviewScript(`agent("review it", model="m", label="rv", base=c["commit"])`), ""); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	states, err := ReadState(cfg.RunDir)
+	if err != nil {
+		t.Fatalf("ReadState: %v", err)
+	}
+	var review *CallState
+	for i, cs := range states {
+		if cs.Kind == CallKindReview {
+			review = &states[i]
+		}
+	}
+	if review == nil {
+		t.Fatalf("states = %+v, want the one review call", states)
+	}
+	if review.BaseSHA != composed {
+		t.Errorf("base-pinned review CallState.BaseSHA = %q, want the composed commit %s", review.BaseSHA, composed)
+	}
+	if review.Direct != nil {
+		t.Errorf("review CallState.Direct = %+v, want nil (a review carries no direct spec)", review.Direct)
+	}
+
+	// The journaled dispatch line names it too, at the line's top level; an
+	// ordinary review's dispatch line still carries no base_sha at all.
+	if got := dispatchBaseSHA(t, cfg.RunDir, "main/agent0"); got != composed {
+		t.Errorf("journaled review dispatch base_sha = %q, want the composed commit %s", got, composed)
+	}
+	plain := newReviewCleanerFake()
+	cfgPlain, _ := reviewBaseSetup(t, plain)
+	if _, err := runScript(t, cfgPlain, `def main():
+    return agent("review it", model="m", label="rv")
+`, ""); err != nil {
+		t.Fatalf("plain run: %v", err)
+	}
+	if got := dispatchBaseSHA(t, cfgPlain.RunDir, "main/agent0"); got != "" {
+		t.Errorf("an ordinary review's dispatch line gained base_sha %q, want it absent", got)
+	}
+	plainStates, err := ReadState(cfgPlain.RunDir)
+	if err != nil {
+		t.Fatalf("ReadState: %v", err)
+	}
+	for _, cs := range plainStates {
+		if cs.BaseSHA != "" {
+			t.Errorf("ordinary review CallState.BaseSHA = %q, want empty", cs.BaseSHA)
+		}
+	}
+}
+
+// dispatchBaseSHA returns the top-level base_sha a call path's dispatch line
+// carries in the run's journal, "" when the line names none. Reading the line
+// as raw JSON keeps a nested direct.base_sha from being mistaken for it.
+func dispatchBaseSHA(t *testing.T, runDir, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(journalPath(runDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var d struct {
+			Type    string `json:"type"`
+			Path    string `json:"path"`
+			BaseSHA string `json:"base_sha"`
+		}
+		if json.Unmarshal([]byte(line), &d) != nil {
+			continue
+		}
+		if d.Type == "dispatch" && d.Path == path {
+			return d.BaseSHA
+		}
+	}
+	return ""
 }

@@ -390,13 +390,16 @@ type Config struct {
 	// baseSHA..commit packfile. cmd/drover wires it to internal/checkout so
 	// this package stays decoupled from the git layer.
 	Compose func(ctx context.Context, path, baseSHA string, sources []ComposeSource) (commitOID, treeOID string, pack []byte, err error)
-	// EnsureComposed restores commitOID into the repository object database
-	// from packPath when a `git gc --prune=now` took it, so a resumed
-	// compose_tree() replays the same commit without re-reading a worktree.
-	// treeOID is the tree the sidecar recorded for that commit: the git layer
-	// verifies the restored commit still hashes to it and fails closed on a
-	// mismatch, so a tampered sidecar can never authorize the commit.
-	EnsureComposed func(ctx context.Context, commitOID, treeOID, packPath string) error
+	// EnsureComposed makes sure rec's composed commit is in the repository
+	// object database and is exactly the commit rec records — dropping the run's
+	// packfile onto the object database when `git gc --prune=now` took the
+	// unreferenced composed commit, so a resumed compose_tree() replays the
+	// same commit without re-reading a worktree. It must verify the pack really
+	// carries rec.CommitOID and that the commit reproduces from rec's tree,
+	// base and message rather than trusting a commit that already resolves, so
+	// a hand-edited sidecar can never authorize a commit this run did not
+	// produce.
+	EnsureComposed func(ctx context.Context, rec ComposedTree, packPath string) error
 	// DisableComposition turns compose_tree() and the opt-in base= option off
 	// at runtime even when the script uses them. cmd/drover sets it for
 	// pre-v8 runs, whose metaVersion predates composition, so an indirect

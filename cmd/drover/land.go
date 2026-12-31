@@ -148,7 +148,7 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	// otherwise report false drift against the target, seed a --create-branch
 	// landing at a synthetic commit, and silently omit its source packets'
 	// changes. Fail closed before anything touches the repository.
-	if err := refuseComposedBase(runDir, sel); err != nil {
+	if err := refuseComposedBase(runDir, m, sel); err != nil {
 		return fail(stderr, 1, "%v", err)
 	}
 	var todo []landPacket

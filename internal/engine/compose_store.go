@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/Shaance/drover/internal/atomicfile"
 	"go.starlark.net/starlark"
@@ -82,8 +83,18 @@ func (r *runner) composeStop() error {
 // registration, so two concurrent compose_tree() calls cannot drop each
 // other's entry and a stop latched during the git work can never persist a
 // composition. The stop is re-checked BEFORE either write.
+//
+// The composed directory and the packfile are the only paths compose_tree()
+// writes, and the pack holds composed content a git layer later trusts: a
+// pre-existing symlink at either is refused, and the resolved directory must
+// still be <realRunDir>/composed, so a link planted inside the run directory
+// can never redirect the write outside it.
 func (r *runner) persistComposition(rec ComposedTree, pack []byte) error {
-	packPath := ComposedPackPath(r.cfg.RunDir, rec.Key)
+	packPath, err := ComposedPackPath(r.cfg.RunDir, rec.Key)
+	if err != nil {
+		return err
+	}
+	composedDir := filepath.Join(r.cfg.RunDir, "composed")
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := r.ctx.Err(); err != nil {
@@ -92,8 +103,13 @@ func (r *runner) persistComposition(rec ComposedTree, pack []byte) error {
 	if r.stopped {
 		return stoppedError{"workflow already stopping"}
 	}
-	if err := os.MkdirAll(filepath.Dir(packPath), 0o700); err != nil {
-		return fmt.Errorf("composed dir: %w", err)
+	if err := checkComposedDir(r.cfg.RunDir, composedDir); err != nil {
+		return err
+	}
+	if fi, err := os.Lstat(packPath); err == nil && (fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular()) {
+		return fmt.Errorf("composed pack %s is not a regular file (%s); refusing to overwrite it", packPath, fi.Mode())
+	} else if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("composed pack %s: %w", packPath, err)
 	}
 	if err := atomicfile.Write(packPath, pack, 0o600); err != nil {
 		return fmt.Errorf("writing pack: %w", err)
@@ -109,18 +125,55 @@ func (r *runner) persistComposition(rec ComposedTree, pack []byte) error {
 	return nil
 }
 
+// checkComposedDir prepares <runDir>/composed for a pack write: an existing
+// entry must be a real directory (never a symlink), a missing one is created,
+// and the resolved directory must be <realRunDir>/composed, so the packfile
+// this run is about to write and later trust cannot land outside the run
+// directory. The run directory is resolved too, so a symlinked state directory
+// (a legitimate layout) still validates.
+func checkComposedDir(runDir, composedDir string) error {
+	if fi, err := os.Lstat(composedDir); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("composed dir %s is a symlink; refusing to write compositions outside the run directory", composedDir)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("composed dir %s is not a directory (%s); refusing", composedDir, fi.Mode())
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("composed dir %s: %w", composedDir, err)
+	} else if err := os.Mkdir(composedDir, 0o700); err != nil {
+		return fmt.Errorf("composed dir: %w", err)
+	}
+	realRun, err := filepath.EvalSymlinks(runDir)
+	if err != nil {
+		return fmt.Errorf("composed dir: resolving run directory %s: %w", runDir, err)
+	}
+	realComposed, err := filepath.EvalSymlinks(composedDir)
+	if err != nil {
+		return fmt.Errorf("composed dir: %w", err)
+	}
+	if want := filepath.Join(realRun, "composed"); realComposed != want {
+		return fmt.Errorf("composed dir resolves to %s, want %s; refusing to write compositions outside the run directory", realComposed, want)
+	}
+	return nil
+}
+
 // ensureComposed makes sure the sidecar record's commit exists in the
 // repository object database, restoring it from the run's own pack when it
 // does not: a `git gc --prune=now` after the packet worktrees were cleaned
 // takes the unreferenced composed commit, and the replay must still return
-// the exact same commit without re-reading any worktree. The record's tree is
-// passed along so the git layer can verify the restored commit still hashes
-// to the tree the sidecar recorded.
+// the exact same commit without re-reading any worktree. The whole record is
+// passed along so the git layer can verify the pack really carries the commit
+// and that the commit reproduces from the recorded tree, base and message.
 func (r *runner) ensureComposed(rec ComposedTree) error {
 	if r.cfg.EnsureComposed == nil {
 		return fmt.Errorf("no EnsureComposed configured (engine Config.EnsureComposed)")
 	}
-	if err := r.cfg.EnsureComposed(r.ctx, rec.CommitOID, rec.TreeOID, ComposedPackPath(r.cfg.RunDir, rec.Key)); err != nil {
+	packPath, err := ComposedPackPath(r.cfg.RunDir, rec.Key)
+	if err != nil {
+		return err
+	}
+	if err := r.cfg.EnsureComposed(r.ctx, rec, packPath); err != nil {
 		return err
 	}
 	r.mu.Lock()
@@ -166,6 +219,16 @@ func validateComposition(rec ComposedTree, path, rootBase string, sources []Comp
 			return bad("sources[%d].base_sha %q, want %q", i, got.BaseSHA, want.BaseSHA)
 		case got.TreeOID != want.TreeOID:
 			return bad("sources[%d].tree_oid %q, want %q", i, got.TreeOID, want.TreeOID)
+		// The worktree and the derived path/check lists are what the git
+		// layer and the landing guard act on, so a replayed record must
+		// carry exactly today's values: a sidecar naming another worktree
+		// would point a tampered record at content this run never composed.
+		case got.Worktree != want.Worktree:
+			return bad("sources[%d].worktree %q, want %q", i, got.Worktree, want.Worktree)
+		case !slices.Equal(got.ChangedFiles, want.ChangedFiles):
+			return bad("sources[%d].changed_files %v, want %v", i, got.ChangedFiles, want.ChangedFiles)
+		case !slices.Equal(got.Checks, want.Checks):
+			return bad("sources[%d].checks %v, want %v", i, got.Checks, want.Checks)
 		}
 	}
 	return nil
