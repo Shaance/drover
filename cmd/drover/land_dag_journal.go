@@ -26,8 +26,11 @@ func validateCompositionRecord(rec engine.ComposedTree) error {
 // journalSource validates one sidecar source against the journaled call it
 // claims to be and projects it from that CallState, so the checks and changed
 // files a landing acts on are the ones the run actually recorded. Every field a
-// landing reads is compared: a source the journal does not support is a
-// tampered record, not a composition.
+// landing reads is compared — including the call KEY, the settle status and the
+// verify receipt, so a same-tree sibling cannot be substituted for the call the
+// composition actually named, and a failed or unverified call can never pose as
+// a covered source. A source the journal does not support is a tampered record,
+// not a composition.
 func (d *composeDAG) journalSource(rec engine.ComposedTree, i int, src engine.ComposeSource) (coveredSource, error) {
 	bad := func(format string, args ...any) (coveredSource, error) {
 		return coveredSource{}, fmt.Errorf("land: compositions.json record %s: sources[%d] "+format+"; refusing",
@@ -37,17 +40,32 @@ func (d *composeDAG) journalSource(rec engine.ComposedTree, i int, src engine.Co
 	if !ok {
 		return bad("names herder run %q which no journaled direct call produced", src.HerderRunID)
 	}
+	// The run's own base: the base a source with no journaled base of its own
+	// was cut from, so the cross-check compares like with like on a legacy journal.
+	runBase := ""
+	if d.m != nil {
+		runBase = d.m.baseSHA()
+	}
 	switch {
+	case cs.Key != src.CallKey:
+		return bad("names call key %s, but herder run %q was produced by %s", shortSHA(src.CallKey), src.HerderRunID, shortSHA(cs.Key))
+	case cs.Status != engine.StatusOK:
+		return bad("names herder run %q which settled %q, want %q", src.HerderRunID, cs.Status, engine.StatusOK)
+	case cs.Verify == nil || cs.Verify.Verdict != "pass" || !cs.Verify.ScopeOK || cs.Verify.TreeOID == "":
+		return bad("names herder run %q whose verify receipt is not a passing in-scope tree (tree %s)",
+			src.HerderRunID, shortSHA(verifyTreeOf(cs)))
+	case cs.Verify.TreeOID != src.TreeOID:
+		return bad("names verified tree %s, but herder run %q verified %s", shortSHA(src.TreeOID), src.HerderRunID, shortSHA(verifyTreeOf(cs)))
+	case src.BaseSHA != rec.BaseSHA:
+		return bad("names base %s, but record %s was composed on base %s", shortSHA(src.BaseSHA), shortSHA(rec.CommitOID), shortSHA(rec.BaseSHA))
+	case callBaseSHA(cs, runBase) != src.BaseSHA:
+		return bad("names base %s, but herder run %q was cut from %s", shortSHA(src.BaseSHA), src.HerderRunID, shortSHA(callBaseSHA(cs, runBase)))
 	case cs.Path != src.CallPath:
 		return bad("names call path %q, but herder run %q was %s", src.CallPath, src.HerderRunID, cs.Path)
 	case cs.Attempt != src.Attempt:
 		return bad("names attempt %d, but herder run %q settled attempt %d", src.Attempt, src.HerderRunID, cs.Attempt)
 	case cs.Worktree != src.Worktree:
 		return bad("names worktree %q, but herder run %q used %q", src.Worktree, src.HerderRunID, cs.Worktree)
-	case callBaseSHA(cs, "") != src.BaseSHA:
-		return bad("names base %s, but herder run %q was cut from %s", shortSHA(src.BaseSHA), src.HerderRunID, shortSHA(callBaseSHA(cs, "")))
-	case cs.Verify == nil || cs.Verify.TreeOID != src.TreeOID:
-		return bad("names verified tree %s, but herder run %q verified %s", shortSHA(src.TreeOID), src.HerderRunID, shortSHA(verifyTreeOf(cs)))
 	case !slices.Equal(journalChecks(cs), src.Checks):
 		return bad("names checks %v, but herder run %q ran %v", src.Checks, src.HerderRunID, journalChecks(cs))
 	case !slices.Equal(journalFiles(cs), src.ChangedFiles):

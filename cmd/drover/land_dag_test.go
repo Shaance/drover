@@ -128,6 +128,41 @@ func readMarkerLog(t *testing.T, e *cliEnv) []string {
 	return out
 }
 
+// appendSyntheticPacket appends one more settled direct packet to a finished
+// run's journal: a real detached worktree cut from base holding content in one
+// file, snapshotted so its receipt is content-bound. Its journal pair sits at a
+// path and label of its own, which is how a scenario plants a head the finished
+// run never produced (a pre-resume attempt) or a plain packet on the run base.
+// It returns the worktree path.
+func appendSyntheticPacket(t *testing.T, e *cliEnv, runDir, label, base, file, content string) string {
+	t.Helper()
+	wt := filepath.Join(t.TempDir(), "wt-"+label)
+	git(t, e.repo, "worktree", "add", "--detach", wt, base)
+	writeFile(t, filepath.Join(wt, file), content)
+	files, err := checkout.LandChangedFiles(context.Background(), wt, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, _, err := checkout.Snapshot(context.Background(), checkout.LandPacket{
+		ID: label, Worktree: wt, BaseSHA: base, ChangedFiles: files})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := "2026-01-01T00:00:00Z"
+	key, path := label+"-key", "main/implement-"+label
+	payload, err := json.Marshal(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Join([]string{
+		`{"type":"dispatch","time":"` + now + `","key":"` + key + `","path":"` + path + `","attempt":1,"label":"` + label + `","phase":"implement","kind":"direct","direct":{"base_sha":"` + base + `","paths":["` + file + `"],"checks":["true"]}}`,
+		`{"type":"settle","time":"` + now + `","key":"` + key + `","path":"` + path + `","attempt":1,"status":"ok","run_ref":"` + label + `-run","worktree":"` + wt + `","verify":{"verdict":"pass","scope_ok":true,"checks":[{"cmd":"true","exit_code":0,"passed":true}],"changed_files":` + string(payload) + `,"tree_oid":"` + tree + `"}}`,
+	}, "\n")
+	journal := mustRead(t, filepath.Join(runDir, "journal.jsonl"))
+	mustWrite(t, filepath.Join(runDir, "journal.jsonl"), append(append(journal, []byte(lines)...), '\n'))
+	return wt
+}
+
 // TestLandIntegratedShipEndToEnd (PR D2b-2): an integrated ship run with one
 // fix round lands WHOLE — the composed tree's every packet change, the fix
 // applied on top — re-runs the union of every packet's checks in combinedVerify,
@@ -183,7 +218,24 @@ func TestLandIntegratedShipEndToEnd(t *testing.T) {
 			t.Errorf("landed.json %+v missing %s", readLandedFile(t, e, runID), want)
 		}
 	}
-	// --clean cleaned the packet worktrees through the real herder stub.
+	// --clean cleaned every worktree the landing carried: the selected fix and
+	// the covered sources of its composed chain, proven by the herder clean
+	// invocations the stub logged (not by the summary line alone).
+	cleaned := map[string]bool{}
+	for _, ent := range herdertest.ReadLog(t, e.herderDir) {
+		if ent.Command() == "clean" && len(ent.Argv) > 0 {
+			cleaned[ent.Argv[len(ent.Argv)-1]] = true
+		}
+	}
+	wantCleaned := map[string]bool{}
+	for _, r := range readLandedFile(t, e, runID) {
+		wantCleaned[r.HerderRunID] = true
+	}
+	for ref := range wantCleaned {
+		if !cleaned[ref] {
+			t.Errorf("herder clean ran for %v, want every landed run %v to be cleaned", cleaned, wantCleaned)
+		}
+	}
 	if !strings.Contains(stdout, "cleaned:") {
 		t.Errorf("land stdout missing a cleaned line:\n%s", stdout)
 	}
@@ -332,9 +384,10 @@ func TestLandMultiFixSameComposedBase(t *testing.T) {
 		t.Fatalf("land --json stdout %q: %v", stdout, err)
 	}
 	// Both packets land under ONE commit: a group sharing one composed base
-	// lands as a single landing commit, not one per packet.
-	if len(plan.Commits) != 1 {
-		t.Errorf("commits = %v, want one commit for the composed group", plan.Commits)
+	// lands as a single landing commit, not one per packet. commits stays
+	// 1:1 positional with packets, so both entries name that one commit.
+	if len(plan.Commits) != 2 || plan.Commits[0] != plan.Commits[1] {
+		t.Errorf("commits = %v, want the same landing commit once per packet", plan.Commits)
 	}
 	if subject := git(t, e.repo, "log", "--format=%s", "-1"); !strings.Contains(subject, "composed 2 packets") {
 		t.Errorf("group commit subject = %q, want the composed-group message", subject)
@@ -343,6 +396,13 @@ func TestLandMultiFixSameComposedBase(t *testing.T) {
 	for _, want := range []string{"a/one.txt", "b/two.txt"} {
 		if !strings.Contains(tree, want) {
 			t.Errorf("landed tree missing %s:\n%s", want, tree)
+		}
+	}
+	// BOTH fixes recomposed into the one landing commit: a fix round that lost
+	// either side would leave that file at its pre-fix content.
+	for rel, want := range map[string]string{"a/one.txt": "a-fixed\n", "b/two.txt": "b-fixed\n"} {
+		if data, _ := os.ReadFile(filepath.Join(e.repo, rel)); string(data) != want {
+			t.Errorf("%s = %q, want the recomposed fix content %q", rel, data, want)
 		}
 	}
 	// Both fix packets and both originals are recorded landed.
@@ -511,8 +571,20 @@ func TestLandComposedBaseTamperedSidecarFailsClosed(t *testing.T) {
 		t.Parallel()
 		e := newCLIEnv(t, herdertest.Scenario{})
 		runID, runDir := integratedShipRun(t, e, "fix-p2", "p2", false)
-		// Rename a source's herder run ID, which the composition key hashes: the
-		// record's key no longer reproduces from its own fields.
+		// Swap a source's call KEY, which is what the composition key hashes: the
+		// record's own key no longer reproduces from its own fields, so the
+		// self-identity check refuses it before any journal lookup.
+		rewriteSidecar(t, runDir, func(recs []engine.ComposedTree) []engine.ComposedTree {
+			recs[0].Sources[0].CallKey = strings.Repeat("b", 64)
+			return recs
+		})
+		refuse(t, e, runID, "does not reproduce from its path, base and sources")
+	})
+
+	t.Run("source names an unknown herder run", func(t *testing.T) {
+		t.Parallel()
+		e := newCLIEnv(t, herdertest.Scenario{})
+		runID, runDir := integratedShipRun(t, e, "fix-p2", "p2", false)
 		rewriteSidecar(t, runDir, func(recs []engine.ComposedTree) []engine.ComposedTree {
 			recs[0].Sources[0].HerderRunID = "someone-elses-run"
 			return recs
@@ -635,4 +707,446 @@ func readIndexBytesT(t *testing.T, repo string) string {
 		t.Fatalf("reading .git/index: %v", err)
 	}
 	return string(data)
+}
+
+// TestResolveLandBaseFallsBackToRootBase (C1/C11): with a selection whose
+// packets' ROOT bases are incomparable and an --into branch that already
+// exists, resolveLandBase falls back to the first packet's root base — the real
+// repository commit at the bottom of its composition chain — never its
+// synthetic composed base, which no target holds.
+func TestResolveLandBaseFallsBackToRootBase(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	root := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
+	// An orphan commit is incomparable with `root`, so neither is an ancestor
+	// of the other and the shared-base preference cannot fire.
+	git(t, e.repo, "checkout", "-q", "--orphan", "other")
+	writeFile(t, filepath.Join(e.repo, "other.txt"), "other\n")
+	git(t, e.repo, "add", "other.txt")
+	git(t, e.repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-q", "-m", "orphan")
+	other := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
+	git(t, e.repo, "checkout", "-q", "master")
+	// A composed base is a real commit the target never holds: it must never be
+	// the base a landing reports or seeds a branch at.
+	writeFile(t, filepath.Join(e.repo, "composed.txt"), "composed\n")
+	git(t, e.repo, "add", "composed.txt")
+	git(t, e.repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-q", "-m", "composed")
+	composed := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
+	git(t, e.repo, "checkout", "-q", "master")
+	git(t, e.repo, "reset", "-q", "--hard", root)
+
+	todo := []landPacket{
+		{id: "fix-p1", baseSHA: composed, rootBase: root},
+		{id: "p2", baseSHA: other, rootBase: other},
+	}
+	got, err := resolveLandBase(context.Background(), e.repo, todo, "master", true)
+	if err != nil {
+		t.Fatalf("resolveLandBase: %v", err)
+	}
+	if got != root {
+		t.Errorf("resolved base = %q, want the root base %q (not the synthetic composed base %q)", got, root, composed)
+	}
+}
+
+// TestComposeDAGJournalSourceCrossCheck (C5/C17): every field a landing acts on
+// is re-derived from the journaled call, so a sidecar source that names another
+// call's key, a failed call, an unverified receipt, or a base the record does
+// not carry refuses the composition instead of landing a forged one.
+func TestComposeDAGJournalSourceCrossCheck(t *testing.T) {
+	t.Parallel()
+
+	const (
+		callKey  = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		otherKey = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		treeOID  = "1111111111111111111111111111111111111111"
+		baseSHA  = "2222222222222222222222222222222222222222"
+		otherSHA = "3333333333333333333333333333333333333333"
+	)
+	callState := func() engine.CallState {
+		return engine.CallState{Key: callKey, Path: "main/implement0", Label: "p1", Attempt: 1,
+			Status: engine.StatusOK, RunRef: "run-a", Worktree: "/wt/a",
+			Verify: &engine.VerifyReceipt{Verdict: "pass", ScopeOK: true, TreeOID: treeOID,
+				ChangedFiles: []string{"a.txt"}, Checks: []engine.CheckResult{{Cmd: "true"}}},
+			Direct: &engine.DirectSpecJSON{BaseSHA: baseSHA}}
+	}
+	record := func(base string) engine.ComposedTree {
+		return engine.ComposedTree{Path: "main/compose0", BaseSHA: base,
+			CommitOID: otherSHA, TreeOID: otherSHA}
+	}
+	source := func(base string) engine.ComposeSource {
+		return engine.ComposeSource{CallPath: "main/implement0", CallKey: callKey, Attempt: 1,
+			HerderRunID: "run-a", BaseSHA: base, Worktree: "/wt/a", TreeOID: treeOID,
+			ChangedFiles: []string{"a.txt"}, Checks: []string{"true"}}
+	}
+	// The untampered triple resolves: the record, the call and the source agree
+	// on every field the landing reads.
+	dag := &composeDAG{byRun: map[string]engine.CallState{"run-a": callState()}}
+	if _, err := dag.journalSource(record(baseSHA), 0, source(baseSHA)); err != nil {
+		t.Fatalf("journalSource refused the agreeing source: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		tamper func(*engine.CallState, *engine.ComposedTree, *engine.ComposeSource)
+		want   string
+	}{
+		{"substituted call key", func(_ *engine.CallState, _ *engine.ComposedTree, s *engine.ComposeSource) {
+			s.CallKey = otherKey
+		}, "names call key"},
+		{"failed call", func(cs *engine.CallState, _ *engine.ComposedTree, _ *engine.ComposeSource) {
+			cs.Status = engine.StatusFailed
+		}, `want "ok"`},
+		{"unverified call", func(cs *engine.CallState, _ *engine.ComposedTree, _ *engine.ComposeSource) {
+			cs.Verify = nil
+		}, "not a passing in-scope tree"},
+		{"out of scope verdict", func(cs *engine.CallState, _ *engine.ComposedTree, _ *engine.ComposeSource) {
+			cs.Verify.ScopeOK = false
+		}, "not a passing in-scope tree"},
+		{"base outside the record", func(_ *engine.CallState, _ *engine.ComposedTree, s *engine.ComposeSource) {
+			s.BaseSHA = otherSHA
+		}, "was composed on base"},
+		{"call cut from another base", func(cs *engine.CallState, _ *engine.ComposedTree, _ *engine.ComposeSource) {
+			cs.Direct.BaseSHA = otherSHA
+			cs.Verify.ChangedFiles = []string{"a.txt"}
+		}, "was cut from"},
+		{"substituted call path", func(_ *engine.CallState, _ *engine.ComposedTree, s *engine.ComposeSource) {
+			s.CallPath = "main/implement9"
+		}, "names call path"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cs, src := callState(), source(baseSHA)
+			rec := record(baseSHA)
+			tc.tamper(&cs, &rec, &src)
+			d := &composeDAG{byRun: map[string]engine.CallState{"run-a": cs}}
+			_, err := d.journalSource(rec, 0, src)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("journalSource err = %v, want it to contain %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// TestLandIntegratedShipWithoutVerdictFailsClosed (C2/C9/C14): an integrated
+// ship run whose authoritative result.json is gone (or whose meta.json never
+// reached "ok") must refuse auto-land even though a composed-base fix head
+// would otherwise be landable and would supersede its sources. Without the
+// verdict there is no record of which packets the batch cleared, so the
+// landing passes no gate at all rather than landing on journal evidence alone.
+func TestLandIntegratedShipWithoutVerdictFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		// spoil makes the run's verdict unavailable.
+		spoil func(t *testing.T, runDir string)
+	}{
+		{"missing result.json", func(t *testing.T, runDir string) {
+			if err := os.Remove(filepath.Join(runDir, "result.json")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"non-ok meta status", func(t *testing.T, runDir string) {
+			m, err := readMeta(runDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.Status = "running"
+			if err := writeMeta(runDir, m); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			e := newCLIEnv(t, herdertest.Scenario{})
+			runID, runDir := integratedShipRun(t, e, "fix-p2", "p2", false)
+			tc.spoil(t, runDir)
+			head := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
+			_, stderr, code := e.run("land", runID, "--commit")
+			if code == 0 {
+				t.Fatal("land auto-landed a composed ship batch with no usable review verdict")
+			}
+			if !strings.Contains(stderr, "ship review results are unavailable; pass --packet explicitly to land") {
+				t.Errorf("land stderr = %q, want the unavailable-review-results refusal", stderr)
+			}
+			if got := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD")); got != head {
+				t.Errorf("refused land moved HEAD from %s to %s", head, got)
+			}
+			if recs := readLandedFile(t, e, runID); len(recs) != 0 {
+				t.Errorf("refused land recorded %d landed packet(s), want none", len(recs))
+			}
+		})
+	}
+}
+
+// integratedShipRunWithFailedSibling drives a real ship.star integrated run
+// whose THIRD packet's implement settles failed while the other two pass and
+// the integrated review is clean: ship.star excludes the failed packet from the
+// composition, so the composed batch holds only p1 and p2.
+func integratedShipRunWithFailedSibling(t *testing.T) (*cliEnv, string, string) {
+	t.Helper()
+	changedA, changedB := []string{"a/one.txt"}, []string{"b/two.txt"}
+	sc := herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "dispatch", Match: map[string]string{"executor": "vibe"}, Limit: 1,
+			CreateRun: true, SetState: "finished", ChangedFiles: &changedA,
+			WorktreeEdits: []herdertest.FileEdit{{Path: "a/one.txt", Content: "a\n"}}},
+		{Cmd: "dispatch", Match: map[string]string{"executor": "codex"}, Limit: 1,
+			CreateRun: true, SetState: "finished", ChangedFiles: &changedB,
+			WorktreeEdits: []herdertest.FileEdit{{Path: "b/two.txt", Content: "b\n"}}},
+		// p3's implement dispatches first among the claude rules and settles
+		// failed, so ship.star records it implement_failed and excludes it.
+		{Cmd: "dispatch", Match: map[string]string{"executor": "claude"}, Limit: 1,
+			CreateRun: true, SetState: "failed"},
+		{Cmd: "dispatch", Match: map[string]string{"executor": "claude"},
+			CreateRun: true, SetState: "finished", SetReport: approveJSON()},
+	}}
+	e := newCLIEnv(t, sc)
+	args := map[string]any{
+		"packets": []map[string]any{
+			{"id": "p1", "prompt": "A.", "model": "pm", "paths": []string{"a"}, "checks": []string{"true"}},
+			{"id": "p2", "prompt": "B.", "model": "qm", "paths": []string{"b"}, "checks": []string{"true"}},
+			{"id": "p3", "prompt": "C.", "model": "sm", "paths": []string{"c"}, "checks": []string{"true"}},
+		},
+		"review": map[string]any{
+			"scope":   "integrated",
+			"members": []map[string]any{{"model": "ra"}, {"model": "rb"}},
+		},
+	}
+	data, err := json.Marshal(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	argsPath := filepath.Join(t.TempDir(), "args.json")
+	mustWrite(t, argsPath, data)
+	_, stderr, code := e.run("run", "ship", "--repo", e.repo, "--args", argsPath,
+		"--route", "pm=vibe:v1", "--route", "qm=codex:c1", "--route", "sm=claude:s1",
+		"--route", "ra=claude:a1", "--route", "rb=claude:b1")
+	if code == 0 {
+		t.Fatalf("ship run exit 0, want exit 3 for the implement_failed packet\n%s", stderr)
+	}
+	runID := runIDFrom(t, stderr)
+	return e, runID, runDirPath(e.stateDir, runID)
+}
+
+// approveJSON is the schema-valid integrated review reply with no findings.
+func approveJSON() string {
+	return "Review.\n\n```json\n" + `{"verdict":"approve","findings":[]}` + "\n```\n"
+}
+
+// TestLandIntegratedShipLandsReadySiblingsWithFailedPacket (C2/C12): a packet
+// whose implement settled failed never joined the composed batch (ship.star
+// excludes it, and its call is unlandable anyway), so it must not block the
+// ready siblings from auto-landing. Landing the ready batch leaves the failed
+// packet out of landed.json.
+func TestLandIntegratedShipLandsReadySiblingsWithFailedPacket(t *testing.T) {
+	t.Parallel()
+
+	e, runID, runDir := integratedShipRunWithFailedSibling(t)
+	var result struct {
+		Ready   []string `json:"ready"`
+		Blocked []string `json:"blocked"`
+	}
+	if err := json.Unmarshal(mustRead(t, filepath.Join(runDir, "result.json")), &result); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(result.Ready, ",") != "p1,p2" || strings.Join(result.Blocked, ",") != "p3" {
+		t.Fatalf("result ready %v blocked %v, want ready p1,p2 and blocked p3", result.Ready, result.Blocked)
+	}
+	if _, stderr, code := e.run("land", runID, "--commit"); code != 0 {
+		t.Fatalf("land exit %d, want the two ready siblings to auto-land\n%s", code, stderr)
+	}
+	tree := git(t, e.repo, "ls-tree", "-r", "--name-only", "HEAD")
+	for _, want := range []string{"a/one.txt", "b/two.txt"} {
+		if !strings.Contains(tree, want) {
+			t.Errorf("landed tree missing %s:\n%s", want, tree)
+		}
+	}
+	landed := map[string]bool{}
+	for _, r := range readLandedFile(t, e, runID) {
+		landed[r.PacketID] = true
+	}
+	for _, want := range []string{"p1", "p2"} {
+		if !landed[want] {
+			t.Errorf("landed.json %+v missing %s", readLandedFile(t, e, runID), want)
+		}
+	}
+	if landed["p3"] {
+		t.Errorf("landed.json %+v records the implement_failed packet p3", readLandedFile(t, e, runID))
+	}
+}
+
+// TestLandIntegratedShipIgnoresObsoleteFix (C15): on a resumed integrated ship
+// run, an earlier attempt's passing fix cut from the composed commit is still
+// in the journal and its composed base is still in compositions.json, but the
+// finished result.json names a DIFFERENT receipt as the packet's final receipt.
+// Auto-select must consider only the receipts the verdict names, so the
+// obsolete head is neither landed nor allowed to supersede the ready batch.
+func TestLandIntegratedShipIgnoresObsoleteFix(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	runID, runDir := integratedShipRun(t, e, "fix-p2", "p2", false)
+	recs, err := engine.ReadCompositions(runDir)
+	if err != nil || len(recs) < 2 {
+		t.Fatalf("ReadCompositions = %v (err %v), want the composed tree and its recomposition", recs, err)
+	}
+	// The pre-resume attempt's passing fix: cut from the composed commit, holding
+	// a change the finished verdict never cleared.
+	appendSyntheticPacket(t, e, runDir, "fix-p2-obsolete", recs[0].CommitOID, "b/two.txt", "b-obsolete\n")
+
+	if _, stderr, code := e.run("land", runID, "--commit"); code != 0 {
+		t.Fatalf("land exit %d, want the current ready receipts to auto-land\n%s", code, stderr)
+	}
+	// The current fix's content landed, never the obsolete attempt's.
+	if data, _ := os.ReadFile(filepath.Join(e.repo, "b", "two.txt")); string(data) != "b-fixed\n" {
+		t.Errorf("b/two.txt = %q, want the current fix's content", data)
+	}
+	landed := map[string]bool{}
+	for _, r := range readLandedFile(t, e, runID) {
+		landed[r.PacketID] = true
+	}
+	if landed["fix-p2-obsolete"] {
+		t.Errorf("landed.json %+v records the obsolete pre-resume fix", readLandedFile(t, e, runID))
+	}
+	for _, want := range []string{"p1", "p2", "fix-p2"} {
+		if !landed[want] {
+			t.Errorf("landed.json %+v missing %s", readLandedFile(t, e, runID), want)
+		}
+	}
+}
+
+// TestLandNonContiguousComposedGroup (C3/C10/C21): an explicit --packet order
+// that interleaves a plain packet between two fixes cut from the SAME composed
+// commit still lands as ONE composed group. Grouping them by composed base keeps
+// one landing commit and applies the shared composed base's sibling changes
+// once: a contiguous-only grouping would merge the same base onto the target
+// twice.
+func TestLandNonContiguousComposedGroup(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	// A screen-level finding attributed to "*" targets BOTH packets, so both
+	// fixes are cut from the same composed commit.
+	runID, runDir := integratedShipRun(t, e, "*", "*", false)
+	recs, err := engine.ReadCompositions(runDir)
+	if err != nil || len(recs) < 2 {
+		t.Fatalf("ReadCompositions = %v (err %v), want the composed tree and its recomposition", recs, err)
+	}
+	// A third, PLAIN packet on the run's own base: it makes the two fixes'
+	// composed group non-contiguous in the explicit order below.
+	appendSyntheticPacket(t, e, runDir, "plain", strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD")), "plain.txt", "plain\n")
+
+	// The explicit order interleaves: fix-p1 (composed base), plain (run base),
+	// fix-p2 (composed base).
+	stdout, stderr, code := e.run("land", runID, "--commit", "--json",
+		"--packet", "fix-p1", "--packet", "plain", "--packet", "fix-p2")
+	if code != 0 {
+		t.Fatalf("land exit %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	var plan struct {
+		Packets []string `json:"packets"`
+		Commits []string `json:"commits"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &plan); err != nil {
+		t.Fatalf("land --json stdout %q: %v", stdout, err)
+	}
+	if strings.Join(plan.Packets, ",") != "fix-p1,plain,fix-p2" {
+		t.Fatalf("packets = %v, want the interleaved order to be preserved", plan.Packets)
+	}
+	// The two fixes land under ONE composed group commit; the plain packet has
+	// its own, so the fixes' commits match each other and differ from plain's.
+	if plan.Commits[0] != plan.Commits[2] {
+		t.Errorf("commits = %v, want the two fixes on one composed group commit", plan.Commits)
+	}
+	if plan.Commits[1] == plan.Commits[0] {
+		t.Errorf("commits = %v, want the plain packet's own commit", plan.Commits)
+	}
+	treeNames := git(t, e.repo, "ls-tree", "-r", "--name-only", "HEAD")
+	for _, want := range []string{"a/one.txt", "b/two.txt", "plain.txt"} {
+		if !strings.Contains(treeNames, want) {
+			t.Errorf("landed tree missing %s:\n%s", want, treeNames)
+		}
+	}
+	if data, _ := os.ReadFile(filepath.Join(e.repo, "a", "one.txt")); string(data) != "a-fixed\n" {
+		t.Errorf("a/one.txt = %q, want fix-p1's content", data)
+	}
+	if data, _ := os.ReadFile(filepath.Join(e.repo, "b", "two.txt")); string(data) != "b-fixed\n" {
+		t.Errorf("b/two.txt = %q, want fix-p2's content", data)
+	}
+}
+
+// TestLandChainedCompositionMissingIntermediateRefuses (C16): a chained
+// composition H -> C1 -> C2 whose intermediate record C1 was deleted from
+// compositions.json would silently land C2's sources without C1's. The chain
+// walk stops at a commit that is not the run's own base, so the missing
+// intermediate record fails closed instead of composing from a partial chain.
+func TestLandChainedCompositionMissingIntermediateRefuses(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	changedA, changedB := []string{"a/one.txt"}, []string{"b/two.txt"}
+	changedD, changedE := []string{"later.txt"}, []string{"last.txt"}
+	e.scenario = herdertest.WriteScenario(t, t.TempDir(), herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "dispatch", Match: map[string]string{"executor": "vibe"}, Limit: 1,
+			CreateRun: true, SetState: "finished",
+			WorktreeEdits: []herdertest.FileEdit{{Path: "a/one.txt", Content: "a\n"}}},
+		{Cmd: "dispatch", Match: map[string]string{"executor": "codex"}, Limit: 1,
+			CreateRun: true, SetState: "finished",
+			WorktreeEdits: []herdertest.FileEdit{{Path: "b/two.txt", Content: "b\n"}}},
+		{Cmd: "dispatch", Match: map[string]string{"executor": "claude"}, Limit: 1,
+			CreateRun: true, SetState: "finished",
+			WorktreeEdits: []herdertest.FileEdit{{Path: "later.txt", Content: "downstream\n"}}},
+		{Cmd: "dispatch", Match: map[string]string{"executor": "vibe"},
+			CreateRun: true, SetState: "finished",
+			WorktreeEdits: []herdertest.FileEdit{{Path: "last.txt", Content: "last\n"}}},
+		{Cmd: "verify", Limit: 1, ChangedFiles: &changedA},
+		{Cmd: "verify", Limit: 1, ChangedFiles: &changedB},
+		{Cmd: "verify", Limit: 1, ChangedFiles: &changedD},
+		{Cmd: "verify", ChangedFiles: &changedE},
+	}})
+	script := e.writeScript("chained.star", `def main():
+    a = implement("add a", model="m1", paths=["a"], checks=["true"], label="p1")
+    b = implement("add b", model="m2", paths=["b"], checks=["true"], label="p2")
+    c1 = compose_tree([a, b])
+    d = implement("add later", model="m3", paths=["later.txt"], checks=["true"], label="p3", base=c1["commit"])
+    c2 = compose_tree([d])
+    e = implement("add last", model="m1", paths=["last.txt"], checks=["true"], label="p4", base=c2["commit"])
+    return {"c1": c1, "c2": c2, "e": e}
+`)
+	_, runStderr, code := e.run("run", script, "--repo", e.repo,
+		"--route", "m1=vibe:v1", "--route", "m2=codex:c1", "--route", "m3=claude:c3")
+	if code != 0 {
+		t.Fatalf("run exit %d\nstderr: %s", code, runStderr)
+	}
+	runID := runIDFrom(t, runStderr)
+	runDir := runDirPath(e.stateDir, runID)
+	recs, err := engine.ReadCompositions(runDir)
+	if err != nil || len(recs) != 2 {
+		t.Fatalf("ReadCompositions = %v (err %v), want the chained composition pair", recs, err)
+	}
+	// Keep only the outer record C2, whose base_sha names C1: p4's composed
+	// base is recorded but its chain's root is not the run's own base.
+	kept := []engine.ComposedTree{}
+	for _, rec := range recs {
+		if rec.BaseSHA == recs[0].BaseSHA {
+			continue
+		}
+		kept = append(kept, rec)
+	}
+	if len(kept) != 1 {
+		t.Skipf("composition records are not chained as expected: %+v", recs)
+	}
+	data, err := json.MarshalIndent(kept, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(runDir, "compositions.json"), append(data, '\n'))
+
+	_, stderr, code := e.run("land", runID, "--commit")
+	if code == 0 {
+		t.Fatal("land accepted a composition chain with its intermediate record deleted")
+	}
+	if !strings.Contains(stderr, "missing intermediate composition record") {
+		t.Errorf("land stderr = %q, want the missing-intermediate-record refusal", stderr)
+	}
 }

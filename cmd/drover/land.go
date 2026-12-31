@@ -286,7 +286,7 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	entries := landedEntries(todo, landed)
 	pendingPackets := make([]pendingPacket, len(entries))
 	for i, e := range entries {
-		pendingPackets[i] = pendingPacket{PacketID: e.packetID, CallPath: e.callPath, HerderRunID: e.runRef}
+		pendingPackets[i] = pendingPacket{PacketID: e.packetID, CallPath: e.callPath, HerderRunID: e.runRef, TreeOID: e.treeOID}
 	}
 	// A dirty-delta landing's delta is taken against the run's snapshot
 	// commit, not against HEAD, so OldOID records the tree the delta started
@@ -389,15 +389,10 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 // jsonOut is set. commits and cleaned are always lists, never null.
 func printLandResult(stdout io.Writer, runID, targetRef, targetHead, base, drift, mode string, runVerify, dryRun bool, todo []landPacket, perPacket, cleaned []string, jsonOut bool) int {
 	ids := make([]string, len(todo))
-	// packets lists the selected packet ids; commits is the deduplicated list
-	// of landing commits — a composed group of packets sharing one base lands
-	// under ONE commit, so repeating it per packet would misreport the history.
 	commits := []string{}
-	seenCommit := map[string]bool{}
 	for i, p := range todo {
 		ids[i] = p.id
-		if perPacket[i] != "" && !seenCommit[perPacket[i]] {
-			seenCommit[perPacket[i]] = true
+		if perPacket[i] != "" {
 			commits = append(commits, perPacket[i])
 		}
 	}

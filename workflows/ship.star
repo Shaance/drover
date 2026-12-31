@@ -7,7 +7,8 @@
 # (drover's checkout pin counts untracked files that are not ignored); reviews save as
 # <dir>/<packet>-<label>.md.
 # args: packets: non-empty [{id, prompt, model?, effort?, paths, checks (required), ignore_globs?}] with unique
-# ids and pairwise-disjoint paths; a flat single-packet one-liner may omit packets:
+# ids and pairwise-disjoint paths (the id "*" is reserved: it is a cross-packet finding attribution);
+# a flat single-packet one-liner may omit packets:
 # prompt (required), paths (required), checks (required), ignore_globs, model, effort, commit_message and id
 # (default "packet") are normalized into one packets entry before any dispatch, and flat keys never
 # mix with packets. default_model, default_effort: optional defaults for packets and
@@ -139,6 +140,7 @@ def _validate():
         pid = p.get("id")
         if not pid: fail("ship: every packet needs an id")
         check_name("ship", "packet id", pid)
+        if pid == "*": fail('ship: packet id "*" is reserved')
         if pid in seen: fail("ship: duplicate packet id " + pid)
         seen[pid] = True
         if not p.get("prompt"): fail("ship: packet " + pid + " needs a prompt")
@@ -415,9 +417,18 @@ def _integrated_recheck_prompt(packets, ok_indices, blocking, composed, recompos
         "Both are commits in this repository, so the exact delta the fix rounds introduced is: git diff " + composed["commit"] + " " + recomposed["commit"],
         "Fix round changed files: " + ", ".join(files),
         "Verify every blocking finding below is closed in the recomposed tree; answer approve only if every one is closed:"]
+    # A cross-packet ("*") finding is attached to every composed packet, so
+    # rendering it per packet would list the same finding once per batch member.
+    # Deduplicating the rendered line (which names the finding's own packet, not
+    # the packet being iterated) keeps one line per finding.
+    seen = {}
     for i in ok_indices:
         for f in blocking[i]:
-            lines.append("- [" + f["severity"] + "] packet " + packets[i]["id"] + " " + f["location"] + ": " + f["summary"])
+            line = "- [" + f["severity"] + "] packet " + f["packet"] + " " + f["location"] + ": " + f["summary"]
+            if line in seen:
+                continue
+            seen[line] = True
+            lines.append(line)
     lines += ["Also inspect the full enclosing function around each modified hunk for new regressions introduced by the fix.",
         "Do NOT re-audit untouched files. Do NOT re-run the full test suite: herder verify already passed on each fix and its receipt is attached; only <5s probes and targeted single-test repros are acceptable.",
         "This workflow owns packet readiness (ready/blocked) only; it never stamps PR merges."]
@@ -531,7 +542,7 @@ def _main_integrated(packets, members, review, mfr):
             block_reason = "implement_failed"
         elif not r1_ok:
             block_reason = "reviewer_failed"
-        elif all_fixes_ok:
+        elif len(blocking[i]) > 0 and all_fixes_ok:
             block_reason = "recheck_unresolved"
         elif len(blocking[i]) > 0:
             block_reason = "blocking_findings"

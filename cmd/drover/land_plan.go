@@ -22,6 +22,11 @@ type pendingPacket struct {
 	PacketID    string `json:"packet_id"`
 	CallPath    string `json:"call_path"`
 	HerderRunID string `json:"herder_run_id"`
+	// TreeOID is the content binding each packet was landed with, so a
+	// reconciled row of a COMPOSED landing keeps the tree the packet's own
+	// worktree was snapshotted to instead of the whole landing's composed tree.
+	// Additive: a legacy pending record decodes "".
+	TreeOID string `json:"tree_oid,omitempty"`
 }
 
 // landedRecord is one entry in <runDir>/landed.json. Status "pending" is a
@@ -171,7 +176,9 @@ func resolveLandBase(ctx context.Context, repo string, todo []landPacket, into s
 	}
 	// An existing target is checked per packet below against its fixed head, so
 	// any base is safe there; only a branch created here would inherit an
-	// arbitrary ordering-dependent parent.
+	// arbitrary ordering-dependent parent. The base reported is still the ROOT
+	// base: a composed base is a synthetic commit the target never holds, so
+	// reporting it would name a commit outside the target's history.
 	if into != "" && createBranch {
 		if _, exists, err := checkout.RefOID(ctx, repo, into); err != nil {
 			return "", err
@@ -179,7 +186,7 @@ func resolveLandBase(ctx context.Context, repo string, todo []landPacket, into s
 			return "", fmt.Errorf("mixed packets have incomparable bases; create branch %s explicitly before landing", into)
 		}
 	}
-	return todo[0].baseSHA, nil
+	return packetRootBase(todo[0]), nil
 }
 
 func packetID(cs engine.CallState) string {
@@ -309,12 +316,26 @@ func selectPackets(runDir, metaStatus, scriptName string, states []engine.CallSt
 		// inference alone: unrelated packets that merely share a "fix-"
 		// prefix keep the pairwise overlap refusal below.
 		ship := readShipResult(runDir)
+		shipRun := isShipRun(scriptName, ship, states)
+		// A ship run that composed its batch and has no usable authoritative
+		// verdict must not auto-land anything: without result.json there is no
+		// record of which packets the integrated batch cleared, and landing a
+		// composed-base head would also consume its sources.
+		if err := shipResultsGate(ship, shipRun, metaStatus, heads, dag, fallbackBase); err != nil {
+			return nil, err
+		}
+		// On an integrated ship run whose verdict IS authoritative, supersession
+		// and the candidate list consider only the receipts it names as a ready
+		// packet's final receipt: a resumed run's journal still holds an earlier
+		// attempt's passing head that the finished verdict never mentioned, and
+		// selecting it would land a superseded tree (and let it supersede the
+		// packet that actually cleared).
 		superseded, shipOrig, err := shipResultSupersession(ship, metaStatus, heads, doneCallPaths, doneLegacyLabels)
 		if err != nil {
 			return nil, err
 		}
 		origOf = shipOrig
-		shipRun := isShipRun(scriptName, ship, states)
+		heads = integratedReadyHeads(ship, metaStatus, heads)
 		// A composed-base head supersedes every source its composed chain
 		// carries: landing the packet lands those siblings' changes for it, so
 		// auto-select must not land them a second time on top. A composed-base
@@ -564,16 +585,23 @@ type landPlan struct {
 func composeLand(ctx context.Context, m *meta, target *checkout.TargetInfo, todo []landPacket, o landOpts, runID string) (*landPlan, error) {
 	cur, finalTree := target.Head, ""
 	perPacket := make([]string, len(todo))
-	for i := 0; i < len(todo); {
+	// handled tracks the packets already composed, so a composed base's group is
+	// collected from ANY position in the selection (not only a contiguous run)
+	// and each packet's commit is recorded at its own index.
+	handled := make([]bool, len(todo))
+	for i := range todo {
+		if handled[i] {
+			continue
+		}
 		p := &todo[i]
-		// A contiguous run of packets sharing ONE composed base lands as one
-		// composed group: their changes compose onto that composed commit, and
-		// the group merges onto the target with the real repository commit at
-		// the bottom of its chain as the merge base — a composed commit is not
-		// in the target's history, so using it as the merge base would report
-		// every sibling change as a conflict.
+		// Packets sharing ONE composed base land as one composed group: their
+		// changes compose onto that composed commit, and the group merges onto
+		// the target with the real repository commit at the bottom of its chain
+		// as the merge base — a composed commit is not in the target's history,
+		// so using it as the merge base would report every sibling change as a
+		// conflict.
 		if p.hasComposedBase() {
-			group, next := composedGroup(todo, i)
+			group := composedGroup(todo, handled, i)
 			merged, err := composeComposedGroup(ctx, m, todo, group, cur)
 			if err != nil {
 				return nil, err
@@ -588,10 +616,11 @@ func composeLand(ctx context.Context, m *meta, target *checkout.TargetInfo, todo
 			}
 			for _, idx := range group {
 				perPacket[idx] = cur
+				handled[idx] = true
 			}
-			i = next
 			continue
 		}
+		handled[i] = true
 		o.progressf("composing tree (%s)...", p.id)
 		tree, snap, err := checkout.Snapshot(ctx, checkout.LandPacket{ID: p.id, Worktree: p.worktree, BaseSHA: p.baseSHA, ChangedFiles: p.files})
 		if err != nil {
@@ -619,7 +648,6 @@ func composeLand(ctx context.Context, m *meta, target *checkout.TargetInfo, todo
 			return nil, err
 		}
 		perPacket[i] = cur
-		i++
 	}
 	plan := &landPlan{finalTree: finalTree, finalCommit: cur, perPacket: perPacket}
 	if o.squash {

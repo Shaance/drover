@@ -367,8 +367,15 @@ func reconcilePending(ctx context.Context, m *meta, runDir string, landed []land
 			commit = r.PlannedCommit
 		}
 		for _, pp := range r.PendingPackets {
+			// Each packet's own tree binding when the record carries one: a
+			// composed landing's covered sources are bound to their own
+			// snapshots, not to the whole landing's composed tree.
+			treeOID := pp.TreeOID
+			if treeOID == "" {
+				treeOID = r.TreeOID
+			}
 			out = append(out, landedRecord{PacketID: pp.PacketID, CallPath: pp.CallPath, HerderRunID: pp.HerderRunID,
-				Commit: commit, TargetRef: r.TargetRef, LandedAt: r.LandedAt, Status: "landed", TreeOID: r.TreeOID})
+				Commit: commit, TargetRef: r.TargetRef, LandedAt: r.LandedAt, Status: "landed", TreeOID: treeOID})
 		}
 	}
 	if modified && !dryRun {

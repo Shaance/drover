@@ -19,22 +19,23 @@ import (
 // commit (a synthetic commit the target does not hold).
 func (p landPacket) hasComposedBase() bool { return p.rootBase != "" && p.baseSHA != p.rootBase }
 
-// composedGroup returns the contiguous run of packets from i on that share ONE
-// composed base, plus the index just past it. Grouping keeps the landing commit
-// deterministic and lets one composed tree land as one landing commit whatever
-// --packet order the operator used, since selectPackets preserves the
-// journal's path order.
-func composedGroup(todo []landPacket, i int) ([]int, int) {
+// composedGroup returns every still-unhandled packet index sharing ONE composed
+// base with index i, whether or not they are contiguous: an explicit
+// --packet fix-p1 --packet plain --packet fix-p2 selection interleaves a plain
+// packet between two fixes cut from the same composed commit, and packing the
+// two fixes into one composed tree is what keeps their common base a single
+// landing commit. Splitting them into two groups would merge each fix onto the
+// target separately, applying the shared composed base's sibling changes twice.
+func composedGroup(todo []landPacket, handled []bool, i int) []int {
 	base, root := todo[i].baseSHA, todo[i].rootBase
 	group := []int{i}
-	j := i + 1
-	for ; j < len(todo); j++ {
-		if todo[j].baseSHA != base || todo[j].rootBase != root {
-			break
+	for j := i + 1; j < len(todo); j++ {
+		if handled[j] || todo[j].baseSHA != base || todo[j].rootBase != root {
+			continue
 		}
 		group = append(group, j)
 	}
-	return group, j
+	return group
 }
 
 // composedGroupTempMsg is the intermediate "land tmp" commit message a composed

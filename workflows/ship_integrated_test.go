@@ -635,3 +635,52 @@ func moduleSourceMap(t *testing.T) map[string][]byte {
 	}
 	return map[string][]byte{id: src}
 }
+
+// TestShipIntegratedBlockReasons: under review.scope "integrated", a packet
+// that raised nothing still blocked by a peer's FAILED recheck is
+// "integrated_blocked", never "recheck_unresolved" — it has nothing unresolved
+// of its own. Only the packet whose own recheck stayed unresolved carries
+// "recheck_unresolved".
+func TestShipIntegratedBlockReasons(t *testing.T) {
+	t.Parallel()
+
+	reports := map[string]string{
+		"review-integrated-astra":  shipReviewReport("block", integratedFinding("F1", "p2", "P0", true, "b/y.go:1", "Bug")),
+		"review-integrated-neon":   shipReviewReport("approve"),
+		"recheck-integrated-astra": recheckReport("changes_requested", "F1"),
+	}
+	h := newIntegratedRun(t, integratedArgs("integrated"), integratedOutcomes(), reports, nil)
+	res := decodeIntegrated(t, h.run())
+	if len(res.Ready) != 0 || strings.Join(res.Blocked, ",") != "p1,p2" {
+		t.Fatalf("ready %v blocked %v, want none and [p1 p2]", res.Ready, res.Blocked)
+	}
+	p1, p2 := res.Packets[0], res.Packets[1]
+	if p1.BlockReason == nil || *p1.BlockReason != "integrated_blocked" {
+		t.Errorf("p1 block_reason = %v, want integrated_blocked (a clean sibling of an unresolved peer)", p1.BlockReason)
+	}
+	if p2.BlockReason == nil || *p2.BlockReason != "recheck_unresolved" {
+		t.Errorf("p2 block_reason = %v, want recheck_unresolved (its own recheck stayed unresolved)", p2.BlockReason)
+	}
+}
+
+// TestShipIntegratedRecheckPromptDedupesCrossPacketFindings: a "*" finding is
+// attached to every composed packet, so the recheck prompt must list it ONCE
+// instead of once per batch member.
+func TestShipIntegratedRecheckPromptDedupesCrossPacketFindings(t *testing.T) {
+	t.Parallel()
+
+	reports := map[string]string{
+		"review-integrated-astra":  shipReviewReport("block", integratedFinding("F1", "*", "P1", true, "a/x.go:1", "Shared helper duplicated")),
+		"review-integrated-neon":   shipReviewReport("approve"),
+		"recheck-integrated-astra": recheckReport("approve"),
+	}
+	h := newIntegratedRun(t, integratedArgs("integrated"), integratedOutcomes(), reports, nil)
+	decodeIntegrated(t, h.run())
+	c, ok := reviewByLabel(h.fake.calls)["recheck-integrated-astra"]
+	if !ok {
+		t.Fatal("no recheck call labeled recheck-integrated-astra")
+	}
+	if n := strings.Count(c.Prompt, "Shared helper duplicated"); n != 1 {
+		t.Errorf("recheck prompt names the cross-packet finding %d time(s), want exactly 1:\n%s", n, c.Prompt)
+	}
+}

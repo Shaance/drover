@@ -96,8 +96,8 @@ func (d *composeDAG) isComposed(commitOID string) bool {
 // resolve walks commitOID's composition chain back to the real repository commit
 // at its bottom — validating every record and every source against the journal
 // on the way — and returns the memoized chain. A cycle, a key that does not
-// reproduce from its own fields, an empty base and a source the journal does
-// not support all fail closed.
+// reproduce from its own fields, an empty base, an incomplete chain and a source
+// the journal does not support all fail closed.
 func (d *composeDAG) resolve(commitOID string) (*composedChain, error) {
 	if d == nil || commitOID == "" {
 		return nil, nil
@@ -136,6 +136,14 @@ func (d *composeDAG) resolve(commitOID string) (*composedChain, error) {
 	rootBase := leafFirst[0].BaseSHA
 	if _, ok := d.byCommit[rootBase]; ok {
 		return nil, fmt.Errorf("land: compositions.json cycle through %s; refusing", shortSHA(rootBase))
+	}
+	// The walk stops at the first commit no record names. On a v8+ run that
+	// commit can only be the run's own base: any other stop means a record
+	// between the chain's root and the run base was removed, and the chain
+	// would silently lose those sources (and their checks) from the landing.
+	if d.m != nil && d.m.Version >= metaVersionComposed && rootBase != d.m.baseSHA() {
+		return nil, fmt.Errorf("land: compositions.json: composition chain for %s ended at %s, want run base %s (missing intermediate composition record); refusing",
+			shortSHA(commitOID), shortSHA(rootBase), shortSHA(d.m.baseSHA()))
 	}
 	covered := make([]coveredSource, 0, len(leafFirst))
 	seen := map[string]bool{}
