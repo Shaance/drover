@@ -410,12 +410,37 @@ func MaterializeUncommitted(ctx context.Context, repo, targetHead, finalTree str
 
 // IndexTree returns the tree OID of the repo's current index, used to detect
 // whether a crashed uncommitted landing was materialized before the crash.
+//
+// The repo's own index is never handed to `git write-tree`: that writes the
+// cache-tree extension back into the index file and takes the index lock, so
+// even a --dry-run would mutate <repo>/.git/index. The index is copied to a
+// scratch file first and write-tree runs with GIT_INDEX_FILE pointing at the
+// copy; a repo without an index yields git's empty tree.
 func IndexTree(ctx context.Context, repo string) (string, error) {
-	out, err := landGitOut(ctx, repo, nil, "write-tree")
+	gitDir, err := gitDir(ctx, repo)
+	if err != nil {
+		return "", err
+	}
+	env, cleanup, err := scratchIndex(gitDir)
+	if err != nil {
+		return "", fmt.Errorf("checkout %s: %w", repo, err)
+	}
+	defer cleanup()
+	out, err := landGitOut(ctx, repo, env, "write-tree")
 	if err != nil {
 		return "", fmt.Errorf("checkout %s: %w", repo, err)
 	}
 	return strings.TrimSpace(out), nil
+}
+
+// gitDir resolves repo's absolute git directory, tolerating a trailing CRLF
+// terminator.
+func gitDir(ctx context.Context, repo string) (string, error) {
+	out, err := landGitOut(ctx, repo, nil, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return "", fmt.Errorf("checkout %s: %w", repo, err)
+	}
+	return strings.TrimSuffix(strings.TrimSuffix(out, "\n"), "\r"), nil
 }
 
 // UpdateRefCAS atomically moves ref to newOID, refusing when ref no longer
@@ -497,12 +522,14 @@ func CheckCollisions(ctx context.Context, repo, targetHead, finalTree string) er
 
 // RevalidateTarget re-checks the target identity immediately before
 // materializing, closing the TOCTOU window that combined verification opens.
-// Current target: HEAD, branch, cleanliness must be unchanged; uncommitted
-// mode also re-runs CheckCollisions against finalTree. Non-current ref: the
+// Current target: HEAD, branch and cleanliness must be unchanged; uncommitted
+// mode also re-runs the collision check against finalTree — CheckCollisions
+// for a clean target, CheckDirtyDeltaCollisions for a dirty-base one whose
+// HEAD is the snapshot commit rather than the checkout's HEAD. Non-current ref: the
 // branch must not have become a symbolic alias, become the checked-out
 // branch (exact or case-canonical match), become checked out elsewhere, or
 // moved from casOld.
-func RevalidateTarget(ctx context.Context, repo, ref, expectedHead, expectedBranch string, current, commitMode bool, casOld, finalTree string) error {
+func RevalidateTarget(ctx context.Context, repo, ref, expectedHead, expectedBranch string, current, commitMode, dirtyDelta bool, casOld, finalTree string) error {
 	head, err := HeadRev(ctx, repo)
 	if err != nil {
 		return err
@@ -524,6 +551,14 @@ func RevalidateTarget(ctx context.Context, repo, ref, expectedHead, expectedBran
 			} else if alias {
 				return fmt.Errorf("checked-out branch %s became a symbolic-ref alias during verification; refusing", curBranch)
 			}
+		}
+		if dirtyDelta {
+			// A dirty-base target is dirty by construction and its HEAD is the
+			// run's pin, not the snapshot commit the delta is composed from, so
+			// neither the clean-tracked check nor the untracked collision rule
+			// applies: the caller re-verifies its pin and runs
+			// CheckDirtyDeltaCollisions against the snapshot base itself.
+			return nil
 		}
 		if err := RequireCleanTracked(ctx, repo); err != nil {
 			return fmt.Errorf("target checkout is no longer clean: %w", err)
@@ -577,6 +612,10 @@ type TargetInfo struct {
 	CommitMode bool
 	CasOld     string
 	Drift      string
+	// DirtyDelta marks an uncommitted landing onto a dirty-base checkout: the
+	// composed tree is applied to the working tree as a delta instead of being
+	// staged into the index, so the user's staged work survives.
+	DirtyDelta bool
 }
 
 // ResolveTarget validates the --into contract and resolves the landing

@@ -31,7 +31,7 @@ import (
 // carrying fallback spillover: their dispatch lines can carry a chosen_alias
 // and a route that differs from the call key's primary route, replay
 // semantics a pre-v6 drover would mis-execute, so it refuses them instead.
-const metaVersion = 6
+const metaVersion = 7
 
 // metaVersionDirectRepair is the version that introduced the one-turn
 // verify-repair lifecycle. Kept independent of metaVersion so a later bump
@@ -53,7 +53,17 @@ const metaVersionRouteEffort = 5
 // bump never changes which resumed runs may spill.
 const metaVersionFallback = 6
 
-// metaVersionFor returns the version a run writes: 6 when the script uses
+// metaVersionFromDirty is the version that introduced a dirty-base run: the
+// checkout's uncommitted working tree is snapshotted into the object database
+// as BaseCommit, the base every implement() call is cut from. A pre-v7 binary
+// would silently ignore base_commit and cut its worktrees from Pin.Head,
+// dropping the user's dirty work from every packet, so it refuses the run at
+// readMeta instead. Kept independent of metaVersion so a later bump never
+// changes which resumed runs keep a dirty base.
+const metaVersionFromDirty = 7
+
+// metaVersionFor returns the version a run writes: 7 for a dirty-base run
+// (its base_commit is a snapshot commit a pre-v7 binary would ignore), 6 when the script uses
 // the allow_fallback= keyword syntax at all (a pre-v6 binary rejects the
 // option as unknown, so it must refuse the run at readMeta instead of
 // mis-executing fallback dispatch lines), 5 when the engine-layer infra
@@ -65,8 +75,10 @@ const metaVersionFallback = 6
 // --no-retry passes infraRetry=false and preserves the lower tiers. Resume
 // never passes infraRetry=true: a legacy run never upgrades into the retry
 // lifecycle mid-run.
-func metaVersionFor(maxTokens int64, maxUSD float64, hasModules, hasDirectRepair, infraRetry, hasFallback bool) int {
+func metaVersionFor(maxTokens int64, maxUSD float64, hasModules, hasDirectRepair, infraRetry, hasFallback, fromDirty bool) int {
 	switch {
+	case fromDirty:
+		return metaVersionFromDirty
 	case hasFallback:
 		return metaVersionFallback
 	case infraRetry:
@@ -83,10 +95,16 @@ func metaVersionFor(maxTokens int64, maxUSD float64, hasModules, hasDirectRepair
 
 // meta is meta.json, the run's record: everything resume and status need.
 type meta struct {
-	Version        int             `json:"version,omitempty"`
-	RunID          string          `json:"run_id"`
-	Repo           string          `json:"repo"`
-	Pin            checkout.Pin    `json:"pin"`
+	Version int          `json:"version,omitempty"`
+	RunID   string       `json:"run_id"`
+	Repo    string       `json:"repo"`
+	Pin     checkout.Pin `json:"pin"`
+	// BaseCommit is the deterministic snapshot commit of the checkout's dirty
+	// working tree (`drover run --from-dirty`), the base every implement()
+	// call of the run is cut from and the base a dirty landing applies its
+	// delta onto. Omitted (empty) for a clean run, whose meta.json stays
+	// byte-identical.
+	BaseCommit     string          `json:"base_commit,omitempty"`
 	ScriptName     string          `json:"script_name"`
 	ScriptSHA256   string          `json:"script_sha256"`
 	HerderBin      string          `json:"herder_bin"`
@@ -144,6 +162,37 @@ type metaPhase struct {
 	Seen     int    `json:"seen"`
 	Failed   int    `json:"failed"`
 	Complete bool   `json:"complete"`
+}
+
+// isDirtyBase reports whether the run's base is a dirty-tree snapshot commit
+// distinct from the checkout's HEAD.
+func (m *meta) isDirtyBase() bool { return m.BaseCommit != "" && m.BaseCommit != m.Pin.Head }
+
+// baseSHA is the commit the run's implement() calls and landing base on: the
+// dirty snapshot commit when there is one, else the pinned HEAD.
+func (m *meta) baseSHA() string {
+	if m.BaseCommit != "" {
+		return m.BaseCommit
+	}
+	return m.Pin.Head
+}
+
+// snapshotPackPath is where the run keeps the packfile holding its snapshot
+// commit against `git gc --prune=now`.
+func snapshotPackPath(runDir string) string { return filepath.Join(runDir, "snapshot.pack") }
+
+// pendingLandPackPath is where a dirty-delta landing keeps the composed
+// commit it is about to apply, so a `git gc --prune=now` between the crash and
+// the reconciliation cannot take the unreferenced composed tree the landing's
+// postcondition is checked against.
+func pendingLandPackPath(runDir string) string { return filepath.Join(runDir, "pending-land.pack") }
+
+// removePendingLandPack drops the pending landing's packfile, ignoring a
+// missing one: nothing is left to reconcile once the landing resolved.
+func removePendingLandPack(runDir string) {
+	if err := os.Remove(pendingLandPackPath(runDir)); err != nil && !os.IsNotExist(err) {
+		fmt.Fprintf(os.Stderr, "drover: removing %s: %v\n", pendingLandPackPath(runDir), err)
+	}
 }
 
 func metaPath(runDir string) string { return filepath.Join(runDir, "meta.json") }

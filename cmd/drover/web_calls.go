@@ -645,8 +645,12 @@ func (s *webServer) handleDiff(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusNotFound, fmt.Sprintf("call %s has no worktree; nothing to diff", c.Path))
 		return
 	}
-	base := c.diffBase(m.Pin.Head)
-	diff, err := checkout.DiffTracked(r.Context(), wt, base)
+	// A dirty-base run's snapshot commit is unreferenced and a
+	// `git gc --prune=now` may have taken it: the diff unpacks the run's own
+	// pack into a scratch object directory, leaving the repository's object
+	// database untouched.
+	base := c.diffBase(m.baseSHA())
+	diff, err := checkout.ReadOnlyDiffTracked(r.Context(), wt, base, snapshotPackPath(wr.dir))
 	if err != nil {
 		respondErr(w, http.StatusBadGateway, err.Error())
 		return

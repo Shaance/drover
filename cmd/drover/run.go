@@ -378,6 +378,29 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	// lifecycle, which older drovers would silently skip on resume: those
 	// runs are metaVersion 4.
 	hasDirectRepair := engine.ScriptUsesImplement(script, modules)
+	// --from-dirty snapshots the checkout's uncommitted working tree into the
+	// object database and makes that snapshot commit the base of every
+	// implement() call, so a dirty checkout can drive implement() work without
+	// committing anything. A clean checkout snapshots to head's own tree, writes
+	// no object and keeps snapCommit empty, leaving an ordinary clean run. The
+	// snapshot is taken before the run directory is reserved, so a refusal
+	// leaves no artifacts behind.
+	var snapCommit string
+	var snapshotPack []byte
+	if cli.FromDirty {
+		var dirty bool
+		snapCommit, _, dirty, err = checkout.SnapshotDirty(ctx, repo, pin.Head)
+		if err != nil {
+			return preflightFail(scriptName, exitCode(err), err)
+		}
+		if dirty {
+			if snapshotPack, err = checkout.PackCommitRange(ctx, repo, pin.Head, snapCommit); err != nil {
+				return fail(stderr, 1, "%v", err)
+			}
+		} else {
+			snapCommit = "" // a clean checkout writes no snapshot commit
+		}
+	}
 	bin, err := resolveHerder()
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
@@ -411,10 +434,15 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	// rejecting the call. Ordinary runs without the syntax stay at v5 (or
 	// the --no-retry legacy tiers).
 	hasFallback := engine.ScriptUsesAllowFallback(script, modules)
-	ver := metaVersionFor(maxTokens, maxUSD, len(modules) > 0, hasDirectRepair, !cli.NoRetry || pinnedEffort, hasFallback)
+	fromDirty := snapCommit != ""
+	ver := metaVersionFor(maxTokens, maxUSD, len(modules) > 0, hasDirectRepair, !cli.NoRetry || pinnedEffort, hasFallback, fromDirty)
 	m := &meta{
 		Version: ver,
-		NoRetry: cli.NoRetry && ver >= metaVersionInfraRetry,
+		// snapCommit is empty for a clean checkout, so a clean run records no
+		// base_commit and its meta.json stays byte-identical to a run without
+		// --from-dirty.
+		BaseCommit: snapCommit,
+		NoRetry:    cli.NoRetry && ver >= metaVersionInfraRetry,
 		// NoDirectRepair is deliberately NOT gated on --no-retry or @effort:
 		// any v4+ run whose script never calls implement() records it, so a
 		// later version bump (allow_fallback syntax, @effort) can never
@@ -455,6 +483,9 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			}
 		}
 	}
+	if err := writeSnapshotPack(runDir, snapshotPack); err != nil {
+		return fail(stderr, 1, "storing snapshot pack: %v", err)
+	}
 	if err := recordProcess(m); err != nil {
 		return fail(stderr, 1, "%v", err)
 	}
@@ -474,6 +505,29 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "drover: warning: gateway limits unavailable: %s\n", lim.Warning())
 	}
 	return startAndExecute(m, runDir, table, deadline, verifyDeadline, script, argsJSON, modules, scriptRootDir, lim, stdout, stderr, liveOpts{Plain: cli.Plain, Quiet: cli.Quiet}, cli.NoRetry)
+}
+
+// writeSnapshotPack stores the run's snapshot packfile beside its meta.json so
+// a `git gc --prune=now` cannot take the snapshot commit: resume, diff,
+// reverify and land all restore it from here. An empty pack (a clean run)
+// writes nothing. The pack holds the user's uncommitted work — including files
+// their ignore rules exclude — so it is written private to its owner.
+func writeSnapshotPack(runDir string, pack []byte) error {
+	if len(pack) == 0 {
+		return nil
+	}
+	return atomicfile.Write(snapshotPackPath(runDir), pack, 0o600)
+}
+
+// ensureSnapshotCommit restores a dirty-base run's snapshot commit from its
+// pack when the object database no longer holds it, so every reader (resume,
+// diff, reverify, land) sees the same base the run recorded. A clean run has
+// no snapshot commit and pays nothing.
+func ensureSnapshotCommit(ctx context.Context, m *meta, runDir string) error {
+	if !m.isDirtyBase() {
+		return nil
+	}
+	return checkout.EnsureCommit(ctx, m.Repo, m.BaseCommit, snapshotPackPath(runDir))
 }
 
 func cmdResume(args []string, stdout, stderr io.Writer) int {
@@ -606,6 +660,12 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if err := checkout.Verify(ctx, m.Repo, m.Pin); err != nil {
 		return fail(stderr, exitCode(err), "resume refused: %v", err)
 	}
+	// A dirty-base run's snapshot commit is unreferenced, so a `git gc
+	// --prune=now` between the run and this resume took it: restore it from
+	// the run's own pack before anything asks git about it.
+	if err := ensureSnapshotCommit(ctx, m, runDir); err != nil {
+		return fail(stderr, 1, "resume refused: %v", err)
+	}
 	// Resume rebuilds the flag layer from the run's recorded flag routes,
 	// then applies new --route flags last; the file layers reload fresh.
 	// Pre-v5 saved flags treated '@' as a literal model character: keep that
@@ -702,7 +762,12 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	// path can persist a corrupted grammar: the only bump left for a pre-v5
 	// run is the @effort override, which that refusal rejects.)
 	resumeHasFallback := m.Version >= metaVersionFallback
-	want := metaVersionFor(maxTokens, maxUSD, len(m.ModuleHashes) > 0, m.Version >= metaVersionDirectRepair && !m.NoDirectRepair, false, resumeHasFallback)
+	// A dirty-base run keeps its v7 semantics on resume: its base_commit is the
+	// snapshot commit every implement() call and the landing base on, and a
+	// pre-v7 binary would drop it. A pre-v7 run never upgrades into a dirty
+	// base, because resume takes no new snapshot.
+	resumeFromDirty := m.Version >= metaVersionFromDirty || m.isDirtyBase()
+	want := metaVersionFor(maxTokens, maxUSD, len(m.ModuleHashes) > 0, m.Version >= metaVersionDirectRepair && !m.NoDirectRepair, false, resumeHasFallback, resumeFromDirty)
 	if routes.HasPinnedEffort(cli.Route) && want < metaVersionRouteEffort {
 		want = metaVersionRouteEffort
 	}
@@ -906,11 +971,18 @@ func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDead
 	cfg := engine.Config{
 		RunDir: runDir, WorkDir: m.Repo, Cap: m.Cap, MaxCalls: m.MaxCalls,
 		MaxTokens: m.MaxTokens, MaxUSD: m.MaxUSD,
-		BaseSHA: m.Pin.Head,
+		// BaseSHA is the commit every implement() call's worktree is cut from:
+		// the dirty snapshot commit for a --from-dirty run, else the pinned
+		// HEAD. herder still receives Pin.Head as --expected-head, so it
+		// proves the checkout itself has not moved while the packet builds on
+		// the snapshot.
+		BaseSHA: m.baseSHA(),
 		// CleanTracks refuses a dirty tracked main checkout, but only when a
 		// direct implement() call actually dispatches: review-only runs and
-		// fully replayed resumes keep allowing dirty working trees.
-		CleanTracks: func(ctx context.Context) error { return checkout.RequireCleanTracked(ctx, m.Repo) },
+		// fully replayed resumes keep allowing dirty working trees. A
+		// dirty-base run is dirty by construction, so it opts out: its own
+		// pin (Verify, still wired below) is what keeps the checkout honest.
+		CleanTracks: directCleanTracks(m),
 		Exec:        backend, Routes: table,
 		Modules: modules,
 		// DirectRepair is the v4 lifecycle: only a v4+ run whose script calls
@@ -943,6 +1015,16 @@ func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDead
 		cfg.ScriptRootDir = scriptRootDir
 	}
 	return backend, cfg
+}
+
+// directCleanTracks returns the engine's CleanTracks gate: RequireCleanTracked
+// for a clean-base run, nil for a dirty-base one whose checkout is dirty by
+// construction (its pin still decides whether the checkout moved).
+func directCleanTracks(m *meta) func(context.Context) error {
+	if m.isDirtyBase() {
+		return nil
+	}
+	return func(ctx context.Context) error { return checkout.RequireCleanTracked(ctx, m.Repo) }
 }
 
 // startAndExecute builds the backend, starts the live stderr view, and executes.

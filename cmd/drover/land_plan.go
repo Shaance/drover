@@ -41,6 +41,12 @@ type landedRecord struct {
 	PendingPackets []pendingPacket `json:"pending_packets,omitempty"`
 	CommitMode     bool            `json:"commit_mode,omitempty"`
 	TreeOID        string          `json:"tree_oid,omitempty"`
+	// DirtyDelta marks an uncommitted landing onto a dirty-base checkout: the
+	// delta from OldOID to TreeOID is applied to the working tree while the
+	// index is never touched, so its postcondition is the delta-scoped check
+	// VerifyDirtyDeltaApplied (filesystem paths plus a scratch-index tree),
+	// never a whole-tree or index-tree comparison.
+	DirtyDelta bool `json:"dirty_delta,omitempty"`
 }
 
 func landedPath(runDir string) string { return filepath.Join(runDir, "landed.json") }

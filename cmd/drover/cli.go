@@ -45,6 +45,7 @@ type runCLI struct {
 	Quiet          bool     `name:"quiet" short:"q" help:"Suppress progress output on stderr (errors still print)."`
 	NoGlobalCap    bool     `name:"no-global-cap" help:"Ignore the per-model cross-run slot pool for this invocation."`
 	NoRetry        bool     `name:"no-retry" help:"Disable the bounded in-session infra retry for this run."`
+	FromDirty      bool     `name:"from-dirty" help:"Snapshot an uncommitted dirty working tree into the Git object database as the base for implement() calls."`
 	Check          bool     `name:"check" help:"Preflight only: validate the script, args and routes without creating a run directory."`
 	JSON           bool     `name:"json" help:"JSON output (with --check: structured preflight result)."`
 }

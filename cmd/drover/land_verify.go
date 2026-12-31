@@ -265,6 +265,42 @@ func reconcilePending(ctx context.Context, m *meta, runDir string, landed []land
 				}
 				published = anc
 			}
+		} else if r.DirtyDelta {
+			// A dirty-delta landing applies its delta to the working tree and
+			// never touches the index, so the postcondition is the checkout
+			// carrying exactly that delta. The snapshot commit it was taken
+			// against is the record's own OldOID — the record is what a
+			// crashed landing left behind — falling back to the run's base.
+			//
+			// The composed commit is unreferenced, so the crash's `git gc
+			// --prune=now` may have taken its tree: restore it from the run's
+			// pending pack before comparing, or a landing that applied its
+			// delta would read as unpublished and be dropped.
+			if r.PlannedCommit != "" {
+				if err := checkout.EnsureCommit(ctx, m.Repo, r.PlannedCommit, pendingLandPackPath(runDir)); err != nil {
+					return nil, err
+				}
+			}
+			snapshot := r.OldOID
+			if snapshot == "" {
+				snapshot = m.BaseCommit
+			}
+			var err error
+			published, err = checkout.VerifyDirtyDeltaApplied(ctx, m.Repo, snapshot, r.TreeOID)
+			if err != nil {
+				return nil, err
+			}
+			// The delta is not fully applied. That is only a crash before any
+			// mutation — safe to drop as stale — when the checkout is still
+			// exactly the state the landing started from. A checkout that
+			// matches neither the original pin nor the composed tree carries a
+			// partial dirty landing, which no later step can repair: fail
+			// closed instead, leaving landed.json and pending-land.pack as they
+			// are so the record and the composed tree stay available to an
+			// operator who restores the files.
+			if !published && dirtyLandingPartiallyApplied(ctx, m, snapshot) {
+				return nil, fmt.Errorf("pending dirty landing onto %s is partially applied (checkout differs from both original snapshot and composed tree); inspect git status and restore before retrying", r.TargetRef)
+			}
 		} else {
 			live, err := checkout.IndexTree(ctx, m.Repo)
 			if err != nil {
@@ -290,8 +326,39 @@ func reconcilePending(ctx context.Context, m *meta, runDir string, landed []land
 		if err := writeLanded(runDir, out); err != nil {
 			return nil, fmt.Errorf("writing reconciled landed.json: %w", err)
 		}
+		// Every pending record the reconciliation resolved or dropped is gone
+		// from landed.json, so the composed tree its pack holds is no longer
+		// needed to prove anything.
+		removePendingLandPack(runDir)
 	}
 	return out, nil
+}
+
+// dirtyLandingPartiallyApplied reports whether the checkout matches neither
+// the pin the run was cut from nor the snapshot tree the landing's delta
+// starts from. The caller has already established that the delta is not fully
+// applied, so a checkout still on its pin is evidence the crash came before
+// the first write and the pending record is stale. Anything else is a partial
+// landing: the record and the composed tree stay necessary until a human
+// restores the files, and a working tree git cannot be read is refused the
+// same way.
+//
+// snapshot is a commit OID (the record's OldOID, or the run's base), while
+// SnapshotWorkingTree returns a tree OID: the commit's own tree has to be
+// resolved first, or the two can never compare equal.
+func dirtyLandingPartiallyApplied(ctx context.Context, m *meta, snapshot string) bool {
+	if err := checkout.Verify(ctx, m.Repo, m.Pin); err != nil {
+		return true
+	}
+	wantTree, err := checkout.TreeOID(ctx, m.Repo, snapshot)
+	if err != nil {
+		return true
+	}
+	live, err := checkout.SnapshotWorkingTree(ctx, m.Repo, m.Pin.Head)
+	if err != nil {
+		return true
+	}
+	return live != wantTree
 }
 
 func refOIDOrHead(ctx context.Context, repo, ref string) (string, error) {

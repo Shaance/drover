@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Shaance/drover/internal/atomicfile"
 	"github.com/Shaance/drover/internal/checkout"
 	"github.com/Shaance/drover/internal/engine"
 	"github.com/Shaance/drover/internal/proc"
@@ -100,6 +101,13 @@ func cmdLand(args []string, stdout, stderr io.Writer) int {
 	if m.RunID != cli.Run {
 		return fail(stderr, 1, "land: run directory records run_id %q, want %q; refusing", m.RunID, cli.Run)
 	}
+	// A dirty-base run lands only as uncommitted work onto the checkout the
+	// dirty work came from: --commit/--squash/--into would turn the user's
+	// pre-existing uncommitted work into commits they never asked for, so the
+	// combination is refused before anything touches the repository.
+	if m.isDirtyBase() && (o.commit || o.squash || o.into != "") {
+		return fail(stderr, 2, "land: dirty-base runs only support uncommitted landing onto the current checkout (refusing --commit/--squash/--into so pre-existing uncommitted work is not silently committed)")
+	}
 	if o.into != "" {
 		if err := checkout.CheckRefFormat(context.Background(), m.Repo, o.into); err != nil {
 			return fail(stderr, 2, "land: invalid --into branch %q", o.into)
@@ -122,10 +130,16 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	if err != nil {
 		return fail(stderr, 1, "%v", err)
 	}
+	// A dirty-base run's snapshot commit is unreferenced, so a `git gc
+	// --prune=now` since the run took it: restore it from the run's pack
+	// before the reconciliation, selection or composition reads it.
+	if err := ensureSnapshotCommit(ctx, m, runDir); err != nil {
+		return fail(stderr, 1, "land: %v", err)
+	}
 	if landed, err = reconcilePending(ctx, m, runDir, landed, o.dryRun, stderr); err != nil {
 		return fail(stderr, 1, "%v", err)
 	}
-	sel, err := selectPackets(runDir, m.Status, m.ScriptName, states, landed, o.packets, m.Pin.Head)
+	sel, err := selectPackets(runDir, m.Status, m.ScriptName, states, landed, o.packets, m.baseSHA())
 	if err != nil {
 		return fail(stderr, 1, "land: %v", err)
 	}
@@ -151,7 +165,7 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	// for the pin's sake. The reported base stays the one the whole selection
 	// started from: the shared base when all packets agree, else the pinned
 	// HEAD.
-	base := sharedPacketBase(todo, m.Pin.Head)
+	base := sharedPacketBase(todo, m.baseSHA())
 	for _, p := range todo {
 		if err := checkout.PreflightWorktree(ctx, p.id, p.worktree, p.baseSHA, p.files); err != nil {
 			return fail(stderr, 1, "land: %v", err)
@@ -161,7 +175,13 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	if err != nil {
 		return fail(stderr, 1, "land: %v", err)
 	}
-	target, err := checkout.ResolveTarget(ctx, m.Repo, resolveBase, o.into, o.commit, o.squash, o.createBranch, o.allowDrift)
+	var target *checkout.TargetInfo
+	var origIndexTree string
+	if m.isDirtyBase() {
+		target, origIndexTree, err = resolveDirtyTarget(ctx, m, o.allowDrift)
+	} else {
+		target, err = checkout.ResolveTarget(ctx, m.Repo, resolveBase, o.into, o.commit, o.squash, o.createBranch, o.allowDrift)
+	}
 	if err != nil {
 		return fail(stderr, 1, "land: %v", err)
 	}
@@ -202,7 +222,7 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 		return fail(stderr, 1, "land: %v", err)
 	}
 	if target.Current {
-		if err := checkout.CheckCollisions(ctx, m.Repo, target.Head, plan.finalTree); err != nil {
+		if err := checkTargetCollisions(ctx, m, target, plan.finalTree); err != nil {
 			return fail(stderr, 1, "land: %v", err)
 		}
 	}
@@ -214,29 +234,70 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	} else if target.CommitMode {
 		mode = "commit"
 	}
+	// A dirty-base landing never moves a ref, so the head it reports is the
+	// checked-out ref's real HEAD; its base stays the snapshot commit the
+	// delta was composed from.
+	reportedHead := target.Head
+	if target.DirtyDelta {
+		reportedHead = m.Pin.Head
+	}
 	if o.dryRun {
-		return printLandResult(stdout, runID, target.Ref, target.Head, base, target.Drift, mode, runVerify, true, todo, plan.perPacket, nil, o.jsonOut)
+		return printLandResult(stdout, runID, target.Ref, reportedHead, base, target.Drift, mode, runVerify, true, todo, plan.perPacket, nil, o.jsonOut)
 	}
 	if runVerify {
 		if err := combinedVerify(ctx, m, plan.finalCommit, todo, o); err != nil {
 			return fail(stderr, 1, "land: combined verify: %v", err)
 		}
 	}
-	if err := checkout.RevalidateTarget(ctx, m.Repo, target.Ref, target.Head, target.CurBranch, target.Current, target.CommitMode, target.CasOld, plan.finalTree); err != nil {
-		return fail(stderr, 1, "land: %v", err)
-	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	pendingPackets := make([]pendingPacket, len(todo))
 	for i, p := range todo {
 		pendingPackets[i] = pendingPacket{PacketID: p.id, CallPath: p.callPath, HerderRunID: p.runRef}
 	}
-	pending := landedRecord{Status: "pending", TargetRef: target.Ref, OldOID: target.Head, PlannedCommit: plan.finalCommit,
-		PendingPackets: pendingPackets, CommitMode: target.CommitMode, LandedAt: now, TreeOID: plan.finalTree}
+	// A dirty-delta landing's delta is taken against the run's snapshot
+	// commit, not against HEAD, so OldOID records the tree the delta started
+	// from and a later reconciliation recomputes the very same delta.
+	oldOID := target.Head
+	var prepared *checkout.PreparedDirtyDelta
+	if target.DirtyDelta {
+		oldOID = m.BaseCommit
+		if err := writePendingLandPack(ctx, m.Repo, runDir, oldOID, plan.finalCommit); err != nil {
+			return fail(stderr, 1, "land: %v", err)
+		}
+		// The delta is materialized into a scratch directory before the final
+		// revalidation below: the slow staging work is what verification
+		// opens the window for, so it has to finish BEFORE the proof that the
+		// checkout is still the snapshot it was computed from holds, not
+		// after. Nothing in the checkout is touched here; a refusal just
+		// drops the pack this attempt wrote.
+		prepared, err = checkout.PrepareDirtyDelta(ctx, m.Repo, target.Head, plan.finalTree)
+		if err != nil {
+			removePendingLandPack(runDir)
+			return fail(stderr, 1, "land: %v", err)
+		}
+		defer prepared.Close()
+	}
+	if err := revalidateLandTarget(ctx, m, target, origIndexTree, plan.finalTree); err != nil {
+		if target.DirtyDelta {
+			removePendingLandPack(runDir)
+		}
+		return fail(stderr, 1, "land: %v", err)
+	}
+	pending := landedRecord{Status: "pending", TargetRef: target.Ref, OldOID: oldOID, PlannedCommit: plan.finalCommit,
+		PendingPackets: pendingPackets, CommitMode: target.CommitMode, LandedAt: now, TreeOID: plan.finalTree,
+		DirtyDelta: target.DirtyDelta}
 	if err := writeLanded(runDir, append(landed, pending)); err != nil {
 		return fail(stderr, 1, "land: writing landed.json: %v", err)
 	}
 	o.progressf("updating %s...", target.Ref)
 	switch {
+	case target.DirtyDelta:
+		// revalidateLandTarget has just proved the pin, an unchanged index
+		// tree and an unchanged working-tree snapshot, and re-checked the
+		// dirty-delta collisions — the paths PrepareDirtyDelta validated
+		// (including whether a directory is replaceable) are still the ones
+		// on disk.
+		err = prepared.Apply()
 	case !target.CommitMode:
 		err = checkout.MaterializeUncommitted(ctx, m.Repo, target.Head, plan.finalTree)
 	case !target.Current:
@@ -246,6 +307,26 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	}
 	if err != nil {
 		return fail(stderr, 1, "land: %v", err)
+	}
+	// The dirty landing's postcondition: the delta between the snapshot commit
+	// and the composed tree is exactly what the checkout now carries, and its
+	// index is the one it started with. A whole-tree re-snapshot here would
+	// fail a landing that applied its delta perfectly whenever the packet
+	// itself moved .gitignore: `git add -A` would then reclassify files the
+	// landing never touched.
+	if target.DirtyDelta {
+		ok, err := checkout.VerifyDirtyDeltaApplied(ctx, m.Repo, m.BaseCommit, plan.finalTree)
+		if err != nil {
+			return fail(stderr, 1, "land: %v", err)
+		}
+		if !ok {
+			return fail(stderr, 1, "land: postcondition failed: checkout does not carry the delta to composed tree %s", plan.finalTree)
+		}
+		if got, err := checkout.IndexTree(ctx, m.Repo); err != nil {
+			return fail(stderr, 1, "land: %v", err)
+		} else if got != origIndexTree {
+			return fail(stderr, 1, "land: postcondition failed: index tree %s, want %s", got, origIndexTree)
+		}
 	}
 	finalized := make([]landedRecord, 0, len(landed)+len(todo))
 	for _, r := range landed {
@@ -260,11 +341,14 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	if err := writeLanded(runDir, finalized); err != nil {
 		return fail(stderr, 1, "land: writing landed.json: %v", err)
 	}
+	if target.DirtyDelta {
+		removePendingLandPack(runDir)
+	}
 	var cleaned []string
 	if o.clean {
 		cleaned = cleanLanded(ctx, m, todo, o)
 	}
-	return printLandResult(stdout, runID, target.Ref, target.Head, base, target.Drift, mode, runVerify, false, todo, plan.perPacket, cleaned, o.jsonOut)
+	return printLandResult(stdout, runID, target.Ref, reportedHead, base, target.Drift, mode, runVerify, false, todo, plan.perPacket, cleaned, o.jsonOut)
 }
 
 // printLandResult renders the landing plan (dryRun) or summary, as JSON when
@@ -318,4 +402,107 @@ func printLandResult(stdout io.Writer, runID, targetRef, targetHead, base, drift
 		fmt.Fprintf(stdout, "  cleaned: %s\n", strings.Join(cleaned, ", "))
 	}
 	return 0
+}
+
+// resolveDirtyTarget validates the landing target of a dirty-base run and
+// returns the target plus the index tree the delta must leave untouched. The
+// target is the checkout itself: a dirty landing never moves a ref, so its
+// identity is the run's pin (HEAD plus the dirty state the snapshot was taken
+// from), re-verified here and again right before materializing. Drift is
+// refused outright: the composed tree only applies cleanly onto the tree it
+// was composed from.
+func resolveDirtyTarget(ctx context.Context, m *meta, allowDrift bool) (*checkout.TargetInfo, string, error) {
+	if allowDrift {
+		return nil, "", fmt.Errorf("--allow-drift is not supported for a dirty-base run: the landing only applies onto the checkout it was snapshotted from")
+	}
+	curBranch, err := checkout.CurrentBranch(ctx, m.Repo)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := checkout.Verify(ctx, m.Repo, m.Pin); err != nil {
+		return nil, "", err
+	}
+	if err := verifyDirtyTree(ctx, m); err != nil {
+		return nil, "", err
+	}
+	indexTree, err := checkout.IndexTree(ctx, m.Repo)
+	if err != nil {
+		return nil, "", err
+	}
+	t := &checkout.TargetInfo{Ref: "HEAD", CurBranch: curBranch, Head: m.baseSHA(),
+		Current: true, CommitMode: false, Drift: "none", DirtyDelta: true}
+	if curBranch != "" {
+		t.Ref = "refs/heads/" + curBranch
+	}
+	return t, indexTree, nil
+}
+
+// verifyDirtyTree re-snapshots the whole working tree and requires it to be
+// exactly the tree the run's delta was composed from. checkout.Pin hashes the
+// tracked diff and untracked content, but not an untracked file's mode or
+// type, so a `chmod +x` or a file swapped for a symlink would move the
+// composed tree without moving the pin; comparing the tree catches it.
+func verifyDirtyTree(ctx context.Context, m *meta) error {
+	want, err := checkout.TreeOID(ctx, m.Repo, m.BaseCommit)
+	if err != nil {
+		return err
+	}
+	live, err := checkout.SnapshotWorkingTree(ctx, m.Repo, m.Pin.Head)
+	if err != nil {
+		return err
+	}
+	if live != want {
+		return fmt.Errorf("checkout changed: working tree %s, want the snapshot tree %s; refusing", live, want)
+	}
+	return nil
+}
+
+// checkTargetCollisions applies the collision rule the target's landing mode
+// needs: a dirty-delta landing may not write over a staged or ignored path,
+// while a clean one may not write over any untracked or ignored file.
+func checkTargetCollisions(ctx context.Context, m *meta, target *checkout.TargetInfo, finalTree string) error {
+	if target.DirtyDelta {
+		return checkout.CheckDirtyDeltaCollisions(ctx, m.Repo, target.Head, finalTree)
+	}
+	return checkout.CheckCollisions(ctx, m.Repo, target.Head, finalTree)
+}
+
+// writePendingLandPack stores the composed commit beside the run before a
+// dirty-delta landing mutates the working tree. The composed commit is
+// unreferenced, so a `git gc --prune=now` between a crash and the
+// reconciliation would take the very tree the landing's postcondition compares
+// against; the pack is what lets reconciliation restore it.
+func writePendingLandPack(ctx context.Context, repo, runDir, snapshot, commit string) error {
+	pack, err := checkout.PackCommitRange(ctx, repo, snapshot, commit)
+	if err != nil {
+		return err
+	}
+	return atomicfile.Write(pendingLandPackPath(runDir), pack, 0o600)
+}
+
+// revalidateLandTarget re-checks the target immediately before the pending
+// record is written and the delta applied: closing the TOCTOU window that
+// combined verification opens. A dirty-base target re-verifies the run's pin
+// and that the index tree is still the one the landing leaves alone.
+func revalidateLandTarget(ctx context.Context, m *meta, target *checkout.TargetInfo, origIndexTree, finalTree string) error {
+	if !target.DirtyDelta {
+		return checkout.RevalidateTarget(ctx, m.Repo, target.Ref, target.Head, target.CurBranch,
+			target.Current, target.CommitMode, false, target.CasOld, finalTree)
+	}
+	if err := checkout.Verify(ctx, m.Repo, m.Pin); err != nil {
+		return err
+	}
+	if err := verifyDirtyTree(ctx, m); err != nil {
+		return err
+	}
+	if idx, err := checkout.IndexTree(ctx, m.Repo); err != nil {
+		return err
+	} else if idx != origIndexTree {
+		return fmt.Errorf("index tree moved from %s to %s during verification; refusing", origIndexTree, idx)
+	}
+	if err := checkout.CheckDirtyDeltaCollisions(ctx, m.Repo, target.Head, finalTree); err != nil {
+		return fmt.Errorf("target gained a colliding path during verification: %w", err)
+	}
+	return checkout.RevalidateTarget(ctx, m.Repo, target.Ref, m.Pin.Head, target.CurBranch,
+		target.Current, target.CommitMode, true, target.CasOld, finalTree)
 }

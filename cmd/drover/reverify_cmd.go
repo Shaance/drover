@@ -118,9 +118,15 @@ func cmdReverify(args []string, stdout, stderr io.Writer) int {
 	// Resolve a crashed landing before target selection, exactly as land
 	// does: if the pending record's planned commit already published to the
 	// target ref, reconciliation marks the packet landed so it can never be
-	// re-verified (or re-landed) as if it were still pending.
+	// re-verified (or re-landed) as if it were still pending. A dirty-base
+	// run's snapshot commit is unreferenced, so a `git gc --prune=now` since
+	// the run took it: restore it from the run's pack first, because both the
+	// reconciliation and the reverify read it as the base.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if err := ensureSnapshotCommit(ctx, m, runDir); err != nil {
+		return fail(stderr, 1, "reverify: %v", err)
+	}
 	if landed, err = reconcilePending(ctx, m, runDir, landed, false, stderr); err != nil {
 		return fail(stderr, 1, "%v", err)
 	}
@@ -131,7 +137,7 @@ func cmdReverify(args []string, stdout, stderr io.Writer) int {
 	if cs.Direct == nil {
 		return fail(stderr, 1, "cannot reverify: call %s has no recorded direct spec in journal", packetID(cs))
 	}
-	baseSHA := callBaseSHA(cs, m.Pin.Head)
+	baseSHA := callBaseSHA(cs, m.baseSHA())
 	paths := append(append([]string{}, cs.Direct.Paths...), addPaths...)
 	checks := cs.Direct.Checks
 	if len(cli.Check) > 0 {
