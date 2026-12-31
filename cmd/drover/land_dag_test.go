@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -136,6 +137,16 @@ func readMarkerLog(t *testing.T, e *cliEnv) []string {
 // It returns the worktree path.
 func appendSyntheticPacket(t *testing.T, e *cliEnv, runDir, label, base, file, content string) string {
 	t.Helper()
+	return appendSyntheticCall(t, e, runDir, label, "main/implement-"+label, label+"-key", label+"-run",
+		"2026-01-01T00:00:00Z", base, file, content)
+}
+
+// appendSyntheticCall appends one settled direct call to a finished run's
+// journal under the given path, call key, herder run ID and settle time: a real
+// detached worktree cut from base holding content in one file, snapshotted so
+// its receipt is content-bound. It returns the worktree path.
+func appendSyntheticCall(t *testing.T, e *cliEnv, runDir, label, path, key, runRef, at, base, file, content string) string {
+	t.Helper()
 	wt := filepath.Join(t.TempDir(), "wt-"+label)
 	git(t, e.repo, "worktree", "add", "--detach", wt, base)
 	writeFile(t, filepath.Join(wt, file), content)
@@ -148,15 +159,13 @@ func appendSyntheticPacket(t *testing.T, e *cliEnv, runDir, label, base, file, c
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := "2026-01-01T00:00:00Z"
-	key, path := label+"-key", "main/implement-"+label
 	payload, err := json.Marshal(files)
 	if err != nil {
 		t.Fatal(err)
 	}
 	lines := strings.Join([]string{
-		`{"type":"dispatch","time":"` + now + `","key":"` + key + `","path":"` + path + `","attempt":1,"label":"` + label + `","phase":"implement","kind":"direct","direct":{"base_sha":"` + base + `","paths":["` + file + `"],"checks":["true"]}}`,
-		`{"type":"settle","time":"` + now + `","key":"` + key + `","path":"` + path + `","attempt":1,"status":"ok","run_ref":"` + label + `-run","worktree":"` + wt + `","verify":{"verdict":"pass","scope_ok":true,"checks":[{"cmd":"true","exit_code":0,"passed":true}],"changed_files":` + string(payload) + `,"tree_oid":"` + tree + `"}}`,
+		`{"type":"dispatch","time":"` + at + `","key":"` + key + `","path":"` + path + `","attempt":1,"label":"` + label + `","phase":"implement","kind":"direct","direct":{"base_sha":"` + base + `","paths":["` + file + `"],"checks":["true"]}}`,
+		`{"type":"settle","time":"` + at + `","key":"` + key + `","path":"` + path + `","attempt":1,"status":"ok","run_ref":"` + runRef + `","worktree":"` + wt + `","verify":{"verdict":"pass","scope_ok":true,"checks":[{"cmd":"true","exit_code":0,"passed":true}],"changed_files":` + string(payload) + `,"tree_oid":"` + tree + `"}}`,
 	}, "\n")
 	journal := mustRead(t, filepath.Join(runDir, "journal.jsonl"))
 	mustWrite(t, filepath.Join(runDir, "journal.jsonl"), append(append(journal, []byte(lines)...), '\n'))
@@ -362,15 +371,37 @@ func TestLandMultiFixSameComposedBase(t *testing.T) {
 	if err != nil || len(recs) < 2 {
 		t.Fatalf("ReadCompositions = %v (err %v), want the composed tree and its recomposition", recs, err)
 	}
-	// Find the recomposition (both fixes on the initial composed base).
-	var fixes int
-	for _, rec := range recs {
-		if len(rec.Sources) > fixes {
-			fixes = len(rec.Sources)
+	// The recomposition is the record composed ON the initial composed commit.
+	// Identifying it by base (not by source count, which the initial
+	// composition also reaches) and comparing its sources' herder runs against
+	// the journal's two fix calls proves BOTH fixes were recomposed together.
+	states, err := engine.ReadState(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixRuns := map[string]bool{}
+	for _, cs := range states {
+		if cs.Kind == engine.CallKindDirect && strings.HasPrefix(cs.Label, "fix-") {
+			fixRuns[cs.RunRef] = true
 		}
 	}
-	if fixes != 2 {
-		t.Fatalf("the largest composition carried %d source(s), want both fixes", fixes)
+	if len(fixRuns) != 2 {
+		t.Fatalf("journal fix calls = %v, want both fix rounds", fixRuns)
+	}
+	initial := recs[0].CommitOID
+	recomposed := map[string]bool{}
+	for _, rec := range recs {
+		if rec.BaseSHA != initial {
+			continue
+		}
+		for _, src := range rec.Sources {
+			recomposed[src.HerderRunID] = true
+		}
+	}
+	for runRef := range fixRuns {
+		if !recomposed[runRef] {
+			t.Errorf("recomposition on %s misses fix run %s (sources' runs %v)", initial, runRef, recomposed)
+		}
 	}
 	stdout, stderr, code := e.run("land", runID, "--commit", "--json")
 	if code != 0 {
@@ -886,6 +917,7 @@ func TestLandIntegratedShipWithoutVerdictFailsClosed(t *testing.T) {
 func integratedShipRunWithFailedSibling(t *testing.T) (*cliEnv, string, string) {
 	t.Helper()
 	changedA, changedB := []string{"a/one.txt"}, []string{"b/two.txt"}
+	changedC := []string{"c/three.txt"}
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "dispatch", Match: map[string]string{"executor": "vibe"}, Limit: 1,
 			CreateRun: true, SetState: "finished", ChangedFiles: &changedA,
@@ -895,8 +927,11 @@ func integratedShipRunWithFailedSibling(t *testing.T) (*cliEnv, string, string) 
 			WorktreeEdits: []herdertest.FileEdit{{Path: "b/two.txt", Content: "b\n"}}},
 		// p3's implement dispatches first among the claude rules and settles
 		// failed, so ship.star records it implement_failed and excludes it.
+		// Its worktree still holds a change of its own, so a post-run
+		// reverify can certify it.
 		{Cmd: "dispatch", Match: map[string]string{"executor": "claude"}, Limit: 1,
-			CreateRun: true, SetState: "failed"},
+			CreateRun: true, SetState: "failed", ChangedFiles: &changedC,
+			WorktreeEdits: []herdertest.FileEdit{{Path: "c/three.txt", Content: "c\n"}}},
 		{Cmd: "dispatch", Match: map[string]string{"executor": "claude"},
 			CreateRun: true, SetState: "finished", SetReport: approveJSON()},
 	}}
@@ -973,6 +1008,225 @@ func TestLandIntegratedShipLandsReadySiblingsWithFailedPacket(t *testing.T) {
 	if landed["p3"] {
 		t.Errorf("landed.json %+v records the implement_failed packet p3", readLandedFile(t, e, runID))
 	}
+}
+
+// TestLandReverifiedExcludedSiblingKeepsBatchLanding (C1): ship.star excluded
+// p3 from the composed batch (block_reason "implement_failed"), and the operator
+// then re-verified p3's worktree, which makes that call look landable. The
+// exclusion is the verdict's block_reason, not the call's current
+// landability, so the ready batch still auto-lands — while p3, which no review
+// ever cleared, is never auto-landed and needs an explicit --packet.
+func TestLandReverifiedExcludedSiblingKeepsBatchLanding(t *testing.T) {
+	t.Parallel()
+
+	e, runID, runDir := integratedShipRunWithFailedSibling(t)
+	if _, stderr, code := e.run("reverify", runID, "--packet", "p3"); code != 0 {
+		t.Fatalf("reverify exit %d, want p3's worktree to certify\n%s", code, stderr)
+	}
+	if recs, err := readReverify(runDir); err != nil || len(recs) != 1 {
+		t.Fatalf("reverify.json = %v (err %v), want the p3 receipt", recs, err)
+	}
+
+	if _, stderr, code := e.run("land", runID, "--commit"); code != 0 {
+		t.Fatalf("land exit %d, want the two ready siblings to auto-land\n%s", code, stderr)
+	}
+	landed := map[string]bool{}
+	for _, r := range readLandedFile(t, e, runID) {
+		landed[r.PacketID] = true
+	}
+	for _, want := range []string{"p1", "p2"} {
+		if !landed[want] {
+			t.Errorf("landed.json %+v missing the ready sibling %s", readLandedFile(t, e, runID), want)
+		}
+	}
+	if landed["p3"] {
+		t.Errorf("landed.json %+v auto-landed the reverified excluded packet p3", readLandedFile(t, e, runID))
+	}
+	if _, err := os.Stat(filepath.Join(e.repo, "c", "three.txt")); err == nil {
+		t.Error("the reverified excluded packet's change reached the landed tree")
+	}
+}
+
+// repoWithoutComposition drives a real ship.star run with review.scope
+// "integrated" whose two implement() calls settle passing but whose
+// compose_tree() cannot resolve them (their verify replies carry no
+// authoritative changed_files, so no receipt mints a TreeOID). The workflow
+// errors before any composition is persisted, so the run has NO result.json and
+// NO compositions.json while its journal still holds two passing direct calls.
+func repoWithoutComposition(t *testing.T) (*cliEnv, string, string) {
+	t.Helper()
+	sc := herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "dispatch", Match: map[string]string{"executor": "vibe"}, Limit: 1,
+			CreateRun: true, SetState: "finished",
+			WorktreeEdits: []herdertest.FileEdit{{Path: "a/one.txt", Content: "a\n"}}},
+		{Cmd: "dispatch", Match: map[string]string{"executor": "codex"}, Limit: 1,
+			CreateRun: true, SetState: "finished",
+			WorktreeEdits: []herdertest.FileEdit{{Path: "b/two.txt", Content: "b\n"}}},
+	}}
+	e := newCLIEnv(t, sc)
+	_, stderr, code := runIntegratedShipTwoPackets(t, e)
+	if code == 0 {
+		t.Fatalf("ship run exit 0, want the composition failure\n%s", stderr)
+	}
+	runID := runIDFrom(t, stderr)
+	return e, runID, runDirPath(e.stateDir, runID)
+}
+
+// TestLandIntegratedScopeWithoutCompositionRefusesAutoLand (C3): an integrated
+// run that stopped after its implement() calls settled ok and before
+// compose_tree() persisted its first record has neither a composition nor a
+// result.json. The run's own declared review.scope decides: those packets were
+// queued for an integrated review that never ran, so auto-select must refuse
+// instead of landing implementations no reviewer ever saw.
+func TestLandIntegratedScopeWithoutCompositionRefusesAutoLand(t *testing.T) {
+	t.Parallel()
+
+	e, runID, runDir := repoWithoutComposition(t)
+	states, err := engine.ReadState(runDir)
+	if err != nil {
+		t.Fatalf("ReadState: %v", err)
+	}
+	var passing int
+	for _, cs := range states {
+		if cs.Kind == engine.CallKindDirect && cs.Status == engine.StatusOK {
+			passing++
+		}
+	}
+	if passing != 2 {
+		t.Fatalf("journal holds %d passing direct call(s), want the two implementations", passing)
+	}
+	for _, absent := range []string{"result.json", "compositions.json"} {
+		if _, err := os.Stat(filepath.Join(runDir, absent)); err == nil {
+			t.Fatalf("%s exists; the fixture must stop before the composition and the verdict", absent)
+		}
+	}
+	if m, err := readMeta(runDir); err != nil || m.Status != "error" {
+		t.Fatalf("meta.json status = %q (err %v), want the error finish", m.Status, err)
+	}
+	if got, err := argsIntegratedScope(runDir); err != nil || !got {
+		t.Fatalf("argsIntegratedScope = %v (err %v), want the declared integrated scope", got, err)
+	}
+
+	head := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
+	_, stderr, code := e.run("land", runID, "--commit")
+	if code == 0 {
+		t.Fatal("land auto-landed an integrated run that never ran its review")
+	}
+	if !strings.Contains(stderr, "ship review results are unavailable; pass --packet explicitly to land") {
+		t.Errorf("land stderr = %q, want the unavailable-review-results refusal", stderr)
+	}
+	if got := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD")); got != head {
+		t.Errorf("refused land moved HEAD from %s to %s", head, got)
+	}
+}
+
+// integratedCleanShipRun drives a real ship.star run with review.scope
+// "integrated" whose two packets both clear a clean integrated review: no fix
+// round runs, so both initial receipts stay the verdict's ready final receipts
+// and both packets are auto-select candidates.
+func integratedCleanShipRun(t *testing.T, e *cliEnv) (runID, runDir string) {
+	t.Helper()
+	changedA, changedB := []string{"a/one.txt"}, []string{"b/two.txt"}
+	sc := herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "dispatch", Match: map[string]string{"executor": "vibe"}, Limit: 1,
+			CreateRun: true, SetState: "finished", ChangedFiles: &changedA,
+			WorktreeEdits: []herdertest.FileEdit{{Path: "a/one.txt", Content: "a\n"}}},
+		{Cmd: "dispatch", Match: map[string]string{"executor": "codex"}, Limit: 1,
+			CreateRun: true, SetState: "finished", ChangedFiles: &changedB,
+			WorktreeEdits: []herdertest.FileEdit{{Path: "b/two.txt", Content: "b\n"}}},
+		// Both integrated review members approve, so the batch clears with no
+		// fix round.
+		{Cmd: "dispatch", Match: map[string]string{"executor": "claude"}, Limit: 2,
+			CreateRun: true, SetState: "finished", SetReport: approveJSON()},
+	}}
+	e.scenario = herdertest.WriteScenario(t, t.TempDir(), sc)
+	_, stderr, code := runIntegratedShipTwoPackets(t, e)
+	if code != 0 {
+		t.Fatalf("ship run exit %d\nstderr: %s", code, stderr)
+	}
+	runID = runIDFrom(t, stderr)
+	return runID, runDirPath(e.stateDir, runID)
+}
+
+// runIntegratedShipTwoPackets writes a two-packet integrated ship manifest to
+// args.json and runs ship.star over e with it, returning its stderr and exit
+// code. The run's scenario must already be written into e.scenario.
+func runIntegratedShipTwoPackets(t *testing.T, e *cliEnv) (stdout, stderr string, code int) {
+	t.Helper()
+	args := map[string]any{
+		"packets": []map[string]any{
+			{"id": "p1", "prompt": "A.", "model": "pm", "paths": []string{"a"}, "checks": []string{"true"}},
+			{"id": "p2", "prompt": "B.", "model": "qm", "paths": []string{"b"}, "checks": []string{"true"}},
+		},
+		"review": map[string]any{
+			"scope":   "integrated",
+			"members": []map[string]any{{"model": "ra"}, {"model": "rb"}},
+		},
+	}
+	data, err := json.Marshal(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	argsPath := filepath.Join(t.TempDir(), "args.json")
+	mustWrite(t, argsPath, data)
+	return e.run("run", "ship", "--repo", e.repo, "--args", argsPath,
+		"--route", "pm=vibe:v1", "--route", "qm=codex:c1",
+		"--route", "ra=claude:a1", "--route", "rb=claude:b1")
+}
+
+// TestLandIntegratedShipLandsVerdictReceiptAfterRouteRestore (C4): a resume
+// whose --route changed and was then restored replays the original route's
+// settled receipt, whose settle time is OLDER than the alternate route's key at
+// the SAME call path. The verdict names the original receipt as the packet's
+// final receipt, so the ready batch is resolved against the journal's complete
+// per-key state: the packet lands from that exact receipt instead of being
+// silently dropped out of the batch by the headline-per-path view.
+func TestLandIntegratedShipLandsVerdictReceiptAfterRouteRestore(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	runID, runDir := integratedCleanShipRun(t, e)
+	states, err := engine.ReadState(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p1 engine.CallState
+	for _, cs := range states {
+		if cs.Kind == engine.CallKindDirect && cs.Label == "p1" {
+			p1 = cs
+		}
+	}
+	if p1.Path == "" || p1.Key == "" || p1.RunRef == "" {
+		t.Fatalf("no journaled p1 direct call: %+v", p1)
+	}
+	base := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
+	// The alternate route's key at the SAME path, settled AFTER the verdict's
+	// receipt: exactly what a --route round-trip replay leaves in the journal.
+	wtAlt := appendSyntheticCall(t, e, runDir, "p1-alt", p1.Path, p1.Key+"-alt", "p1-alt-run",
+		"2030-01-01T00:00:00Z", base, "alt.txt", "alt\n")
+
+	stdout, stderr, code := e.run("land", runID, "--commit", "--json")
+	if code != 0 {
+		t.Fatalf("land --commit exit %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	var plan struct {
+		Packets []string `json:"packets"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &plan); err != nil {
+		t.Fatalf("land --json stdout %q: %v", stdout, err)
+	}
+	if !containsString(plan.Packets, "p1") {
+		t.Errorf("landed packets = %v, want p1 resolved from its verdict receipt", plan.Packets)
+	}
+	if !containsString(plan.Packets, "p2") {
+		t.Errorf("landed packets = %v, want the batch's p2", plan.Packets)
+	}
+	// p1 landed from its OWN receipt: the alternate-route call's change is not
+	// in the landed tree, and its worktree was never the landed source.
+	if _, err := os.Stat(filepath.Join(e.repo, "alt.txt")); err == nil {
+		t.Error("the alternate-route call's change reached the landed tree; p1 landed from the latest settle instead of the verdict's receipt")
+	}
+	_ = wtAlt
 }
 
 // TestLandIntegratedShipIgnoresObsoleteFix (C15): on a resumed integrated ship
@@ -1148,5 +1402,80 @@ func TestLandChainedCompositionMissingIntermediateRefuses(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "missing intermediate composition record") {
 		t.Errorf("land stderr = %q, want the missing-intermediate-record refusal", stderr)
+	}
+}
+
+// TestLandCombinedVerifyPreservesDeclaredCheckOrder (C5): a covered source's
+// journaled checks are re-run by combinedVerify in the order the run declared
+// them, never alphabetically. The two checks are ordered so the alphabetically
+// first one requires the marker its declared predecessor creates: re-sorting the
+// list makes the landing's combined verification fail, while the declared order
+// passes.
+func TestLandCombinedVerifyPreservesDeclaredCheckOrder(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	// Both checks keep their artifacts outside the repository so no check
+	// mutates the deliverable. "test -f ..." sorts before "touch ...", so the
+	// sorted order runs the dependent check first and fails.
+	dir := t.TempDir()
+	first := "touch " + dir + "/z_first"
+	second := "test -f " + dir + "/z_first && touch " + dir + "/a_second"
+	if sorted := slices.Sorted(slices.Values([]string{first, second})); sorted[0] == first {
+		t.Fatalf("fixture order is already sorted (%q before %q)", first, second)
+	}
+	changedA, changedDown := []string{"a/one.txt"}, []string{"later.txt"}
+	e.scenario = herdertest.WriteScenario(t, t.TempDir(), herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "dispatch", Match: map[string]string{"executor": "vibe"}, Limit: 1,
+			CreateRun: true, SetState: "finished",
+			WorktreeEdits: []herdertest.FileEdit{{Path: "a/one.txt", Content: "a\n"}}},
+		{Cmd: "dispatch", Match: map[string]string{"executor": "codex"}, Limit: 1,
+			CreateRun: true, SetState: "finished",
+			WorktreeEdits: []herdertest.FileEdit{{Path: "later.txt", Content: "downstream\n"}}},
+		{Cmd: "verify", Limit: 1, ChangedFiles: &changedA},
+		{Cmd: "verify", ChangedFiles: &changedDown},
+	}})
+	script := e.writeScript("checkorder.star", `def main():
+    a = implement("add a", model="m1", paths=["a"], checks=["`+first+`", "`+second+`"], label="p1")
+    c = compose_tree([a])
+    d = implement("add downstream", model="m2", paths=["later.txt"], checks=["test -f later.txt"], label="p2", base=c["commit"])
+    return {"compose": c, "down": d}
+`)
+	_, stderr, code := e.run("run", script, "--repo", e.repo,
+		"--route", "m1=vibe:v1", "--route", "m2=codex:c1")
+	if code != 0 {
+		t.Fatalf("run exit %d\nstderr: %s", code, stderr)
+	}
+	runID := runIDFrom(t, stderr)
+	runDir := runDirPath(e.stateDir, runID)
+	states, err := engine.ReadState(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ordered []string
+	for _, cs := range states {
+		if cs.Kind == engine.CallKindDirect && cs.Label == "p1" {
+			ordered = journalChecks(cs)
+		}
+	}
+	if len(ordered) != 2 || ordered[0] != first || ordered[1] != second {
+		t.Fatalf("journalChecks = %v, want the declared order [%q %q]", ordered, first, second)
+	}
+	// Clear the markers the implement verify wrote, so only the landing's own
+	// combined verification can recreate them.
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := e.run("land", runID, "--commit"); code != 0 {
+		t.Fatalf("land exit %d, want combinedVerify to re-run the covered source's checks in declared order\n%s", code, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "a_second")); err != nil {
+		t.Errorf("combinedVerify did not run the covered source's checks in declared order: %v", err)
+	}
+	if data, _ := os.ReadFile(filepath.Join(e.repo, "a", "one.txt")); string(data) != "a\n" {
+		t.Errorf("a/one.txt = %q, want the covered source's content", data)
 	}
 }

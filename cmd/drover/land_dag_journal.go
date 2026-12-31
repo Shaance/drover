@@ -46,6 +46,7 @@ func (d *composeDAG) journalSource(rec engine.ComposedTree, i int, src engine.Co
 	if d.m != nil {
 		runBase = d.m.baseSHA()
 	}
+	checks := journalChecks(cs)
 	switch {
 	case cs.Key != src.CallKey:
 		return bad("names call key %s, but herder run %q was produced by %s", shortSHA(src.CallKey), src.HerderRunID, shortSHA(cs.Key))
@@ -66,14 +67,14 @@ func (d *composeDAG) journalSource(rec engine.ComposedTree, i int, src engine.Co
 		return bad("names attempt %d, but herder run %q settled attempt %d", src.Attempt, src.HerderRunID, cs.Attempt)
 	case cs.Worktree != src.Worktree:
 		return bad("names worktree %q, but herder run %q used %q", src.Worktree, src.HerderRunID, cs.Worktree)
-	case !slices.Equal(journalChecks(cs), src.Checks):
-		return bad("names checks %v, but herder run %q ran %v", src.Checks, src.HerderRunID, journalChecks(cs))
+	case !slices.Equal(sortedChecks(checks), src.Checks):
+		return bad("names checks %v, but herder run %q ran %v", src.Checks, src.HerderRunID, sortedChecks(checks))
 	case !slices.Equal(journalFiles(cs), src.ChangedFiles):
 		return bad("names changed files %v, but herder run %q changed %v", src.ChangedFiles, src.HerderRunID, journalFiles(cs))
 	}
 	return coveredSource{PacketID: packetID(cs), CallPath: cs.Path, HerderRunID: cs.RunRef,
 		Worktree: cs.Worktree, BaseSHA: src.BaseSHA, TreeOID: cs.Verify.TreeOID,
-		ChangedFiles: journalFiles(cs), Checks: journalChecks(cs)}, nil
+		ChangedFiles: journalFiles(cs), Checks: checks}, nil
 }
 
 // verifyTreeOf is the verified tree OID of a journaled call, "" when its receipt
@@ -85,8 +86,9 @@ func verifyTreeOf(cs engine.CallState) string {
 	return cs.Verify.TreeOID
 }
 
-// journalChecks is a call's journaled check command list, sorted the way
-// compose_tree() records a source's checks.
+// journalChecks is a call's journaled check command list in the order the run
+// declared and executed them: combinedVerify re-runs a covered source's checks
+// in this order, so a check that depends on an earlier one still sees it.
 func journalChecks(cs engine.CallState) []string {
 	var out []string
 	if cs.Verify != nil {
@@ -97,6 +99,14 @@ func journalChecks(cs engine.CallState) []string {
 	if len(out) == 0 && cs.Direct != nil {
 		out = slices.Clone(cs.Direct.Checks)
 	}
+	return out
+}
+
+// sortedChecks is a canonical (sorted) clone of a check list, the shape
+// compose_tree() records a source's checks in: the sidecar cross-check
+// compares against this copy so an order-preserving journal still matches.
+func sortedChecks(checks []string) []string {
+	out := slices.Clone(checks)
 	slices.Sort(out)
 	return out
 }

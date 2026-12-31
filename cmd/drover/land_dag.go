@@ -57,6 +57,10 @@ type composeDAG struct {
 // sidecar, a symlinked one, an invalid key, two records claiming the same
 // composed commit, and two direct calls claiming one herder run all fail
 // closed: no landing composes from a record set it cannot trust.
+//
+// A run with no composition records has nothing to cross-check, so the journal
+// index is skipped: the per-run identity check exists only to stop a sidecar
+// source from naming an ambiguous call.
 func loadComposeDAG(runDir string, m *meta, states []engine.CallState) (*composeDAG, error) {
 	recs, err := engine.ReadCompositions(runDir)
 	if err != nil {
@@ -64,15 +68,17 @@ func loadComposeDAG(runDir string, m *meta, states []engine.CallState) (*compose
 	}
 	d := &composeDAG{byCommit: make(map[string]engine.ComposedTree, len(recs)),
 		byRun: map[string]engine.CallState{}, m: m, chains: map[string]*composedChain{}}
-	for _, cs := range states {
-		if cs.Kind != engine.CallKindDirect || cs.RunRef == "" {
-			continue
+	if len(recs) > 0 {
+		for _, cs := range states {
+			if cs.Kind != engine.CallKindDirect || cs.RunRef == "" {
+				continue
+			}
+			if prev, ok := d.byRun[cs.RunRef]; ok && prev.Path != cs.Path {
+				return nil, fmt.Errorf("land: herder run %s is journaled by two direct calls (%s, %s); refusing an ambiguous composition source",
+					cs.RunRef, prev.Path, cs.Path)
+			}
+			d.byRun[cs.RunRef] = cs
 		}
-		if prev, ok := d.byRun[cs.RunRef]; ok && prev.Path != cs.Path {
-			return nil, fmt.Errorf("land: herder run %s is journaled by two direct calls (%s, %s); refusing an ambiguous composition source",
-				cs.RunRef, prev.Path, cs.Path)
-		}
-		d.byRun[cs.RunRef] = cs
 	}
 	for _, rec := range recs {
 		if prev, ok := d.byCommit[rec.CommitOID]; ok {

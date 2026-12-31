@@ -321,7 +321,7 @@ func selectPackets(runDir, metaStatus, scriptName string, states []engine.CallSt
 		// verdict must not auto-land anything: without result.json there is no
 		// record of which packets the integrated batch cleared, and landing a
 		// composed-base head would also consume its sources.
-		if err := shipResultsGate(ship, shipRun, metaStatus, heads, dag, fallbackBase); err != nil {
+		if err := shipResultsGate(ship, shipRun, metaStatus, runDir, dag); err != nil {
 			return nil, err
 		}
 		// On an integrated ship run whose verdict IS authoritative, supersession
@@ -335,7 +335,9 @@ func selectPackets(runDir, metaStatus, scriptName string, states []engine.CallSt
 			return nil, err
 		}
 		origOf = shipOrig
-		heads = integratedReadyHeads(ship, metaStatus, heads)
+		if heads, err = integratedReadyHeads(ship, metaStatus, heads, states); err != nil {
+			return nil, err
+		}
 		// A composed-base head supersedes every source its composed chain
 		// carries: landing the packet lands those siblings' changes for it, so
 		// auto-select must not land them a second time on top. A composed-base
@@ -408,6 +410,10 @@ type shipResultPacket struct {
 	ID, Status               string
 	Fixed                    bool
 	InitialRunID, FinalRunID string
+	// BlockReason is why a non-ready packet did not land: "implement_failed"
+	// when its own implement() never passed (ship.star excludes it from the
+	// composed batch), else a review verdict that did block the batch.
+	BlockReason string
 }
 
 // readShipResult decodes result.json once for every land rule that needs the
@@ -433,6 +439,7 @@ func readShipResult(runDir string) *shipResult {
 			ID             string `json:"id"`
 			Status         string `json:"status"`
 			Fixed          bool   `json:"fixed"`
+			BlockReason    string `json:"block_reason"`
 			InitialReceipt struct {
 				RunID string `json:"run_id"`
 			} `json:"initial_receipt"`
@@ -449,6 +456,7 @@ func readShipResult(runDir string) *shipResult {
 		out.Packets = append(out.Packets, shipResultPacket{
 			ID: p.ID, Status: p.Status, Fixed: p.Fixed,
 			InitialRunID: p.InitialReceipt.RunID, FinalRunID: p.FinalReceipt.RunID,
+			BlockReason: p.BlockReason,
 		})
 	}
 	if out.ReviewScope == "" {

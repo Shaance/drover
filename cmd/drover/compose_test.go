@@ -316,7 +316,7 @@ func TestLandComposedBaseWholeTree(t *testing.T) {
 	t.Parallel()
 
 	e := newCLIEnv(t, herdertest.Scenario{})
-	runID, runDir, composed, down := composedBaseRun(t, e)
+	runID, _, _, _ := composedBaseRun(t, e)
 	// reverify certifies the scope-failed downstream packet so land considers it.
 	if _, stderr, code := e.run("reverify", runID, "--packet", "p3", "--add-path", "file.txt"); code != 0 {
 		t.Fatalf("reverify exit %d\n%s", code, stderr)
@@ -357,9 +357,6 @@ func TestLandComposedBaseWholeTree(t *testing.T) {
 	}
 	if _, stderr, code := e.run("land", runID); code != 1 || !strings.Contains(stderr, "no unlanded passing") {
 		t.Fatalf("second land exit %d stderr %q, want the nothing-unlanded refusal", code, stderr)
-	}
-	if down.Path == "" || runDir == "" || composed == "" {
-		t.Fatalf("composedBaseRun returned an unusable fixture")
 	}
 }
 

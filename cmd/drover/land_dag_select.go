@@ -1,7 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -110,6 +113,32 @@ type shipResult struct {
 	ReviewScope string
 }
 
+// argsIntegratedScope reports whether the run's stored args.json declared
+// review.scope "integrated". A missing args.json is not an integrated run; a
+// malformed one is an error, so a corrupt args.json fails closed instead of
+// reading as a plain per-packet run.
+func argsIntegratedScope(runDir string) (bool, error) {
+	if runDir == "" {
+		return false, nil
+	}
+	data, err := os.ReadFile(filepath.Join(runDir, "args.json"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	var args struct {
+		Review struct {
+			Scope string `json:"scope"`
+		} `json:"review"`
+	}
+	if err := json.Unmarshal(data, &args); err != nil {
+		return false, fmt.Errorf("args.json: %w", err)
+	}
+	return args.Review.Scope == "integrated", nil
+}
+
 // shipResultsGate fails closed when a ship run that COMPOSED packets has no
 // usable authoritative verdict: with result.json absent or meta.json not "ok"
 // there is no record of which packets the integrated batch actually cleared, so
@@ -117,55 +146,115 @@ type shipResult struct {
 // consume the sources it carries — on the strength of the journal alone. A ship
 // run that composed nothing keeps its existing per-packet rules; explicit
 // --packet selection never reaches this gate.
-func shipResultsGate(ship *shipResult, shipRun bool, metaStatus string, heads []engine.CallState, dag *composeDAG, fallbackBase string) error {
+//
+// An integrated run that stopped after its implement() calls settled ok but
+// before compose_tree() persisted its first record has neither a composition
+// nor a result.json, so the run's own declared review.scope decides: its
+// packets were queued for an integrated review that never ran, and landing
+// them would materialize implementations no reviewer ever saw.
+func shipResultsGate(ship *shipResult, shipRun bool, metaStatus, runDir string, dag *composeDAG) error {
 	if !shipRun || (ship != nil && metaStatus == "ok") {
 		return nil
 	}
-	composed := (dag != nil && len(dag.byCommit) > 0) || (ship != nil && ship.ReviewScope == "integrated")
-	for _, cs := range heads {
-		if dag.isComposed(callBaseSHA(cs, fallbackBase)) {
-			composed = true
-			break
-		}
+	integrated, err := argsIntegratedScope(runDir)
+	if err != nil {
+		return err
 	}
+	composed := (dag != nil && len(dag.byCommit) > 0) || (ship != nil && ship.ReviewScope == "integrated") || integrated
 	if !composed {
 		return nil
 	}
 	return fmt.Errorf("ship review results are unavailable; pass --packet explicitly to land")
 }
 
-// integratedReadyHeads narrows an integrated ship run's direct heads to the
-// receipts its authoritative result.json names as a ready packet's final
-// receipt. A resumed run's journal still holds an earlier attempt's passing
-// head that the finished verdict never mentions; letting it be a candidate would
-// land a superseded tree and let it supersede the packet that actually cleared.
-func integratedReadyHeads(ship *shipResult, metaStatus string, heads []engine.CallState) []engine.CallState {
+// integratedReadyHeads narrows an integrated ship run's candidate direct calls
+// to the receipts its authoritative result.json names as a ready packet's
+// final receipt. A resumed run's journal still holds an earlier attempt's
+// passing head that the finished verdict never mentions; letting it be a
+// candidate would land a superseded tree and let it supersede the packet that
+// actually cleared.
+//
+// The verdict names receipts by herder run ID, so each one is resolved against
+// the journal's complete per-key state rather than the headline-per-path view:
+// a resume whose --route changed and was then restored replays the original
+// route's settled receipt, whose settle time is older than the alternate
+// route's key, and the headline view would drop the very receipt the verdict
+// names. A ready receipt the journal cannot resolve to one direct call fails
+// closed rather than silently shrinking the batch.
+func integratedReadyHeads(ship *shipResult, metaStatus string, heads, states []engine.CallState) ([]engine.CallState, error) {
 	if ship == nil || ship.ReviewScope != "integrated" || metaStatus != "ok" {
-		return heads
+		return heads, nil
 	}
-	ready := map[string]bool{}
+	byRun := map[string][]engine.CallState{}
+	for _, cs := range states {
+		if cs.Kind != engine.CallKindDirect || cs.RunRef == "" {
+			continue
+		}
+		byRun[cs.RunRef] = append(byRun[cs.RunRef], cs)
+	}
+	seenRun := map[string]bool{}
+	var out []engine.CallState
 	for _, p := range ship.Packets {
-		if p.Status == "ready" && p.FinalRunID != "" {
-			ready[p.FinalRunID] = true
+		if p.Status != "ready" {
+			continue
 		}
-	}
-	out := make([]engine.CallState, 0, len(heads))
-	for _, cs := range heads {
-		if cs.RunRef != "" && ready[cs.RunRef] {
-			out = append(out, cs)
+		if p.FinalRunID == "" {
+			return nil, fmt.Errorf("ship review results name packet %s as ready without a final receipt; pass --packet explicitly to land", p.ID)
 		}
+		if seenRun[p.FinalRunID] {
+			continue
+		}
+		seenRun[p.FinalRunID] = true
+		// Two distinct call keys cannot share one herder run; a run ID the
+		// journal resolves to more than one attempt is ambiguous, never a
+		// guess.
+		var match []engine.CallState
+		for _, cs := range byRun[p.FinalRunID] {
+			dup := false
+			for _, m := range match {
+				if m.Key == cs.Key && m.Attempt == cs.Attempt {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				match = append(match, cs)
+			}
+		}
+		switch len(match) {
+		case 0:
+			return nil, fmt.Errorf("ship review results name herder run %s for ready packet %s, but no direct call in the journal produced it; pass --packet explicitly to land", p.FinalRunID, p.ID)
+		case 1:
+		default:
+			return nil, fmt.Errorf("ship review results name herder run %s for ready packet %s, which %d direct calls in the journal claim; pass --packet explicitly to land", p.FinalRunID, p.ID, len(match))
+		}
+		out = append(out, match[0])
 	}
-	return out
+	slices.SortFunc(out, func(a, b engine.CallState) int {
+		if c := strings.Compare(a.Path, b.Path); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Key, b.Key)
+	})
+	return out, nil
 }
 
 // integratedShipGate fails closed when an integrated ship review left any
 // packet that participated in the composed batch blocked while its unlanded
 // direct call still exists: an integrated batch clears whole or blocks whole,
 // so landing a "ready" sibling would materialize a blocked packet's changes
-// under a verdict that never cleared them. A packet whose own call is
-// unlandable (e.g. implement_failed, which ship.star excludes from the
-// composition) never joined the batch and blocks nothing. A per_packet run
-// keeps its existing supersession rules untouched.
+// under a verdict that never cleared them.
+//
+// A packet ship.star excluded from the batch (block_reason "implement_failed",
+// its own implement() never passed) blocks nothing: it was never reviewed and
+// carried no changes the composed tree could have included. The exclusion is
+// decided from the verdict's own block_reason, never from whether the call is
+// landable today — a post-run `drover reverify` can make an excluded call look
+// landable, and that must not block the ready batch. auto-select still cannot
+// land the reverified excluded packet, because integratedReadyHeads keeps only
+// the verdict's ready receipts; the operator must name it with --packet.
+//
+// A per_packet run keeps its existing supersession rules untouched.
 func integratedShipGate(ship *shipResult, heads []engine.CallState, doneCallPaths, doneLegacyLabels map[string]bool) error {
 	if ship == nil || ship.ReviewScope != "integrated" {
 		return nil
@@ -177,7 +266,7 @@ func integratedShipGate(ship *shipResult, heads []engine.CallState, doneCallPath
 		}
 	}
 	for _, p := range ship.Packets {
-		if p.Status == "ready" {
+		if p.Status == "ready" || p.BlockReason == "implement_failed" {
 			continue
 		}
 		// The packet's own direct call: its initial receipt, and its final

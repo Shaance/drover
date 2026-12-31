@@ -544,9 +544,11 @@ func TestShipIntegratedFailClosed(t *testing.T) {
 	})
 }
 
-// TestShipPerPacketScopeUnchanged: review.scope "per_packet" (explicit and
-// defaulted) never calls compose_tree() and never passes a base= keyword, so
-// its call keys and journal lines stay byte-identical to the pre-scope script.
+// TestShipPerPacketScopeUnchanged: an explicit review.scope "per_packet" and
+// the defaulted one are the same run — identical result bytes, no compose_tree()
+// call, no base= keyword on any call, and none of the integrated-only result
+// fields. It proves scope equivalence between the two spellings, not
+// compatibility with a script from before review.scope existed.
 func TestShipPerPacketScopeUnchanged(t *testing.T) {
 	t.Parallel()
 
