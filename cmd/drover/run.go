@@ -1226,19 +1226,23 @@ func rollupPhases(states []engine.CallState) []metaPhase {
 		}
 		return strings.Compare(a.Key, b.Key)
 	})
-	byName := map[string]*metaPhase{}
+	// byName stores the slice index, never a pointer into out: appending a new
+	// phase reallocates out, which would leave earlier phases' pointers aimed
+	// at the old backing array and drop their counts.
+	byName := map[string]int{}
 	var out []metaPhase
 	for _, cs := range heads {
 		name := cs.Phase
 		if name == "" {
 			name = "(default)"
 		}
-		p, ok := byName[name]
+		i, ok := byName[name]
 		if !ok {
 			out = append(out, metaPhase{Name: name})
-			p = &out[len(out)-1]
-			byName[name] = p
+			i = len(out) - 1
+			byName[name] = i
 		}
+		p := &out[i]
 		p.Seen++
 		switch settleOutcomeOf(cs.Status) {
 		case settleSuccess:

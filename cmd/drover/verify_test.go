@@ -594,6 +594,62 @@ func TestCLIResumeCapOverride(t *testing.T) {
 	}
 }
 
+// TestRollupPhasesInterleaved: phases whose dispatches interleave across the
+// run keep every call's counts even when appending a later phase reallocates
+// the result slice. The rollup must never hold a pointer into a backing array
+// an append has since replaced.
+func TestRollupPhasesInterleaved(t *testing.T) {
+	t.Parallel()
+
+	// Four phases, dispatched in an interleaved order so a phase is appended,
+	// then a new one appended (reallocating the slice), then the first phase is
+	// counted again. Two calls per phase so a lost count is visible.
+	order := []string{"alpha", "beta", "gamma", "delta"}
+	var states []engine.CallState
+	at := time.Now()
+	for round := 0; round < 2; round++ {
+		for _, name := range order {
+			status := engine.StatusOK
+			if name == "beta" {
+				status = engine.StatusVerifyFailed
+			}
+			at = at.Add(time.Second)
+			id := name + string(rune('0'+round))
+			states = append(states, engine.CallState{
+				Key:        id,
+				Path:       "p-" + id,
+				Phase:      name,
+				Attempt:    1,
+				Status:     status,
+				Dispatched: at,
+				Settled:    at.Add(time.Second),
+			})
+		}
+	}
+	got := rollupPhases(states)
+	if len(got) != len(order) {
+		t.Fatalf("phases = %d, want %d", len(got), len(order))
+	}
+	for i, name := range order {
+		p := got[i]
+		if p.Name != name {
+			t.Errorf("phase %d = %q, want %q (earliest-dispatch order)", i, p.Name, name)
+			continue
+		}
+		wantDone, wantFailed := 2, 0
+		if name == "beta" {
+			wantDone, wantFailed = 0, 2
+		}
+		if p.Seen != 2 || p.Done != wantDone || p.Failed != wantFailed {
+			t.Errorf("phase %q = seen %d done %d failed %d, want seen 2 done %d failed %d",
+				name, p.Seen, p.Done, p.Failed, wantDone, wantFailed)
+		}
+		if want := wantFailed == 0; p.Complete != want {
+			t.Errorf("phase %q complete = %v, want %v", name, p.Complete, want)
+		}
+	}
+}
+
 // TestMetaPhasesStampedAndCleared: the terminal meta.json carries the
 // per-phase rollup in earliest-dispatch order with the (default) fallback,
 // counts unresolved as failed, and a resume clears the rollup.

@@ -502,18 +502,6 @@ func failingCheckExcerpt(c *callView) []string {
 	return nil
 }
 
-// rowWord is a settled state's row word: ok, failed, verify failed (terminal),
-// null after retry.
-func (s callState) rowWord() string {
-	switch s {
-	case stSchemaNull:
-		return "null after retry"
-	case stVerifyFailed:
-		return "verify failed (terminal)"
-	}
-	return string(s)
-}
-
 // renderCall renders one call row. The journaled rows keep the exact text
 // status has always printed (path, attempt, herder run ref, request ID,
 // superseded diagnostics); the gloss after it is the plain-English state and
@@ -541,27 +529,29 @@ func renderCall(s *snapshot, c *callView, now time.Time) string {
 	case c.State.isInFlight(): // running or correcting: an open attempt
 		return renderCallOpen(c, now)
 	case c.State.isSettled(): // ok, schema_null, failed or verify failed
-		return renderCallSettled(c, now)
+		return renderCallSettled(c)
 	}
 	return "" // unreachable: every callState has an explicit case above
 }
 
-// renderCallSettled renders one settled row: the state's row word, its optional
+// renderCallSettled renders one settled row: the state's label, its optional
 // worktree and error, then the shared spend and label glosses. A verify failure
 // with captured check output appends its bounded excerpt underneath.
-func renderCallSettled(c *callView, now time.Time) string {
+func renderCallSettled(c *callView) string {
 	// Only a terminal verification failure is marked with ✗ in the leading
-	// position; the row's own ": <word>" carries the rest.
+	// position; the row's own ": <label>" carries the rest.
 	lead := ""
 	if c.State == stVerifyFailed {
 		lead = "✗ "
 	}
 	line := fmt.Sprintf("%s%s: %s (attempt %d, herder run %s) · %s",
-		lead, c.Path, c.State.rowWord(), c.Attempt, c.HerderRunID, ageString(secs(c.ElapsedS)))
+		lead, c.Path, c.State.label(), c.Attempt, c.HerderRunID, ageString(secs(c.ElapsedS)))
 	if c.State == stVerifyFailed && c.Worktree != "" {
 		line += " · worktree " + c.Worktree
 	}
-	if c.Error != "" {
+	// A schema_null row carries the validation error that made it null, but
+	// the legacy row format never printed it: only a failure row does.
+	if c.Error != "" && (c.State == stFailed || c.State == stVerifyFailed) {
 		line += " · " + oneLine(c.Error, 100)
 	}
 	line += callUsageGloss(c) + callLabelGloss(c)

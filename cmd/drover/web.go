@@ -221,33 +221,57 @@ func openBrowser(url string, stderr io.Writer) {
 	}
 }
 
-// resultFile is the one owner of the result.json read contract: contained in dir
-// (os.OpenRoot), a symlink or any non-regular file refused, and byte-identical
-// contents returned. A missing file reports os.ErrNotExist so each caller can
-// choose its own wording.
-func resultFile(dir string) ([]byte, error) {
+// resultLstat refuses a missing, symlinked or otherwise non-regular
+// result.json inside root. It is the one owner of that rule: the metadata-only
+// probe and the served read both ask it.
+func resultLstat(root *os.Root) error {
+	li, err := root.Lstat("result.json")
+	if err != nil {
+		return err
+	}
+	if !li.Mode().IsRegular() {
+		return errResultNotRegular
+	}
+	return nil
+}
+
+// resultFileOpen is the one owner of the result.json lookup: the file is opened
+// inside dir (os.OpenRoot, so no path escapes it) and resultLstat's rule holds
+// on both the entry and the opened descriptor. It reads no bytes, so a
+// metadata-only caller pays no body read.
+func resultFileOpen(dir string) (*os.File, error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, err
 	}
 	defer root.Close()
-	if li, lerr := root.Lstat("result.json"); lerr != nil {
+	if lerr := resultLstat(root); lerr != nil {
 		return nil, lerr
-	} else if !li.Mode().IsRegular() {
-		return nil, errResultNotRegular
 	}
 	f, err := root.Open("result.json")
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
 	if fi, serr := f.Stat(); serr != nil || !fi.Mode().IsRegular() {
+		f.Close()
 		return nil, errResultNotRegular
 	}
+	return f, nil
+}
+
+// resultFile is resultFileOpen plus its contents: the bytes a served
+// result.json must keep verbatim. A missing file reports os.ErrNotExist so
+// each caller can choose its own wording.
+func resultFile(dir string) ([]byte, error) {
+	f, err := resultFileOpen(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
 	return io.ReadAll(f)
 }
 
-// errResultNotRegular is resultFile's refusal of a result.json that is not a
+// errResultNotRegular is resultLstat's refusal of a result.json that is not a
 // plain file: a directory, a device, a symlink.
 var errResultNotRegular = errors.New("result.json is not a regular file")
 
@@ -313,10 +337,15 @@ func (s *webServer) runsPayload(now time.Time) runsPayload {
 }
 
 // hasResultFile reports whether dir holds a regular result.json the dashboard
-// may serve, sharing resultFile's containment rule.
+// may serve. It is a metadata probe only — one Lstat under os.OpenRoot, no open
+// and no body read — so the overview's 1s SSE tick stays a tier-1 scan.
 func hasResultFile(dir string) bool {
-	_, err := resultFile(dir)
-	return err == nil
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	return resultLstat(root) == nil
 }
 
 func respondJSON(w http.ResponseWriter, v any) {
