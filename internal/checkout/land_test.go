@@ -696,28 +696,40 @@ func TestLandMergeOntoIgnoresAmbientConfigInjection(t *testing.T) {
 	isolateEnv(t)
 	repo := newRepo(t)
 	writeFile(t, filepath.Join(repo, "a.txt"), "one\ntwo\nthree\n")
+	writeFile(t, filepath.Join(repo, "b.dat"), "alpha\nbeta\ngamma\n")
 	git(t, repo, "add", "-A")
 	git(t, repo, "commit", "-q", "-m", "base")
 	base := strings.TrimSpace(git(t, repo, "rev-parse", "HEAD"))
 	wt := filepath.Join(t.TempDir(), "wt")
 	git(t, repo, "worktree", "add", "--detach", wt, base)
 	writeFile(t, filepath.Join(wt, "a.txt"), "one\ntwo\nTHREE packet\n")
-	_, snap, err := Snapshot(context.Background(), LandPacket{ID: "i", Worktree: wt, BaseSHA: base, ChangedFiles: []string{"a.txt"}})
+	writeFile(t, filepath.Join(wt, "b.dat"), "alpha\nbeta\nGAMMA packet\n")
+	_, snap, err := Snapshot(context.Background(), LandPacket{ID: "i", Worktree: wt, BaseSHA: base, ChangedFiles: []string{"a.txt", "b.dat"}})
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}
 	writeFile(t, filepath.Join(repo, "a.txt"), "ONE target\ntwo\nthree\n")
-	writeFile(t, filepath.Join(repo, ".gitattributes"), "*.txt binary\n")
+	writeFile(t, filepath.Join(repo, "b.dat"), "ALPHA target\nbeta\ngamma\n")
+	writeFile(t, filepath.Join(repo, ".gitattributes"), "*.txt binary\n*.dat merge=ambient\n")
 	git(t, repo, "add", "-A")
 	git(t, repo, "commit", "-q", "-m", "drift")
 	cur := strings.TrimSpace(git(t, repo, "rev-parse", "HEAD"))
 	marker := filepath.Join(t.TempDir(), "ran")
 	t.Setenv("GIT_CONFIG_COUNT", "1")
-	t.Setenv("GIT_CONFIG_KEY_0", "merge.binary.driver")
+	t.Setenv("GIT_CONFIG_KEY_0", "merge.ambient.driver")
 	t.Setenv("GIT_CONFIG_VALUE_0", "touch "+marker)
 	// An ambient attribute source of the base tree would drop the drift
 	// commit's `binary` attribute and turn the conflict into a clean merge.
 	t.Setenv("GIT_ATTR_SOURCE", base)
+	// User-level XDG gitattributes must not override tree attributes (e.g.
+	// marking b.dat binary to force a spurious conflict, or merge=union on
+	// a.txt to hide its real conflict).
+	xdg := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(xdg, "git"), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	writeFile(t, filepath.Join(xdg, "git", "attributes"), "*.dat binary\n*.txt merge=union\n")
+	t.Setenv("XDG_CONFIG_HOME", xdg)
 
 	_, err = MergeOnto(context.Background(), repo, base, cur, snap)
 	var lc *LandConflict

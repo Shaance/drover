@@ -167,10 +167,12 @@ func MergeOnto(ctx context.Context, repo, base, cur, snap string) (string, error
 	defer cleanup()
 	// attr.tree makes the merged tree's own .gitattributes the attribute
 	// source (a scratch bare directory has no work tree to read them from),
-	// so a `binary` attribute still forces a conflict. A driver name the tree
-	// selects has no configured program in the scratch config and falls back
-	// to the built-in 3-way merge.
-	args := append(landGitFlags(), "-c", "attr.tree="+cur, "merge-tree", "--write-tree", "--name-only", "-z", "--merge-base="+base, cur, snap)
+	// so a `binary` attribute still forces a conflict. core.attributesFile
+	// and GIT_ATTR_NOSYSTEM disable user and system gitattributes so host
+	// files cannot inject built-in drivers such as `binary` or `merge=union`.
+	// A driver name the tree selects has no configured program in the scratch
+	// config and falls back to the built-in 3-way merge.
+	args := append(landGitFlags(), "-c", "core.attributesFile=/dev/null", "-c", "attr.tree="+cur, "merge-tree", "--write-tree", "--name-only", "-z", "--merge-base="+base, cur, snap)
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	cmd.Env = append(append(stripGitEnv(os.Environ()), "GIT_OPTIONAL_LOCKS=0"), env...)
@@ -249,6 +251,7 @@ func mergeTreeEnv(ctx context.Context, repo string) (string, []string, func(), e
 		"GIT_OBJECT_DIRECTORY=" + strings.TrimSuffix(strings.TrimSuffix(objDir, "\n"), "\r"),
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_ATTR_NOSYSTEM=1",
 	}
 	return dir, env, cleanup, nil
 }
