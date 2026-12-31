@@ -300,6 +300,7 @@ func expectedReviewPrompt(target, role, contract, base, preset string) string {
 		contract,
 		rubric,
 		"Do not re-run the full test suite when a verification receipt is attached; only <5s probes and targeted single-test repros are acceptable.",
+		"When all your findings are non-blocking, your verdict must be approve.",
 		rule,
 	}, "\n\n")
 }
@@ -725,6 +726,32 @@ func TestCouncilP0DoubleVerification(t *testing.T) {
 	})
 }
 
+// TestCouncilP0NeedsTwoPeerRefutations: on a two-family panel only one peer
+// family is eligible to check a P0, and one peer never clears a critical
+// finding, so the P0 stays blocking without going unchecked.
+func TestCouncilP0NeedsTwoPeerRefutations(t *testing.T) {
+	t.Parallel()
+
+	reports := map[string]string{
+		"opus":           reviewReport("block", 1, 0, 0, findingJSON("F1", "P0", "src/a.go:1", "Critical bug", true)),
+		"astra":          reviewReport("approve", 0, 0, 0),
+		"check:astra:b1": checkReport(checkResultJSON("C1", "refuted", false, "ev1")),
+	}
+	args := argsJSON("src/a.go", "", memberJSON("opus", "max", "Reviewer", "anthropic"), memberJSON("astra", "high", "Reviewer", "openai"))
+	h := newHarness(t, args, reports, nil, nil)
+	res := decodeResult(t, h.run())
+	if n := h.checkCallCount(); n != 1 {
+		t.Fatalf("two-family panel dispatched %d P0 checker calls, want 1", n)
+	}
+	f := res.Findings[0]
+	if !f.Survives || f.Gate != "block" {
+		t.Errorf("P0 with one peer refutation: survives %v gate %q, want survives + block", f.Survives, f.Gate)
+	}
+	if res.Gate.Status != "block" || !slices.Equal(res.Gate.Blocking, []string{"C1"}) || len(res.Gate.Unchecked) != 0 {
+		t.Errorf("gate = %+v, want block with [C1] and no unchecked", res.Gate)
+	}
+}
+
 // TestCouncilBlockingRubric proves the blocking rubric end to end: a
 // non-blocking P1 goes straight to the backlog unchecked, a checker can
 // downgrade an upheld P1 to the backlog, and check_all_p1 opts non-blocking
@@ -737,8 +764,10 @@ func TestCouncilBlockingRubric(t *testing.T) {
 		memberJSON("astra", "high", "Reviewer", "openai"),
 	}
 	t.Run("non-blocking P1 backlogs unchecked", func(t *testing.T) {
+		// approve with only a backlogged P1 is consistent: the corrected
+		// _consistent counts blocking findings (P0, or P1 with blocking=true).
 		reports := map[string]string{
-			"opus":  reviewReport("changes_requested", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:1", "Rare edge case", false)),
+			"opus":  reviewReport("approve", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:1", "Rare edge case", false)),
 			"astra": reviewReport("approve", 0, 0, 0),
 		}
 		h := newHarness(t, argsJSON("src/a.go", "", members...), reports, nil, nil)
@@ -773,7 +802,7 @@ func TestCouncilBlockingRubric(t *testing.T) {
 	})
 	t.Run("check_all_p1 opts non-blocking P1s into checking", func(t *testing.T) {
 		reports := map[string]string{
-			"opus":           reviewReport("changes_requested", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:1", "Rare edge case", false)),
+			"opus":           reviewReport("approve", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:1", "Rare edge case", false)),
 			"astra":          reviewReport("approve", 0, 0, 0),
 			"check:astra:b1": checkReport(checkResultJSON("C1", "upheld", false, "ev1")),
 		}
@@ -1460,5 +1489,332 @@ func TestCouncilNoAllowFallback(t *testing.T) {
 		if c.Options.AllowFallback {
 			t.Errorf("council call %q AllowFallback = true, want false", c.Options.Label)
 		}
+	}
+}
+
+// TestCouncilConsistentBlockingCount covers the corrected _consistent contract
+// from workflows/REVIEW.md: blocking findings are P0 plus P1 with blocking=true,
+// so an approve may carry backlogged P1s and a blocking verdict may not carry
+// zero blocking findings.
+func TestCouncilConsistentBlockingCount(t *testing.T) {
+	t.Parallel()
+
+	members := []string{
+		memberJSON("opus", "max", "Reviewer", "anthropic"),
+		memberJSON("astra", "high", "Reviewer", "openai"),
+	}
+	t.Run("approve with a non-blocking P1 is consistent", func(t *testing.T) {
+		reports := map[string]string{
+			"opus":  reviewReport("approve", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:1", "Rare edge case", false)),
+			"astra": reviewReport("approve", 0, 0, 0),
+		}
+		h := newHarness(t, argsJSON("src/a.go", `, "check": false`, members...), reports, nil, nil)
+		res := decodeResult(t, h.run())
+		if !res.Members[0].Consistent {
+			t.Errorf("approve over a backlogged P1 must be consistent: %+v", res.Members[0])
+		}
+		if res.Gate.Status != "pass" || !slices.Equal(res.Gate.Backlog, []string{"C1"}) {
+			t.Errorf("gate = %+v, want pass with C1 backlogged", res.Gate)
+		}
+	})
+	t.Run("approve with a blocking P1 is inconsistent", func(t *testing.T) {
+		reports := map[string]string{
+			"opus":  reviewReport("approve", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:1", "Missing refund path", true)),
+			"astra": reviewReport("approve", 0, 0, 0),
+		}
+		h := newHarness(t, argsJSON("src/a.go", `, "check": false`, members...), reports, nil, nil)
+		res := decodeResult(t, h.run())
+		if res.Members[0].Consistent {
+			t.Errorf("approve over a blocking P1 must be inconsistent: %+v", res.Members[0])
+		}
+		if res.Gate.Status != "incomplete" {
+			t.Errorf("gate status %q, want incomplete", res.Gate.Status)
+		}
+	})
+	t.Run("changes_requested with only a non-blocking P1 is inconsistent", func(t *testing.T) {
+		reports := map[string]string{
+			"opus":  reviewReport("changes_requested", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:1", "Rare edge case", false)),
+			"astra": reviewReport("approve", 0, 0, 0),
+		}
+		h := newHarness(t, argsJSON("src/a.go", `, "check": false`, members...), reports, nil, nil)
+		res := decodeResult(t, h.run())
+		if res.Members[0].Consistent {
+			t.Errorf("changes_requested with zero blocking findings must be inconsistent: %+v", res.Members[0])
+		}
+		if res.Gate.Status != "incomplete" {
+			t.Errorf("gate status %q, want incomplete", res.Gate.Status)
+		}
+	})
+}
+
+// TestCouncilBatchPromptRubricAndThreatModel: the checker prompt carries the
+// severity rubric, the threat model and the reachability/consequence rule that
+// makes blocking=true mean a production caller with a real consequence.
+func TestCouncilBatchPromptRubricAndThreatModel(t *testing.T) {
+	t.Parallel()
+
+	const threat = "Single-UID local CLI; repo-controlled hooks are P0."
+	args := argsJSON("src/a.go", `, "check": true, "threat_model": `+strconv.Quote(threat),
+		memberJSON("opus", "max", "Reviewer", "anthropic"),
+		memberJSON("astra", "high", "Reviewer", "openai"),
+		memberJSON("neon", "medium", "Reviewer", "google"))
+	reports := map[string]string{
+		"opus":           reviewReport("changes_requested", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:1", "Bug one", true)),
+		"astra":          reviewReport("approve", 0, 0, 0),
+		"neon":           reviewReport("approve", 0, 0, 0),
+		"check:astra:b1": checkReport(checkResultJSON("C1", "upheld", true, "ev1")),
+	}
+	h := newHarness(t, args, reports, nil, nil)
+	h.run()
+	c, ok := h.callsByLabel()["check:astra:b1"]
+	if !ok {
+		t.Fatalf("no check:astra:b1 call; calls: %v", h.callsByLabel())
+	}
+	for _, want := range []string{
+		rubric,
+		"Threat model:\n" + threat,
+		"Set blocking=true ONLY when the finding meets P0 or P1 blocking=true under the rubric and threat model, naming the production caller and real-world consequence",
+	} {
+		if !strings.Contains(c.Prompt, want) {
+			t.Errorf("checker prompt misses %q:\n%s", want, c.Prompt)
+		}
+	}
+}
+
+// disputedArgs is a three-family panel under check_mode="disputed".
+func disputedArgs() string {
+	return argsJSON("src/a.go", `, "check": true, "check_mode": "disputed"`,
+		memberJSON("opus", "max", "Reviewer", "anthropic"),
+		memberJSON("astra", "high", "Reviewer", "openai"),
+		memberJSON("neon", "medium", "Reviewer", "google"))
+}
+
+// TestCouncilDisputedTwoDissenters: with two or more dissenters the round
+// already blocks, so only P0s are checked; the unrefuted blocking P1s keep
+// their author's blocking flag and still report in gate.blocking.
+func TestCouncilDisputedTwoDissenters(t *testing.T) {
+	t.Parallel()
+
+	reports := map[string]string{
+		"opus": reviewReport("changes_requested", 1, 1, 0,
+			findingJSON("F1", "P0", "src/a.go:1", "Critical bug", true),
+			findingJSON("F2", "P1", "src/a.go:2", "Blocking P1", true)),
+		"astra": reviewReport("changes_requested", 0, 1, 0,
+			findingJSON("F1", "P1", "src/a.go:3", "Blocking P1 two", true)),
+		"neon": reviewReport("approve", 0, 0, 0),
+		// C1 (P0) -> astra + neon; C2/C3 (P1s) are NOT checked.
+		"check:astra:b1": checkReport(checkResultJSON("C1", "upheld", true, "evA")),
+		"check:neon:b1":  checkReport(checkResultJSON("C1", "upheld", true, "evN")),
+	}
+	h := newHarness(t, disputedArgs(), reports, nil, nil)
+	res := decodeResult(t, h.run())
+
+	if n := h.checkCallCount(); n != 2 {
+		t.Fatalf("two dissenters dispatched %d checker calls, want 2 (P0 only)", n)
+	}
+	if res.Findings[0].CID != "C1" || len(res.Findings[0].Checks) != 2 || res.Findings[0].Gate != "block" {
+		t.Errorf("C1: %+v, want 2 checks and gate=block", res.Findings[0])
+	}
+	for _, f := range res.Findings[1:] {
+		if len(f.Checks) != 0 || f.Gate != "block" {
+			t.Errorf("%s: %+v, want unchecked and gate=block", f.CID, f)
+		}
+	}
+	if res.Gate.Status != "block" || !slices.Equal(res.Gate.Blocking, []string{"C1", "C2", "C3"}) || len(res.Gate.Unchecked) != 0 {
+		t.Errorf("gate = %+v, want block with [C1 C2 C3]", res.Gate)
+	}
+}
+
+// disputedOneDissentReports answers opus (the lone dissenter) with a blocking
+// P1 C1, so under check_mode="disputed" both approving peer families check C1.
+func disputedOneDissentReports() map[string]string {
+	return map[string]string{
+		"opus":  reviewReport("changes_requested", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:1", "Blocking P1", true)),
+		"astra": reviewReport("approve", 0, 0, 0),
+		"neon":  reviewReport("approve", 0, 0, 0),
+	}
+}
+
+// TestCouncilDisputedOneDissenter: a single dissenter's blocking P1 is checked
+// by two distinct peer families and blocks only when both concur on
+// blocking=true, so the gate no longer oscillates with the checker pick.
+func TestCouncilDisputedOneDissenter(t *testing.T) {
+	t.Parallel()
+
+	base := disputedOneDissentReports()
+	base["check:astra:b1"] = checkReport(checkResultJSON("C1", "upheld", true, "evA"))
+	base["check:neon:b1"] = checkReport(checkResultJSON("C1", "upheld", true, "evN"))
+	t.Run("both peers uphold blocking", func(t *testing.T) {
+		h := newHarness(t, disputedArgs(), base, nil, nil)
+		res := decodeResult(t, h.run())
+		if n := h.checkCallCount(); n != 2 {
+			t.Fatalf("single dissenter dispatched %d checker calls, want 2 (two peer families)", n)
+		}
+		f := res.Findings[0]
+		want := []checkRec{
+			{By: "astra", Verdict: "upheld", Blocking: true, Evidence: "evA"},
+			{By: "neon", Verdict: "upheld", Blocking: true, Evidence: "evN"},
+		}
+		if !slices.Equal(f.Checks, want) || !f.Survives || f.Gate != "block" || f.Check != nil {
+			t.Errorf("finding: checks %+v survives %v gate %q check %+v", f.Checks, f.Survives, f.Gate, f.Check)
+		}
+		if res.Gate.Status != "block" || !slices.Equal(res.Gate.Blocking, []string{"C1"}) {
+			t.Errorf("gate = %+v", res.Gate)
+		}
+	})
+	t.Run("one peer downgrades to backlog", func(t *testing.T) {
+		// The blocking peer answers FIRST (astra) so this proves two-peer
+		// aggregation over both checks rather than reading checks[0] alone.
+		reports := disputedOneDissentReports()
+		reports["check:astra:b1"] = checkReport(checkResultJSON("C1", "upheld", true, "evA"))
+		reports["check:neon:b1"] = checkReport(checkResultJSON("C1", "upheld", false, "evN"))
+		h := newHarness(t, disputedArgs(), reports, nil, nil)
+		res := decodeResult(t, h.run())
+		f := res.Findings[0]
+		if !f.Survives || f.Gate != "backlog" {
+			t.Errorf("finding: survives %v gate %q, want survives + backlog", f.Survives, f.Gate)
+		}
+		if res.Gate.Status != "pass" || len(res.Gate.Blocking) != 0 || !slices.Equal(res.Gate.Backlog, []string{"C1"}) {
+			t.Errorf("gate = %+v, want pass with C1 backlogged", res.Gate)
+		}
+	})
+	t.Run("both peers refute", func(t *testing.T) {
+		reports := disputedOneDissentReports()
+		reports["check:astra:b1"] = checkReport(checkResultJSON("C1", "refuted", false, "evA"))
+		reports["check:neon:b1"] = checkReport(checkResultJSON("C1", "refuted", false, "evN"))
+		h := newHarness(t, disputedArgs(), reports, nil, nil)
+		res := decodeResult(t, h.run())
+		f := res.Findings[0]
+		if f.Survives || f.Gate != "refuted" {
+			t.Errorf("finding: survives %v gate %q, want refuted", f.Survives, f.Gate)
+		}
+		if res.Gate.Status != "pass" || !slices.Equal(res.Gate.Refuted, []string{"C1"}) {
+			t.Errorf("gate = %+v", res.Gate)
+		}
+	})
+	t.Run("an unverifiable peer fails closed on the author's blocking flag", func(t *testing.T) {
+		reports := disputedOneDissentReports()
+		reports["check:astra:b1"] = checkReport(checkResultJSON("C1", "upheld", true, "evA"))
+		reports["check:neon:b1"] = checkReport(checkResultJSON("C1", "unverifiable", false, "evN"))
+		h := newHarness(t, disputedArgs(), reports, nil, nil)
+		res := decodeResult(t, h.run())
+		f := res.Findings[0]
+		if !f.Survives || f.Gate != "block" {
+			t.Errorf("finding: survives %v gate %q, want survives + block (fail closed)", f.Survives, f.Gate)
+		}
+		if res.Gate.Status != "block" || !slices.Equal(res.Gate.Blocking, []string{"C1"}) || len(res.Gate.Unchecked) != 0 {
+			t.Errorf("gate = %+v, want block with [C1] and no unchecked", res.Gate)
+		}
+	})
+	t.Run("a checker misses, so the P1 stays unchecked and incomplete", func(t *testing.T) {
+		reports := disputedOneDissentReports()
+		reports["check:astra:b1"] = checkReport(checkResultJSON("C1", "upheld", true, "evA"))
+		statuses := map[string]engine.Status{"check:neon:b1": engine.StatusFailed}
+		h := newHarness(t, disputedArgs(), reports, nil, statuses)
+		res := decodeResult(t, h.run())
+		f := res.Findings[0]
+		if len(f.Checks) != 1 || f.Gate != "block" {
+			t.Errorf("finding: checks %+v gate %q, want one check and gate=block", f.Checks, f.Gate)
+		}
+		if res.Gate.Status != "incomplete" || !slices.Equal(res.Gate.Unchecked, []string{"C1"}) {
+			t.Errorf("gate = %+v, want incomplete with C1 unchecked", res.Gate)
+		}
+	})
+}
+
+// recheckArgs builds a mode="recheck" council over a pinned prior round.
+func recheckArgs(extra string) string {
+	r1 := `{"r1_identity": "` + testIdentity + `", "r1_head": "a70bb39deadbeef", "findings": [` +
+		`{"cid": "C2", "severity": "P1", "location": "src/a.go:10", "summary": "Missing refund path"}]}`
+	return argsJSON("src/a.go", `, "mode": "recheck", "recheck": `+r1+extra,
+		memberJSON("opus", "max", "Reviewer", "anthropic"),
+		memberJSON("astra", "high", "Reviewer", "openai"))
+}
+
+// TestCouncilRecheckScope: mode="recheck" renders the scoped Round-2+ prompt
+// (prior round identity/head, the delta, the prior blocking findings, the
+// deferred list and the no-untouched-files rule) and a clean approval passes.
+func TestCouncilRecheckScope(t *testing.T) {
+	t.Parallel()
+
+	deferred := `, "deferred": [{"cid": "C3", "severity": "P2", "location": "src/b.go:5", "summary": "Naming nit", "reason": "backlogged in round 1"}]`
+	args := recheckArgs(deferred)
+	reports := map[string]string{
+		"opus":  reviewReport("approve", 0, 0, 0),
+		"astra": reviewReport("approve", 0, 0, 0),
+	}
+	h := newHarness(t, args, reports, nil, nil)
+	res := decodeResult(t, h.run())
+	if n := len(h.fake.calls); n != 2 {
+		t.Fatalf("want 2 executor calls (two recheck reviewers), got %d", n)
+	}
+	opus := h.callsByLabel()["opus"]
+	if !strings.Contains(opus.Prompt, "scoped Round-2+ recheck of a prior council round") {
+		t.Errorf("recheck prompt misses the scoped-recheck instruction:\n%s", opus.Prompt)
+	}
+	for _, want := range []string{
+		"Prior council round: identity " + testIdentity + ", head a70bb39deadbeef.",
+		"git diff a70bb39deadbeef..HEAD",
+		"the full enclosing functions around each modified hunk, and any affected callers or dependencies",
+		"Do NOT re-audit untouched files outside the delta and its affected callers/dependencies.",
+		"Prior blocking findings to verify closed:\n- C2 (P1 at src/a.go:10): Missing refund path",
+		rubric,
+		"C3 P2 at src/b.go:5: Naming nit (reason: backlogged in round 1)",
+		"Identity: " + testIdentity + "\nVerdict: <approve|changes_requested|block|review_incomplete>\nCounts: P0=<n>, P1=<n>, P2=<n>",
+	} {
+		if !strings.Contains(opus.Prompt, want) {
+			t.Errorf("recheck prompt misses %q:\n%s", want, opus.Prompt)
+		}
+	}
+	if strings.Contains(opus.Prompt, schemaJSON) {
+		t.Errorf("recheck prompt embeds the raw REVIEW schema (PD3)")
+	}
+	if len(res.Findings) != 0 || res.Gate.Status != "pass" {
+		t.Errorf("result = %+v, want no findings and gate pass", res)
+	}
+}
+
+// TestCouncilRecheckValidation proves an incomplete recheck manifest fails
+// upfront, before any agent() dispatch.
+func TestCouncilRecheckValidation(t *testing.T) {
+	t.Parallel()
+
+	members := []string{memberJSON("opus", "max", "Reviewer", "anthropic")}
+	cases := []struct {
+		name string
+		args string
+		want string
+	}{
+		{"missing recheck dict", argsJSON("t", `, "mode": "recheck"`, members...), "needs a recheck dict"},
+		{"missing r1_head", argsJSON("t", `, "mode": "recheck", "recheck": {"r1_identity": "abc", "findings": [{"cid": "C1", "severity": "P1", "location": "a", "summary": "s"}]}`, members...), "non-empty r1_head"},
+		{"missing r1_identity", argsJSON("t", `, "mode": "recheck", "recheck": {"r1_head": "abc", "findings": [{"cid": "C1", "severity": "P1", "location": "a", "summary": "s"}]}`, members...), "non-empty r1_identity"},
+		{"empty findings", argsJSON("t", `, "mode": "recheck", "recheck": {"r1_identity": "abc", "r1_head": "def", "findings": []}`, members...), "non-empty findings list"},
+		{"finding missing cid", argsJSON("t", `, "mode": "recheck", "recheck": {"r1_identity": "abc", "r1_head": "def", "findings": [{"severity": "P1", "location": "a", "summary": "s"}]}`, members...), "non-empty cid"},
+		{"finding non-string summary", argsJSON("t", `, "mode": "recheck", "recheck": {"r1_identity": "abc", "r1_head": "def", "findings": [{"cid": "C1", "severity": "P1", "location": "a", "summary": 3}]}`, members...), "non-empty summary"},
+		{"finding not a dict", argsJSON("t", `, "mode": "recheck", "recheck": {"r1_identity": "abc", "r1_head": "def", "findings": ["C1"]}`, members...), "findings entry must be a dict"},
+		{"non-string r1_head", argsJSON("t", `, "mode": "recheck", "recheck": {"r1_identity": "abc", "r1_head": 7, "findings": [{"cid": "C1", "severity": "P1", "location": "a", "summary": "s"}]}`, members...), "non-empty r1_head"},
+		{"non-string delta_ref", argsJSON("t", `, "mode": "recheck", "recheck": {"r1_identity": "abc", "r1_head": "def", "delta_ref": 7, "findings": [{"cid": "C1", "severity": "P1", "location": "a", "summary": "s"}]}`, members...), "delta_ref must be a non-empty string"},
+		{"empty delta_ref", argsJSON("t", `, "mode": "recheck", "recheck": {"r1_identity": "abc", "r1_head": "def", "delta_ref": "", "findings": [{"cid": "C1", "severity": "P1", "location": "a", "summary": "s"}]}`, members...), "delta_ref must be a non-empty string"},
+		{"null delta_ref", argsJSON("t", `, "mode": "recheck", "recheck": {"r1_identity": "abc", "r1_head": "def", "delta_ref": null, "findings": [{"cid": "C1", "severity": "P1", "location": "a", "summary": "s"}]}`, members...), "delta_ref must be a non-empty string"},
+		{"bad mode", argsJSON("t", `, "mode": "audit"`, members...), `mode must be one of "review", "recheck"`},
+		{"null mode", argsJSON("t", `, "mode": null`, members...), `mode must be one of "review", "recheck"`},
+		{"empty mode string", argsJSON("t", `, "mode": ""`, members...), `mode must be one of "review", "recheck"`},
+		{"non-string mode", argsJSON("t", `, "mode": 1`, members...), `mode must be one of "review", "recheck"`},
+		{"deferred not a list", argsJSON("t", `, "deferred": "C3"`, members...), "args.deferred must be a list"},
+		{"deferred entry not a dict", argsJSON("t", `, "deferred": ["C3"]`, members...), "deferred entry must be a dict"},
+		{"deferred non-string location", argsJSON("t", `, "deferred": [{"location": 5, "summary": "s"}]`, members...), "non-empty location and summary"},
+		{"deferred non-string cid", argsJSON("t", `, "deferred": [{"cid": 5, "location": "a", "summary": "s"}]`, members...), "deferred entry cid must be a string"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, tc.args, nil, nil, nil)
+			err := h.runErr()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err = %v, want it to contain %q", err, tc.want)
+			}
+			if n := len(h.fake.calls); n != 0 {
+				t.Errorf("invalid args dispatched %d calls, want 0", n)
+			}
+		})
 	}
 }
