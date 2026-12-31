@@ -701,11 +701,11 @@ func TestSnapshotWorkingTreeSkipsStagedIgnoredDirectory(t *testing.T) {
 func TestCheckDirtyDeltaCollisionsCaseAlias(t *testing.T) {
 	t.Parallel()
 
-	if !deltaPathCollides([]string{"README.md"}, "readme.md", true) {
-		t.Error("deltaPathCollides(fold) = false, want true for a case alias")
+	if _, ok := clashPath([]string{"README.md"}, "readme.md", true); !ok {
+		t.Error("clashPath(fold) = false, want true for a case alias")
 	}
-	if deltaPathCollides([]string{"README.md"}, "readme.md", false) {
-		t.Error("deltaPathCollides(exact) = true, want false for a case alias on a case-sensitive filesystem")
+	if _, ok := clashPath([]string{"README.md"}, "readme.md", false); ok {
+		t.Error("clashPath(exact) = true, want false for a case alias on a case-sensitive filesystem")
 	}
 	t.Run("ignored case alias", func(t *testing.T) {
 		t.Parallel()

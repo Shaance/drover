@@ -50,3 +50,54 @@ jobs:
 
       - name: go test
         run: go test -race -shuffle=on -count=1 ./...
+
+  # Stage-0 structural and correctness lints (.golangci.yml). Only ubuntu: the
+  # linters are go-level, so a second runner re-reports the same findings.
+  #
+  # --new-from-rev restricts the run to findings in lines this change touches,
+  # which is what lets the config land with a baseline of pre-existing findings
+  # in untouched files (errorlint/unparam/exhaustive/nilerr elsewhere) instead
+  # of one sweeping refactor mixed into a lint-adoption change. The gate is
+  # therefore exact: every line a pull request adds is lint-clean. A master push
+  # is compared against its own parent, so it is held to the same standard.
+  lint:
+    name: lint (golangci-lint)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # --new-from-rev needs history to find the comparison base.
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - id: base
+        name: pick the comparison base
+        env:
+          # On a pull request the base commit is what the branch is compared
+          # against; on a push GitHub names the previous tip here. Both are
+          # empty on a new branch or a force push, which the fallback covers.
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          base="${PR_BASE:-$PUSH_BEFORE}"
+          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ] \
+             || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            base=$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)
+          fi
+          echo "rev=$base" >> "$GITHUB_OUTPUT"
+
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          # v2 is required by .golangci.yml's config format. Pinned: the go.mod
+          # go version (1.27) has to be one this release can load, and v2.16.0
+          # was verified against it.
+          version: v2.16.0
+          # The action supplies the `run` subcommand itself: passing it again in
+          # args makes golangci-lint treat the second one as a path argument
+          # (exit 7, stat ./run: directory not found).
+          args: --new-from-rev=${{ steps.base.outputs.rev }} ./...
+

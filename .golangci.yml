@@ -1,0 +1,70 @@
+# Stage-0 structural and correctness lints.
+#
+# Linters are enabled for the defects this repository has already shipped, not
+# for fashion:
+#
+#   exhaustive    a switch over a closed set that falls through for a new case.
+#                 Shipped twice here (engine status, progress kinds), which is
+#                 why default-signifies-exhaustive stays false: a `default:`
+#                 that swallows the new case IS the bug, so it must not silence
+#                 the linter.
+#   nilerr        returning nil while holding a non-nil error: the classic way a
+#                 fail-closed boundary stops failing closed.
+#   errorlint     type assertions on error and non-wrapping %v/%s verbs, which
+#                 drop errors.Is/errors.As chains — ErrNotWorkTree's exit code
+#                 depends on that chain staying intact.
+#   unparam       a parameter no caller varies: a knob the function does not own.
+#   unused        dead code under another name.
+#   nolintlint    a bare //nolint is a suppression nobody can review, so it
+#                 needs a specific linter and a reason.
+#   depguard      the package layer boundary below.
+#
+# Requires golangci-lint v2 (this file is not valid v1 config). CI installs it
+# with golangci-lint-action, and v2.16.0 was verified to build and run on this
+# module's go 1.27 before this file landed.
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: none
+  enable:
+    - depguard
+    - errorlint
+    - exhaustive
+    - nilerr
+    - nolintlint
+    - unparam
+    - unused
+
+  settings:
+    exhaustive:
+      # A `default:` arm that swallows a new enum member is the defect this
+      # linter exists to catch, so it never counts as covering the switch.
+      default-signifies-exhaustive: false
+
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+      allow-unused: false
+
+    depguard:
+      rules:
+        # internal/engine is the deterministic Starlark replay core. The
+        # determinism contract in AGENTS.md is what makes a resumed run
+        # reproduce, and internal/checkout (git I/O), internal/herder (process
+        # spawning) and cmd (the CLI layer) each bring in what replay must not
+        # depend on. The boundary is scoped to internal/engine, so
+        # internal/herder -> internal/checkout stays allowed: herder verifies
+        # worktrees against the checkout pin.
+        engine-is-the-starlark-core:
+          files:
+            - "**/internal/engine/**"
+          deny:
+            - pkg: "github.com/Shaance/drover/internal/checkout"
+              desc: "internal/engine is the deterministic Starlark core; git I/O belongs to internal/checkout"
+            - pkg: "github.com/Shaance/drover/internal/herder"
+              desc: "internal/engine must not depend on the herder adapter"
+            - pkg: "github.com/Shaance/drover/cmd"
+              desc: "internal/engine must not depend on the CLI layer"

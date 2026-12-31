@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -366,7 +367,7 @@ func logsDiff(m *meta, c *callView, runDir, base string, stdout, stderr io.Write
 	} else {
 		writeBytesLine(stdout, diff)
 	}
-	out, err := gitReadOnly(wt, "ls-files", "--others", "--exclude-standard", "-z")
+	out, err := gitReadOnly(wt, untrackedListing...)
 	if err != nil {
 		return fail(stderr, 1, "%v", err)
 	}
@@ -426,25 +427,22 @@ func logsDiff(m *meta, c *callView, runDir, base string, stdout, stderr io.Write
 	return 0
 }
 
-// gitReadOnly runs one read-only git command in dir: inherited GIT_* variables
-// stripped, optional locks off, hooks and fsmonitor disabled (internal/checkout's
-// read-only conventions).
+// untrackedListing is the one read-only git listing this package needs from
+// internal/checkout: a worktree's untracked, non-ignored paths, NUL-delimited.
+var untrackedListing = []string{"ls-files", "--others", "--exclude-standard", "-z"}
+
+// gitReadOnly runs the untracked listing in dir under internal/checkout's
+// isolation: inherited GIT_* stripped, optional locks off, hooks (including
+// repo-configured named hooks) and fsmonitor disabled, literal pathspecs.
+// Refusing any other command is load-bearing rather than defensive: the narrow
+// export carries no scratch index and no filter overrides, so a `diff` or
+// `status` through it would read the repo's real index and run its filter
+// drivers.
 func gitReadOnly(dir string, args ...string) ([]byte, error) {
-	env := make([]string, 0, len(os.Environ())+1)
-	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "GIT_") {
-			env = append(env, kv)
-		}
+	if !slices.Equal(args, untrackedListing) {
+		return nil, fmt.Errorf("git %s: refused: only the untracked listing is available here", strings.Join(args, " "))
 	}
-	argv := append([]string{"-C", dir, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"}, args...)
-	cmd := exec.Command("git", argv...)
-	cmd.Env = append(env, "GIT_OPTIONAL_LOCKS=0")
-	var out, errBuf bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errBuf
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(errBuf.String()))
-	}
-	return out.Bytes(), nil
+	return checkout.UntrackedFiles(context.Background(), dir)
 }
 
 // writeBytesLine writes data plus a trailing newline when not already
