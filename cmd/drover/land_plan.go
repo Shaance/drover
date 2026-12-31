@@ -252,7 +252,6 @@ func selectPackets(runDir, metaStatus, scriptName string, states []engine.CallSt
 			}
 		}
 	}
-	heads := headlineDirect(states)
 	// The post-run reverify sidecar promotes a failed direct packet to ok
 	// before any selection rule runs, so both automatic and explicit landings
 	// see the same effective state. A running run is never reverified: its
@@ -266,12 +265,18 @@ func selectPackets(runDir, metaStatus, scriptName string, states []engine.CallSt
 		rev = reverifyIndex(recs)
 	}
 	reverified := map[string]bool{}
-	for i := range heads {
-		if eff, ok := effectiveDirectState(heads[i], fallbackBase, rev); ok {
-			heads[i] = eff
-			reverified[heads[i].Path] = true
+	effStates := make([]engine.CallState, len(states))
+	copy(effStates, states)
+	for i := range effStates {
+		if effStates[i].Kind != engine.CallKindDirect {
+			continue
+		}
+		if eff, ok := effectiveDirectState(effStates[i], fallbackBase, rev); ok {
+			effStates[i] = eff
+			reverified[eff.Path] = true
 		}
 	}
+	heads := headlineDirect(effStates)
 	byLabel := map[string]engine.CallState{}
 	for _, cs := range heads {
 		id := packetID(cs)
@@ -330,12 +335,12 @@ func selectPackets(runDir, metaStatus, scriptName string, states []engine.CallSt
 		// attempt's passing head that the finished verdict never mentioned, and
 		// selecting it would land a superseded tree (and let it supersede the
 		// packet that actually cleared).
-		superseded, shipOrig, err := shipResultSupersession(ship, metaStatus, heads, doneCallPaths, doneLegacyLabels)
+		superseded, shipOrig, err := shipResultSupersession(ship, metaStatus, effStates, doneCallPaths, doneLegacyLabels)
 		if err != nil {
 			return nil, err
 		}
 		origOf = shipOrig
-		if heads, err = integratedReadyHeads(ship, metaStatus, heads, states); err != nil {
+		if heads, err = integratedReadyHeads(ship, metaStatus, heads, effStates); err != nil {
 			return nil, err
 		}
 		// A composed-base head supersedes every source its composed chain
@@ -477,19 +482,23 @@ func readShipResult(runDir string) *shipResult {
 // superseded packet's id, from the final_receipt mapping in result.json, so a
 // fix-round land keeps the original packet's args.json commit_message without
 // guessing from names.
-func shipResultSupersession(ship *shipResult, metaStatus string, heads []engine.CallState, doneCallPaths, doneLegacyLabels map[string]bool) (map[string]bool, map[string]string, error) {
+func shipResultSupersession(ship *shipResult, metaStatus string, states []engine.CallState, doneCallPaths, doneLegacyLabels map[string]bool) (map[string]bool, map[string]string, error) {
 	superseded := map[string]bool{}
 	origOf := map[string]string{}
 	if ship == nil || metaStatus != "ok" {
 		return superseded, origOf, nil
 	}
-	byRun := make(map[string]engine.CallState, len(heads))
-	for _, cs := range heads {
-		if cs.RunRef != "" {
-			byRun[cs.RunRef] = cs
+	byRun := map[string]engine.CallState{}
+	for _, cs := range states {
+		if cs.Kind != engine.CallKindDirect || cs.RunRef == "" {
+			continue
 		}
+		if prev, ok := byRun[cs.RunRef]; ok && prev.Key != cs.Key {
+			return nil, nil, fmt.Errorf("herder run %s is journaled by two direct calls (%s, %s); pass --packet explicitly to land", cs.RunRef, prev.Path, cs.Path)
+		}
+		byRun[cs.RunRef] = cs
 	}
-	if err := integratedShipGate(ship, heads, doneCallPaths, doneLegacyLabels); err != nil {
+	if err := integratedShipGate(ship, byRun, doneCallPaths, doneLegacyLabels); err != nil {
 		return nil, nil, err
 	}
 	for _, p := range ship.Packets {

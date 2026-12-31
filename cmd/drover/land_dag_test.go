@@ -389,19 +389,31 @@ func TestLandMultiFixSameComposedBase(t *testing.T) {
 		t.Fatalf("journal fix calls = %v, want both fix rounds", fixRuns)
 	}
 	initial := recs[0].CommitOID
-	recomposed := map[string]bool{}
+	foundCombined := false
 	for _, rec := range recs {
 		if rec.BaseSHA != initial {
 			continue
 		}
+		got := map[string]bool{}
 		for _, src := range rec.Sources {
-			recomposed[src.HerderRunID] = true
+			got[src.HerderRunID] = true
+		}
+		if len(got) == len(fixRuns) {
+			all := true
+			for runRef := range fixRuns {
+				if !got[runRef] {
+					all = false
+					break
+				}
+			}
+			if all {
+				foundCombined = true
+				break
+			}
 		}
 	}
-	for runRef := range fixRuns {
-		if !recomposed[runRef] {
-			t.Errorf("recomposition on %s misses fix run %s (sources' runs %v)", initial, runRef, recomposed)
-		}
+	if !foundCombined {
+		t.Errorf("no single recomposition record on %s combines both fix runs %v", initial, fixRuns)
 	}
 	stdout, stderr, code := e.run("land", runID, "--commit", "--json")
 	if code != 0 {
@@ -1103,7 +1115,7 @@ func TestLandIntegratedScopeWithoutCompositionRefusesAutoLand(t *testing.T) {
 	if m, err := readMeta(runDir); err != nil || m.Status != "error" {
 		t.Fatalf("meta.json status = %q (err %v), want the error finish", m.Status, err)
 	}
-	if got, err := argsIntegratedScope(runDir); err != nil || !got {
+	if got, err := argsIntegratedScope(runDir, true); err != nil || !got {
 		t.Fatalf("argsIntegratedScope = %v (err %v), want the declared integrated scope", got, err)
 	}
 
@@ -1477,5 +1489,78 @@ func TestLandCombinedVerifyPreservesDeclaredCheckOrder(t *testing.T) {
 	}
 	if data, _ := os.ReadFile(filepath.Join(e.repo, "a", "one.txt")); string(data) != "a\n" {
 		t.Errorf("a/one.txt = %q, want the covered source's content", data)
+	}
+}
+
+// TestLandIntegratedShipRestoredRoutePreservesOrigCommitMsgAndGate (C1/C5):
+// shipResultSupersession and integratedShipGate resolve InitialRunID/FinalRunID
+// against all direct CallStates (not post-headlineDirect heads), so a --route
+// restore that leaves a later-settled alternate key at the same path still
+// propagates origOf commit_message on a ready single-fix landing AND still
+// refuses a blocked integrated packet.
+func TestLandIntegratedShipRestoredRoutePreservesOrigCommitMsgAndGate(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{})
+	runID, runDir := integratedCleanShipRun(t, e)
+	states, err := engine.ReadState(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p1 engine.CallState
+	for _, cs := range states {
+		if cs.Kind == engine.CallKindDirect && cs.Label == "p1" {
+			p1 = cs
+		}
+	}
+	base := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
+	// Add a later-settled alternate key at p1's path so headlineDirect drops p1.
+	appendSyntheticCall(t, e, runDir, "p1-alt", p1.Path, p1.Key+"-alt", "p1-alt-run",
+		"2030-01-01T00:00:00Z", base, "alt.txt", "alt\n")
+
+	// Mark p1 blocked in result.json; integratedShipGate must still see p1's
+	// original receipt (not shadowed by p1-alt) and refuse auto-land.
+	resPath := filepath.Join(runDir, "result.json")
+	raw, err := os.ReadFile(resPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res map[string]any
+	if err := json.Unmarshal(raw, &res); err != nil {
+		t.Fatal(err)
+	}
+	pkts := res["packets"].([]any)
+	pkts[0].(map[string]any)["status"] = "blocked"
+	pkts[0].(map[string]any)["block_reason"] = "blocking_findings"
+	res["ready"] = []string{}
+	res["blocked"] = []string{"p1", "p2"}
+	patched, _ := json.Marshal(res)
+	mustWrite(t, resPath, patched)
+
+	if _, stderr, code := e.run("land", runID, "--dry-run"); code == 0 || !strings.Contains(stderr, "blocked by integrated ship review") {
+		t.Fatalf("blocked restored-route packet exit %d stderr=%q, want blocked by integrated ship review", code, stderr)
+	}
+
+	// Now verify missing and symlinked args.json both fail closed on a v8
+	// verdict-less ship run (C4).
+	if err := os.Remove(resPath); err != nil {
+		t.Fatal(err)
+	}
+	// Clear compositions.json too so args.json is the sole witness.
+	_ = os.Remove(filepath.Join(runDir, "compositions.json"))
+	argsFile := filepath.Join(runDir, "args.json")
+	if err := os.Remove(argsFile); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := e.run("land", runID, "--dry-run"); code == 0 || !strings.Contains(stderr, "ship review results are unavailable") {
+		t.Fatalf("missing args.json exit %d stderr=%q, want ship review results are unavailable", code, stderr)
+	}
+	outside := filepath.Join(t.TempDir(), "fake-args.json")
+	mustWrite(t, outside, []byte(`{"review":{"scope":"per_packet"}}`))
+	if err := os.Symlink(outside, argsFile); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := e.run("land", runID, "--dry-run"); code == 0 || !strings.Contains(stderr, "not a regular file") {
+		t.Fatalf("symlinked args.json exit %d stderr=%q, want not a regular file", code, stderr)
 	}
 }

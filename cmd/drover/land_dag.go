@@ -73,7 +73,7 @@ func loadComposeDAG(runDir string, m *meta, states []engine.CallState) (*compose
 			if cs.Kind != engine.CallKindDirect || cs.RunRef == "" {
 				continue
 			}
-			if prev, ok := d.byRun[cs.RunRef]; ok && prev.Path != cs.Path {
+			if prev, ok := d.byRun[cs.RunRef]; ok && prev.Key != cs.Key {
 				return nil, fmt.Errorf("land: herder run %s is journaled by two direct calls (%s, %s); refusing an ambiguous composition source",
 					cs.RunRef, prev.Path, cs.Path)
 			}

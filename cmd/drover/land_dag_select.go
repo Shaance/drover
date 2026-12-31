@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -114,19 +113,34 @@ type shipResult struct {
 }
 
 // argsIntegratedScope reports whether the run's stored args.json declared
-// review.scope "integrated". A missing args.json is not an integrated run; a
-// malformed one is an error, so a corrupt args.json fails closed instead of
-// reading as a plain per-packet run.
-func argsIntegratedScope(runDir string) (bool, error) {
+// review.scope "integrated". It reads strictly inside runDir via os.OpenRoot
+// and requires args.json to be a regular file (rejecting symlinks). When
+// called from shipResultsGate on a v8+ (composition-capable) verdict-less ship
+// run, a missing args.json fails closed so an interrupted integrated run cannot
+// misclassify as per-packet and auto-land unreviewed implementations; pre-v8
+// runs cannot use compose_tree() and keep their legacy behavior.
+func argsIntegratedScope(runDir string, v8 bool) (bool, error) {
 	if runDir == "" {
-		return false, nil
+		return v8, nil
 	}
-	data, err := os.ReadFile(filepath.Join(runDir, "args.json"))
+	root, err := os.OpenRoot(runDir)
+	if err != nil {
+		return false, fmt.Errorf("args.json: %w", err)
+	}
+	defer root.Close()
+	fi, err := root.Lstat("args.json")
 	if err != nil {
 		if os.IsNotExist(err) {
-			return false, nil
+			return v8, nil
 		}
-		return false, err
+		return false, fmt.Errorf("args.json: %w", err)
+	}
+	if !fi.Mode().IsRegular() {
+		return false, fmt.Errorf("args.json: not a regular file (refusing symlink or non-file)")
+	}
+	data, err := root.ReadFile("args.json")
+	if err != nil {
+		return false, fmt.Errorf("args.json: %w", err)
 	}
 	var args struct {
 		Review struct {
@@ -156,7 +170,8 @@ func shipResultsGate(ship *shipResult, shipRun bool, metaStatus, runDir string, 
 	if !shipRun || (ship != nil && metaStatus == "ok") {
 		return nil
 	}
-	integrated, err := argsIntegratedScope(runDir)
+	v8 := dag != nil && dag.m != nil && dag.m.Version >= metaVersionComposed
+	integrated, err := argsIntegratedScope(runDir, v8)
 	if err != nil {
 		return err
 	}
@@ -205,22 +220,7 @@ func integratedReadyHeads(ship *shipResult, metaStatus string, heads, states []e
 			continue
 		}
 		seenRun[p.FinalRunID] = true
-		// Two distinct call keys cannot share one herder run; a run ID the
-		// journal resolves to more than one attempt is ambiguous, never a
-		// guess.
-		var match []engine.CallState
-		for _, cs := range byRun[p.FinalRunID] {
-			dup := false
-			for _, m := range match {
-				if m.Key == cs.Key && m.Attempt == cs.Attempt {
-					dup = true
-					break
-				}
-			}
-			if !dup {
-				match = append(match, cs)
-			}
-		}
+		match := byRun[p.FinalRunID]
 		switch len(match) {
 		case 0:
 			return nil, fmt.Errorf("ship review results name herder run %s for ready packet %s, but no direct call in the journal produced it; pass --packet explicitly to land", p.FinalRunID, p.ID)
@@ -255,15 +255,9 @@ func integratedReadyHeads(ship *shipResult, metaStatus string, heads, states []e
 // the verdict's ready receipts; the operator must name it with --packet.
 //
 // A per_packet run keeps its existing supersession rules untouched.
-func integratedShipGate(ship *shipResult, heads []engine.CallState, doneCallPaths, doneLegacyLabels map[string]bool) error {
+func integratedShipGate(ship *shipResult, byRun map[string]engine.CallState, doneCallPaths, doneLegacyLabels map[string]bool) error {
 	if ship == nil || ship.ReviewScope != "integrated" {
 		return nil
-	}
-	byRun := make(map[string]engine.CallState, len(heads))
-	for _, cs := range heads {
-		if cs.RunRef != "" {
-			byRun[cs.RunRef] = cs
-		}
 	}
 	for _, p := range ship.Packets {
 		if p.Status == "ready" || p.BlockReason == "implement_failed" {
