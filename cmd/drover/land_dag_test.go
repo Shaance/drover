@@ -1115,7 +1115,7 @@ func TestLandIntegratedScopeWithoutCompositionRefusesAutoLand(t *testing.T) {
 	if m, err := readMeta(runDir); err != nil || m.Status != "error" {
 		t.Fatalf("meta.json status = %q (err %v), want the error finish", m.Status, err)
 	}
-	if got, err := argsIntegratedScope(runDir, true); err != nil || !got {
+	if got, err := argsIntegratedScope(runDir, false); err != nil || !got {
 		t.Fatalf("argsIntegratedScope = %v (err %v), want the declared integrated scope", got, err)
 	}
 
@@ -1492,13 +1492,12 @@ func TestLandCombinedVerifyPreservesDeclaredCheckOrder(t *testing.T) {
 	}
 }
 
-// TestLandIntegratedShipRestoredRoutePreservesOrigCommitMsgAndGate (C1/C5):
-// shipResultSupersession and integratedShipGate resolve InitialRunID/FinalRunID
-// against all direct CallStates (not post-headlineDirect heads), so a --route
-// restore that leaves a later-settled alternate key at the same path still
-// propagates origOf commit_message on a ready single-fix landing AND still
-// refuses a blocked integrated packet.
-func TestLandIntegratedShipRestoredRoutePreservesOrigCommitMsgAndGate(t *testing.T) {
+// TestLandIntegratedShipRestoredRouteGateAndArgsContainment (C1/C4):
+// integratedShipGate resolves InitialRunID/FinalRunID against all direct
+// CallStates so a --route restore shadowing p1 in headlineDirect still blocks
+// auto-land, and missing or symlinked args.json fails closed on v8 verdict-less
+// ship runs.
+func TestLandIntegratedShipRestoredRouteGateAndArgsContainment(t *testing.T) {
 	t.Parallel()
 
 	e := newCLIEnv(t, herdertest.Scenario{})

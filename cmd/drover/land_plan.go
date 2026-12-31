@@ -273,7 +273,7 @@ func selectPackets(runDir, metaStatus, scriptName string, states []engine.CallSt
 		}
 		if eff, ok := effectiveDirectState(effStates[i], fallbackBase, rev); ok {
 			effStates[i] = eff
-			reverified[eff.Path] = true
+			reverified[eff.Key] = true
 		}
 	}
 	heads := headlineDirect(effStates)
@@ -329,13 +329,15 @@ func selectPackets(runDir, metaStatus, scriptName string, states []engine.CallSt
 		if err := shipResultsGate(ship, shipRun, metaStatus, runDir, dag); err != nil {
 			return nil, err
 		}
-		// On an integrated ship run whose verdict IS authoritative, supersession
-		// and the candidate list consider only the receipts it names as a ready
-		// packet's final receipt: a resumed run's journal still holds an earlier
-		// attempt's passing head that the finished verdict never mentioned, and
-		// selecting it would land a superseded tree (and let it supersede the
-		// packet that actually cleared).
-		superseded, shipOrig, err := shipResultSupersession(ship, metaStatus, effStates, doneCallPaths, doneLegacyLabels)
+		// Supersession matches the candidate pool: integrated runs resolve
+		// receipts from all direct states (matching integratedReadyHeads),
+		// while per-packet runs keep headline-only supersession so an earlier
+		// superseded route cannot hide a later unreviewed key at the same path.
+		supStates := heads
+		if ship != nil && ship.ReviewScope == "integrated" {
+			supStates = effStates
+		}
+		superseded, shipOrig, err := shipResultSupersession(ship, metaStatus, supStates, doneCallPaths, doneLegacyLabels)
 		if err != nil {
 			return nil, err
 		}
@@ -366,7 +368,7 @@ func selectPackets(runDir, metaStatus, scriptName string, states []engine.CallSt
 			// review results are missing or say it is blocked (e.g.
 			// implement_failed was never reviewed by the council): the
 			// operator must pass --packet.
-			if reverified[cs.Path] {
+			if reverified[cs.Key] {
 				if err := reverifyShipGate(ship, shipRun, metaStatus, cs); err != nil {
 					return nil, err
 				}
