@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"math/big"
 	"os"
@@ -155,8 +156,9 @@ func positiveDuration(raw, label string, def time.Duration, stored bool) (time.D
 
 // runHelpAppender appends a built-in workflow's header contract after the
 // generic `drover run` help text when the script argument is a bare built-in
-// name, so agents discover required args without reading .star source.
-func runHelpAppender(args []string, w io.Writer) {
+// name, so agents discover required args without reading .star source. The
+// value flags it must skip come from the command's own kong model.
+func runHelpAppender(args []string, meta *flagMeta, w io.Writer) {
 	// Find the first positional argument: skip flags and their values. The
 	// script arg is the first bare token that is not a flag value.
 	var scriptArg string
@@ -167,15 +169,8 @@ func runHelpAppender(args []string, w io.Writer) {
 		}
 		if strings.HasPrefix(a, "-") {
 			// A value flag consumes the next argument; bool flags and
-			// --flag=value forms consume nothing. We cannot know which is
-			// which without the kong meta, so skip the common value flags
-			// explicitly and treat unknown --flag value pairs conservatively.
-			name := strings.TrimPrefix(a, "--")
-			if i := strings.IndexByte(name, '='); i >= 0 {
-				continue // --flag=value form
-			}
-			switch name {
-			case "args", "title", "repo", "route", "max-calls", "max-tokens", "max-usd", "cap", "deadline", "verify-cap", "verify-deadline", "arg", "arg-json":
+			// --flag=value forms consume nothing.
+			if !strings.Contains(a, "=") && meta.kind(strings.TrimPrefix(a, "--")).takesValue() {
 				i++ // value flag: skip its value
 			}
 			continue
@@ -227,74 +222,143 @@ func emitCheckSummary(jsonOut bool, stdout, stderr io.Writer, s engine.CheckSumm
 	return 0
 }
 
+// scriptRoot is the script root directory for ./relative.star resolution: the
+// script file's own directory for file/override scripts, "" for built-ins.
+func scriptRoot(raw, sourceLabel string) (dir, rel string, err error) {
+	if strings.ContainsRune(raw, '/') || strings.ContainsRune(raw, os.PathSeparator) || strings.HasSuffix(raw, ".star") {
+		abs, err := filepath.Abs(raw)
+		if err != nil {
+			return "", "", fmt.Errorf("script path: %v", err)
+		}
+		// Resolve symlinks BEFORE Dir/Base so a symlink followed by ".."
+		// cannot select helpers outside the script's physical directory.
+		abs, err = filepath.EvalSymlinks(abs)
+		if err != nil {
+			return "", "", fmt.Errorf("script path: %v", err)
+		}
+		return filepath.Dir(abs), filepath.Base(abs), nil
+	}
+	// Override: the label is "repo:<path>" or "user:<path>".
+	i := strings.Index(sourceLabel, ":")
+	if i < 0 {
+		return "", "", nil
+	}
+	resolved, err := filepath.EvalSymlinks(sourceLabel[i+1:])
+	if err != nil {
+		return "", "", fmt.Errorf("script path: %v", err)
+	}
+	return filepath.Dir(resolved), filepath.Base(resolved), nil
+}
+
+// runLimits is the one owner of `drover run`'s numeric and duration flags and
+// their validation ranges: cmdRun parses them against their defaults, cmdResume
+// against the run's stored meta.
+type runLimits struct {
+	maxCalls       int
+	maxTokens      int64
+	maxUSD         float64
+	capN           int
+	deadline       time.Duration
+	verifyCap      int
+	verifyDeadline time.Duration
+}
+
+// runLimitsFromFlags parses `drover run`'s numeric/duration flags; an empty
+// flag keeps def's value.
+func runLimitsFromFlags(cli *runCLI, def runLimits) (runLimits, error) {
+	l := def
+	var err error
+	if l.maxCalls, err = intFlag(cli.MaxCalls, "max-calls", def.maxCalls); err != nil {
+		return l, err
+	}
+	if l.maxTokens, err = int64Flag(cli.MaxTokens, "max-tokens", def.maxTokens); err != nil {
+		return l, err
+	}
+	if l.maxUSD, err = usdFlag(cli.MaxUSD, "max-usd", def.maxUSD); err != nil {
+		return l, err
+	}
+	if l.capN, err = intFlag(cli.Cap, "cap", def.capN); err != nil {
+		return l, err
+	}
+	if l.capN < 1 || l.capN > 32 {
+		return l, fmt.Errorf("cap %d out of range 1..32", l.capN)
+	}
+	if l.deadline, err = positiveDuration(cli.Deadline, "--deadline", def.deadline, false); err != nil {
+		return l, err
+	}
+	if l.verifyCap, err = intFlag(cli.VerifyCap, "verify-cap", def.verifyCap); err != nil {
+		return l, err
+	}
+	if l.verifyCap < 1 {
+		return l, fmt.Errorf("verify-cap %d out of range (must be at least 1)", l.verifyCap)
+	}
+	l.verifyDeadline, err = positiveDuration(cli.VerifyDeadline, "--verify-deadline", def.verifyDeadline, false)
+	return l, err
+}
+
+// resumeOverrides applies `drover resume`'s budget and cap flags to the values
+// the run stored: an absent flag keeps the stored value, a passed one replaces
+// it and persists on the meta write. cap is in no replay key, so changing it
+// cannot shift a journaled call.
+func resumeOverrides(cli *resumeCLI, m *meta) (maxCalls int, maxTokens int64, maxUSD float64, capN int, err error) {
+	if maxCalls, err = intFlag(cli.MaxCalls, "max-calls", m.MaxCalls); err != nil {
+		return 0, 0, 0, 0, err
+	}
+	if maxTokens, err = int64Flag(cli.MaxTokens, "max-tokens", m.MaxTokens); err != nil {
+		return 0, 0, 0, 0, err
+	}
+	if maxUSD, err = usdFlag(cli.MaxUSD, "max-usd", m.MaxUSD); err != nil {
+		return 0, 0, 0, 0, err
+	}
+	capN = m.Cap
+	if cli.Cap == "" {
+		return maxCalls, maxTokens, maxUSD, capN, nil
+	}
+	if capN, err = intFlag(cli.Cap, "cap", 8); err != nil {
+		return 0, 0, 0, 0, err
+	}
+	if capN < 1 || capN > 32 {
+		return 0, 0, 0, 0, fmt.Errorf("cap %d out of range 1..32", capN)
+	}
+	return maxCalls, maxTokens, maxUSD, capN, nil
+}
+
 func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var cli runCLI
 	if code := parseCommandArgs("run", args, &cli, stdout, stderr, runHelpAppender); code >= 0 {
 		return code
 	}
-	// preflightFail routes one preflight error through the --check output
-	// contract when --check is set — a structured CheckSummary on stdout
-	// under --json, never plain stderr text with empty stdout — and through
-	// the legacy fail path otherwise. scriptName names the script being
-	// checked (the raw argument until resolution succeeds). It is defined
-	// first so EVERY early failure below it, up to the run directory, emits
-	// the same structured document: drover run --check --json never answers
-	// a usage or repo error with bare stderr text and empty stdout.
-	preflightFail := func(scriptName string, code int, err error) int {
+	// A --check run routes every early failure through the --check output
+	// contract: a structured CheckSummary on stdout under --json, never plain
+	// stderr text with empty stdout.
+	scriptName := cli.Script
+	checkFail := func(code int, err error) int {
 		if !cli.Check {
 			return fail(stderr, code, "%v", err)
 		}
 		return emitCheckSummary(cli.JSON, stdout, stderr, engine.CheckSummary{Script: scriptName, Error: err.Error()})
 	}
-	maxCalls, err := intFlag(cli.MaxCalls, "max-calls", 200)
+	lim, err := runLimitsFromFlags(&cli, runLimits{
+		maxCalls: 200, maxTokens: 0, maxUSD: 0, capN: 8,
+		deadline: defaultCallDeadline, verifyCap: 1, verifyDeadline: 10 * time.Minute,
+	})
 	if err != nil {
-		return preflightFail(cli.Script, 2, err)
-	}
-	maxTokens, err := int64Flag(cli.MaxTokens, "max-tokens", 0)
-	if err != nil {
-		return preflightFail(cli.Script, 2, err)
-	}
-	maxUSD, err := usdFlag(cli.MaxUSD, "max-usd", 0)
-	if err != nil {
-		return preflightFail(cli.Script, 2, err)
-	}
-	capN, err := intFlag(cli.Cap, "cap", 8)
-	if err != nil {
-		return preflightFail(cli.Script, 2, err)
-	}
-	if capN < 1 || capN > 32 {
-		// Usage error before any setup: no checkout read, no run directory.
-		return preflightFail(cli.Script, 2, fmt.Errorf("cap %d out of range 1..32", capN))
-	}
-	deadline, err := positiveDuration(cli.Deadline, "--deadline", defaultCallDeadline, false)
-	if err != nil {
-		return preflightFail(cli.Script, 2, err)
-	}
-	verifyCap, err := intFlag(cli.VerifyCap, "verify-cap", 1)
-	if err != nil {
-		return preflightFail(cli.Script, 2, err)
-	}
-	if verifyCap < 1 {
-		return preflightFail(cli.Script, 2, fmt.Errorf("verify-cap %d out of range (must be at least 1)", verifyCap))
-	}
-	verifyDeadline, err := positiveDuration(cli.VerifyDeadline, "--verify-deadline", 10*time.Minute, false)
-	if err != nil {
-		return preflightFail(cli.Script, 2, err)
+		return checkFail(2, err)
 	}
 	repo := cli.Repo
 	if repo == "" {
 		if repo, err = os.Getwd(); err != nil {
-			return preflightFail(cli.Script, 2, fmt.Errorf("cwd: %v", err))
+			return checkFail(2, fmt.Errorf("cwd: %v", err))
 		}
 	}
 	// The canonical checkout (absolute, symlinks resolved) is what every
 	// herder call and the pin use, so a resume from another directory cannot
 	// silently accept a different clone.
 	if repo, err = absNoClean(repo); err != nil {
-		return preflightFail(cli.Script, 2, fmt.Errorf("cwd: %v", err))
+		return checkFail(2, fmt.Errorf("cwd: %v", err))
 	}
 	if repo, err = filepath.EvalSymlinks(repo); err != nil {
-		return preflightFail(cli.Script, 2, fmt.Errorf("repo: %v", err))
+		return checkFail(2, fmt.Errorf("repo: %v", err))
 	}
 	// The script resolves after the repo so a bare name can find the repo's
 	// .drover/workflows override; all usage validation above stays I/O-free.
@@ -303,68 +367,45 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if cli.Quiet {
 		notice = io.Discard
 	}
-	script, scriptName, sourceLabel, err := resolveWorkflow(repo, cli.Script, notice)
+	script, name, sourceLabel, err := resolveWorkflow(repo, cli.Script, notice)
 	if err != nil {
-		return preflightFail(cli.Script, 2, err)
+		return checkFail(2, err)
 	}
-	// Determine the script root directory for ./relative.star resolution:
-	// the directory containing the script file for file/override scripts,
-	// or "" for embedded built-ins (which only use @drover/ loads resolved
-	// through the embedded module lookup).
-	var scriptRootDir, rootRelPath string
-	if strings.ContainsRune(cli.Script, '/') || strings.ContainsRune(cli.Script, os.PathSeparator) || strings.HasSuffix(cli.Script, ".star") {
-		abs, err := filepath.Abs(cli.Script)
-		if err != nil {
-			return preflightFail(cli.Script, 2, fmt.Errorf("script path: %v", err))
-		}
-		// Resolve symlinks BEFORE Dir/Base so a symlink followed by ".."
-		// cannot select helpers outside the script's physical directory.
-		abs, err = filepath.EvalSymlinks(abs)
-		if err != nil {
-			return preflightFail(cli.Script, 2, fmt.Errorf("script path: %v", err))
-		}
-		scriptRootDir = filepath.Dir(abs)
-		rootRelPath = filepath.Base(abs)
-	} else if i := strings.Index(sourceLabel, ":"); i >= 0 {
-		// Override: the label is "repo:<path>" or "user:<path>".
-		overridePath := sourceLabel[i+1:]
-		resolved, err := filepath.EvalSymlinks(overridePath)
-		if err != nil {
-			return preflightFail(cli.Script, 2, fmt.Errorf("script path: %v", err))
-		}
-		scriptRootDir = filepath.Dir(resolved)
-		rootRelPath = filepath.Base(resolved)
+	scriptName = name
+	scriptRootDir, rootRelPath, err := scriptRoot(cli.Script, sourceLabel)
+	if err != nil {
+		return checkFail(2, err)
 	}
 	// Resolve the full transitive module graph BEFORE creating the run
 	// directory: a resolution failure (syntax error, static error, cycle,
 	// missing module) leaves no run artifacts behind.
 	modules, err := engine.ResolveModules(script, scriptRootDir, rootRelPath, moduleLookup())
 	if err != nil {
-		return preflightFail(scriptName, 2, err)
+		return checkFail(2, err)
 	}
 	argsJSON, err := buildArgs(runArgsVals(cli), stdin, repo)
 	if err != nil {
-		return preflightFail(scriptName, 2, err)
+		return checkFail(2, err)
 	}
 	ctx := context.Background()
 	pin, err := checkout.Read(ctx, repo)
 	if err != nil {
-		return preflightFail(scriptName, exitCode(err), err)
+		return checkFail(exitCode(err), err)
 	}
 	src, err := routeSources(cli.Route)
 	if err != nil {
-		return preflightFail(scriptName, 2, err)
+		return checkFail(2, err)
 	}
 	table, err := routes.Load(src)
 	if err != nil {
-		return preflightFail(scriptName, exitCode(err), err)
+		return checkFail(exitCode(err), err)
 	}
 	// Validate the script and every resolved module BEFORE reserving the run
 	// directory: a parseable-but-invalid helper module (referencing args, an
 	// undefined symbol, or an unknown route) fails with exit 2 and leaves
 	// zero directories in runsDir.
 	if _, err := engine.ValidateScript(engine.Config{Routes: table}, scriptName, script, modules); err != nil {
-		return preflightFail(scriptName, 2, err)
+		return checkFail(2, err)
 	}
 	// --check: preflight only. Run the full check (static validation plus the
 	// optional validate() hook with side-effecting builtins refused and the
@@ -391,7 +432,7 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		var dirty bool
 		snapCommit, _, dirty, err = checkout.SnapshotDirty(ctx, repo, pin.Head)
 		if err != nil {
-			return preflightFail(scriptName, exitCode(err), err)
+			return checkFail(exitCode(err), err)
 		}
 		if dirty {
 			if snapshotPack, err = checkout.PackCommitRange(ctx, repo, pin.Head, snapCommit); err != nil {
@@ -440,7 +481,7 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	// composition journal. Ordinary runs keep their v1-v7 tier.
 	hasComposition := engine.ScriptUsesComposition(script, modules)
 	fromDirty := snapCommit != ""
-	ver := metaVersionFor(maxTokens, maxUSD, len(modules) > 0, hasDirectRepair, !cli.NoRetry || pinnedEffort, hasFallback, fromDirty, hasComposition)
+	ver := metaVersionFor(lim.maxTokens, lim.maxUSD, len(modules) > 0, hasDirectRepair, !cli.NoRetry || pinnedEffort, hasFallback, fromDirty, hasComposition)
 	m := &meta{
 		Version: ver,
 		// snapCommit is empty for a clean checkout, so a clean run records no
@@ -457,10 +498,10 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		ScriptName: scriptName, ScriptSHA256: hex.EncodeToString(sum[:]),
 		Title:     deriveRunTitle(cli.Title, scriptName, argsJSON),
 		HerderBin: bin, HerderStateDir: herderDir,
-		Routes: table.Snapshot(), RouteFlags: cli.Route, MaxCalls: maxCalls, Cap: capN,
-		MaxTokens: maxTokens, MaxUSD: maxUSD,
-		Deadline:  deadline.String(),
-		VerifyCap: verifyCap, VerifyDeadline: verifyDeadline.String(),
+		Routes: table.Snapshot(), RouteFlags: cli.Route, MaxCalls: lim.maxCalls, Cap: lim.capN,
+		MaxTokens: lim.maxTokens, MaxUSD: lim.maxUSD,
+		Deadline:  lim.deadline.String(),
+		VerifyCap: lim.verifyCap, VerifyDeadline: lim.verifyDeadline.String(),
 		Status: "running",
 	}
 	if err := atomicfile.Write(filepath.Join(runDir, "script"), script, 0o644); err != nil {
@@ -503,13 +544,10 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if !cli.Quiet {
 		fmt.Fprintf(stderr, "drover: run %s\n", runID)
 	}
-	// A failed gateway limit fetch is one non-fatal warning, never a stop:
-	// the run keeps going with whatever [limits.<model>] entries apply.
-	lim := newLimitsFor(table, stateDir, cli.NoGlobalCap)
-	if lim != nil && lim.Warning() != "" && !cli.Quiet {
-		fmt.Fprintf(stderr, "drover: warning: gateway limits unavailable: %s\n", lim.Warning())
-	}
-	return startAndExecute(m, runDir, table, deadline, verifyDeadline, script, argsJSON, modules, scriptRootDir, lim, stdout, stderr, liveOpts{Plain: cli.Plain, Quiet: cli.Quiet}, cli.NoRetry)
+	return startAndExecute(invocation{m: m, runDir: runDir, table: table, runLim: lim,
+		stateDir: stateDir, noGlobalCap: cli.NoGlobalCap,
+		script: script, argsJSON: argsJSON, modules: modules, scriptRootDir: scriptRootDir,
+		live: liveOpts{Plain: cli.Plain, Quiet: cli.Quiet}, noRetry: cli.NoRetry}, stdout, stderr)
 }
 
 // writeSnapshotPack stores the run's snapshot packfile beside its meta.json so
@@ -695,32 +733,9 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, exitCode(err), "%v", err)
 	}
-	maxCalls, err := intFlag(cli.MaxCalls, "max-calls", m.MaxCalls)
+	maxCalls, maxTokens, maxUSD, capN, err := resumeOverrides(&cli, m)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
-	}
-	// Budget overrides ride like --max-calls: absent flags keep the stored
-	// values, a passed flag replaces them and persists on the meta write.
-	maxTokens, err := int64Flag(cli.MaxTokens, "max-tokens", m.MaxTokens)
-	if err != nil {
-		return fail(stderr, 2, "%v", err)
-	}
-	maxUSD, err := usdFlag(cli.MaxUSD, "max-usd", m.MaxUSD)
-	if err != nil {
-		return fail(stderr, 2, "%v", err)
-	}
-	// The concurrency cap override rides like the budget overrides: absent
-	// keeps the stored value (0 means the engine default), a passed flag
-	// replaces it and persists on the meta write. cap is not part of any
-	// replay key, so changing it cannot shift a journaled call.
-	capN := m.Cap
-	if cli.Cap != "" {
-		if capN, err = intFlag(cli.Cap, "cap", 8); err != nil {
-			return fail(stderr, 2, "%v", err)
-		}
-		if capN < 1 || capN > 32 {
-			return fail(stderr, 2, "cap %d out of range 1..32", capN)
-		}
 	}
 	// Orphan handling (statechart rule 4): wait for the killed drover's
 	// herder mutators before replaying, then end its stale observers, then
@@ -808,11 +823,38 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if err := writeMeta(runDir, m); err != nil {
 		return fail(stderr, 1, "writing meta.json: %v", err)
 	}
-	lim := newLimitsFor(table, stateDir, cli.NoGlobalCap)
-	if lim != nil && lim.Warning() != "" {
-		fmt.Fprintf(stderr, "drover: warning: gateway limits unavailable: %s\n", lim.Warning())
-	}
-	return startAndExecute(m, runDir, table, deadline, verifyDeadline, script, argsJSON, modules, "", lim, stdout, stderr, liveOpts{}, cli.NoRetry)
+	return startAndExecute(invocation{m: m, runDir: runDir, table: table,
+		runLim:   runLimits{deadline: deadline, verifyDeadline: verifyDeadline},
+		stateDir: stateDir, noGlobalCap: cli.NoGlobalCap,
+		script: script, argsJSON: argsJSON, modules: modules, noRetry: cli.NoRetry}, stdout, stderr)
+}
+
+// routeTarget is the executor/model/profile a call resolves to: two snapshot
+// entries name the same target when these three match, whatever their effort
+// rule.
+type routeTarget struct{ executor, model, profile string }
+
+func entryTarget(e routes.SnapshotEntry) routeTarget {
+	return routeTarget{e.Executor, e.Model, e.Profile}
+}
+
+func callTarget(r engine.Route) routeTarget {
+	return routeTarget{r.Executor, r.Model, r.Profile}
+}
+
+// sameRoute reports whether two snapshot entries resolve a call identically:
+// the same target and the same effort rule.
+func sameRoute(a, b routes.SnapshotEntry) bool {
+	return entryTarget(a) == entryTarget(b) && a.Effort == b.Effort && string(a.Efforts) == string(b.Efforts)
+}
+
+// passThroughEfforts reports whether a snapshot entry's efforts rule passes
+// the requested effort through unchanged: absent (flag entries, routes
+// without a map) or a presets list. An efforts map (a JSON object) may remap
+// the request to a different executor effort.
+func passThroughEfforts(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	return trimmed == "" || strings.HasPrefix(trimmed, "[")
 }
 
 // routeRekeyNotice warns on stderr when new --route flags changed the
@@ -835,125 +877,109 @@ func routeRekeyNotice(stderr io.Writer, m *meta, table *routes.Table, runDir str
 	if err != nil {
 		return
 	}
-	aliases := make([]string, 0, len(oldSnap))
-	for alias := range oldSnap {
-		aliases = append(aliases, alias)
-	}
-	slices.Sort(aliases)
-	for _, alias := range aliases {
+	for _, alias := range slices.Sorted(maps.Keys(oldSnap)) {
 		o := oldSnap[alias]
 		n, ok := newSnap[alias]
-		if !ok {
+		if !ok || sameRoute(o, n) {
 			continue
 		}
-		if o.Executor == n.Executor && o.Model == n.Model && o.Profile == n.Profile &&
-			o.Effort == n.Effort && string(o.Efforts) == string(n.Efforts) {
-			continue
-		}
-		// Count the terminally settled calls that resolved through the old
-		// route and would re-key under the new one. A call whose resolved
-		// route already matches the new entry — effective effort included —
-		// keeps its key and replays, so it is skipped.
-		count := 0
-		spilled := false
-		for _, cs := range states {
-			switch cs.Status {
-			case engine.StatusOK, engine.StatusSchemaNull, engine.StatusVerifyFailed:
-			default:
-				continue
-			}
-			if cs.Route.Executor != o.Executor || cs.Route.Model != o.Model || cs.Route.Profile != o.Profile {
-				continue
-			}
-			if o.Effort != "" && cs.Route.Effort != o.Effort {
-				continue
-			}
-			// A spilled call's replay key hashed its PRIMARY route, not the
-			// chosen fallback route the journal records: rerouting the
-			// fallback alias itself never re-keys the call, so it is not
-			// counted against that alias's notice.
-			if cs.ChosenAlias != "" && cs.ChosenAlias == alias {
-				continue
-			}
-			if !settledRouteRekeys(cs.Route, o, n) {
-				continue
-			}
-			// A spilled call counted against a different alias is ambiguous:
-			// the journal never records which alias's route its key hashed,
-			// so the rerun is potential, not definite.
-			if cs.ChosenAlias != "" {
-				spilled = true
-			}
-			count++
-		}
+		count, ambiguous := rekeyCount(states, alias, o, n)
 		if count == 0 {
 			continue
 		}
-		// The journal records a call's resolved route, never the requested
-		// alias or requested effort: when another alias shared the old target,
-		// when removing a pin/efforts map could still match the script's
-		// requested effort, or when a counted call spilled to a fallback
-		// (its key hashed an unrecorded primary route), phrase the warning
-		// as potential reruns.
 		verb := "will re-run"
-		if sharedRouteTarget(oldSnap, alias, o) || ambiguousEffortChange(o, n) || spilled {
+		if ambiguous || sharedRouteTarget(oldSnap, alias, o) {
 			verb = "may re-run"
 		}
 		fmt.Fprintf(stderr, "drover: --route override changes key for %d settled call(s) on %s; they %s\n", count, alias, verb)
 	}
 }
 
-// ambiguousEffortChange reports whether the target stays identical while
-// unpinning or changing an effort rule in a way that preserves the replay key
-// whenever the workflow's unrecorded requested effort already matched.
-func ambiguousEffortChange(o, n routes.SnapshotEntry) bool {
-	return o.Executor == n.Executor && o.Model == n.Model && o.Profile == n.Profile &&
-		n.Effort == "" && (o.Effort != "" || !passThroughEfforts(o.Efforts))
-}
-
-// settledRouteRekeys reports whether a terminally settled call whose resolved
-// route is cs re-keys under the alias's new snapshot entry n, given the old
-// entry o it settled through. The journal records only the resolved route,
-// never the requested effort, so the effort comparison recovers it through
-// the old entry's rule: a new @effort pin re-keys unless it equals the
-// resolved effort; an unpinned new entry passes the requested effort through,
-// which equals the resolved effort exactly when the old rule did too (no pin
-// and no efforts map). An old efforts map may have remapped the request, so
-// the call is counted and the best-effort warning fires.
-func settledRouteRekeys(cs engine.Route, o, n routes.SnapshotEntry) bool {
-	if cs.Executor == n.Executor && cs.Model == n.Model && cs.Profile == n.Profile {
+// rekeyCount counts the settled calls that resolved through the old entry o and
+// re-key under the alias's new entry n, and reports whether the count is only
+// potential: the journal records a call's resolved route, never the requested
+// alias or effort, so unpinning an effort rule and counting a spilled call both
+// make the rerun a maybe.
+func rekeyCount(states []engine.CallState, alias string, o, n routes.SnapshotEntry) (count int, ambiguous bool) {
+	// A call whose resolved route already matches the new entry — effective
+	// effort included — keeps its key and replays, so it is skipped: a new
+	// @effort pin re-keys unless it equals the resolved effort, while an
+	// unpinned new entry passes the requested effort through, which equals the
+	// resolved effort exactly when the old rule did too (no pin, no efforts
+	// map). An old efforts map may have remapped the request.
+	newTarget, oldTarget := entryTarget(n), entryTarget(o)
+	effortKnown := o.Effort != "" || !passThroughEfforts(o.Efforts)
+	ambiguous = oldTarget == newTarget && n.Effort == "" && effortKnown
+	rekeys := func(cs engine.Route) bool {
+		if callTarget(cs) != newTarget {
+			return true
+		}
 		if n.Effort != "" {
 			return cs.Effort != n.Effort
 		}
-		if o.Effort == "" && passThroughEfforts(o.Efforts) {
-			return false
-		}
+		return effortKnown
 	}
-	return true
-}
-
-// passThroughEfforts reports whether a snapshot entry's efforts rule passes
-// the requested effort through unchanged: absent (flag entries, routes
-// without a map) or a presets list. An efforts map (a JSON object) may remap
-// the request to a different executor effort.
-func passThroughEfforts(raw json.RawMessage) bool {
-	trimmed := strings.TrimSpace(string(raw))
-	return trimmed == "" || strings.HasPrefix(trimmed, "[")
+	for _, cs := range states {
+		switch cs.Status {
+		case engine.StatusOK, engine.StatusSchemaNull, engine.StatusVerifyFailed:
+		default:
+			continue
+		}
+		if callTarget(cs.Route) != oldTarget {
+			continue
+		}
+		if o.Effort != "" && cs.Route.Effort != o.Effort {
+			continue
+		}
+		// A spilled call's replay key hashed its PRIMARY route, not the chosen
+		// fallback route the journal records: rerouting the fallback alias
+		// itself never re-keys the call, so it is not counted against that
+		// alias's notice.
+		if cs.ChosenAlias == alias {
+			continue
+		}
+		if !rekeys(cs.Route) {
+			continue
+		}
+		// A spilled call counted against a different alias is ambiguous: the
+		// journal never records which alias's route its key hashed.
+		if cs.ChosenAlias != "" {
+			ambiguous = true
+		}
+		count++
+	}
+	return count, ambiguous
 }
 
 // sharedRouteTarget reports whether another alias in the old snapshot resolved
-// to the same executor/model/profile target as o, making the settled-call
-// count for this alias ambiguous.
+// to the same target as o, making the settled-call count for this alias
+// ambiguous.
 func sharedRouteTarget(snap map[string]routes.SnapshotEntry, alias string, o routes.SnapshotEntry) bool {
 	for other, e := range snap {
-		if other == alias {
-			continue
-		}
-		if e.Executor == o.Executor && e.Model == o.Model && e.Profile == o.Profile {
+		if other != alias && entryTarget(e) == entryTarget(o) {
 			return true
 		}
 	}
 	return false
+}
+
+// invocation is one accepted run or resume, ready to execute: both commands
+// build one value, so the engine setup, the live view and the run loop read one
+// owner instead of a ten-parameter call.
+type invocation struct {
+	m             *meta
+	runDir        string
+	table         *routes.Table
+	runLim        runLimits
+	script        []byte
+	argsJSON      []byte
+	modules       map[string][]byte
+	scriptRootDir string
+	stateDir      string
+	noGlobalCap   bool
+	live          liveOpts
+	noRetry       bool
+	pool          *limitsContext // built by startAndExecute, which owns its warning
 }
 
 // engineFor builds the herder backend and the engine config. startAndExecute
@@ -964,15 +990,16 @@ func sharedRouteTarget(snap map[string]routes.SnapshotEntry, alias string, o rou
 // infra retry for this invocation (--no-retry); the retry is otherwise
 // enabled only for runs whose version carries it (v5+), so a legacy v1-v4
 // resume keeps its exact semantics.
-func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDeadline time.Duration, modules map[string][]byte, scriptRootDir string, lim *limitsContext, noRetry bool) (*herder.Backend, engine.Config) {
+func engineFor(inv invocation) (*herder.Backend, engine.Config) {
+	m, runDir, table, runLim, lim := inv.m, inv.runDir, inv.table, inv.runLim, inv.pool
 	verifyCap := m.VerifyCap
 	if verifyCap <= 0 {
 		verifyCap = 1
 	}
 	hcfg := herder.Config{
 		Bin: m.HerderBin, Repo: m.Repo, StateDir: m.HerderStateDir, RunID: m.RunID, RunDir: runDir,
-		ExpectedHead: m.Pin.Head, Deadline: deadline,
-		VerifyDeadline: verifyDeadline, VerifyCap: verifyCap, BootID: m.BootID,
+		ExpectedHead: m.Pin.Head, Deadline: runLim.deadline,
+		VerifyDeadline: runLim.verifyDeadline, VerifyCap: verifyCap, BootID: m.BootID,
 	}
 	if lim != nil {
 		hcfg.OnRateLimit = lim.RecordRateLimit
@@ -994,7 +1021,7 @@ func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDead
 		// pin (Verify, still wired below) is what keeps the checkout honest.
 		CleanTracks: directCleanTracks(m),
 		Exec:        backend, Routes: table,
-		Modules: modules,
+		Modules: inv.modules,
 		// DirectRepair is the v4 lifecycle: only a v4+ run whose script calls
 		// implement() (and was not bumped solely for v5 @effort grammar) may
 		// repair a failed verification, so legacy v1/v2/v3 resumes keep
@@ -1008,7 +1035,7 @@ func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDead
 		// CallDeadline lets the engine check the remaining-deadline floor
 		// before launching an infra retry; it is the same value the backend
 		// counts its waits from.
-		CallDeadline: deadline,
+		CallDeadline: runLim.deadline,
 		// Composition is v8 semantics: a pre-v8 run refuses compose_tree()
 		// and base= at runtime, so an indirect call can never compose into a
 		// run an older binary would then read.
@@ -1018,19 +1045,19 @@ func engineFor(m *meta, runDir string, table *routes.Table, deadline, verifyDead
 			return ensureComposedInRepo(ctx, m.Repo, runDir, rec, packPath)
 		},
 	}
-	if m.Version >= metaVersionInfraRetry && !m.NoRetry && !noRetry {
+	if m.Version >= metaVersionInfraRetry && !m.NoRetry && !inv.noRetry {
 		cfg.MaxInfraRetries = 2
 	}
 	if lim != nil {
 		cfg.Limiter = lim
 	}
-	if modules != nil {
+	if inv.modules != nil {
 		// Module-bearing runs resolve @drover/ specifiers through the
 		// embedded lookup and ./relative.star specifiers against the
 		// script's root directory. On resume the modules come from verified
 		// snapshots, so the lookup is a harmless fallback.
 		cfg.ModuleLookup = moduleLookup()
-		cfg.ScriptRootDir = scriptRootDir
+		cfg.ScriptRootDir = inv.scriptRootDir
 	}
 	return backend, cfg
 }
@@ -1049,12 +1076,20 @@ func directCleanTracks(m *meta) func(context.Context) error {
 // The backend comes first so its InFlight callback is installed before the
 // view's goroutine starts; the deferred Close is a no-op safety net because
 // execute closes the view itself before any final output.
-func startAndExecute(m *meta, runDir string, table *routes.Table, deadline, verifyDeadline time.Duration, script, argsJSON []byte, modules map[string][]byte, scriptRootDir string, lim *limitsContext, stdout, stderr io.Writer, lv liveOpts, noRetry bool) int {
-	backend, engCfg := engineFor(m, runDir, table, deadline, verifyDeadline, modules, scriptRootDir, lim, noRetry)
-	view := newLiveView(stderr, runDir, m.RunID, backend.InFlight, lv)
+func startAndExecute(inv invocation, stdout, stderr io.Writer) int {
+	// A failed gateway limit fetch is one non-fatal warning, never a stop: the
+	// invocation keeps going with whatever [limits.<model>] entries apply.
+	// --no-global-cap disables the cross-run slot pool for it alone.
+	pool := newLimitsFor(inv.table, inv.stateDir, inv.noGlobalCap)
+	if pool != nil && pool.Warning() != "" && !inv.live.Quiet {
+		fmt.Fprintf(stderr, "drover: warning: gateway limits unavailable: %s\n", pool.Warning())
+	}
+	inv.pool = pool
+	backend, engCfg := engineFor(inv)
+	view := newLiveView(stderr, inv.runDir, inv.m.RunID, backend.InFlight, inv.live)
 	defer view.Close()
 	engCfg.Progress = view
-	return execute(runDir, m, backend, engCfg, script, argsJSON, stdout, view)
+	return execute(inv, backend, engCfg, stdout, view)
 }
 
 // execute runs the engine with signal handling: 0 with the result JSON on
@@ -1067,8 +1102,9 @@ func startAndExecute(m *meta, runDir string, table *routes.Table, deadline, veri
 // summary. A closed view passes writes through to the underlying writer.
 // Every write here is an error or exit summary, so it goes through the
 // view's error writer and prints even under --quiet.
-func execute(runDir string, m *meta, backend *herder.Backend, engCfg engine.Config, script, argsJSON []byte, stdout io.Writer, view *liveView) int {
+func execute(inv invocation, backend *herder.Backend, engCfg engine.Config, stdout io.Writer, view *liveView) int {
 	stderr := view.errWriter()
+	runDir, m := inv.runDir, inv.m
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sig := make(chan os.Signal, 2)
@@ -1106,7 +1142,7 @@ func execute(runDir string, m *meta, backend *herder.Backend, engCfg engine.Conf
 	if err != nil {
 		return fail(stderr, 1, "reading journal: %v", err)
 	}
-	result, err := engine.Run(ctx, engCfg, script, m.ScriptName, argsJSON)
+	result, err := engine.Run(ctx, engCfg, inv.script, m.ScriptName, inv.argsJSON)
 	// Close the live view before any final output (see the doc comment).
 	view.Close()
 	if err != nil {
@@ -1176,19 +1212,11 @@ func stampTerminalSummary(runDir string, m *meta) {
 // the run the way a reader saw it. Complete means every headline call in the
 // phase settled ok or schema_null: at least one call, none failed, none open.
 func rollupPhases(states []engine.CallState) []metaPhase {
-	headline := map[string]engine.CallState{}
-	for _, cs := range states {
-		if h, ok := headline[cs.Path]; !ok || laterAttempt(cs, h) {
-			headline[cs.Path] = cs
-		}
-	}
+	headline := headlineCalls(states)
 	// Walk the headline states in dispatch order (path as the tie-break) so
 	// phases appear in earliest-dispatch order and equal timestamps order
 	// deterministically.
-	heads := make([]engine.CallState, 0, len(headline))
-	for _, cs := range headline {
-		heads = append(heads, cs)
-	}
+	heads := slices.Collect(maps.Values(headline))
 	slices.SortFunc(heads, func(a, b engine.CallState) int {
 		if c := a.Dispatched.Compare(b.Dispatched); c != 0 {
 			return c
@@ -1198,25 +1226,24 @@ func rollupPhases(states []engine.CallState) []metaPhase {
 		}
 		return strings.Compare(a.Key, b.Key)
 	})
-	byName := map[string]int{}
+	byName := map[string]*metaPhase{}
 	var out []metaPhase
 	for _, cs := range heads {
 		name := cs.Phase
 		if name == "" {
 			name = "(default)"
 		}
-		i, ok := byName[name]
+		p, ok := byName[name]
 		if !ok {
 			out = append(out, metaPhase{Name: name})
-			i = len(out) - 1
-			byName[name] = i
+			p = &out[len(out)-1]
+			byName[name] = p
 		}
-		p := &out[i]
 		p.Seen++
-		switch cs.Status {
-		case engine.StatusOK, engine.StatusSchemaNull:
+		switch settleOutcomeOf(cs.Status) {
+		case settleSuccess:
 			p.Done++
-		case engine.StatusFailed, engine.StatusVerifyFailed, engine.StatusUnresolved:
+		case settleBad:
 			p.Failed++
 		}
 	}
@@ -1226,26 +1253,55 @@ func rollupPhases(states []engine.CallState) []metaPhase {
 	return out
 }
 
+// settleOutcome buckets one settled status for the count rollups: ok and
+// schema_null succeeded, failed/verify_failed/unresolved are bad news, an open
+// attempt counts in neither.
+type settleOutcome uint8
+
+const (
+	settleNone settleOutcome = iota
+	settleSuccess
+	settleBad
+)
+
+// settleOutcomeOf classifies one per-key status, so the phase rollup and the
+// CALLS summary can never disagree about which statuses are failures.
+func settleOutcomeOf(st engine.Status) settleOutcome {
+	switch st {
+	case engine.StatusOK, engine.StatusSchemaNull:
+		return settleSuccess
+	case engine.StatusFailed, engine.StatusVerifyFailed, engine.StatusUnresolved:
+		return settleBad
+	}
+	return settleNone
+}
+
 // rollupCalls projects the CALLS summary from the per-key states: one headline
 // attempt per path, seen counting every headline, done the ok/schema_null
-// settles, failed the failed/verify_failed ones.
+// settles, failed the failed/verify_failed/unresolved ones.
 func rollupCalls(states []engine.CallState) (done, seen, failed int) {
-	headline := map[string]engine.CallState{}
+	for _, cs := range headlineCalls(states) {
+		seen++
+		switch settleOutcomeOf(cs.Status) {
+		case settleSuccess:
+			done++
+		case settleBad:
+			failed++
+		}
+	}
+	return done, seen, failed
+}
+
+// headlineCalls reduces the per-key states to one headline attempt per path,
+// the latest as laterAttempt orders them.
+func headlineCalls(states []engine.CallState) map[string]engine.CallState {
+	headline := make(map[string]engine.CallState, len(states))
 	for _, cs := range states {
 		if h, ok := headline[cs.Path]; !ok || laterAttempt(cs, h) {
 			headline[cs.Path] = cs
 		}
 	}
-	for _, cs := range headline {
-		seen++
-		switch cs.Status {
-		case engine.StatusOK, engine.StatusSchemaNull:
-			done++
-		case engine.StatusFailed, engine.StatusVerifyFailed, engine.StatusUnresolved:
-			failed++
-		}
-	}
-	return done, seen, failed
+	return headline
 }
 
 // failedDuring returns the sorted paths whose key settled failed during this

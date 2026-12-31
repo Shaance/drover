@@ -30,20 +30,21 @@ type reverifyReport struct {
 // call's 4-tuple identity, the base SHA, the worktree, the effective path and
 // check lists (never null), the receipt and the passed flag.
 func reverifyJSON(cs engine.CallState, r reverifyReport) ([]byte, error) {
-	added := r.AddedPaths
-	if added == nil {
-		added = []string{}
-	}
-	override := r.ChecksOverride
-	if override == nil {
-		override = []string{}
-	}
 	return json.Marshal(map[string]any{
 		"call_path": cs.Path, "call_key": cs.Key, "attempt": cs.Attempt,
 		"herder_run_id": cs.RunRef, "base_sha": r.BaseSHA, "worktree": r.Worktree,
-		"added_paths": added, "checks_override": override,
+		"added_paths": nonNilStrings(r.AddedPaths), "checks_override": nonNilStrings(r.ChecksOverride),
 		"verify": r.Verify, "passed": r.Passed,
 	})
+}
+
+// nonNilStrings returns s, or an empty slice when s is nil, so a JSON document
+// renders [] where a caller passed no list.
+func nonNilStrings(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
 }
 
 // printReverifyJSON writes one reverify outcome's JSON document and returns
@@ -81,6 +82,8 @@ func printReverifyFailure(stdout, stderr io.Writer, jsonOut bool, cs engine.Call
 			fmt.Fprintf(stderr, "    %s\n", strings.ReplaceAll(sanitizeTerminalText(c.Output), "\n", "\n    "))
 		}
 	}
+	// No out-of-scope path and every check passing means the verdict itself is
+	// what failed, so name it.
 	if len(r.Verify.OutOfScope) == 0 && allChecksPassed(r.Verify.Checks) {
 		fmt.Fprintf(stderr, "  verdict: %s (scope ok: %v)\n", r.Verify.Verdict, r.Verify.ScopeOK)
 	}

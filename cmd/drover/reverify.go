@@ -141,6 +141,19 @@ func allChecksPassed(checks []engine.CheckResult) bool {
 	return true
 }
 
+// verifyPassed is the one owner of "this verification receipt passed": the
+// verdict passed, the change set stayed in scope, and at least one check ran,
+// all passing.
+func verifyPassed(v *engine.VerifyReceipt) bool {
+	return v != nil && v.Verdict == "pass" && v.ScopeOK && allChecksPassed(v.Checks)
+}
+
+// isReverifiableStatus reports whether a settled status is one reverify may act
+// on: a failed call, never a passing or open one.
+func isReverifiableStatus(st engine.Status) bool {
+	return st == engine.StatusVerifyFailed || st == engine.StatusFailed
+}
+
 // effectiveDirectState applies a valid post-run reverify record to a failed
 // direct call, returning the call presented as an ok packet carrying the
 // reverified worktree and receipt. Anything else — a non-failed status, a
@@ -148,14 +161,11 @@ func allChecksPassed(checks []engine.CheckResult) bool {
 // non-empty changes without the TreeOID content binding, a different base
 // commit — is ignored and reported as not applied.
 func effectiveDirectState(cs engine.CallState, fallbackBase string, rev map[reverifyKey]reverifyRecord) (engine.CallState, bool) {
-	if cs.Status != engine.StatusVerifyFailed && cs.Status != engine.StatusFailed {
+	if !isReverifiableStatus(cs.Status) {
 		return cs, false
 	}
 	rec, ok := rev[keyOfCall(cs)]
-	if !ok || rec.Worktree == "" || rec.Verify == nil {
-		return cs, false
-	}
-	if rec.Verify.Verdict != "pass" || !rec.Verify.ScopeOK || !allChecksPassed(rec.Verify.Checks) {
+	if !ok || rec.Worktree == "" || !verifyPassed(rec.Verify) {
 		return cs, false
 	}
 	if len(rec.Verify.ChangedFiles) > 0 && rec.Verify.TreeOID == "" {
@@ -195,9 +205,7 @@ func selectReverifyTarget(states []engine.CallState, landed []landedRecord, sel 
 	}
 	cs := matches[0]
 	id := packetID(cs)
-	switch cs.Status {
-	case engine.StatusVerifyFailed, engine.StatusFailed:
-	default:
+	if !isReverifiableStatus(cs.Status) {
 		return engine.CallState{}, fmt.Errorf("packet %s: status %q is not reverifiable (want verify_failed or failed)", id, cs.Status)
 	}
 	if cs.RunRef == "" {

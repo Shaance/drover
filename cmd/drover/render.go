@@ -159,6 +159,25 @@ func callUsageGloss(c *callView) string {
 	return " · " + strings.Join(parts, " · ")
 }
 
+// renderPhaseHeader writes one runtime phase's header line and reports whether
+// its rows are folded away in the live repaint, so the planned and unplanned
+// phase loops fold alike.
+func renderPhaseHeader(b *strings.Builder, p *phaseView, o renderOpts) bool {
+	if p.Complete {
+		fmt.Fprintf(b, "✓ %s  %d/%d · %s\n", p.Name, p.Done, p.Seen, ageString(secs(p.WallS)))
+	} else {
+		line := fmt.Sprintf("▸ %s  %d/%d", p.Name, p.Done, p.Seen)
+		if p.Failed > 0 {
+			line += fmt.Sprintf(" · %d failed", p.Failed)
+		}
+		if p.Queued > 0 {
+			line += fmt.Sprintf(" · %d queued", p.Queued)
+		}
+		b.WriteString(line + "\n")
+	}
+	return o.Watch && !o.All && p.Complete
+}
+
 func renderPhases(b *strings.Builder, s *snapshot, o renderOpts, now time.Time) {
 	diags := map[string][]*callView{}
 	byPhase := map[string][]*callView{}
@@ -178,19 +197,7 @@ func renderPhases(b *strings.Builder, s *snapshot, o renderOpts, now time.Time) 
 		return
 	}
 	for _, p := range s.Phases {
-		if p.Complete {
-			fmt.Fprintf(b, "✓ %s  %d/%d · %s\n", p.Name, p.Done, p.Seen, ageString(secs(p.WallS)))
-		} else {
-			line := fmt.Sprintf("▸ %s  %d/%d", p.Name, p.Done, p.Seen)
-			if p.Failed > 0 {
-				line += fmt.Sprintf(" · %d failed", p.Failed)
-			}
-			if p.Queued > 0 {
-				line += fmt.Sprintf(" · %d queued", p.Queued)
-			}
-			b.WriteString(line + "\n")
-		}
-		if o.Watch && !o.All && p.Complete {
+		if renderPhaseHeader(b, p, o) {
 			continue // folded to its summary line in the live repaint
 		}
 		renderRows(b, s, byPhase[p.Name], diags, o, now)
@@ -280,19 +287,7 @@ func renderPlanTree(b *strings.Builder, s *snapshot, byPhase map[string][]*callV
 		if planned[p.Name] {
 			continue
 		}
-		if p.Complete {
-			fmt.Fprintf(b, "✓ %s  %d/%d · %s\n", p.Name, p.Done, p.Seen, ageString(secs(p.WallS)))
-		} else {
-			line := fmt.Sprintf("▸ %s  %d/%d", p.Name, p.Done, p.Seen)
-			if p.Failed > 0 {
-				line += fmt.Sprintf(" · %d failed", p.Failed)
-			}
-			if p.Queued > 0 {
-				line += fmt.Sprintf(" · %d queued", p.Queued)
-			}
-			b.WriteString(line + "\n")
-		}
-		if o.Watch && !o.All && p.Complete {
+		if renderPhaseHeader(b, p, o) {
 			continue
 		}
 		renderRows(b, s, byPhase[p.Name], diags, o, now)
@@ -507,6 +502,18 @@ func failingCheckExcerpt(c *callView) []string {
 	return nil
 }
 
+// rowWord is a settled state's row word: ok, failed, verify failed (terminal),
+// null after retry.
+func (s callState) rowWord() string {
+	switch s {
+	case stSchemaNull:
+		return "null after retry"
+	case stVerifyFailed:
+		return "verify failed (terminal)"
+	}
+	return string(s)
+}
+
 // renderCall renders one call row. The journaled rows keep the exact text
 // status has always printed (path, attempt, herder run ref, request ID,
 // superseded diagnostics); the gloss after it is the plain-English state and
@@ -528,57 +535,65 @@ func renderCall(s *snapshot, c *callView, now time.Time) string {
 			line += " · " + lbl
 		}
 		return line + " · waiting for a slot" + waitReasonGloss(c.WaitReason)
-	case c.State == stOK:
-		return fmt.Sprintf("%s: ok (attempt %d, herder run %s) · %s",
-			c.Path, c.Attempt, c.HerderRunID, ageString(secs(c.ElapsedS))) + callUsageGloss(c) + callLabelGloss(c)
-	case c.State == stSchemaNull:
-		return fmt.Sprintf("%s: null after retry (attempt %d, herder run %s) · %s",
-			c.Path, c.Attempt, c.HerderRunID, ageString(secs(c.ElapsedS))) + callUsageGloss(c) + callLabelGloss(c)
-	case c.State == stFailed:
-		line := fmt.Sprintf("%s: failed (attempt %d, herder run %s) · %s",
-			c.Path, c.Attempt, c.HerderRunID, ageString(secs(c.ElapsedS)))
-		if c.Error != "" {
-			line += " · " + oneLine(c.Error, 100)
-		}
-		return line + callUsageGloss(c) + callLabelGloss(c)
-	case c.State == stVerifyFailed:
-		line := fmt.Sprintf("✗ %s: verify failed (terminal) (attempt %d, herder run %s) · %s",
-			c.Path, c.Attempt, c.HerderRunID, ageString(secs(c.ElapsedS)))
-		if c.Worktree != "" {
-			line += " · worktree " + c.Worktree
-		}
-		if c.Error != "" {
-			line += " · " + oneLine(c.Error, 100)
-		}
-		line += callUsageGloss(c) + callLabelGloss(c)
-		for _, ex := range failingCheckExcerpt(c) {
-			line += "\n    " + ex
-		}
-		return line
 	case c.State == stUnresolved:
 		return fmt.Sprintf("%s: unresolved (attempt %d, request ID %s) · needs check (interrupted launch); not auto-retried on resume",
 			c.Path, c.Attempt, c.reqID)
 	case c.State.isInFlight(): // running or correcting: an open attempt
-		line := fmt.Sprintf("%s: open attempt %d (dispatched %s ago, request ID %s)",
-			c.Path, c.Attempt, ageString(now.Sub(c.startedAt)), c.reqID)
-		if c.State == stCorrecting {
-			if c.Kind == engine.CallKindDirect {
-				line += " · correcting (repairing verification)"
-			} else {
-				line += " · correcting (schema fix)"
-			}
-		} else {
-			line += " · running"
-		}
-		if act := activityGloss(c, now); act != "" {
-			line += " · " + act
-		}
-		if c.HerderRunID != "" {
-			line += " · herder run " + c.HerderRunID
-		}
-		return line + callLabelGloss(c)
+		return renderCallOpen(c, now)
+	case c.State.isSettled(): // ok, schema_null, failed or verify failed
+		return renderCallSettled(c, now)
 	}
 	return "" // unreachable: every callState has an explicit case above
+}
+
+// renderCallSettled renders one settled row: the state's row word, its optional
+// worktree and error, then the shared spend and label glosses. A verify failure
+// with captured check output appends its bounded excerpt underneath.
+func renderCallSettled(c *callView, now time.Time) string {
+	// Only a terminal verification failure is marked with ✗ in the leading
+	// position; the row's own ": <word>" carries the rest.
+	lead := ""
+	if c.State == stVerifyFailed {
+		lead = "✗ "
+	}
+	line := fmt.Sprintf("%s%s: %s (attempt %d, herder run %s) · %s",
+		lead, c.Path, c.State.rowWord(), c.Attempt, c.HerderRunID, ageString(secs(c.ElapsedS)))
+	if c.State == stVerifyFailed && c.Worktree != "" {
+		line += " · worktree " + c.Worktree
+	}
+	if c.Error != "" {
+		line += " · " + oneLine(c.Error, 100)
+	}
+	line += callUsageGloss(c) + callLabelGloss(c)
+	if c.State == stVerifyFailed {
+		for _, ex := range failingCheckExcerpt(c) {
+			line += "\n    " + ex
+		}
+	}
+	return line
+}
+
+// renderCallOpen renders one in-flight row: dispatch age and request ID, what
+// the executor is doing, its live activity, and its herder run.
+func renderCallOpen(c *callView, now time.Time) string {
+	line := fmt.Sprintf("%s: open attempt %d (dispatched %s ago, request ID %s)",
+		c.Path, c.Attempt, ageString(now.Sub(c.startedAt)), c.reqID)
+	if c.State == stCorrecting {
+		if c.Kind == engine.CallKindDirect {
+			line += " · correcting (repairing verification)"
+		} else {
+			line += " · correcting (schema fix)"
+		}
+	} else {
+		line += " · running"
+	}
+	if act := activityGloss(c, now); act != "" {
+		line += " · " + act
+	}
+	if c.HerderRunID != "" {
+		line += " · herder run " + c.HerderRunID
+	}
+	return line + callLabelGloss(c)
 }
 
 // waitReasonGloss is the queued row's per-model slot wait suffix; an empty
@@ -597,8 +612,21 @@ func waitReasonGloss(reason string) string {
 
 // activityGloss is the live-activity column: the last event kind and its age,
 // an explicit silence warning past 3m, and an honest label for executors that
-// record no event stream.
+// record no event stream. The compact view says the same thing without the
+// event kind, so both read one owner and only the wording differs.
 func activityGloss(c *callView, now time.Time) string {
+	return activityText(c, now, func(age string) string { return "output " + age + " ago" }, true)
+}
+
+// compactActivityGloss is the compact TTY live-activity column: "active <age>
+// ago" for a streaming call, the same silence warning and no-stream label.
+func compactActivityGloss(c *callView, now time.Time) string {
+	return activityText(c, now, func(age string) string { return "active " + age + " ago" }, false)
+}
+
+// activityText is the one owner of the live-activity column; withKind names the
+// last event kind for the legacy column, the compact one only says it is active.
+func activityText(c *callView, now time.Time, streamingTail func(age string) string, withKind bool) string {
 	if c.noStream {
 		return "live stream unavailable"
 	}
@@ -612,16 +640,10 @@ func activityGloss(c *callView, now time.Time) string {
 	if age >= 3*time.Minute {
 		return "no output for " + ageString(age)
 	}
-	if c.LastActivity != "" {
+	if withKind && c.LastActivity != "" {
 		return c.LastActivity + " · " + ageString(age) + " ago"
 	}
-	return "output " + ageString(age) + " ago"
-}
-
-// compactGlyphs maps each call state to its width-1 status glyph.
-var compactGlyphs = map[callState]string{
-	stRunning: "●", stCorrecting: "◐", stOK: "✓", stSchemaNull: "◌",
-	stFailed: "✗", stVerifyFailed: "✗", stUnresolved: "!", stQueued: "…",
+	return streamingTail(ageString(age))
 }
 
 // renderCallCompact renders one row of the compact TTY view: the label (or
@@ -637,7 +659,7 @@ func renderCallCompact(c *callView, now time.Time, dup bool, labelWidth, stateWi
 	if cellWidth(name) > labelWidth {
 		name = ellipsize(name, labelWidth)
 	}
-	g := compactGlyphs[c.State]
+	g := c.State.glyph()
 	if c.Superseded {
 		return fmt.Sprintf("%s %s  superseded (attempt %d, by attempt %d) · request ID %s", g, name, c.Attempt, c.supersededBy, c.reqID)
 	}
@@ -672,24 +694,4 @@ func renderCallCompact(c *callView, now time.Time, dup bool, labelWidth, stateWi
 		}
 	}
 	return line
-}
-
-// compactActivityGloss is the compact TTY live-activity column: plain-English
-// "active <age> ago" for a streaming call, an explicit silence warning past
-// 3m, and an honest label for executors that record no event stream.
-func compactActivityGloss(c *callView, now time.Time) string {
-	if c.noStream {
-		return "live stream unavailable"
-	}
-	if c.HerderRunID == "" {
-		return ""
-	}
-	if c.activityAt.IsZero() {
-		return "no output yet"
-	}
-	age := now.Sub(c.activityAt)
-	if age >= 3*time.Minute {
-		return "no output for " + ageString(age)
-	}
-	return "active " + ageString(age) + " ago"
 }

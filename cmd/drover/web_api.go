@@ -124,11 +124,7 @@ func (s *webServer) loadWebRun(id string, now time.Time) (*webRun, error) {
 		return nil, err
 	}
 	held, _, perr := proc.Probe(lockPath(dir))
-	live := perr == nil && held && m.Status == "running"
-	status := m.Status
-	if status == "running" && !live {
-		status = "orphaned"
-	}
+	status, live := classifyRun(m.Status, perr == nil && held)
 	return &webRun{m: m, snap: snap, dir: dir, status: status, live: live}, nil
 }
 
@@ -160,6 +156,12 @@ func (s *webServer) resolveCallHTTP(w http.ResponseWriter, r *http.Request) (*we
 	return wr, c, true
 }
 
+// runHasResult reports whether a run's result.json is servable: status ok, not
+// live, and a regular file per resultFile. Every has_result field reads it.
+func runHasResult(status string, live bool, dir string) bool {
+	return status == "ok" && !live && hasResultFile(dir)
+}
+
 func (s *webServer) handleRuns(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, s.runsPayload(time.Now()))
 }
@@ -185,7 +187,7 @@ func (s *webServer) summarize(row runRow, now time.Time) runSummary {
 		// Preserve row.Status (which classifies released-lock "running" as "orphaned").
 		sum.Done, sum.Seen, sum.Failed = deref(row.Done), deref(row.Seen), deref(row.Failed)
 		sum.ElapsedS = deref(row.ElapsedS)
-		sum.HasResult = row.Status == "ok" && hasResultFile(dir)
+		sum.HasResult = runHasResult(row.Status, row.Live, dir)
 		sum.Landed, _ = readLandedForWeb(dir)
 		sum.Phases = s.finishedPhases(dir, m, row)
 		return sum
@@ -198,21 +200,17 @@ func (s *webServer) summarize(row runRow, now time.Time) runSummary {
 	sum.Title = webRunTitle(m, wr.dir)
 	sum.Finished = m.Finished
 	sum.Status, sum.Live = wr.status, wr.live
-	sum.HasResult = m.Status == "ok" && !wr.live && hasResultFile(wr.dir)
+	sum.HasResult = runHasResult(m.Status, wr.live, wr.dir)
 	sum.ElapsedS = snap.ElapsedS
 	sum.SlotsUsed, sum.SlotsCap = snap.SlotsUsed, snap.SlotsCap
 	sum.Queued, sum.Running, sum.Correcting = snap.Counts.Queued, snap.Counts.Running, snap.Counts.Correcting
-	sum.Failed = snap.Counts.Failed + snap.Counts.VerifyFailed + snap.Counts.Unresolved
+	sum.Done, sum.Seen, sum.Failed = headlineCounts(snap)
 	sum.Stalled = snap.Stalled
 	sum.StallAgeS = snap.StallAgeS
 	sum.Phases = snap.Phases
 	sum.Plan = snap.Plan
 	sum.Landed, _ = readLandedForWeb(wr.dir)
 	sum.ActiveCall = leadActiveCall(snap.Calls)
-	for _, p := range snap.Phases {
-		sum.Done += p.Done
-		sum.Seen += p.Seen
-	}
 	return sum
 }
 
@@ -239,24 +237,25 @@ func (s *webServer) finishedPhases(dir string, m *meta, row runRow) []*phaseView
 
 // cachedLegacyPhases answers a legacy finished run's phase rollup from the
 // bounded cache, computing it from one engine.ReadState on a miss. Any rewrite
-// of meta.json or journal.jsonl changes the key, so stale entries never serve.
+// of meta.json or journal.jsonl changes the fingerprint, so stale entries never
+// serve.
 func (s *webServer) cachedLegacyPhases(dir, runID string) []metaPhase {
 	ms, err := os.Stat(metaPath(dir))
 	if err != nil {
 		return nil
 	}
-	key := phaseCacheKey{runID: runID, metaMod: ms.ModTime().UnixNano(), metaSize: ms.Size()}
+	fp := phaseFingerprint{metaMod: ms.ModTime().UnixNano(), metaSize: ms.Size()}
 	if js, jerr := os.Stat(filepath.Join(dir, "journal.jsonl")); jerr == nil {
-		key.journalMod, key.journalSize = js.ModTime().UnixNano(), js.Size()
+		fp.journalMod, fp.journalSize = js.ModTime().UnixNano(), js.Size()
 	}
-	rollup, hit := s.cachedPhases(key)
+	rollup, hit := s.cachedPhases(runID, fp)
 	if !hit {
 		states, rerr := engine.ReadState(dir)
 		if rerr != nil {
 			return nil
 		}
 		rollup = rollupPhases(states)
-		s.storePhases(key, rollup)
+		s.storePhases(runID, fp, rollup)
 	}
 	return rollup
 }
@@ -330,7 +329,7 @@ func (s *webServer) detailPayload(wr *webRun) runDetail {
 			Started: m.Started, Finished: m.Finished, Pin: m.Pin},
 		Snapshot:  wr.snap,
 		Plan:      wr.snap.Plan,
-		HasResult: m.Status == "ok" && !wr.live && hasResultFile(wr.dir),
+		HasResult: runHasResult(m.Status, wr.live, wr.dir),
 	}
 	d.Landed, _ = readLandedForWeb(wr.dir)
 	return d

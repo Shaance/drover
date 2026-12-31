@@ -73,16 +73,18 @@ func scanRuns(stateDir string) ([]runRow, error) {
 		id := ent.Name()
 		row := runRow{RunID: id, Status: "corrupt"}
 		if m, merr := readMeta(filepath.Join(dir, id)); merr == nil {
-			row.Script, row.Repo, row.Started, row.Status = m.ScriptName, m.Repo, m.Started, m.Status
-			row.Title = m.Title
-			row.started, _ = time.Parse(time.RFC3339Nano, m.Started)
+			held := false
 			if m.Status == "running" {
-				held, _, perr := proc.Probe(lockPath(filepath.Join(dir, id)))
-				row.Live = perr == nil && held
-				if !row.Live {
-					row.Status = "orphaned"
+				// Only a run that says it is running needs its lock probed;
+				// --json and the human table both read the classification.
+				if h, _, perr := proc.Probe(lockPath(filepath.Join(dir, id))); perr == nil {
+					held = h
 				}
 			}
+			row.Status, row.Live = classifyRun(m.Status, held)
+			row.Script, row.Repo, row.Started = m.ScriptName, m.Repo, m.Started
+			row.Title = m.Title
+			row.started, _ = time.Parse(time.RFC3339Nano, m.Started)
 			if !row.Live {
 				// A finished run's summary comes from meta.json alone, zero
 				// journal reads; live rows keep the tier-2 projection.
@@ -218,20 +220,27 @@ func scanLiveRuns(stateDir, repoFilter string) ([]runRow, error) {
 	return live, nil
 }
 
+// headlineCounts is the one owner of a snapshot's done/seen/failed triple: the
+// live ls row and the web overview's live path both read it, so the same run
+// reports the same Failed number on either surface. done/seen project the
+// phases' Done/Seen (never Done/Total: conditional phases make a total
+// unknowable); failed sums every bad settled state, Unresolved included.
+func headlineCounts(s *snapshot) (done, seen, failed int) {
+	for _, p := range s.Phases {
+		done += p.Done
+		seen += p.Seen
+	}
+	return done, seen, s.Counts.Failed + s.Counts.VerifyFailed + s.Counts.Unresolved
+}
+
 // projectLiveCounts fills the tier-2 counts and elapsed for one visible live
-// row from a fresh snapshot. done/seen project the phases' Done/Seen (never
-// Done/Total: conditional phases make a total unknowable).
+// row from a fresh snapshot.
 func projectLiveCounts(stateDir string, row *runRow, now time.Time) {
 	s, err := buildSnapshot(runDirPath(stateDir, row.RunID), row.RunID, now, false)
 	if err != nil {
 		return
 	}
-	done, seen := 0, 0
-	for _, p := range s.Phases {
-		done += p.Done
-		seen += p.Seen
-	}
-	failed := s.Counts.Failed + s.Counts.VerifyFailed
+	done, seen, failed := headlineCounts(s)
 	row.Done, row.Seen, row.Failed = &done, &seen, &failed
 	if !row.started.IsZero() {
 		e := round1(now.Sub(row.started).Seconds())
@@ -276,6 +285,8 @@ func printLSRowsView(w io.Writer, rows []runRow, stripStar, human bool) {
 		if stripStar {
 			script = workflowDisplayName(script)
 		}
+		// The human view adds the TITLE column after RUN_ID; piped and legacy
+		// output keeps the exact legacy table.
 		if human {
 			fmt.Fprintf(w, "%-22s %-32s %-18s %-12s %-10s %-8s %s\n",
 				r.RunID, titleLine(r.Title, 32), oneLine(script, 18), oneLine(r.Status, 12), calls, elapsed, filepath.Base(r.Repo))
