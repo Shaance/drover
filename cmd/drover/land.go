@@ -139,21 +139,35 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	if landed, err = reconcilePending(ctx, m, runDir, landed, o.dryRun, stderr); err != nil {
 		return fail(stderr, 1, "%v", err)
 	}
-	sel, err := selectPackets(runDir, m.Status, m.ScriptName, states, landed, o.packets, m.baseSHA())
+	// The run's composition DAG: the compose_tree() results a landing may read
+	// as packet bases, re-derived from the journal. A corrupt sidecar, a
+	// record whose key does not reproduce, or a source the journal does not
+	// support refuses the landing before anything else reads them.
+	dag, err := loadComposeDAG(runDir, m, states)
+	if err != nil {
+		return fail(stderr, 1, "%v", err)
+	}
+	sel, err := selectPackets(runDir, m.Status, m.ScriptName, states, landed, o.packets, m.baseSHA(), dag)
 	if err != nil {
 		return fail(stderr, 1, "land: %v", err)
 	}
-	// Whole-tree composition is not landable yet (PR D2b-2 replaces this
-	// guard with DAG supersession): a packet cut from a composed base would
-	// otherwise report false drift against the target, seed a --create-branch
-	// landing at a synthetic commit, and silently omit its source packets'
-	// changes. Fail closed before anything touches the repository.
-	if err := refuseComposedBase(runDir, m, sel); err != nil {
-		return fail(stderr, 1, "%v", err)
+	// A composed base is unreferenced, so a `git gc --prune=now` since the run
+	// took it: restore every composed commit a selected packet was cut from
+	// (and verify each is exactly the deterministic commit its record names)
+	// before the preflight, composition or any merge-base reads them.
+	for _, p := range sel {
+		if !dag.isComposed(p.baseSHA) {
+			continue
+		}
+		if err := dag.ensureComposed(ctx, m.Repo, runDir, p.baseSHA); err != nil {
+			return fail(stderr, 1, "%v", err)
+		}
 	}
 	var todo []landPacket
 	for _, p := range sel {
-		if len(p.files) == 0 {
+		// A composed packet lands its siblings' changes too, so it is never
+		// "no changes" merely because its own file list is empty.
+		if len(p.files) == 0 && !p.hasCoveredChanges() {
 			fmt.Fprintf(stderr, "drover: packet %s: no changes, skipped\n", p.id)
 			continue
 		}
@@ -202,23 +216,27 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	// packet base with the fixed target.Head and only ever weakens Drift.
 	driftBase := resolveBase
 	for _, p := range todo {
-		if p.baseSHA == resolveBase {
+		// The ancestry and drift check uses the packet's ROOT base: a composed
+		// base is a synthetic commit the target never holds, so comparing the
+		// target against it would report false drift for every composed packet.
+		packetBase := packetRootBase(p)
+		if packetBase == resolveBase {
 			continue
 		}
-		anc, err := checkout.IsAncestor(ctx, m.Repo, p.baseSHA, target.Head)
+		anc, err := checkout.IsAncestor(ctx, m.Repo, packetBase, target.Head)
 		if err != nil {
 			return fail(stderr, 1, "land: %v", err)
 		}
 		if !anc {
 			if !o.allowDrift {
 				return fail(stderr, 1, "land: packet %s base %s diverged from target %s (pass --allow-drift to compose anyway)",
-					p.id, shortSHA(p.baseSHA), shortSHA(target.Head))
+					p.id, shortSHA(packetBase), shortSHA(target.Head))
 			}
 			target.Drift = "diverged-allowed"
 			continue
 		}
-		if p.baseSHA != target.Head && target.Drift == "none" {
-			target.Drift, driftBase = "fast-forward", p.baseSHA
+		if packetBase != target.Head && target.Drift == "none" {
+			target.Drift, driftBase = "fast-forward", packetBase
 		}
 	}
 	if target.Drift == "fast-forward" {
@@ -235,7 +253,11 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 		}
 	}
 	lacksTreeOID := slices.ContainsFunc(todo, func(p landPacket) bool { return p.verify == nil || p.verify.TreeOID == "" })
-	runVerify := o.verify || (!o.noVerify && (len(todo) > 1 || target.Head != base || lacksTreeOID))
+	// A composed packet lands its composed chain's sibling changes too, whose
+	// receipts this landing never re-snapshotted: combined verification must
+	// re-run the union of the composed checks over the whole composed tree.
+	hasComposed := slices.ContainsFunc(todo, func(p landPacket) bool { return len(p.covered) > 0 })
+	runVerify := o.verify || (!o.noVerify && (len(todo) > 1 || target.Head != base || lacksTreeOID || hasComposed))
 	mode := "uncommitted"
 	if o.squash {
 		mode = "squash"
@@ -258,9 +280,13 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 		}
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	pendingPackets := make([]pendingPacket, len(todo))
-	for i, p := range todo {
-		pendingPackets[i] = pendingPacket{PacketID: p.id, CallPath: p.callPath, HerderRunID: p.runRef}
+	// A composed landing lands its siblings' changes too, so their packet
+	// identities go into the pending intent as well: a crash reconciliation
+	// then marks every covered source landed, not just the selected packet.
+	entries := landedEntries(todo, landed)
+	pendingPackets := make([]pendingPacket, len(entries))
+	for i, e := range entries {
+		pendingPackets[i] = pendingPacket{PacketID: e.packetID, CallPath: e.callPath, HerderRunID: e.runRef, TreeOID: e.treeOID}
 	}
 	// A dirty-delta landing's delta is taken against the run's snapshot
 	// commit, not against HEAD, so OldOID records the tree the delta started
@@ -336,15 +362,15 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 			return fail(stderr, 1, "land: postcondition failed: index tree %s, want %s", got, origIndexTree)
 		}
 	}
-	finalized := make([]landedRecord, 0, len(landed)+len(todo))
+	finalized := make([]landedRecord, 0, len(landed)+len(entries))
 	for _, r := range landed {
 		if r.Status != "pending" {
 			finalized = append(finalized, r)
 		}
 	}
-	for i, p := range todo {
-		finalized = append(finalized, landedRecord{PacketID: p.id, CallPath: p.callPath, HerderRunID: p.runRef,
-			Commit: plan.perPacket[i], TargetRef: target.Ref, LandedAt: now, Status: "landed", TreeOID: p.treeOID})
+	for _, e := range entries {
+		finalized = append(finalized, landedRecord{PacketID: e.packetID, CallPath: e.callPath, HerderRunID: e.runRef,
+			Commit: plan.perPacket[e.packetIdx], TargetRef: target.Ref, LandedAt: now, Status: "landed", TreeOID: e.treeOID})
 	}
 	if err := writeLanded(runDir, finalized); err != nil {
 		return fail(stderr, 1, "land: writing landed.json: %v", err)

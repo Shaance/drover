@@ -463,6 +463,7 @@ func TestShipUpfrontValidation(t *testing.T) {
 		{"duplicate review labels", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}], "review": {"members": [{"model": "astra", "label": "x"}, {"model": "neon", "label": "x"}]}}`, "duplicate review member label x"},
 		{"packet id with slash", `{"default_model": "opus", "packets": [{"id": "a/b", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}], "review": {"members": [{"model": "astra"}]}}`, "forbidden path character"},
 		{"packet id with dotdot", `{"default_model": "opus", "packets": [{"id": "x/../a", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}], "review": {"members": [{"model": "astra"}]}}`, "forbidden path character"},
+		{"packet id star", `{"default_model": "opus", "packets": [{"id": "*", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}], "review": {"members": [{"model": "astra"}]}}`, `packet id "*" is reserved`},
 		{"review label with backslash", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["ca"]}], "review": {"members": [{"model": "astra", "label": "a\\b"}]}}`, "forbidden path character"},
 		{"absolute path element", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["/a"], "checks": ["ca"]}], "review": {"members": [{"model": "astra"}]}}`, "is absolute"},
 		{"dotdot path element", `{"default_model": "opus", "packets": [{"id": "p1", "prompt": "A.", "paths": ["a/../b"], "checks": ["ca"]}], "review": {"members": [{"model": "astra"}]}}`, "has a bad segment"},

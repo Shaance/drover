@@ -307,53 +307,65 @@ func TestComposedBaseAfterGCReadOnly(t *testing.T) {
 	}
 }
 
-// TestLandRefusesComposedBasePacket (C4): `drover land` fails closed on a
-// packet built on a composed commit, naming the packet and the composed commit
-// and leaving the repository untouched — whole-tree composed landing is PR
-// D2b-2's job, and landing such a packet today would report false drift, seed
-// a --create-branch landing at a synthetic composed commit, and silently omit
-// the source packets' changes.
-func TestLandRefusesComposedBasePacket(t *testing.T) {
+// TestLandComposedBaseWholeTree (PR D2b-2): a packet built on a composed
+// commit lands WHOLE — the composition's source packets' changes come with it,
+// not silently omitted — through a 3-way merge whose merge base is the real
+// repository commit at the bottom of the composition's chain, and marks every
+// source packet landed alongside the packet itself.
+func TestLandComposedBaseWholeTree(t *testing.T) {
 	t.Parallel()
 
 	e := newCLIEnv(t, herdertest.Scenario{})
-	runID, _, composed, _ := composedBaseRun(t, e)
-	// reverify certifies the scope-failed downstream packet so land considers
-	// it, which is the path the guard has to intercept.
+	runID, _, _, _ := composedBaseRun(t, e)
+	// reverify certifies the scope-failed downstream packet so land considers it.
 	if _, stderr, code := e.run("reverify", runID, "--packet", "p3", "--add-path", "file.txt"); code != 0 {
 		t.Fatalf("reverify exit %d\n%s", code, stderr)
 	}
-	head := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
-	refsBefore := git(t, e.repo, "for-each-ref")
+	base := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
 
-	_, stderr, code := e.run("land", runID)
-	if code != 1 {
-		t.Fatalf("land exit %d, want 1\n%s", code, stderr)
+	if _, stderr, code := e.run("land", runID, "--commit"); code != 0 {
+		t.Fatalf("land --commit exit %d\n%s", code, stderr)
 	}
-	if !strings.Contains(stderr, "was built on composed commit "+shortSHA(composed)) ||
-		!strings.Contains(stderr, "whole-tree composed landing is not yet supported") {
-		t.Fatalf("land stderr = %q, want the composed-base refusal naming %s", stderr, shortSHA(composed))
+	// The landed tree carries the composed base's sources AND the downstream
+	// packet's change: the composition is landed whole.
+	tree := git(t, e.repo, "ls-tree", "-r", "--name-only", "HEAD")
+	for _, want := range []string{"a/one.txt", "b/two.txt", "file.txt"} {
+		if !strings.Contains(tree, want) {
+			t.Errorf("landed tree missing %s:\n%s", want, tree)
+		}
 	}
-	if got := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD")); got != head {
-		t.Errorf("refused land moved HEAD from %s to %s", head, got)
+	if data, _ := os.ReadFile(filepath.Join(e.repo, "file.txt")); string(data) != "reworked\n" {
+		t.Errorf("file.txt = %q, want the downstream packet's content", data)
 	}
-	if after := git(t, e.repo, "for-each-ref"); after != refsBefore {
-		t.Errorf("refused land changed refs:\nbefore: %s\nafter:  %s", refsBefore, after)
+	if anc, err := checkout.IsAncestor(context.Background(), e.repo, base, "refs/heads/master"); err != nil || !anc {
+		t.Errorf("landed commit is not on top of the run base %s (ancestor %v, err %v)", base, anc, err)
 	}
-	if data, err := os.ReadFile(filepath.Join(e.repo, "file.txt")); err == nil && strings.Contains(string(data), "reworked") {
-		t.Errorf("refused land wrote the packet content into the checkout: %q", data)
+	// Every packet the composed tree carried is recorded landed, so a second
+	// land reports nothing unlanded instead of re-landing the sources.
+	recs := readLandedFile(t, e, runID)
+	landed := map[string]bool{}
+	for _, r := range recs {
+		if r.Status != "landed" {
+			t.Errorf("landed.json row %+v, want status landed", r)
+		}
+		landed[r.PacketID] = true
 	}
-	if recs := readLandedFile(t, e, runID); len(recs) != 0 {
-		t.Errorf("refused land recorded %d landed packet(s), want none", len(recs))
+	for _, want := range []string{"p1", "p2", "p3"} {
+		if !landed[want] {
+			t.Errorf("landed.json %+v missing %s", recs, want)
+		}
+	}
+	if _, stderr, code := e.run("land", runID); code != 1 || !strings.Contains(stderr, "no unlanded passing") {
+		t.Fatalf("second land exit %d stderr %q, want the nothing-unlanded refusal", code, stderr)
 	}
 }
 
 // TestLandRefusesComposedBaseWithoutSidecar (C5): the composition sidecar is
 // a file the operator or a crash can delete, and a composed commit is
-// indistinguishable from an ordinary one once the record naming it is gone —
-// so the guard must not depend on it. With compositions.json removed, a v8
-// run's packet whose base differs from the run's own base is still refused,
-// before anything creates the branch a --create-branch landing would seed.
+// indistinguishable from an ordinary one once the record naming it is gone — so
+// the guard must not depend on it. With compositions.json removed, a v8 run's
+// packet whose base differs from the run's own base is still refused, before
+// anything creates the branch a --create-branch landing would seed.
 func TestLandRefusesComposedBaseWithoutSidecar(t *testing.T) {
 	t.Parallel()
 
@@ -372,9 +384,9 @@ func TestLandRefusesComposedBaseWithoutSidecar(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("land exit %d, want 1\n%s", code, stderr)
 	}
-	if !strings.Contains(stderr, "was built on composed commit "+shortSHA(composed)) ||
-		!strings.Contains(stderr, "whole-tree composed landing is not yet supported") {
-		t.Fatalf("land stderr = %q, want the composed-base refusal naming %s", stderr, shortSHA(composed))
+	if !strings.Contains(stderr, "references composed commit "+shortSHA(composed)) ||
+		!strings.Contains(stderr, "missing from compositions.json") {
+		t.Fatalf("land stderr = %q, want the unrecorded-base refusal naming %s", stderr, shortSHA(composed))
 	}
 	if out, err := gitTry(t, e.repo, "rev-parse", "--verify", "new-branch"); err == nil {
 		t.Errorf("refused land created branch new-branch at %s", strings.TrimSpace(out))

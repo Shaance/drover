@@ -61,7 +61,7 @@ func combinedVerify(ctx context.Context, m *meta, commit string, sel []landPacke
 	o.progressf("running combined checks (%d check(s))...", landCheckCount(sel))
 	seen := map[string]bool{}
 	for _, p := range sel {
-		for _, c := range p.checks {
+		for _, c := range landChecksOf(p) {
 			if seen[c] {
 				continue
 			}
@@ -74,12 +74,17 @@ func combinedVerify(ctx context.Context, m *meta, commit string, sel []landPacke
 	return nil
 }
 
-// landCheckCount is the deduplicated union size of the packets' checks, the
-// number combinedVerify actually runs.
+// landChecksOf is the check set a packet's landing must verify: its own checks
+// plus, for a composed packet, every covered source's journaled checks — the
+// sibling packets whose changes its composed base carries.
+func landChecksOf(p landPacket) []string { return p.effectiveChecks() }
+
+// landCheckCount is the deduplicated union size of the selection's checks (own
+// plus covered), the number combinedVerify actually runs.
 func landCheckCount(sel []landPacket) int {
 	seen := map[string]bool{}
 	for _, p := range sel {
-		for _, c := range p.checks {
+		for _, c := range landChecksOf(p) {
 			seen[c] = true
 		}
 	}
@@ -181,59 +186,103 @@ func herderClean(ctx context.Context, m *meta, runRef string) error {
 	return nil
 }
 
-// cleanLanded runs herder clean per landed packet, but only after
-// re-verifying each packet worktree still matches the landed state: HEAD is
-// the packet's own base, the changed-file set is exactly the verified set, and
-// the content snapshot hashes to the landed tree. Any mismatch skips the clean.
+// cleanUnit is one worktree a landing may clean: a landed packet, or one of the
+// sibling packets a composed base landed with it.
+type cleanUnit struct {
+	id, runRef, worktree string
+	baseSHA              string
+	files                []string
+	treeOID              string
+	// goneIsFine marks a covered source's worktree: a sibling packet whose
+	// worktree was already cleaned (or never created) is skipped silently
+	// instead of warning, because the landing does not depend on it.
+	goneIsFine bool
+}
+
+// cleanLanded runs herder clean per landed packet — and per unique covered
+// source a composed base landed with it — but only after re-verifying each
+// worktree still matches the landed state: HEAD is the packet's own base, the
+// changed-file set is exactly the verified set, and the content snapshot hashes
+// to the landed tree. Any mismatch skips the clean.
 func cleanLanded(ctx context.Context, m *meta, sel []landPacket, o landOpts) []string {
-	stderr := o.stderr
 	cleaned := []string{}
-	for _, p := range sel {
-		base := p.baseSHA
-		cctx, cancel := context.WithTimeout(ctx, landCleanTimeout)
-		skip := func(format string, args ...any) {
-			fmt.Fprintf(stderr, "drover: skipping clean for %s: "+format+"\n", append([]any{p.runRef}, args...)...)
-			cancel()
-		}
-		head, err := checkout.HeadRev(cctx, p.worktree)
-		if err != nil {
-			skip("HEAD check failed: %v", err)
+	seen := map[string]bool{}
+	for _, u := range cleanUnits(sel) {
+		if seen[u.runRef] {
 			continue
 		}
-		if head != base {
-			skip("worktree HEAD moved (%s, want %s)", shortSHA(head), shortSHA(base))
-			continue
-		}
-		live, err := checkout.LandChangedFiles(cctx, p.worktree, base)
-		if err != nil {
-			skip("file listing failed: %v", err)
-			continue
-		}
-		if !slices.Equal(live, p.files) {
-			skip("worktree files changed after landing (live %v, landed %v)", live, p.files)
-			continue
-		}
-		if p.treeOID != "" {
-			tree, _, err := checkout.Snapshot(cctx, checkout.LandPacket{ID: p.id, Worktree: p.worktree, BaseSHA: base, ChangedFiles: p.files})
-			if err != nil {
-				skip("re-snapshot failed: %v", err)
-				continue
-			}
-			if tree != p.treeOID {
-				skip("worktree changed after landing (tree %s, landed %s)", shortSHA(tree), shortSHA(p.treeOID))
-				continue
-			}
-		}
-		o.progressf("cleaning worktree %s...", p.runRef)
-		err = herderClean(cctx, m, p.runRef)
-		cancel()
-		if err != nil {
-			fmt.Fprintf(stderr, "drover: landing succeeded but herder clean failed for %s: %v\n", p.runRef, err)
-		} else {
-			cleaned = append(cleaned, p.runRef)
+		seen[u.runRef] = true
+		if ref := cleanOneUnit(ctx, m, u, o); ref != "" {
+			cleaned = append(cleaned, ref)
 		}
 	}
 	return cleaned
+}
+
+// cleanUnits expands a selection into the worktrees a landing may clean,
+// preserving the selection's order: each packet first, then the covered
+// sources its composed base carried.
+func cleanUnits(sel []landPacket) []cleanUnit {
+	var out []cleanUnit
+	for _, p := range sel {
+		out = append(out, cleanUnit{id: p.id, runRef: p.runRef, worktree: p.worktree,
+			baseSHA: p.baseSHA, files: p.files, treeOID: p.treeOID})
+		for _, src := range p.covered {
+			out = append(out, cleanUnit{id: src.PacketID, runRef: src.HerderRunID, worktree: src.Worktree,
+				baseSHA: src.BaseSHA, files: src.ChangedFiles, treeOID: src.TreeOID, goneIsFine: true})
+		}
+	}
+	return out
+}
+
+// cleanOneUnit cleans one worktree after re-proving it still holds exactly the
+// landed content. It returns the cleaned run ref, "" when the clean was skipped
+// or failed.
+func cleanOneUnit(ctx context.Context, m *meta, u cleanUnit, o landOpts) string {
+	stderr := o.stderr
+	cctx, cancel := context.WithTimeout(ctx, landCleanTimeout)
+	defer cancel()
+	// A covered source whose worktree was already cleaned (or removed) is
+	// skipped silently: unlike the landed packet's own worktree, the landing
+	// never read it, so its absence proves nothing.
+	if u.goneIsFine {
+		if _, err := os.Stat(u.worktree); err != nil {
+			return ""
+		}
+	}
+	skip := func(format string, args ...any) string {
+		fmt.Fprintf(stderr, "drover: skipping clean for %s: "+format+"\n", append([]any{u.runRef}, args...)...)
+		return ""
+	}
+	head, err := checkout.HeadRev(cctx, u.worktree)
+	if err != nil {
+		return skip("HEAD check failed: %v", err)
+	}
+	if head != u.baseSHA {
+		return skip("worktree HEAD moved (%s, want %s)", shortSHA(head), shortSHA(u.baseSHA))
+	}
+	live, err := checkout.LandChangedFiles(cctx, u.worktree, u.baseSHA)
+	if err != nil {
+		return skip("file listing failed: %v", err)
+	}
+	if !slices.Equal(live, u.files) {
+		return skip("worktree files changed after landing (live %v, landed %v)", live, u.files)
+	}
+	if u.treeOID != "" {
+		tree, _, err := checkout.Snapshot(cctx, checkout.LandPacket{ID: u.id, Worktree: u.worktree, BaseSHA: u.baseSHA, ChangedFiles: u.files})
+		if err != nil {
+			return skip("re-snapshot failed: %v", err)
+		}
+		if tree != u.treeOID {
+			return skip("worktree changed after landing (tree %s, landed %s)", shortSHA(tree), shortSHA(u.treeOID))
+		}
+	}
+	o.progressf("cleaning worktree %s...", u.runRef)
+	if err := herderClean(cctx, m, u.runRef); err != nil {
+		fmt.Fprintf(stderr, "drover: landing succeeded but herder clean failed for %s: %v\n", u.runRef, err)
+		return ""
+	}
+	return u.runRef
 }
 
 // reconcilePending resolves a crashed previous landing. Commit mode: the
@@ -318,8 +367,15 @@ func reconcilePending(ctx context.Context, m *meta, runDir string, landed []land
 			commit = r.PlannedCommit
 		}
 		for _, pp := range r.PendingPackets {
+			// Each packet's own tree binding when the record carries one: a
+			// composed landing's covered sources are bound to their own
+			// snapshots, not to the whole landing's composed tree.
+			treeOID := pp.TreeOID
+			if treeOID == "" {
+				treeOID = r.TreeOID
+			}
 			out = append(out, landedRecord{PacketID: pp.PacketID, CallPath: pp.CallPath, HerderRunID: pp.HerderRunID,
-				Commit: commit, TargetRef: r.TargetRef, LandedAt: r.LandedAt, Status: "landed", TreeOID: r.TreeOID})
+				Commit: commit, TargetRef: r.TargetRef, LandedAt: r.LandedAt, Status: "landed", TreeOID: treeOID})
 		}
 	}
 	if modified && !dryRun {
