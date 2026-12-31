@@ -57,15 +57,16 @@ const snapshotSpecialModes = fs.ModeNamedPipe | fs.ModeSocket | fs.ModeDevice | 
 // its OID; the caller compares it with the head tree to tell whether anything
 // is dirty.
 //
-// The repo's index is never opened for writing: read-tree, the staged-entry
-// seeding and add all run against a fresh scratch GIT_INDEX_FILE, so
+// The repo's index is never opened for writing: read-tree, the staged-path
+// sweeps and add all run against a fresh scratch GIT_INDEX_FILE, so
 // snapshotting a dirty tree leaves the real index byte-identical. The live
-// index is read only to seed its entries into the scratch index, so a path
-// the user force-staged past .gitignore (`git add -f`) survives in the
-// snapshot instead of being dropped by the ignore rules `add -A` honors. A
-// special file (FIFO, socket, device) and a dirty tracked submodule (gitlink)
-// refuse instead of hanging the add or silently dropping content a tree
-// cannot record.
+// index is read only as a list of what the user staged: its deletions are
+// dropped from the scratch index, and a path it adds or modifies that the
+// ignore rules exclude is force-added, so a file the user force-staged past
+// .gitignore (`git add -f`) survives in the snapshot instead of being dropped
+// by the ignore rules `add -A` honors. A special file (FIFO, socket, device)
+// and a dirty tracked submodule (gitlink) refuse instead of hanging the add or
+// silently dropping content a tree cannot record.
 func SnapshotWorkingTree(ctx context.Context, repo, head string) (string, error) {
 	fa, _, err := filterArgs(ctx, repo)
 	if err != nil {
@@ -80,7 +81,7 @@ func SnapshotWorkingTree(ctx context.Context, repo, head string) (string, error)
 	if _, err := landGitOut(ctx, repo, env, slices.Concat(fa, []string{"read-tree", head})...); err != nil {
 		return "", fmt.Errorf("checkout %s: read-tree: %w", repo, err)
 	}
-	if err := seedStagedEntries(ctx, repo, env, fa); err != nil {
+	if err := dropStagedDeletions(ctx, repo, env, fa); err != nil {
 		return "", err
 	}
 	if err := checkSnapshotSafe(ctx, repo, env, fa); err != nil {
@@ -92,6 +93,9 @@ func SnapshotWorkingTree(ctx context.Context, repo, head string) (string, error)
 	if err := cmd.Run(); err != nil {
 		return "", fmt.Errorf("checkout %s: git add: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
 	}
+	if err := seedForceStagedIgnored(ctx, repo, env, fa); err != nil {
+		return "", err
+	}
 	out, err := landGitOut(ctx, repo, env, slices.Concat(fa, []string{"write-tree"})...)
 	if err != nil {
 		return "", fmt.Errorf("checkout %s: write-tree: %w", repo, err)
@@ -99,21 +103,23 @@ func SnapshotWorkingTree(ctx context.Context, repo, head string) (string, error)
 	return strings.TrimSpace(out), nil
 }
 
-// seedStagedEntries copies the live index's entries into the scratch index.
-// `git add -A` never stages an ignored path, so a path the user force-staged
-// with `git add -f` would otherwise vanish from the snapshot tree and, worse,
-// look free for a landing to write over. Only the index is read, so the
-// user's index is untouched.
-func seedStagedEntries(ctx context.Context, repo string, env, fa []string) error {
-	stage, err := landGitOut(ctx, repo, nil, slices.Concat(fa, []string{"ls-files", "--stage", "-z", "--", "."})...)
+// dropStagedDeletions removes the paths the live index no longer tracks from
+// the scratch index, which read-tree has just seeded from head. `git add -A`
+// re-adds any head path that exists on disk whatever the ignore rules say, so
+// a `git rm --cached` — the user explicitly untracking a file that is still
+// there, typically an ignored one — would otherwise be resurrected into the
+// snapshot tree and look like content the landing must preserve.
+func dropStagedDeletions(ctx context.Context, repo string, env, fa []string) error {
+	out, err := landGitOut(ctx, repo, nil, slices.Concat(fa, []string{"diff", "--cached", "--diff-filter=D",
+		"--name-only", "-z", "--no-renames", "HEAD", "--"})...)
 	if err != nil {
 		return fmt.Errorf("checkout %s: %w", repo, err)
 	}
-	if stage == "" {
+	if out == "" {
 		return nil
 	}
-	cmd := landGitCmd(ctx, repo, env, slices.Concat(fa, []string{"update-index", "-z", "--index-info"})...)
-	cmd.Stdin = strings.NewReader(stage)
+	cmd := landGitCmd(ctx, repo, env, slices.Concat(fa, []string{"update-index", "-z", "--force-remove", "--stdin"})...)
+	cmd.Stdin = strings.NewReader(out)
 	var errBuf bytes.Buffer
 	cmd.Stderr = &errBuf
 	if err := cmd.Run(); err != nil {
@@ -122,19 +128,64 @@ func seedStagedEntries(ctx context.Context, repo string, env, fa []string) error
 	return nil
 }
 
+// seedForceStagedIgnored force-adds the paths the live index adds or modifies
+// but `git add -A` skips: a path the user staged past .gitignore with
+// `git add -f` is never picked up by add -A, so the snapshot tree would drop
+// content the user deliberately staged and a landing would treat the path as
+// free to write over. Only a path that is both in the live index and excluded
+// by the ignore rules is force-added; the ignore rules are consulted with
+// --no-index because check-ignore otherwise hides every path the index tracks.
+func seedForceStagedIgnored(ctx context.Context, repo string, env, fa []string) error {
+	out, err := landGitOut(ctx, repo, nil, slices.Concat(fa, []string{"diff", "--cached", "--diff-filter=AM",
+		"--name-only", "-z", "--no-renames", "HEAD", "--"})...)
+	if err != nil {
+		return fmt.Errorf("checkout %s: %w", repo, err)
+	}
+	var forced []string
+	for _, p := range strings.Split(out, "\x00") {
+		if p == "" {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(repo, filepath.FromSlash(p))); err != nil {
+			continue // staged content with nothing on disk to re-add
+		}
+		ignored, err := gitIgnored(ctx, repo, p, "--no-index")
+		if err != nil {
+			return err
+		}
+		if ignored {
+			forced = append(forced, p)
+		}
+	}
+	if len(forced) == 0 {
+		return nil
+	}
+	cmd := landGitCmd(ctx, repo, env, slices.Concat(fa, append([]string{"add", "-f", "--"}, forced...))...)
+	var errBuf bytes.Buffer
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("checkout %s: git add -f: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
+	}
+	return nil
+}
+
 // checkSnapshotSafe refuses the two working-tree shapes a whole-tree snapshot
 // must not silently mangle: a special file (FIFO, socket, device) among the
 // non-ignored paths, which `git add` would block on or drop, and a tracked
 // submodule (gitlink) with uncommitted changes, which the snapshot tree can
-// only record as the old gitlink. Every git call runs against the scratch
-// index, so the repo's own index is never opened for writing.
+// only record as the old gitlink. The gitlink set is read from the live index,
+// so a submodule the user just staged is covered too; nothing is opened for
+// writing, since every other call runs against the scratch index.
 func checkSnapshotSafe(ctx context.Context, repo string, env, fa []string) error {
-	if err := checkNoSpecialFiles(ctx, repo); err != nil {
+	links, err := trackedGitlinks(ctx, repo, nil, fa)
+	if err != nil {
 		return err
 	}
-	links, err := trackedGitlinks(ctx, repo, env, fa)
-	if err != nil || len(links) == 0 {
+	if err := checkNoSpecialFiles(ctx, repo, links); err != nil {
 		return err
+	}
+	if len(links) == 0 {
+		return nil
 	}
 	// `git status --porcelain=v1 -z` reports a submodule whose checked-out
 	// commit differs from the recorded one, and any uncommitted or untracked
@@ -166,7 +217,12 @@ func checkSnapshotSafe(ctx context.Context, repo string, env, fa []string) error
 // put to `git check-ignore`: an ignored one is the user's business and no
 // concern of the snapshot, an unignored one refuses rather than hanging
 // `git add` or dropping content a tree cannot hold.
-func checkNoSpecialFiles(ctx context.Context, repo string) error {
+//
+// A tracked submodule directory is skipped whole: its worktree is another
+// repository, so check-ignore refuses every path inside it with exit 128
+// ("Pathspec ... is in submodule ...") and a clean submodule holding an
+// ignored socket would fail a snapshot it has nothing to do with.
+func checkNoSpecialFiles(ctx context.Context, repo string, submodules map[string]bool) error {
 	root, err := filepath.EvalSymlinks(repo)
 	if err != nil {
 		return fmt.Errorf("checkout %s: %w", repo, err)
@@ -176,8 +232,13 @@ func checkNoSpecialFiles(ctx context.Context, repo string) error {
 		if err != nil || refusal != nil {
 			return err
 		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
 		if d.IsDir() {
-			if d.Name() == ".git" {
+			if d.Name() == ".git" || submodules[rel] {
 				return fs.SkipDir
 			}
 			return nil
@@ -185,11 +246,6 @@ func checkNoSpecialFiles(ctx context.Context, repo string) error {
 		if d.Type()&snapshotSpecialModes == 0 {
 			return nil
 		}
-		rel, err := filepath.Rel(root, p)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
 		ignored, err := gitIgnored(ctx, repo, rel)
 		if err != nil {
 			return err
@@ -211,8 +267,13 @@ func checkNoSpecialFiles(ctx context.Context, repo string) error {
 // --literal-pathspecs global flag ("pathspec magic not supported by this
 // command"), and it needs no filter or pathspec protection of its own — it
 // reads ignore rules only and takes the name as a literal path, never a glob.
-func gitIgnored(ctx context.Context, repo, rel string) (bool, error) {
-	cmd := gitCmd(ctx, repo, nil, "-c", "core.hooksPath=/dev/null", "check-ignore", "-q", "--", rel)
+// extra carries check-ignore options a caller needs: --no-index asks about
+// the ignore rules alone, where the default also hides every path the index
+// tracks.
+func gitIgnored(ctx context.Context, repo, rel string, extra ...string) (bool, error) {
+	args := append([]string{"-c", "core.hooksPath=/dev/null", "check-ignore", "-q"}, extra...)
+	args = append(args, "--", rel)
+	cmd := gitCmd(ctx, repo, nil, args...)
 	var errBuf bytes.Buffer
 	cmd.Stderr = &errBuf
 	err := cmd.Run()

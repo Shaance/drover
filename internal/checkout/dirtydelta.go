@@ -3,6 +3,7 @@ package checkout
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/Shaance/drover/internal/atomicfile"
 )
@@ -115,6 +117,92 @@ func CheckDirtyDeltaCollisions(ctx context.Context, repo, snapshotCommit, finalT
 	return nil
 }
 
+// VerifyDirtyDeltaApplied reports whether the working tree already carries the
+// delta between snapshotCommit and finalTree, the postcondition a dirty
+// landing has to prove. It never re-snapshots the whole checkout: `git add -A`
+// under a .gitignore the landing itself introduced reclassifies files the
+// landing never touched, so a whole-tree comparison would fail a landing that
+// applied exactly its delta. Instead each delta path is checked against the
+// filesystem, and the delta's effect on the snapshot tree is recomputed in a
+// scratch index: the deletions dropped, the adds and modifications force-added
+// as literal paths, and the resulting tree compared with finalTree.
+func VerifyDirtyDeltaApplied(ctx context.Context, repo, snapshotCommit, finalTree string) (bool, error) {
+	delta, err := dirtyDeltaEntries(ctx, repo, snapshotCommit, finalTree)
+	if err != nil {
+		return false, err
+	}
+	if len(delta) == 0 {
+		return true, nil
+	}
+	var deleted, present []string
+	for _, d := range delta {
+		full := filepath.Join(repo, filepath.FromSlash(d.path))
+		_, err := os.Lstat(full)
+		switch d.status {
+		case "D":
+			if err == nil || !deltaPathAbsent(err) {
+				return false, nil
+			}
+			deleted = append(deleted, d.path)
+		default:
+			if err != nil {
+				return false, nil
+			}
+			present = append(present, d.path)
+		}
+	}
+	got, err := deltaTreeOf(ctx, repo, snapshotCommit, deleted, present)
+	if err != nil {
+		return false, err
+	}
+	return got == finalTree, nil
+}
+
+// deltaTreeOf builds the tree snapshotCommit would have once the listed paths
+// were deleted and the listed paths added or modified on disk. Every git call
+// runs against a scratch index and names its paths literally, so the checkout's
+// own index is untouched and no ignore rule can pull an unrelated file into the
+// result.
+func deltaTreeOf(ctx context.Context, repo, snapshotCommit string, deleted, present []string) (string, error) {
+	fa, _, err := filterArgs(ctx, repo)
+	if err != nil {
+		return "", err
+	}
+	dir, err := os.MkdirTemp("", dirtyIndexPrefix)
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(dir)
+	env := []string{"GIT_INDEX_FILE=" + filepath.Join(dir, "index")}
+	if _, err := landGitOut(ctx, repo, env, slices.Concat(fa, []string{"read-tree", snapshotCommit})...); err != nil {
+		return "", fmt.Errorf("checkout %s: read-tree: %w", repo, err)
+	}
+	if len(deleted) > 0 {
+		cmd := landGitCmd(ctx, repo, env, slices.Concat(fa, []string{"update-index", "-z", "--force-remove", "--stdin"})...)
+		cmd.Stdin = strings.NewReader(strings.Join(deleted, "\x00") + "\x00")
+		var errBuf bytes.Buffer
+		cmd.Stderr = &errBuf
+		if err := cmd.Run(); err != nil {
+			return "", fmt.Errorf("checkout %s: git update-index: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
+		}
+	}
+	if len(present) > 0 {
+		cmd := landGitCmd(ctx, repo, env, slices.Concat(fa,
+			[]string{"add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"})...)
+		cmd.Stdin = strings.NewReader(strings.Join(present, "\x00") + "\x00")
+		var errBuf bytes.Buffer
+		cmd.Stderr = &errBuf
+		if err := cmd.Run(); err != nil {
+			return "", fmt.Errorf("checkout %s: git add: %w: %s", repo, err, strings.TrimSpace(errBuf.String()))
+		}
+	}
+	out, err := landGitOut(ctx, repo, env, slices.Concat(fa, []string{"write-tree"})...)
+	if err != nil {
+		return "", fmt.Errorf("checkout %s: write-tree: %w", repo, err)
+	}
+	return strings.TrimSpace(out), nil
+}
+
 // dirtyWrite is one validated delta write, held back until every path of the
 // landing has been checked.
 type dirtyWrite struct {
@@ -171,6 +259,9 @@ func MaterializeDirtyDelta(ctx context.Context, repo, snapshotCommit, finalTree 
 		if err != nil {
 			return err
 		}
+		if err := checkDirReplaceable(repo, full, writes[i].path, deleted); err != nil {
+			return err
+		}
 		writes[i].full = full
 	}
 	for i, p := range deletes {
@@ -184,6 +275,81 @@ func MaterializeDirtyDelta(ctx context.Context, repo, snapshotCommit, finalTree 
 		return err
 	}
 	return nil
+}
+
+// checkDirReplaceable refuses a landing that would write a file where a
+// directory sits and cannot first empty it. The deletions pass removes the
+// deleted entries and prunes the directories they leave empty, so a write may
+// take over a directory only when every entry under it is itself deleted and
+// every subdirectory holds at least one deleted entry. Anything else — a file
+// the delta does not delete, an untracked empty subdirectory nothing prunes —
+// leaves the directory in place and fails the install with EISDIR after the
+// deletions already happened, so it refuses here instead, with the working
+// tree still untouched.
+func checkDirReplaceable(repo, full, rel string, deleted map[string]bool) error {
+	fi, err := os.Lstat(full)
+	if err != nil {
+		if deltaPathAbsent(err) {
+			return nil // nothing there yet: the install creates it
+		}
+		return fmt.Errorf("checkout %s: inspecting %s: %w", repo, rel, err)
+	}
+	if !fi.IsDir() {
+		return nil
+	}
+	var subdirs []string
+	untracked := ""
+	err = filepath.WalkDir(full, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		sub, err := filepath.Rel(repo, p)
+		if err != nil {
+			return err
+		}
+		sub = filepath.ToSlash(sub)
+		switch {
+		case d.IsDir() && p != full:
+			subdirs = append(subdirs, sub)
+		case !d.IsDir() && !deleted[sub] && untracked == "":
+			untracked = sub
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("checkout %s: inspecting %s: %w", repo, rel, err)
+	}
+	if untracked != "" {
+		return fmt.Errorf("checkout %s: cannot replace directory %q with file: contains untracked entry %q", repo, rel, untracked)
+	}
+	// A subdirectory holding no deleted entry survives the deletions pass —
+	// pruneEmptyParents only walks up from a deleted path — so it would leave
+	// the directory above it in place.
+	for _, d := range subdirs {
+		if !hasDeletedUnder(deleted, d) {
+			return fmt.Errorf("checkout %s: cannot replace directory %q with file: contains untracked entry %q", repo, rel, d)
+		}
+	}
+	return nil
+}
+
+// deltaPathAbsent reports whether an Lstat error means nothing is at the path.
+// A parent that has itself been replaced by a file turns every path under it
+// into ENOTDIR, which is as absent as ENOENT for the delta's purposes: the
+// landing deleted those entries by replacing their parent.
+func deltaPathAbsent(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
+
+// hasDeletedUnder reports whether the delta deletes any entry below dir.
+func hasDeletedUnder(deleted map[string]bool, dir string) bool {
+	prefix := dir + "/"
+	for p := range deleted {
+		if strings.HasPrefix(p, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // applyDirtyDelta runs the three passes of a landing in order: materialize
@@ -207,6 +373,17 @@ func applyDirtyDelta(ctx context.Context, repo string, deletes []string, writes 
 		}
 		pruneEmptyParents(repo, full)
 	}
+	// The deletions have emptied every directory a write replaces, but
+	// pruneEmptyParents stops at the first directory it cannot remove, so the
+	// emptied directory itself is cleared here before the install needs its
+	// name.
+	for _, w := range writes {
+		if fi, err := os.Lstat(w.full); err == nil && fi.IsDir() {
+			if err := os.Remove(w.full); err != nil {
+				return fmt.Errorf("checkout %s: removing directory %s for replacement: %w", repo, w.path, err)
+			}
+		}
+	}
 	for _, w := range writes {
 		if err := applyDirtyWrite(repo, w, filepath.Join(out, filepath.FromSlash(w.path))); err != nil {
 			return err
@@ -222,17 +399,14 @@ func applyDirtyDelta(ctx context.Context, repo string, deletes []string, writes 
 // symlinks) apply exactly as a real checkout would. Nothing in repo is touched
 // until every entry has materialized successfully.
 func stageDirtyWrites(ctx context.Context, repo string, writes []dirtyWrite) (out string, cleanup func(), err error) {
-	fa, _, err := filterArgs(ctx, repo)
+	fa, drivers, err := filterArgs(ctx, repo)
 	if err != nil {
 		return "", nil, err
 	}
 	// checkout-index applies filter.<name>.smudge to attributed paths, so the
 	// configured drivers are overridden too: no repo-configured program runs
 	// during a landing.
-	smudge, err := smudgeOverrides(ctx, repo)
-	if err != nil {
-		return "", nil, err
-	}
+	smudge := smudgeOverrides(drivers)
 	dir, err := os.MkdirTemp("", "drover-dirty-out-")
 	if err != nil {
 		return "", nil, err
@@ -270,11 +444,7 @@ func stageDirtyWrites(ctx context.Context, repo string, writes []dirtyWrite) (ou
 // smudgeOverrides returns -c options blanking the smudge program of every
 // configured filter driver, so `git checkout-index` never executes a
 // repo-configured program.
-func smudgeOverrides(ctx context.Context, repo string) ([]string, error) {
-	_, drivers, err := filterArgs(ctx, repo)
-	if err != nil {
-		return nil, err
-	}
+func smudgeOverrides(drivers map[string]filterDriver) []string {
 	names := make([]string, 0, len(drivers))
 	for name := range drivers {
 		names = append(names, name)
@@ -284,7 +454,7 @@ func smudgeOverrides(ctx context.Context, repo string) ([]string, error) {
 	for _, name := range names {
 		args = append(args, "-c", "filter."+name+".smudge=")
 	}
-	return args, nil
+	return args
 }
 
 // applyDirtyWrite installs one materialized entry at its destination path: a
@@ -381,7 +551,7 @@ func safeDeltaPath(repo, p string, deleted map[string]bool) (string, error) {
 		if seg == ".." || seg == "." || seg == "" {
 			return bad("path traversal")
 		}
-		if seg == ".git" {
+		if strings.EqualFold(seg, ".git") {
 			return bad("names .git")
 		}
 	}

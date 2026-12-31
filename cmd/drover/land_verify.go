@@ -267,13 +267,19 @@ func reconcilePending(ctx context.Context, m *meta, runDir string, landed []land
 			}
 		} else if r.DirtyDelta {
 			// A dirty-delta landing applies its delta to the working tree and
-			// never touches the index, so the postcondition is the checkout's
-			// whole-tree snapshot matching the composed tree.
-			live, err := checkout.SnapshotWorkingTree(ctx, m.Repo, m.Pin.Head)
+			// never touches the index, so the postcondition is the checkout
+			// carrying exactly that delta. The snapshot commit it was taken
+			// against is the record's own OldOID — the record is what a
+			// crashed landing left behind — falling back to the run's base.
+			snapshot := r.OldOID
+			if snapshot == "" {
+				snapshot = m.BaseCommit
+			}
+			var err error
+			published, err = checkout.VerifyDirtyDeltaApplied(ctx, m.Repo, snapshot, r.TreeOID)
 			if err != nil {
 				return nil, err
 			}
-			published = live == r.TreeOID
 		} else {
 			live, err := checkout.IndexTree(ctx, m.Repo)
 			if err != nil {

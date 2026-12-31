@@ -233,8 +233,15 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	} else if target.CommitMode {
 		mode = "commit"
 	}
+	// A dirty-base landing never moves a ref, so the head it reports is the
+	// checked-out ref's real HEAD; its base stays the snapshot commit the
+	// delta was composed from.
+	reportedHead := target.Head
+	if target.DirtyDelta {
+		reportedHead = m.Pin.Head
+	}
 	if o.dryRun {
-		return printLandResult(stdout, runID, target.Ref, target.Head, base, target.Drift, mode, runVerify, true, todo, plan.perPacket, nil, o.jsonOut)
+		return printLandResult(stdout, runID, target.Ref, reportedHead, base, target.Drift, mode, runVerify, true, todo, plan.perPacket, nil, o.jsonOut)
 	}
 	if runVerify {
 		if err := combinedVerify(ctx, m, plan.finalCommit, todo, o); err != nil {
@@ -249,7 +256,14 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	for i, p := range todo {
 		pendingPackets[i] = pendingPacket{PacketID: p.id, CallPath: p.callPath, HerderRunID: p.runRef}
 	}
-	pending := landedRecord{Status: "pending", TargetRef: target.Ref, OldOID: target.Head, PlannedCommit: plan.finalCommit,
+	// A dirty-delta landing's delta is taken against the run's snapshot
+	// commit, not against HEAD, so OldOID records the tree the delta started
+	// from and a later reconciliation recomputes the very same delta.
+	oldOID := target.Head
+	if target.DirtyDelta {
+		oldOID = m.BaseCommit
+	}
+	pending := landedRecord{Status: "pending", TargetRef: target.Ref, OldOID: oldOID, PlannedCommit: plan.finalCommit,
 		PendingPackets: pendingPackets, CommitMode: target.CommitMode, LandedAt: now, TreeOID: plan.finalTree,
 		DirtyDelta: target.DirtyDelta}
 	if err := writeLanded(runDir, append(landed, pending)); err != nil {
@@ -269,15 +283,19 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	if err != nil {
 		return fail(stderr, 1, "land: %v", err)
 	}
-	// The dirty landing's postcondition: the checkout's whole-tree snapshot is
-	// the composed tree, and its index is exactly the one it started with.
+	// The dirty landing's postcondition: the delta between the snapshot commit
+	// and the composed tree is exactly what the checkout now carries, and its
+	// index is the one it started with. A whole-tree re-snapshot here would
+	// fail a landing that applied its delta perfectly whenever the packet
+	// itself moved .gitignore: `git add -A` would then reclassify files the
+	// landing never touched.
 	if target.DirtyDelta {
-		live, err := checkout.SnapshotWorkingTree(ctx, m.Repo, m.Pin.Head)
+		ok, err := checkout.VerifyDirtyDeltaApplied(ctx, m.Repo, m.BaseCommit, plan.finalTree)
 		if err != nil {
 			return fail(stderr, 1, "land: %v", err)
 		}
-		if live != plan.finalTree {
-			return fail(stderr, 1, "land: postcondition failed: checkout tree %s, want composed tree %s", live, plan.finalTree)
+		if !ok {
+			return fail(stderr, 1, "land: postcondition failed: checkout does not carry the delta to composed tree %s", plan.finalTree)
 		}
 		if got, err := checkout.IndexTree(ctx, m.Repo); err != nil {
 			return fail(stderr, 1, "land: %v", err)
@@ -302,7 +320,7 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	if o.clean {
 		cleaned = cleanLanded(ctx, m, todo, o)
 	}
-	return printLandResult(stdout, runID, target.Ref, target.Head, base, target.Drift, mode, runVerify, false, todo, plan.perPacket, cleaned, o.jsonOut)
+	return printLandResult(stdout, runID, target.Ref, reportedHead, base, target.Drift, mode, runVerify, false, todo, plan.perPacket, cleaned, o.jsonOut)
 }
 
 // printLandResult renders the landing plan (dryRun) or summary, as JSON when

@@ -529,6 +529,42 @@ func TestMaterializeDirtyDeltaFileDirectorySwap(t *testing.T) {
 			t.Errorf("foo = %q, want the added file", got)
 		}
 	})
+	t.Run("untracked subdir blocks directory replacement", func(t *testing.T) {
+		t.Parallel()
+
+		repo := newRepo(t)
+		if err := os.MkdirAll(filepath.Join(repo, "foo"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(repo, "foo", "bar.txt"), "inside\n")
+		head, err := HeadRev(context.Background(), repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		commit, _, dirty, err := SnapshotDirty(context.Background(), repo, head)
+		if err != nil || !dirty {
+			t.Fatalf("SnapshotDirty: dirty=%v err=%v", dirty, err)
+		}
+		// The delta deletes foo/bar.txt and writes foo as a file, but an
+		// empty untracked subdirectory sits under foo: the deletions pass
+		// would empty foo and then fail on the install with EISDIR, after
+		// foo/bar.txt was already gone.
+		if err := os.MkdirAll(filepath.Join(repo, "foo", "empty"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		finalTree := deltaTree(t, repo, commit, []string{"foo/bar.txt"},
+			map[string]string{"foo": "100644:now a file\n"})
+		err = MaterializeDirtyDelta(context.Background(), repo, commit, finalTree)
+		if err == nil || !strings.Contains(err.Error(), "foo/empty") {
+			t.Fatalf("err = %v, want a refusal naming the untracked subdirectory", err)
+		}
+		if got := mustReadFile(t, filepath.Join(repo, "foo", "bar.txt")); got != "inside\n" {
+			t.Errorf("refused landing deleted foo/bar.txt: %q", got)
+		}
+		if fi, err := os.Lstat(filepath.Join(repo, "foo")); err != nil || !fi.IsDir() {
+			t.Errorf("refused landing disturbed foo: %v %v", fi, err)
+		}
+	})
 	t.Run("undeleted file parent refuses", func(t *testing.T) {
 		t.Parallel()
 
@@ -865,18 +901,25 @@ func TestSnapshotDirtyIndexOnly(t *testing.T) {
 }
 
 // TestSnapshotDirtyKeepsForceStagedIgnoredPath: a path force-staged past
-// .gitignore (`git add -f`) survives the snapshot, because the live index's
-// entries are seeded into the scratch index `git add -A` cannot see them from.
+// .gitignore (`git add -f`) survives the snapshot, while a tracked path the
+// user untracked with `git rm --cached` — still on disk, now ignored — does
+// not: the snapshot records what the checkout tracks plus what it carries as
+// untracked content, never content the user took out of tracking.
 func TestSnapshotDirtyKeepsForceStagedIgnoredPath(t *testing.T) {
 	t.Parallel()
 
 	repo := newRepo(t)
-	mustWriteTest(t, filepath.Join(repo, ".gitignore"), "ignored.bin\n")
+	mustWriteTest(t, filepath.Join(repo, ".gitignore"), "ignored.bin\nuntracked.bin\n")
+	mustWriteTest(t, filepath.Join(repo, "untracked.bin"), "legacy\n")
 	git(t, repo, "add", ".gitignore")
+	git(t, repo, "add", "-f", "untracked.bin")
 	git(t, repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-q", "-m", "ignore")
 	head := dirtyHead(t, repo)
+	// The user force-stages one ignored path and untracks another, both still
+	// on disk and both excluded by .gitignore.
 	writeFile(t, filepath.Join(repo, "ignored.bin"), "secret\n")
 	git(t, repo, "add", "-f", "ignored.bin")
+	git(t, repo, "rm", "-q", "--cached", "untracked.bin")
 
 	_, tree, dirty, err := SnapshotDirty(context.Background(), repo, head)
 	if err != nil {
@@ -887,6 +930,9 @@ func TestSnapshotDirtyKeepsForceStagedIgnoredPath(t *testing.T) {
 	}
 	if got := git(t, repo, "cat-file", "blob", tree+":ignored.bin"); got != "secret\n" {
 		t.Errorf("snapshot ignored.bin = %q, want the force-staged content", got)
+	}
+	if out, err := gitTries(t, repo, "cat-file", "blob", tree+":untracked.bin"); err == nil {
+		t.Errorf("snapshot kept untracked.bin the user ran `git rm --cached` on: %q", out)
 	}
 }
 

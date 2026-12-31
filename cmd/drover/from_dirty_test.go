@@ -73,9 +73,14 @@ func TestFromDirtyRun(t *testing.T) {
 	if pin, ok := m["pin"].(map[string]any); !ok || pin["Head"] != head {
 		t.Errorf("pin = %v, want Head %s", m["pin"], head)
 	}
-	// The snapshot pack is beside the run, and no ref points at the snapshot.
-	if _, err := os.Stat(filepath.Join(runDir, "snapshot.pack")); err != nil {
-		t.Errorf("snapshot.pack missing: %v", err)
+	// The snapshot pack is beside the run, private to its owner — it holds the
+	// user's uncommitted work — and no ref points at the snapshot.
+	fi, err := os.Stat(filepath.Join(runDir, "snapshot.pack"))
+	if err != nil {
+		t.Fatalf("snapshot.pack missing: %v", err)
+	}
+	if perm := fi.Mode().Perm() & 0o077; perm != 0 {
+		t.Errorf("snapshot.pack mode = %v, want no group or other access (perm & 0o077 = %o)", fi.Mode().Perm(), perm)
 	}
 	if refs := git(t, e.repo, "for-each-ref", "refs/drover"); refs != "" {
 		t.Errorf("run created refs %q", refs)
@@ -162,6 +167,49 @@ func TestFromDirtyRun(t *testing.T) {
 	recs := readLandedFile(t, e, runID)
 	if len(recs) != 1 || recs[0].Status != "landed" || recs[0].PacketID != "p1" {
 		t.Errorf("landed.json = %+v, want one landed p1", recs)
+	}
+}
+
+// TestFromDirtyGitignoreChangeLandsClean: a dirty-base packet that moves
+// .gitignore so an existing untracked file becomes ignored still lands and
+// finalizes landed.json. A whole-tree re-snapshot as the postcondition would
+// run `git add -A` under the packet's new .gitignore, reclassify the user's
+// untracked file and fail a landing that applied its delta perfectly.
+func TestFromDirtyGitignoreChangeLandsClean(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{
+		{Cmd: "dispatch", CreateRun: true, SetState: "finished",
+			WorktreeEdits: []herdertest.FileEdit{
+				{Path: ".gitignore", Content: "untracked.txt\n"},
+				{Path: "a/one.txt", Content: "packet\n"},
+			}},
+		{Cmd: "wait"},
+		{Cmd: "verify"},
+	}})
+	// makeDirty leaves untracked.txt in the checkout: the packet's .gitignore
+	// starts excluding it, while the snapshot tree already carries it.
+	makeDirty(t, e)
+	script := e.writeScript("impl.star", `def main():
+    return implement("edit a", model="m", paths=["a", ".gitignore"], checks=["test -f a/one.txt"], label="p1")
+`)
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:v1", "--from-dirty"); code != 0 {
+		t.Fatalf("run --from-dirty exit %d\n%s", code, stderr)
+	}
+	runID := e.runs()[0]
+	_, stderr, code := e.run("land", runID)
+	if code != 0 {
+		t.Fatalf("land exit %d\n%s", code, stderr)
+	}
+	recs := readLandedFile(t, e, runID)
+	if len(recs) != 1 || recs[0].Status != "landed" {
+		t.Errorf("landed.json = %+v, want one landed packet", recs)
+	}
+	if got := readFileString(t, filepath.Join(e.repo, "untracked.txt")); got != "untracked\n" {
+		t.Errorf("untracked.txt = %q, want the user's file untouched", got)
+	}
+	if got := readFileString(t, filepath.Join(e.repo, "a", "one.txt")); got != "packet\n" {
+		t.Errorf("a/one.txt = %q, want the packet's content", got)
 	}
 }
 

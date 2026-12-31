@@ -510,12 +510,13 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 // writeSnapshotPack stores the run's snapshot packfile beside its meta.json so
 // a `git gc --prune=now` cannot take the snapshot commit: resume, diff,
 // reverify and land all restore it from here. An empty pack (a clean run)
-// writes nothing.
+// writes nothing. The pack holds the user's uncommitted work — including files
+// their ignore rules exclude — so it is written private to its owner.
 func writeSnapshotPack(runDir string, pack []byte) error {
 	if len(pack) == 0 {
 		return nil
 	}
-	return atomicfile.Write(snapshotPackPath(runDir), pack, 0o644)
+	return atomicfile.Write(snapshotPackPath(runDir), pack, 0o600)
 }
 
 // ensureSnapshotCommit restores a dirty-base run's snapshot commit from its
