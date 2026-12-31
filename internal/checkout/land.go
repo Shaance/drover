@@ -497,12 +497,14 @@ func CheckCollisions(ctx context.Context, repo, targetHead, finalTree string) er
 
 // RevalidateTarget re-checks the target identity immediately before
 // materializing, closing the TOCTOU window that combined verification opens.
-// Current target: HEAD, branch, cleanliness must be unchanged; uncommitted
-// mode also re-runs CheckCollisions against finalTree. Non-current ref: the
+// Current target: HEAD, branch and cleanliness must be unchanged; uncommitted
+// mode also re-runs the collision check against finalTree — CheckCollisions
+// for a clean target, CheckDirtyDeltaCollisions for a dirty-base one whose
+// HEAD is the snapshot commit rather than the checkout's HEAD. Non-current ref: the
 // branch must not have become a symbolic alias, become the checked-out
 // branch (exact or case-canonical match), become checked out elsewhere, or
 // moved from casOld.
-func RevalidateTarget(ctx context.Context, repo, ref, expectedHead, expectedBranch string, current, commitMode bool, casOld, finalTree string) error {
+func RevalidateTarget(ctx context.Context, repo, ref, expectedHead, expectedBranch string, current, commitMode, dirtyDelta bool, casOld, finalTree string) error {
 	head, err := HeadRev(ctx, repo)
 	if err != nil {
 		return err
@@ -524,6 +526,14 @@ func RevalidateTarget(ctx context.Context, repo, ref, expectedHead, expectedBran
 			} else if alias {
 				return fmt.Errorf("checked-out branch %s became a symbolic-ref alias during verification; refusing", curBranch)
 			}
+		}
+		if dirtyDelta {
+			// A dirty-base target is dirty by construction and its HEAD is the
+			// run's pin, not the snapshot commit the delta is composed from, so
+			// neither the clean-tracked check nor the untracked collision rule
+			// applies: the caller re-verifies its pin and runs
+			// CheckDirtyDeltaCollisions against the snapshot base itself.
+			return nil
 		}
 		if err := RequireCleanTracked(ctx, repo); err != nil {
 			return fmt.Errorf("target checkout is no longer clean: %w", err)
@@ -577,6 +587,10 @@ type TargetInfo struct {
 	CommitMode bool
 	CasOld     string
 	Drift      string
+	// DirtyDelta marks an uncommitted landing onto a dirty-base checkout: the
+	// composed tree is applied to the working tree as a delta instead of being
+	// staged into the index, so the user's staged work survives.
+	DirtyDelta bool
 }
 
 // ResolveTarget validates the --into contract and resolves the landing

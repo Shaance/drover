@@ -111,7 +111,13 @@ func cmdLogs(args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, 2, "%v", err)
 	}
 	if cli.Diff {
-		return logsDiff(m, c, c.diffBase(m.Pin.Head), stdout, stderr)
+		// A dirty-base run's snapshot commit is unreferenced and a
+		// `git gc --prune=now` may have taken it: restore it from the run's
+		// pack before diffing against it.
+		if err := ensureSnapshotCommit(context.Background(), m, res.dir); err != nil {
+			return fail(stderr, 1, "%v", err)
+		}
+		return logsDiff(m, c, c.diffBase(m.baseSHA()), stdout, stderr)
 	}
 	mode := "tail"
 	if cli.Report {

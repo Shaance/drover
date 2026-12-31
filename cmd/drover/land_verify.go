@@ -265,6 +265,15 @@ func reconcilePending(ctx context.Context, m *meta, runDir string, landed []land
 				}
 				published = anc
 			}
+		} else if r.DirtyDelta {
+			// A dirty-delta landing applies its delta to the working tree and
+			// never touches the index, so the postcondition is the checkout's
+			// whole-tree snapshot matching the composed tree.
+			live, err := checkout.SnapshotWorkingTree(ctx, m.Repo, m.Pin.Head)
+			if err != nil {
+				return nil, err
+			}
+			published = live == r.TreeOID
 		} else {
 			live, err := checkout.IndexTree(ctx, m.Repo)
 			if err != nil {

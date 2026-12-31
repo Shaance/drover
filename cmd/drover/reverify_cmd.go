@@ -124,6 +124,12 @@ func cmdReverify(args []string, stdout, stderr io.Writer) int {
 	if landed, err = reconcilePending(ctx, m, runDir, landed, false, stderr); err != nil {
 		return fail(stderr, 1, "%v", err)
 	}
+	// A dirty-base run's snapshot commit is unreferenced: a `git gc --prune=now`
+	// since the run took it, so restore it from the run's pack before the
+	// reverify reads it as the call's base.
+	if err := ensureSnapshotCommit(ctx, m, runDir); err != nil {
+		return fail(stderr, 1, "reverify: %v", err)
+	}
 	cs, err := selectReverifyTarget(states, landed, cli.Packet)
 	if err != nil {
 		return fail(stderr, 1, "reverify: %v", err)
@@ -131,7 +137,7 @@ func cmdReverify(args []string, stdout, stderr io.Writer) int {
 	if cs.Direct == nil {
 		return fail(stderr, 1, "cannot reverify: call %s has no recorded direct spec in journal", packetID(cs))
 	}
-	baseSHA := callBaseSHA(cs, m.Pin.Head)
+	baseSHA := callBaseSHA(cs, m.baseSHA())
 	paths := append(append([]string{}, cs.Direct.Paths...), addPaths...)
 	checks := cs.Direct.Checks
 	if len(cli.Check) > 0 {

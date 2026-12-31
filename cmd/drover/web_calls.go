@@ -645,7 +645,14 @@ func (s *webServer) handleDiff(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusNotFound, fmt.Sprintf("call %s has no worktree; nothing to diff", c.Path))
 		return
 	}
-	base := c.diffBase(m.Pin.Head)
+	// A dirty-base run's snapshot commit is unreferenced and a
+	// `git gc --prune=now` may have taken it: restore it from the run's pack
+	// before diffing against it.
+	if err := ensureSnapshotCommit(r.Context(), m, wr.dir); err != nil {
+		respondErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	base := c.diffBase(m.baseSHA())
 	diff, err := checkout.DiffTracked(r.Context(), wt, base)
 	if err != nil {
 		respondErr(w, http.StatusBadGateway, err.Error())
