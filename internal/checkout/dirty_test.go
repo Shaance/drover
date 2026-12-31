@@ -587,6 +587,132 @@ func TestMaterializeDirtyDeltaFileDirectorySwap(t *testing.T) {
 	})
 }
 
+// TestVerifyDirtyDeltaAppliedFileDirectorySwap: the postcondition of a
+// file-to-directory delta holds once it materialized — `D foo` + `A
+// foo/bar.txt` leaves a directory at foo, which is the deletion applied, not a
+// failure — while a path the delta adds or modifies that is a directory on
+// disk must fail, so `git add -f` never pulls a directory's subtree into the
+// compared tree.
+func TestVerifyDirtyDeltaAppliedFileDirectorySwap(t *testing.T) {
+	t.Parallel()
+
+	t.Run("file replaced by directory", func(t *testing.T) {
+		t.Parallel()
+
+		repo := newRepo(t)
+		writeFile(t, filepath.Join(repo, "foo"), "a file\n")
+		head := dirtyHead(t, repo)
+		commit, _, dirty, err := SnapshotDirty(context.Background(), repo, head)
+		if err != nil || !dirty {
+			t.Fatalf("SnapshotDirty: dirty=%v err=%v", dirty, err)
+		}
+		finalTree := deltaTree(t, repo, commit, []string{"foo"},
+			map[string]string{"foo/bar.txt": "100644:inside\n"})
+		if err := MaterializeDirtyDelta(context.Background(), repo, commit, finalTree); err != nil {
+			t.Fatalf("MaterializeDirtyDelta: %v", err)
+		}
+		ok, err := VerifyDirtyDeltaApplied(context.Background(), repo, commit, finalTree)
+		if err != nil {
+			t.Fatalf("VerifyDirtyDeltaApplied: %v", err)
+		}
+		if !ok {
+			t.Error("VerifyDirtyDeltaApplied = false, want true for an applied file-to-directory delta")
+		}
+	})
+	t.Run("added path is a directory", func(t *testing.T) {
+		t.Parallel()
+
+		repo := newRepo(t)
+		head := dirtyHead(t, repo)
+		commit := mustCommitTree(t, repo, treeOIDOfHead(t, repo, head), head)
+		finalTree := deltaTree(t, repo, commit, nil, map[string]string{"added.txt": "100644:x\n"})
+		// A directory sits where the delta adds a file, holding an ignored
+		// child so a recursive `git add -f` would pull content into the
+		// compared tree instead of refusing.
+		writeFile(t, filepath.Join(repo, ".gitignore"), "added.txt/child.txt\n")
+		if err := os.MkdirAll(filepath.Join(repo, "added.txt"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(repo, "added.txt", "child.txt"), "child\n")
+		before := objectCount(t, repo)
+		ok, err := VerifyDirtyDeltaApplied(context.Background(), repo, commit, finalTree)
+		if err != nil {
+			t.Fatalf("VerifyDirtyDeltaApplied: %v", err)
+		}
+		if ok {
+			t.Error("VerifyDirtyDeltaApplied = true for a delta path that is a directory on disk")
+		}
+		if after := objectCount(t, repo); after != before {
+			t.Errorf("VerifyDirtyDeltaApplied wrote %d object(s) while comparing a directory", after-before)
+		}
+	})
+}
+
+// TestSnapshotWorkingTreeSkipsStagedIgnoredDirectory: a staged ignored file
+// replaced on disk by a directory is not force-added — recursing into it would
+// capture every ignored child under it, content the landing never staged.
+func TestSnapshotWorkingTreeSkipsStagedIgnoredDirectory(t *testing.T) {
+	t.Parallel()
+
+	repo := newRepo(t)
+	mustWriteTest(t, filepath.Join(repo, ".gitignore"), "ign/\nsecret.txt\n")
+	head := dirtyHead(t, repo)
+	writeFile(t, filepath.Join(repo, "ign"), "staged content\n")
+	git(t, repo, "add", "-f", "ign")
+	if err := os.Remove(filepath.Join(repo, "ign")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "ign"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteTest(t, filepath.Join(repo, "ign", "secret.txt"), "unrelated ignored child\n")
+	_, tree, dirty, err := SnapshotDirty(context.Background(), repo, head)
+	if err != nil || !dirty {
+		t.Fatalf("SnapshotDirty: dirty=%v err=%v", dirty, err)
+	}
+	if out, err := gitTries(t, repo, "cat-file", "-e", tree+":ign/secret.txt"); err == nil {
+		t.Errorf("snapshot captured ign/secret.txt under a staged ignored directory: %q", out)
+	}
+}
+
+// TestCheckDirtyDeltaCollisionsCaseAlias: on a case-insensitive filesystem an
+// ignored `README.md` and a delta writing `readme.md` are one file, so the
+// delta must be refused; the case-folding helper is also checked directly so
+// the rule is exercised on either kind of filesystem.
+func TestCheckDirtyDeltaCollisionsCaseAlias(t *testing.T) {
+	t.Parallel()
+
+	if !deltaPathCollides([]string{"README.md"}, "readme.md", true) {
+		t.Error("deltaPathCollides(fold) = false, want true for a case alias")
+	}
+	if deltaPathCollides([]string{"README.md"}, "readme.md", false) {
+		t.Error("deltaPathCollides(exact) = true, want false for a case alias on a case-sensitive filesystem")
+	}
+	t.Run("ignored case alias", func(t *testing.T) {
+		t.Parallel()
+
+		repo := newRepo(t)
+		if !isCaseInsensitiveRepo(context.Background(), repo) {
+			t.Skip("repo is on a case-sensitive filesystem")
+		}
+		mustWriteTest(t, filepath.Join(repo, ".gitignore"), "readme.md\n")
+		git(t, repo, "add", ".gitignore")
+		git(t, repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-q", "-m", "ignore")
+		head := dirtyHead(t, repo)
+		writeFile(t, filepath.Join(repo, "README.md"), "user content\n")
+		commit, _, _, err := SnapshotDirty(context.Background(), repo, head)
+		if err != nil {
+			t.Fatalf("SnapshotDirty: %v", err)
+		}
+		// The delta adds the lowercase alias of the ignored, on-disk name.
+		finalTree := treeWith(t, repo, commit, map[string]string{"readme.md": "100644:packet\n"})
+		err = CheckDirtyDeltaCollisions(context.Background(), repo, commit, finalTree)
+		if err == nil || !strings.Contains(err.Error(), "ignored") {
+			t.Errorf("case-alias collision: err = %v, want an ignored-file refusal", err)
+		}
+	})
+}
+
 // TestMaterializeDirtyDeltaRefusesGitlink: a delta that adds, deletes or
 // typechanges a gitlink (mode 160000) refuses upfront, naming the path,
 // before anything touches the working tree.

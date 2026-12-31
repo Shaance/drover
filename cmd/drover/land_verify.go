@@ -271,6 +271,16 @@ func reconcilePending(ctx context.Context, m *meta, runDir string, landed []land
 			// carrying exactly that delta. The snapshot commit it was taken
 			// against is the record's own OldOID — the record is what a
 			// crashed landing left behind — falling back to the run's base.
+			//
+			// The composed commit is unreferenced, so the crash's `git gc
+			// --prune=now` may have taken its tree: restore it from the run's
+			// pending pack before comparing, or a landing that applied its
+			// delta would read as unpublished and be dropped.
+			if r.PlannedCommit != "" {
+				if err := checkout.EnsureCommit(ctx, m.Repo, r.PlannedCommit, pendingLandPackPath(runDir)); err != nil {
+					return nil, err
+				}
+			}
 			snapshot := r.OldOID
 			if snapshot == "" {
 				snapshot = m.BaseCommit
@@ -305,6 +315,10 @@ func reconcilePending(ctx context.Context, m *meta, runDir string, landed []land
 		if err := writeLanded(runDir, out); err != nil {
 			return nil, fmt.Errorf("writing reconciled landed.json: %w", err)
 		}
+		// Every pending record the reconciliation resolved or dropped is gone
+		// from landed.json, so the composed tree its pack holds is no longer
+		// needed to prove anything.
+		removePendingLandPack(runDir)
 	}
 	return out, nil
 }

@@ -325,10 +325,40 @@ func TestFromDirtyCleanCheckoutStaysClean(t *testing.T) {
 	}
 }
 
+// composedTree builds the composed tree a landing records from the snapshot
+// tree plus the packet's own entries, through a scratch index. It is the
+// test's independent oracle for the expected landing result: it never reads
+// the applied checkout, so a landing that applied the wrong content cannot
+// agree with itself.
+func composedTree(t *testing.T, repo, snap string, entries map[string]string) string {
+	t.Helper()
+	scratch := filepath.Join(t.TempDir(), "index")
+	env := append(gitEnv(t.TempDir()), "GIT_INDEX_FILE="+scratch)
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return string(out)
+	}
+	run("read-tree", snap)
+	for p, content := range entries {
+		blob := filepath.Join(t.TempDir(), "blob")
+		mustWrite(t, blob, []byte(content))
+		oid := strings.TrimSpace(run("hash-object", "-w", blob))
+		run("update-index", "--add", "--cacheinfo", "100644,"+oid+","+p)
+	}
+	return strings.TrimSpace(run("write-tree"))
+}
+
 // TestFromDirtyReconcilePending: a crashed dirty landing (a pending record with
-// dirty_delta) reconciles when the checkout's whole-tree snapshot matches the
-// recorded tree, without touching the index — a check matching only the index
-// tree would drop it, because the delta never stages anything.
+// dirty_delta) reconciles when the checkout carries the recorded delta, without
+// touching the index — a check matching only the index tree would drop it,
+// because the delta never stages anything. The expected tree comes from the
+// packet's own delta, never from re-snapshotting the applied checkout.
 func TestFromDirtyReconcilePending(t *testing.T) {
 	t.Parallel()
 
@@ -352,16 +382,13 @@ func TestFromDirtyReconcilePending(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(e.repo, "a", "one.txt"), "packet\n")
-	live, err := checkout.SnapshotWorkingTree(context.Background(), m.Repo, m.Pin.Head)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if idx, err := checkout.IndexTree(context.Background(), m.Repo); err != nil || idx == live {
-		t.Fatalf("index tree %s equals live tree %s; the dirty path is not discriminating (err %v)", idx, live, err)
+	composed := composedTree(t, e.repo, m.BaseCommit, map[string]string{"a/one.txt": "packet\n"})
+	if idx, err := checkout.IndexTree(context.Background(), m.Repo); err != nil || idx == composed {
+		t.Fatalf("index tree %s equals the composed tree %s; the dirty path is not discriminating (err %v)", idx, composed, err)
 	}
 	indexBefore := readIndexBytes(t, e.repo)
 	recs := []landedRecord{{
-		Status: "pending", TargetRef: "HEAD", OldOID: m.BaseCommit, TreeOID: live,
+		Status: "pending", TargetRef: "HEAD", OldOID: m.BaseCommit, TreeOID: composed,
 		DirtyDelta: true, LandedAt: "2026-01-01T00:00:00Z",
 		PendingPackets: []pendingPacket{{PacketID: "p1", CallPath: "main/implement-p1", HerderRunID: "herder-p1"}},
 	}}
@@ -379,6 +406,75 @@ func TestFromDirtyReconcilePending(t *testing.T) {
 	}
 	if got := readIndexBytes(t, e.repo); got != indexBefore {
 		t.Error("reconcilePending rewrote the index")
+	}
+}
+
+// TestFromDirtyReconcilePendingAfterGC: the composed commit of a dirty landing
+// is unreferenced, so a `git gc --prune=now` after the crash takes its tree
+// with it. The pending pack the landing wrote beside the run restores it, and
+// the crashed landing reconciles instead of being dropped as stale.
+func TestFromDirtyReconcilePendingAfterGC(t *testing.T) {
+	t.Parallel()
+
+	e := newCLIEnv(t, fromDirtyRules())
+	makeDirty(t, e)
+	script := e.writeScript("impl.star", fromDirtyImplementScript)
+	if _, stderr, code := e.run("run", script, "--repo", e.repo, "--route", "m=vibe:v1", "--from-dirty"); code != 0 {
+		t.Fatalf("run --from-dirty exit %d\n%s", code, stderr)
+	}
+	runDir := e.runDir()
+	m, err := readMeta(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := ensureSnapshotCommit(ctx, m, runDir); err != nil {
+		t.Fatal(err)
+	}
+	// The composed commit the crashed landing had recorded: the packet's delta
+	// on top of the snapshot, and the pack that keeps it from the gc.
+	composed := composedTree(t, e.repo, m.BaseCommit, map[string]string{"a/one.txt": "packet\n"})
+	planned, err := checkout.CommitTreeDeterministic(ctx, e.repo, composed, []string{m.BaseCommit}, "drover: land tmp p1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writePendingLandPack(ctx, m.Repo, runDir, m.BaseCommit, planned); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(pendingLandPackPath(runDir)); err != nil {
+		t.Fatalf("pending-land.pack missing: %v", err)
+	} else if fi.Mode().Perm()&0o077 != 0 {
+		t.Errorf("pending-land.pack mode = %v, want no group or other access", fi.Mode().Perm())
+	}
+	// The landing applied its delta to the working tree before it crashed.
+	if err := checkout.MaterializeDirtyDelta(ctx, e.repo, m.BaseCommit, composed); err != nil {
+		t.Fatal(err)
+	}
+	gcPrunesSnapshot(t, e.repo, m.BaseCommit)
+	if _, err := gitTry(t, e.repo, "cat-file", "-e", planned+"^{commit}"); err == nil {
+		t.Fatal("git gc kept the composed commit; the pack restore is not exercised")
+	}
+	// land restores the run's snapshot commit first, as every entrypoint does.
+	if err := ensureSnapshotCommit(ctx, m, runDir); err != nil {
+		t.Fatal(err)
+	}
+	recs := []landedRecord{{
+		Status: "pending", TargetRef: "HEAD", OldOID: m.BaseCommit, PlannedCommit: planned, TreeOID: composed,
+		DirtyDelta: true, LandedAt: "2026-01-01T00:00:00Z",
+		PendingPackets: []pendingPacket{{PacketID: "p1", CallPath: "main/implement-p1", HerderRunID: "herder-p1"}},
+	}}
+	if err := writeLanded(runDir, recs); err != nil {
+		t.Fatal(err)
+	}
+	out, err := reconcilePending(ctx, m, runDir, recs, false, &strings.Builder{})
+	if err != nil {
+		t.Fatalf("reconcilePending: %v", err)
+	}
+	if len(out) != 1 || out[0].Status != "landed" || out[0].PacketID != "p1" {
+		t.Errorf("reconciled records = %+v, want one landed p1", out)
+	}
+	if _, err := os.Stat(pendingLandPackPath(runDir)); !os.IsNotExist(err) {
+		t.Errorf("pending-land.pack kept after reconciliation: %v", err)
 	}
 }
 

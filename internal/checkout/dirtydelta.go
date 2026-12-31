@@ -58,12 +58,35 @@ func dirtyDeltaEntries(ctx context.Context, repo, from, to string) ([]dirtyDelta
 	return entries, nil
 }
 
+// isCaseInsensitiveRepo reports whether repo's git directory sits on a
+// case-insensitive filesystem, where `README.md` and `readme.md` are one file:
+// `.git/head` then stats the very same file as `.git/HEAD`, while a
+// case-sensitive filesystem refuses the lowercase name. The git directory is
+// resolved through rev-parse because a linked worktree's `.git` is a file.
+func isCaseInsensitiveRepo(ctx context.Context, repo string) bool {
+	gd, err := gitDir(ctx, repo)
+	if err != nil {
+		return false
+	}
+	fi1, err1 := os.Stat(filepath.Join(gd, "HEAD"))
+	fi2, err2 := os.Stat(filepath.Join(gd, "head"))
+	return err1 == nil && err2 == nil && os.SameFile(fi1, fi2)
+}
+
 // deltaPathCollides reports whether p equals any listed path or is a file or
 // directory ancestor of one (in either direction): the exact-or-prefix test a
 // landing collision must use, so a path can never replace a directory of
-// another path or nest inside a file.
-func deltaPathCollides(list []string, p string) bool {
+// another path or nest inside a file. With fold set — a case-insensitive
+// filesystem — both sides are case-folded first, so `readme.md` collides with
+// an ignored `README.md` instead of slipping past as a different path.
+func deltaPathCollides(list []string, p string, fold bool) bool {
+	if fold {
+		p = strings.ToLower(p)
+	}
 	for _, q := range list {
+		if fold {
+			q = strings.ToLower(q)
+		}
 		if q == p || strings.HasPrefix(p, q+"/") || strings.HasPrefix(q, p+"/") {
 			return true
 		}
@@ -77,6 +100,10 @@ func deltaPathCollides(list []string, p string) bool {
 // path refuses when the delta adds or modifies it. A non-ignored untracked
 // file the snapshot commit already captured is not in the delta at all, so it
 // never false-collides.
+//
+// On a case-insensitive filesystem the comparison is case-folded: writing
+// `readme.md` over an ignored `README.md` would clobber the user's file while
+// the two names differ as strings.
 func CheckDirtyDeltaCollisions(ctx context.Context, repo, snapshotCommit, finalTree string) error {
 	delta, err := dirtyDeltaEntries(ctx, repo, snapshotCommit, finalTree)
 	if err != nil {
@@ -85,6 +112,7 @@ func CheckDirtyDeltaCollisions(ctx context.Context, repo, snapshotCommit, finalT
 	if len(delta) == 0 {
 		return nil
 	}
+	fold := isCaseInsensitiveRepo(ctx, repo)
 	paths := make([]string, 0, len(delta))
 	for _, d := range delta {
 		paths = append(paths, d.path)
@@ -94,7 +122,7 @@ func CheckDirtyDeltaCollisions(ctx context.Context, repo, snapshotCommit, finalT
 		return err
 	}
 	for _, p := range paths {
-		if deltaPathCollides(staged, p) {
+		if deltaPathCollides(staged, p, fold) {
 			return fmt.Errorf("cannot land onto staged path %q; unstage or commit staged changes first", p)
 		}
 	}
@@ -107,7 +135,7 @@ func CheckDirtyDeltaCollisions(ctx context.Context, repo, snapshotCommit, finalT
 		if d.status == "D" {
 			continue
 		}
-		if deltaPathCollides(ignored, d.path) {
+		if deltaPathCollides(ignored, d.path, fold) {
 			clashes = append(clashes, d.path)
 		}
 	}
@@ -134,22 +162,37 @@ func VerifyDirtyDeltaApplied(ctx context.Context, repo, snapshotCommit, finalTre
 	if len(delta) == 0 {
 		return true, nil
 	}
+	// writeParents holds every ancestor directory of an added, modified or
+	// type-changed path. A `D foo` whose path now holds a directory is the
+	// file-to-directory half of the very same delta (`A foo/bar.txt`), so the
+	// directory at foo proves the deletion applied, not that it failed.
+	writeParents := map[string]bool{}
+	for _, d := range delta {
+		if d.status == "D" {
+			continue
+		}
+		for dir := path.Dir(d.path); dir != "." && dir != "/"; dir = path.Dir(dir) {
+			writeParents[dir] = true
+		}
+	}
 	var deleted, present []string
 	for _, d := range delta {
 		full := filepath.Join(repo, filepath.FromSlash(d.path))
-		_, err := os.Lstat(full)
-		switch d.status {
-		case "D":
-			if err == nil || !deltaPathAbsent(err) {
+		fi, err := os.Lstat(full)
+		if d.status == "D" {
+			if !deltaPathAbsent(err) && !(err == nil && fi.IsDir() && writeParents[d.path]) {
 				return false, nil
 			}
 			deleted = append(deleted, d.path)
-		default:
-			if err != nil {
-				return false, nil
-			}
-			present = append(present, d.path)
+			continue
 		}
+		// An added, modified or type-changed path must be a file on disk: a
+		// directory there is not something the delta wrote, and `git add -f`
+		// would pull its whole subtree into the compared tree.
+		if err != nil || fi.IsDir() {
+			return false, nil
+		}
+		present = append(present, d.path)
 	}
 	got, err := deltaTreeOf(ctx, repo, snapshotCommit, deleted, present)
 	if err != nil {

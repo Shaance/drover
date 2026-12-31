@@ -181,6 +181,20 @@ func (m *meta) baseSHA() string {
 // commit against `git gc --prune=now`.
 func snapshotPackPath(runDir string) string { return filepath.Join(runDir, "snapshot.pack") }
 
+// pendingLandPackPath is where a dirty-delta landing keeps the composed
+// commit it is about to apply, so a `git gc --prune=now` between the crash and
+// the reconciliation cannot take the unreferenced composed tree the landing's
+// postcondition is checked against.
+func pendingLandPackPath(runDir string) string { return filepath.Join(runDir, "pending-land.pack") }
+
+// removePendingLandPack drops the pending landing's packfile, ignoring a
+// missing one: nothing is left to reconcile once the landing resolved.
+func removePendingLandPack(runDir string) {
+	if err := os.Remove(pendingLandPackPath(runDir)); err != nil && !os.IsNotExist(err) {
+		fmt.Fprintf(os.Stderr, "drover: removing %s: %v\n", pendingLandPackPath(runDir), err)
+	}
+}
+
 func metaPath(runDir string) string { return filepath.Join(runDir, "meta.json") }
 
 // The run-directory layout: <stateDir>/runs/<runID> and its lock file.

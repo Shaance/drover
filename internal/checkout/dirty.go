@@ -146,8 +146,12 @@ func seedForceStagedIgnored(ctx context.Context, repo string, env, fa []string) 
 		if p == "" {
 			continue
 		}
-		if _, err := os.Lstat(filepath.Join(repo, filepath.FromSlash(p))); err != nil {
-			continue // staged content with nothing on disk to re-add
+		fi, err := os.Lstat(filepath.Join(repo, filepath.FromSlash(p)))
+		// Nothing on disk to re-add, or a directory where the staged file used
+		// to be: force-adding a path that is now a directory would recurse and
+		// capture every ignored child under it.
+		if err != nil || fi.IsDir() {
+			continue
 		}
 		ignored, err := gitIgnored(ctx, repo, p, "--no-index")
 		if err != nil {
@@ -265,14 +269,15 @@ func checkNoSpecialFiles(ctx context.Context, repo string, submodules map[string
 //
 // It runs through gitCmd rather than landGitCmd: check-ignore refuses the
 // --literal-pathspecs global flag ("pathspec magic not supported by this
-// command"), and it needs no filter or pathspec protection of its own — it
-// reads ignore rules only and takes the name as a literal path, never a glob.
+// command"). The path is passed with a leading "./" instead, which stops a
+// leading ':' from being read as pathspec magic — without it a file named
+// ":foo" is silently reported as not ignored — and reads ignore rules only.
 // extra carries check-ignore options a caller needs: --no-index asks about
 // the ignore rules alone, where the default also hides every path the index
 // tracks.
 func gitIgnored(ctx context.Context, repo, rel string, extra ...string) (bool, error) {
 	args := append([]string{"-c", "core.hooksPath=/dev/null", "check-ignore", "-q"}, extra...)
-	args = append(args, "--", rel)
+	args = append(args, "--", "./"+rel)
 	cmd := gitCmd(ctx, repo, nil, args...)
 	var errBuf bytes.Buffer
 	cmd.Stderr = &errBuf

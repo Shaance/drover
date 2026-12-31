@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Shaance/drover/internal/atomicfile"
 	"github.com/Shaance/drover/internal/checkout"
 	"github.com/Shaance/drover/internal/engine"
 	"github.com/Shaance/drover/internal/proc"
@@ -262,6 +263,9 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	oldOID := target.Head
 	if target.DirtyDelta {
 		oldOID = m.BaseCommit
+		if err := writePendingLandPack(ctx, m.Repo, runDir, oldOID, plan.finalCommit); err != nil {
+			return fail(stderr, 1, "land: %v", err)
+		}
 	}
 	pending := landedRecord{Status: "pending", TargetRef: target.Ref, OldOID: oldOID, PlannedCommit: plan.finalCommit,
 		PendingPackets: pendingPackets, CommitMode: target.CommitMode, LandedAt: now, TreeOID: plan.finalTree,
@@ -315,6 +319,9 @@ func runLand(ctx context.Context, m *meta, runDir, runID string, o landOpts, std
 	}
 	if err := writeLanded(runDir, finalized); err != nil {
 		return fail(stderr, 1, "land: writing landed.json: %v", err)
+	}
+	if target.DirtyDelta {
+		removePendingLandPack(runDir)
 	}
 	var cleaned []string
 	if o.clean {
@@ -437,6 +444,19 @@ func checkTargetCollisions(ctx context.Context, m *meta, target *checkout.Target
 		return checkout.CheckDirtyDeltaCollisions(ctx, m.Repo, target.Head, finalTree)
 	}
 	return checkout.CheckCollisions(ctx, m.Repo, target.Head, finalTree)
+}
+
+// writePendingLandPack stores the composed commit beside the run before a
+// dirty-delta landing mutates the working tree. The composed commit is
+// unreferenced, so a `git gc --prune=now` between a crash and the
+// reconciliation would take the very tree the landing's postcondition compares
+// against; the pack is what lets reconciliation restore it.
+func writePendingLandPack(ctx context.Context, repo, runDir, snapshot, commit string) error {
+	pack, err := checkout.PackCommitRange(ctx, repo, snapshot, commit)
+	if err != nil {
+		return err
+	}
+	return atomicfile.Write(pendingLandPackPath(runDir), pack, 0o600)
 }
 
 // revalidateLandTarget re-checks the target immediately before the pending
