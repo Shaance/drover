@@ -61,7 +61,7 @@ func directSpecJSON(spec DirectSpec) *DirectSpecJSON {
 // workflow via unresolvedError (rule 4, never returns to Starlark). scope is
 // the enclosing frame's path-reservation binding, nil outside every frame.
 func (r *runner) answerDirect(call DirectCall, scope *scopeBinding) (json.RawMessage, error) {
-	h := &attemptHeader{Key: call.Key, Path: call.Path, Label: call.Label, Phase: call.Phase, Model: call.Model, Route: call.Route, Kind: CallKindDirect, AllowFallback: call.AllowFallback, RequestedEffort: call.RequestedEffort, Direct: directSpecJSON(call.Direct)}
+	h := &attemptHeader{Key: call.Key, Path: call.Path, Label: call.Label, Phase: call.Phase, Model: call.Model, Route: call.Route, Kind: CallKindDirect, AllowFallback: call.AllowFallback, RequestedEffort: call.RequestedEffort, Direct: directSpecJSON(call.Direct), Deadline: r.attemptDeadline(call.Deadline)}
 	value, _, err := r.answerCall(h, []Status{StatusOK, StatusVerifyFailed}, func(s *settleLine) error {
 		r.markResolved(call.Path)
 		// A terminal replay still holds its paths: inside a parallel() frame
@@ -106,7 +106,7 @@ func (r *runner) dispatchDirect(h *attemptHeader, prompt string, spec DirectSpec
 	// When spillover fired, h.Model is already the chosen fallback alias
 	// (set by acquireSlots), so the executor and OnRateLimit target the
 	// fallback pool that actually ran.
-	call := DirectCall{Key: h.Key, Path: h.Path, Attempt: h.Attempt, DispatchedAt: h.DispatchedAt, Reattached: h.Reattached, Prompt: prompt, Label: h.Label, Phase: h.Phase, Model: h.Model, Route: h.Route, Direct: spec, AllowFallback: h.AllowFallback, OnLaunched: h.OnLaunched}
+	call := DirectCall{Key: h.Key, Path: h.Path, Attempt: h.Attempt, DispatchedAt: h.DispatchedAt, Reattached: h.Reattached, Prompt: prompt, Label: h.Label, Phase: h.Phase, Model: h.Model, Route: h.Route, Deadline: h.Deadline, Direct: spec, AllowFallback: h.AllowFallback, OnLaunched: h.OnLaunched}
 	out, err := de.RunDirect(r.ctx, call)
 	if ctxErr := r.ctx.Err(); ctxErr != nil {
 		// Cancelled whatever the executor returned: the attempt's outcome is

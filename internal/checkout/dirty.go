@@ -259,6 +259,24 @@ func checkNoSpecialFiles(ctx context.Context, repo string, submodules map[string
 	return refusal
 }
 
+// PathIgnored reports whether repo's ignore rules exclude rel, the repo-relative
+// path a caller is about to write inside the checkout. It is index-aware: a
+// tracked file matching a .gitignore entry is NOT ignorable (git check-ignore
+// reports it as tracked and exits 1), so a caller can never write through a
+// tracked path, while a genuinely untracked ignored path (the documented
+// .vibe-council/round-1/result.json remedy) reports true. The git call is the
+// same hook-safe one the dirty snapshot uses, and git metadata under .git/ is
+// never ignorable regardless of the repo's ignore rules. Callers use it to
+// refuse an unignored write inside the checkout: such a file would change the
+// pin and stop the run.
+func PathIgnored(ctx context.Context, repo, rel string) (bool, error) {
+	rel = filepath.ToSlash(rel)
+	if rel == ".git" || strings.HasPrefix(rel, ".git/") {
+		return false, nil
+	}
+	return gitIgnored(withHookIsolation(ctx, repo), repo, rel, false)
+}
+
 // gitIgnored reports whether repo's ignore rules exclude rel. noIndex asks
 // about the ignore rules alone, where the default also hides every path the
 // index tracks.

@@ -64,6 +64,11 @@ type Options struct {
 	Label, Phase, Artifact string
 	AllowFallback          bool
 	BaseSHA                string
+	// Deadline is the call's own per-call deadline from the script's
+	// deadline= option; zero means the run default (Config.CallDeadline)
+	// applies. It is never part of a call key, so resuming a run with a
+	// larger deadline reuses the calls already settled.
+	Deadline time.Duration
 }
 
 // CallKind distinguishes read-only review agent() calls from direct-mode
@@ -205,6 +210,12 @@ type Call struct {
 	Prompt     string
 	Options    Options
 	Route      Route
+	// Deadline is this call's effective per-call deadline: the script's own
+	// deadline= option when it set one, else the run default. Zero means no
+	// deadline is configured. A backend counts its waits from DispatchedAt
+	// against this value, so one heterogeneous call in a workflow can carry
+	// a tighter budget than its siblings.
+	Deadline time.Duration
 	// OnLaunched, set by the engine before Exec.Run and Exec.Correct, is
 	// called by the executor once it learns the live backend run ID of
 	// this attempt, so the engine records it in progress.jsonl while the
@@ -229,7 +240,9 @@ type DirectCall struct {
 	Model           string
 	RequestedEffort string
 	Route           Route
-	Direct          DirectSpec
+	// Deadline is Call.Deadline for a direct call.
+	Deadline time.Duration
+	Direct   DirectSpec
 	// AllowFallback opts this call into pre-launch spillover to the model's
 	// configured fallback chain when the primary slot pool refuses with
 	// "slots" or "cooldown". Not part of the call key (K2).
@@ -358,6 +371,14 @@ type Config struct {
 	// re-checks the floor after the backoff sleep. 0 means no deadline is
 	// configured and the floor check is skipped.
 	CallDeadline time.Duration
+	// CallDeadlineFloor is a minimum applied to every call's effective
+	// deadline for this invocation only: `drover resume --deadline D` sets it
+	// to D, so an explicit resume override raises the run default without
+	// weakening a call whose script asked for a larger per-call budget
+	// (max(script, D)). 0 — every `drover run` and a resume without the flag —
+	// leaves each call's own deadline exactly as the script and CallDeadline
+	// define it. It is never persisted: it bounds this invocation's waits only.
+	CallDeadlineFloor time.Duration
 	// InfraRetryMinDeadline is the minimum remaining call deadline required
 	// to launch an infra retry, checked before the backoff sleep (remaining
 	// minus the proposed backoff must still cover it) and again after the
@@ -407,6 +428,13 @@ type Config struct {
 	// call can never compose or pin into a run an older binary would then
 	// read.
 	DisableComposition bool
+	// DisableDeadline turns the per-call deadline= option off at runtime even
+	// when the script passes it. cmd/drover sets it for pre-v9 runs, whose
+	// metaVersion predates the option: a pre-v9 binary would reject deadline=
+	// as unknown, so a resumed run must never accept one through an indirect
+	// **kwargs call the static gate cannot see or through a stored script the
+	// run's version predates.
+	DisableDeadline bool
 }
 
 // Run executes the workflow script and returns main()'s return value as JSON.

@@ -51,6 +51,12 @@ type attemptHeader struct {
 	// run's pinned HEAD. Empty for ordinary reviews, whose dispatch bytes stay
 	// exactly as they were. Additive: replay never reads it.
 	BaseSHA string
+	// Deadline is the call's effective per-call deadline for this invocation
+	// (the script's deadline= when it set one, else the run default). It is
+	// never journaled and never part of a call key: it only bounds this
+	// attempt's waits, so a resume with a larger deadline replays settled
+	// calls and re-waits open ones with the new budget.
+	Deadline time.Duration
 	// reserved marks the attempt's reservation slot: set when gate admitted
 	// a fresh dispatch or admitCorrection admitted a re-attached attempt's
 	// corrective turn, cleared exactly once by appendSettle's success or by
@@ -70,11 +76,31 @@ type settleOutcome struct {
 	usage   *Usage
 }
 
+// attemptDeadline is the effective per-call deadline for one call: the
+// script's own deadline= when it set one, else the run default, raised to
+// Config.CallDeadlineFloor when this invocation set one (`drover resume
+// --deadline D`). The floor means an explicit resume override can raise the
+// run default without weakening a call whose script asked for a larger budget
+// (max(script, D)); a call with no script deadline takes the run default,
+// which the resume flag already replaced. It bounds both the backend's waits
+// and the engine's infra-retry floor; it is never part of a call key, so a
+// resume with a larger deadline replays settled calls.
+func (r *runner) attemptDeadline(opt time.Duration) time.Duration {
+	d := opt
+	if d <= 0 {
+		d = r.cfg.CallDeadline
+	}
+	if r.cfg.CallDeadlineFloor > d {
+		d = r.cfg.CallDeadlineFloor
+	}
+	return d
+}
+
 // answer answers one agent() invocation: from the journal when the key has
 // settled lines, otherwise by dispatching to the Executor. It returns the
 // value as JSON, whether the script should see None, and a workflow error.
 func (r *runner) answer(call Call) (json.RawMessage, bool, error) {
-	h := &attemptHeader{Key: call.Key, Path: call.Path, Label: call.Options.Label, Phase: call.Options.Phase, Model: call.Options.Model, Route: call.Route, Kind: CallKindReview, AllowFallback: call.Options.AllowFallback, RequestedEffort: call.Options.Effort, BaseSHA: call.Options.BaseSHA}
+	h := &attemptHeader{Key: call.Key, Path: call.Path, Label: call.Options.Label, Phase: call.Options.Phase, Model: call.Options.Model, Route: call.Route, Kind: CallKindReview, AllowFallback: call.Options.AllowFallback, RequestedEffort: call.Options.Effort, BaseSHA: call.Options.BaseSHA, Deadline: r.attemptDeadline(call.Options.Deadline)}
 	return r.answerCall(h, []Status{StatusOK, StatusSchemaNull}, func(s *settleLine) error {
 		if err := r.writeArtifact(call, s.Report); err != nil {
 			return r.fail(err)
@@ -162,7 +188,7 @@ func (r *runner) dispatchReview(h *attemptHeader, prompt string, opts Options) (
 	if h.ChosenAlias != "" {
 		opts.Model = h.ChosenAlias
 	}
-	call := Call{Key: h.Key, Path: h.Path, Attempt: h.Attempt, DispatchedAt: h.DispatchedAt, Reattached: h.Reattached, Prompt: prompt, Options: opts, Route: h.Route, OnLaunched: h.OnLaunched}
+	call := Call{Key: h.Key, Path: h.Path, Attempt: h.Attempt, DispatchedAt: h.DispatchedAt, Reattached: h.Reattached, Prompt: prompt, Options: opts, Route: h.Route, Deadline: h.Deadline, OnLaunched: h.OnLaunched}
 	out, err := r.cfg.Exec.Run(r.ctx, call)
 	if ctxErr := r.ctx.Err(); ctxErr != nil {
 		// Cancelled whatever the executor returned: the attempt's outcome is

@@ -154,6 +154,207 @@ func positiveDuration(raw, label string, def time.Duration, stored bool) (time.D
 	return d, nil
 }
 
+// outPathFlag validates one caller-supplied output path (--result-out,
+// --run-id-file) before the run starts: an empty value means unset, the parent
+// directory must already exist and be a directory (so a typo'd parent never
+// reserves a run dir or leaves meta.json orphaned "running"), and an existing
+// symlink, directory or other non-regular file at the path is refused, fail
+// closed. Lstat (never Stat) so the check sees the link itself.
+func outPathFlag(path, name string) error {
+	if path == "" {
+		return nil
+	}
+	if err := checkParentDir(path, name); err != nil {
+		return err
+	}
+	return checkRegularLeaf(path, name)
+}
+
+// checkParentDir requires path's parent directory to exist and be a directory.
+func checkParentDir(path, name string) error {
+	parent := filepath.Dir(path)
+	fi, err := os.Stat(parent)
+	if err != nil {
+		return fmt.Errorf("--%s %q: parent directory: %w", name, path, err)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("--%s %q: parent %s is not a directory", name, path, parent)
+	}
+	return nil
+}
+
+// checkRegularLeaf refuses a leaf that already exists as anything but a regular
+// file: a symlink, a directory or a device at the destination would redirect
+// or break the run's own write.
+func checkRegularLeaf(path, name string) error {
+	fi, err := os.Lstat(path)
+	switch {
+	case os.IsNotExist(err):
+		return nil
+	case err != nil:
+		return fmt.Errorf("bad --%s %q: %w", name, path, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("--%s %q: refusing a symlink", name, path)
+	}
+	if fi.IsDir() {
+		return fmt.Errorf("--%s %q: refusing a directory", name, path)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("--%s %q: refusing a non-regular file", name, path)
+	}
+	return nil
+}
+
+// outFlagSamePath refuses a --result-out and a --run-id-file that name the same
+// destination: the run-ID file would be overwritten by the result mirror. Both
+// paths are the canonical physical paths resolveCallerOutPath produced, so two
+// spellings reaching the same directory (a symlinked parent, a /var alias) are
+// caught too.
+func outFlagSamePath(resultOut, runIDFile string) error {
+	if resultOut == "" || runIDFile == "" {
+		return nil
+	}
+	if resultOut == runIDFile {
+		return fmt.Errorf("--result-out and --run-id-file must not name the same path")
+	}
+	return nil
+}
+
+// resolveCallerOutPath turns one caller-supplied output path into the single
+// canonical physical path every later check and write uses, failing closed on
+// anything that could redirect the run's own write or change drover's pin.
+// Empty input returns empty (unset). repo is the canonical checkout (empty when
+// the caller has not resolved one yet, in which case only the path shape is
+// validated and the repo boundary is applied by a later call with repo set).
+//
+// The path is walked UNCLEANED: a `..` segment is never collapsed lexically
+// before the component it follows is resolved, so `repo/link/../secret.json`
+// refuses the symlink at `link` instead of silently collapsing to
+// `repo/secret.json`.
+func resolveCallerOutPath(ctx context.Context, raw, name, repo string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if err := outPathFlag(raw, name); err != nil {
+		return "", err
+	}
+	abs, err := absNoClean(raw)
+	if err != nil {
+		return "", fmt.Errorf("--%s %q: %w", name, raw, err)
+	}
+	if err := refuseSymlinkAlongPath(abs, repo, raw, name); err != nil {
+		return "", err
+	}
+	physParent, err := filepath.EvalSymlinks(filepath.Dir(abs))
+	if err != nil {
+		return "", fmt.Errorf("--%s %q: parent directory: %w", name, raw, err)
+	}
+	canon := filepath.Join(physParent, filepath.Base(abs))
+	if err := checkRegularLeaf(canon, name); err != nil {
+		return "", err
+	}
+	if err := refuseUnignoredInRepo(ctx, repo, canon, raw, name); err != nil {
+		return "", err
+	}
+	return canon, nil
+}
+
+// refuseSymlinkAlongPath walks abs component by component and refuses any
+// symlink the checkout itself controls: a link whose containing directory
+// physically sits inside repo can redirect the run's write or removal outside
+// the checkout, and a `..` segment after it would otherwise collapse the path
+// lexically and hide the link. An external link (its directory outside repo,
+// for instance an operator's own alias) is left to the canonical containment
+// check, which refuses it when its target is unignored or git metadata.
+func refuseSymlinkAlongPath(abs, repo, raw, name string) error {
+	if repo == "" {
+		return nil
+	}
+	sep := string(filepath.Separator)
+	cur := sep
+	for _, seg := range strings.Split(strings.TrimPrefix(abs, sep), sep) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			cur = filepath.Dir(cur)
+			continue
+		}
+		parent := cur
+		cur = filepath.Join(cur, seg)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil // nothing created below yet
+			}
+			return fmt.Errorf("--%s %q: %w", name, raw, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 && physInsideRepo(parent, repo) {
+			return fmt.Errorf("--%s %q: refused: %s is a symlink inside the repository", name, raw, cur)
+		}
+	}
+	return nil
+}
+
+// physInsideRepo reports whether p resolves (following any symlink) to repo or
+// to a path inside it. An unresolvable p is not inside.
+func physInsideRepo(p, repo string) bool {
+	phys, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return false
+	}
+	return phys == repo || pathWithin(phys, repo)
+}
+
+// pathWithin reports whether p sits strictly inside root, comparing physical
+// prefixes (both already symlink-resolved by the caller).
+func pathWithin(p, root string) bool {
+	return strings.HasPrefix(p, root+string(filepath.Separator))
+}
+
+// refuseUnignoredInRepo refuses a canonical path that lands inside repo when it
+// addresses git metadata or is not git-ignored: an unignored file would change
+// drover's checkout pin and stop the run.
+func refuseUnignoredInRepo(ctx context.Context, repo, canon, raw, name string) error {
+	if repo == "" || (canon != repo && !pathWithin(canon, repo)) {
+		return nil // outside the checkout: the operator's own path
+	}
+	rel := filepath.ToSlash(strings.TrimPrefix(strings.TrimPrefix(canon, repo), string(filepath.Separator)))
+	if rel == "" {
+		return fmt.Errorf("--%s %q: refusing the repository root itself as an output file", name, raw)
+	}
+	if rel == ".git" || strings.HasPrefix(rel, ".git/") {
+		return fmt.Errorf("--%s %q: refusing git metadata (%s) as an output file", name, raw, rel)
+	}
+	ignored, err := checkout.PathIgnored(ctx, repo, rel)
+	if err != nil {
+		return fmt.Errorf("--%s %q: %w", name, raw, err)
+	}
+	if !ignored {
+		return fmt.Errorf("--%s %q is inside the repository and not git-ignored: drover's checkout pin would count it and stop the run; move the output outside the repository or add it to .git/info/exclude", name, raw)
+	}
+	return nil
+}
+
+// unlinkStaleOut removes a pre-existing regular file at one resolved output
+// path once the run owns it, so a failed or interrupted invocation never leaves
+// an earlier run's result or run ID where this one's caller will read it
+// (AGENTS.md rule 2). Missing is fine; the path is the canonical one
+// resolveCallerOutPath produced, re-checked at the leaf.
+func unlinkStaleOut(path, name string) error {
+	if path == "" {
+		return nil
+	}
+	if err := checkRegularLeaf(path, name); err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("removing stale %s: %w", path, err)
+	}
+	return nil
+}
+
 // runHelpAppender appends a built-in workflow's header contract after the
 // generic `drover run` help text when the script argument is a bare built-in
 // name, so agents discover required args without reading .star source. The
@@ -345,6 +546,22 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if err != nil {
 		return checkFail(2, err)
 	}
+	// The caller-contract output path shape is validated before any setup: a
+	// --check run writes no result or run ID, so combining them is refused,
+	// and a symlink or directory at either path is refused fail-closed. These
+	// are usage errors (exit 2), not check failures, so they bypass the
+	// --check summary path. The canonical physical paths (and the repo
+	// boundary they must respect) are resolved once the checkout is known.
+	if cli.Check && (cli.ResultOut != "" || cli.RunIDFile != "") {
+		return fail(stderr, 2, "--result-out and --run-id-file cannot be combined with --check")
+	}
+	for _, out := range []struct{ path, name string }{
+		{cli.ResultOut, "result-out"}, {cli.RunIDFile, "run-id-file"},
+	} {
+		if err := outPathFlag(out.path, out.name); err != nil {
+			return fail(stderr, 2, "%v", err)
+		}
+	}
 	repo := cli.Repo
 	if repo == "" {
 		if repo, err = os.Getwd(); err != nil {
@@ -360,6 +577,21 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if repo, err = filepath.EvalSymlinks(repo); err != nil {
 		return checkFail(2, fmt.Errorf("repo: %v", err))
 	}
+	// Resolve each output path ONCE to its canonical physical path, applying
+	// the repo boundary (symlink-free, git-ignored, never .git). Every later
+	// check and write uses these canonical paths, so the check path and the
+	// use path can never diverge.
+	resultOut, err := resolveCallerOutPath(context.Background(), cli.ResultOut, "result-out", repo)
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
+	runIDFile, err := resolveCallerOutPath(context.Background(), cli.RunIDFile, "run-id-file", repo)
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
+	if err := outFlagSamePath(resultOut, runIDFile); err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
 	// The script resolves after the repo so a bare name can find the repo's
 	// .drover/workflows override; all usage validation above stays I/O-free.
 	// An override notice is progress, so --quiet drops it.
@@ -367,7 +599,7 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if cli.Quiet {
 		notice = io.Discard
 	}
-	script, name, sourceLabel, err := resolveWorkflow(repo, cli.Script, notice)
+	script, name, sourceLabel, err := resolveWorkflow(repo, cli.Script, cli.Builtin, notice)
 	if err != nil {
 		return checkFail(2, err)
 	}
@@ -383,7 +615,7 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if err != nil {
 		return checkFail(2, err)
 	}
-	argsJSON, err := buildArgs(runArgsVals(cli), stdin, repo)
+	argsJSON, err := buildArgs(runArgsVals(cli), stdin, repo, cli.Builtin)
 	if err != nil {
 		return checkFail(2, err)
 	}
@@ -480,8 +712,17 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	// the run must refuse to resume there instead of mis-executing a
 	// composition journal. Ordinary runs keep their v1-v7 tier.
 	hasComposition := engine.ScriptUsesComposition(script, modules)
+	// v9 whenever the script passes the per-call deadline= option at all,
+	// even when no call actually sets a value: a pre-v9 binary rejects the
+	// option as unknown at the call, so the run must refuse to resume there
+	// instead of unlinking result.json before rejecting it. Ordinary runs
+	// keep their v1-v8 tier.
+	hasDeadline := engine.ScriptUsesDeadline(script, modules)
 	fromDirty := snapCommit != ""
 	ver := metaVersionFor(lim.maxTokens, lim.maxUSD, len(modules) > 0, hasDirectRepair, !cli.NoRetry || pinnedEffort, hasFallback, fromDirty, hasComposition)
+	if hasDeadline {
+		ver = metaVersionDeadline
+	}
 	m := &meta{
 		Version: ver,
 		// snapCommit is empty for a clean checkout, so a clean run records no
@@ -538,6 +779,20 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if err := writeMeta(runDir, m); err != nil {
 		return fail(stderr, 1, "writing meta.json: %v", err)
 	}
+	// The caller-contract output paths join the run's ownership here, after
+	// its meta.json is durable: a stale file left by an earlier run is
+	// unlinked now so a failed or interrupted invocation cannot strand it, and
+	// the run ID is written before the workflow starts so a crash or SIGKILL
+	// still leaves the caller the ID it needs to resume.
+	if err := unlinkStaleOut(resultOut, "result-out"); err != nil {
+		return fail(stderr, 1, "%v", err)
+	}
+	if err := unlinkStaleOut(runIDFile, "run-id-file"); err != nil {
+		return fail(stderr, 1, "%v", err)
+	}
+	if err := writeRunIDFile(runIDFile, runID); err != nil {
+		return fail(stderr, 1, "%v", err)
+	}
 	// The run ID is durable: print it before the script runs so an operator
 	// can resume after a crash without scanning the state directory. It is
 	// progress, not a result, so --quiet drops it.
@@ -547,7 +802,50 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return startAndExecute(invocation{m: m, runDir: runDir, table: table, runLim: lim,
 		stateDir: stateDir, noGlobalCap: cli.NoGlobalCap,
 		script: script, argsJSON: argsJSON, modules: modules, scriptRootDir: scriptRootDir,
-		live: liveOpts{Plain: cli.Plain, Quiet: cli.Quiet}, noRetry: cli.NoRetry}, stdout, stderr)
+		resultOut: resultOut,
+		live:      liveOpts{Plain: cli.Plain, Quiet: cli.Quiet}, noRetry: cli.NoRetry}, stdout, stderr)
+}
+
+// writeRunIDFile persists the run ID at --run-id-file before the workflow
+// starts, atomically so a reader never sees a half-written ID. An empty path
+// writes nothing. The leaf is re-checked so a file swapped in after the
+// upfront resolution can never be replaced.
+func writeRunIDFile(path, runID string) error {
+	if path == "" {
+		return nil
+	}
+	if err := checkRegularLeaf(path, "run-id-file"); err != nil {
+		return err
+	}
+	if err := atomicfile.Write(path, []byte(runID+"\n"), 0o644); err != nil {
+		return fmt.Errorf("writing --run-id-file %s: %w", path, err)
+	}
+	return nil
+}
+
+// writeResultOut mirrors the run's result JSON at --result-out on the exact
+// terminal condition result.json is written (exit 0 or 3). An empty path
+// writes nothing. A write failure is reported and upgrades a 0 exit code to 1
+// but never masks a non-zero one (an exit-3 run stays 3). The leaf is
+// re-checked so a file swapped in after the upfront resolution is refused.
+func writeResultOut(path string, result []byte, stderr io.Writer, code int) int {
+	if path == "" {
+		return code
+	}
+	if err := checkRegularLeaf(path, "result-out"); err != nil {
+		fmt.Fprintf(stderr, "drover: %v\n", err)
+		if code == 0 {
+			return 1
+		}
+		return code
+	}
+	if err := atomicfile.Write(path, result, 0o644); err != nil {
+		fmt.Fprintf(stderr, "drover: writing --result-out %s: %v\n", path, err)
+		if code == 0 {
+			return 1
+		}
+	}
+	return code
 }
 
 // writeSnapshotPack stores the run's snapshot packfile beside its meta.json so
@@ -584,6 +882,13 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}
+	// The result mirror path shape is validated with the other usage errors,
+	// before the run is touched, and a symlink, directory or missing parent
+	// there is refused. Its canonical physical path and the repo boundary are
+	// resolved once the run's repo is known (below).
+	if err := outPathFlag(cli.ResultOut, "result-out"); err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
 	stateDir, err := stateDir()
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
@@ -601,6 +906,14 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, 1, "%v", err)
 	}
+	// The run's repo is known now: resolve the mirror to its canonical
+	// physical path and apply the repo boundary (symlink-free, git-ignored,
+	// never .git), before anything touches the run. Every later check and
+	// write uses this canonical path.
+	resultOut, err := resolveCallerOutPath(context.Background(), cli.ResultOut, "result-out", m.Repo)
+	if err != nil {
+		return fail(stderr, 2, "%v", err)
+	}
 	// The stored deadline is validated before anything else touches the run:
 	// no orphan handling, no meta write, no checkout read. An explicit
 	// --deadline override replaces it for this invocation and persists on the
@@ -610,8 +923,15 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, 1, "%v", err)
 	}
+	// An explicit --deadline is both the new run default (persisted below) and
+	// a floor for this invocation: a call whose script asked for a larger
+	// per-call budget keeps it (max(S, D)), so an override never weakens a
+	// heterogeneous script's tightest-or-widest budget. Without the flag the
+	// floor stays 0 and each call's own deadline= is used as written.
+	deadlineFloor := time.Duration(0)
 	if cli.Deadline != "" {
 		deadline = overrideDeadline
+		deadlineFloor = overrideDeadline
 	}
 	// The stored verify settings are validated with the deadline, before
 	// anything else touches the run. An absent verify_deadline or verify_cap
@@ -793,6 +1113,14 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	// when the script uses compose_tree() -- the engine refuses it at runtime.
 	resumeComposed := m.Version >= metaVersionComposed
 	want := metaVersionFor(maxTokens, maxUSD, len(m.ModuleHashes) > 0, m.Version >= metaVersionDirectRepair && !m.NoDirectRepair, false, resumeHasFallback, resumeFromDirty, resumeComposed)
+	// The per-call deadline= tier is NOT re-scanned on resume: a genuine v9
+	// run already recorded version 9 (which `want > m.Version` preserves), and
+	// re-deriving it from the stored script would upgrade a pre-v9 run (v3-v8)
+	// straight to v9 and silently switch off the older run's own gates
+	// (DisableFallbacks, DisableComposition, the pre-v5 route grammar and the
+	// land_dag v8 checks). A pre-v9 run resumed by this binary keeps its
+	// version and refuses deadline= at call time through the engine's
+	// DisableDeadline gate instead.
 	if routes.HasPinnedEffort(cli.Route) && want < metaVersionRouteEffort {
 		want = metaVersionRouteEffort
 	}
@@ -807,6 +1135,13 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	}
 	m.RouteFlags = flags
 	m.Routes = table.Snapshot()
+	// The caller's --result-out mirror joins the run's ownership first, so if
+	// its cleanup fails the resume exits before touching the canonical
+	// <runDir>/result.json: a previously "ok" run must never lose its own
+	// result to a refused caller path.
+	if err := unlinkStaleOut(resultOut, "result-out"); err != nil {
+		return fail(stderr, 1, "%v", err)
+	}
 	// Unlink any prior result.json (ENOENT ignored) before marking the run
 	// running: a failed or interrupted resume must not leave a stale result.
 	if err := os.Remove(filepath.Join(runDir, "result.json")); err != nil && !os.IsNotExist(err) {
@@ -824,8 +1159,10 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, 1, "writing meta.json: %v", err)
 	}
 	return startAndExecute(invocation{m: m, runDir: runDir, table: table,
-		runLim:   runLimits{deadline: deadline, verifyDeadline: verifyDeadline},
-		stateDir: stateDir, noGlobalCap: cli.NoGlobalCap,
+		runLim:        runLimits{deadline: deadline, verifyDeadline: verifyDeadline},
+		deadlineFloor: deadlineFloor,
+		resultOut:     resultOut,
+		stateDir:      stateDir, noGlobalCap: cli.NoGlobalCap,
 		script: script, argsJSON: argsJSON, modules: modules, noRetry: cli.NoRetry}, stdout, stderr)
 }
 
@@ -979,6 +1316,15 @@ type invocation struct {
 	noGlobalCap   bool
 	live          liveOpts
 	noRetry       bool
+	// resultOut is --result-out: the caller's atomic result mirror, written on
+	// the same terminal condition as <runDir>/result.json. Empty writes
+	// nothing.
+	resultOut string
+	// deadlineFloor is the explicit `drover resume --deadline D` override: it
+	// raises every call's effective deadline to at least D for this invocation
+	// without weakening a call whose script asked for a larger budget. Zero
+	// for every `drover run` and for a resume that passed no flag.
+	deadlineFloor time.Duration
 	pool          *limitsContext // built by startAndExecute, which owns its warning
 }
 
@@ -1034,13 +1380,19 @@ func engineFor(inv invocation) (*herder.Backend, engine.Config) {
 		DisableFallbacks: m.Version < metaVersionFallback,
 		// CallDeadline lets the engine check the remaining-deadline floor
 		// before launching an infra retry; it is the same value the backend
-		// counts its waits from.
-		CallDeadline: runLim.deadline,
+		// counts its waits from. A call with its own deadline= overrides it,
+		// and CallDeadlineFloor (`drover resume --deadline D`) raises both.
+		CallDeadline:      runLim.deadline,
+		CallDeadlineFloor: inv.deadlineFloor,
 		// Composition is v8 semantics: a pre-v8 run refuses compose_tree()
 		// and base= at runtime, so an indirect call can never compose into a
 		// run an older binary would then read.
 		DisableComposition: m.Version < metaVersionComposed,
-		Compose:            composeTree(m),
+		// The per-call deadline= option is v9 semantics: a pre-v9 run refuses
+		// it at runtime, so a resumed legacy run can never accept a deadline=
+		// through an indirect **kwargs call the static gate cannot see.
+		DisableDeadline: m.Version < metaVersionDeadline,
+		Compose:         composeTree(m),
 		EnsureComposed: func(ctx context.Context, rec engine.ComposedTree, packPath string) error {
 			return ensureComposedInRepo(ctx, m.Repo, runDir, rec, packPath)
 		},
@@ -1110,11 +1462,28 @@ func execute(inv invocation, backend *herder.Backend, engCfg engine.Config, stdo
 	sig := make(chan os.Signal, 2)
 	signal.Notify(sig, syscall.SIGINT)
 	defer signal.Stop(sig)
+	// done closes when execute returns, so the watcher goroutine can never
+	// outlive the run: without it, signal.Stop leaves the goroutine blocked on
+	// <-sig forever (a leak per run). The first wait also watches ctx.Done():
+	// the run's own cancel (a workflow error or a finished run) ends the watcher
+	// too. The second wait does NOT watch ctx.Done() — the first SIGINT cancels
+	// ctx itself, and a second signal must still exit 130 at once.
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
-		<-sig
-		cancel() // first SIGINT: a pause; running workers continue
-		<-sig
-		os.Exit(130) // second SIGINT: exit at once
+		select {
+		case <-sig:
+			cancel() // first SIGINT: a pause; running workers continue
+		case <-ctx.Done():
+			return
+		case <-done:
+			return
+		}
+		select {
+		case <-sig:
+			os.Exit(130) // second SIGINT: exit at once
+		case <-done:
+		}
 	}()
 	// finish persists the final status and returns the exit code: a meta write
 	// failure is reported and upgrades 0 to 1 but never masks a non-zero code.
@@ -1179,6 +1548,7 @@ func execute(inv invocation, backend *herder.Backend, engCfg engine.Config, stdo
 	// failed in an earlier invocation (a route change re-dispatches under a
 	// new key) is not retried and does not count.
 	failed, verifyFailed := exitFailures(before, after)
+	code := 0
 	if len(failed) > 0 || len(verifyFailed) > 0 {
 		for _, p := range failed {
 			fmt.Fprintf(stderr, "drover: %s settled failed; drover resume %s retries them\n", p, m.RunID)
@@ -1186,9 +1556,13 @@ func execute(inv invocation, backend *herder.Backend, engCfg engine.Config, stdo
 		for _, p := range verifyFailed {
 			fmt.Fprintf(stderr, "drover: %s settled verify_failed: terminal verification failure; inspect the worktree and run drover status %s (not retried on resume)\n", p, m.RunID)
 		}
-		return finish("ok", 3)
+		code = 3
 	}
-	return finish("ok", 0)
+	// The caller's --result-out mirror is written on exactly this terminal
+	// condition (never on an error, a usage refusal or an interrupt). Its own
+	// write failure upgrades a 0 to 1 and never masks the 3.
+	code = writeResultOut(inv.resultOut, result, stderr, code)
+	return finish("ok", code)
 }
 
 // stampTerminalSummary records the terminal display summary in m before the

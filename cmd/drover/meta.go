@@ -36,7 +36,10 @@ import (
 // (base-pinned implement()/agent() calls re-key, base-pinned reviews run in
 // temporary worktrees and compositions persist in compositions.json), all
 // semantics a pre-v8 drover would silently mis-execute, so it refuses them.
-const metaVersion = 8
+// Version 9 marks a run whose script passes the per-call deadline= option:
+// a pre-v9 binary rejects it as an unknown option, so it must refuse the run
+// at readMeta rather than unlink result.json before rejecting the call.
+const metaVersion = 9
 
 // metaVersionDirectRepair is the version that introduced the one-turn
 // verify-repair lifecycle. Kept independent of metaVersion so a later bump
@@ -75,6 +78,21 @@ const metaVersionFromDirty = 7
 // metaVersion so a later bump never changes which resumed runs may compose.
 const metaVersionComposed = 8
 
+// metaVersionDeadline is the version that introduced the per-call deadline=
+// keyword option on agent() and implement(). A pre-v9 binary rejects the
+// option as unknown at the call, after unlinking result.json and replaying
+// the journal, so a v9 run refuses to resume there at readMeta.
+//
+// The tier is derived at run creation only (ScriptUsesDeadline in `drover
+// run`); a resume never re-derives it, because upgrading a pre-v9 run to v9
+// would switch off that run's own gates (DisableFallbacks, DisableComposition,
+// the pre-v5 route grammar, the land_dag v8 checks). A pre-v9 run resumed
+// under this binary keeps its version and refuses deadline= through the
+// engine's DisableDeadline gate, so an indirect **kwargs call the static scan
+// cannot see still fails closed. Kept independent of metaVersion so a later
+// bump never changes which resumed runs may bound calls per call.
+const metaVersionDeadline = 9
+
 // metaVersionFor returns the version a run writes: 8 when the script uses the
 // composition surface (compose_tree() or base=), 7 for a dirty-base run (its
 // base_commit is a snapshot commit a pre-v7 binary would ignore), 6 when the
@@ -89,6 +107,11 @@ const metaVersionComposed = 8
 // --no-retry passes infraRetry=false and preserves the lower tiers. Resume
 // never passes infraRetry=true: a legacy run never upgrades into the retry
 // lifecycle mid-run.
+//
+// The per-call deadline= tier (v9) is applied at the call site, the same way
+// a persisted @effort route bumps a run to v5: a script without deadline= must
+// keep its exact lower tier, so the bump belongs to the one place that knows
+// whether the script uses the option at all.
 func metaVersionFor(maxTokens int64, maxUSD float64, hasModules, hasDirectRepair, infraRetry, hasFallback, fromDirty, hasComposition bool) int {
 	switch {
 	case hasComposition:

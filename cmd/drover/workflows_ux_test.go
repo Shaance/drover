@@ -33,15 +33,15 @@ func TestResolveWorkflowExplicitPath(t *testing.T) {
 	var stderr bytes.Buffer
 	// ./panel.star does not exist on disk, but panel is a built-in: the
 	// explicit path must fail, not silently load the built-in.
-	if _, _, _, err := resolveWorkflow(repo, "./panel.star", &stderr); err == nil {
+	if _, _, _, err := resolveWorkflow(repo, "./panel.star", false, &stderr); err == nil {
 		t.Errorf("./panel.star: want a filesystem error, got none (silent built-in fallback?)")
 	}
-	if _, _, _, err := resolveWorkflow(repo, "councill.star", &stderr); err == nil {
+	if _, _, _, err := resolveWorkflow(repo, "councill.star", false, &stderr); err == nil {
 		t.Errorf("councill.star: want a filesystem error for the typo, got none")
 	}
 	path := filepath.Join(repo, "custom.star")
 	mustWrite(t, path, []byte("def main():\n    return 1\n"))
-	src, name, label, err := resolveWorkflow(repo, path, &stderr)
+	src, name, label, err := resolveWorkflow(repo, path, false, &stderr)
 	if err != nil {
 		t.Fatalf("explicit path: %v", err)
 	}
@@ -59,7 +59,7 @@ func TestResolveWorkflowBareName(t *testing.T) {
 	var stderr bytes.Buffer
 
 	// Built-in with no overrides.
-	src, name, label, err := resolveWorkflow(repo, "panel", &stderr)
+	src, name, label, err := resolveWorkflow(repo, "panel", false, &stderr)
 	if err != nil {
 		t.Fatalf("builtin panel: %v", err)
 	}
@@ -74,7 +74,7 @@ func TestResolveWorkflowBareName(t *testing.T) {
 	userPath := filepath.Join(xdg, "drover", "workflows", "panel.star")
 	writeDeep(t, userPath, "# user panel\n")
 	stderr.Reset()
-	_, _, label, err = resolveWorkflow(repo, "panel", &stderr)
+	_, _, label, err = resolveWorkflow(repo, "panel", false, &stderr)
 	if err != nil {
 		t.Fatalf("user panel: %v", err)
 	}
@@ -89,7 +89,7 @@ func TestResolveWorkflowBareName(t *testing.T) {
 	repoPath := filepath.Join(repo, ".drover", "workflows", "panel.star")
 	writeDeep(t, repoPath, "# repo panel\n")
 	stderr.Reset()
-	src, _, label, err = resolveWorkflow(repo, "panel", &stderr)
+	src, _, label, err = resolveWorkflow(repo, "panel", false, &stderr)
 	if err != nil {
 		t.Fatalf("repo panel: %v", err)
 	}
@@ -101,12 +101,12 @@ func TestResolveWorkflowBareName(t *testing.T) {
 	}
 
 	// Unknown and malformed bare names are refused; the error lists built-ins.
-	if _, _, _, err := resolveWorkflow(repo, "nope", &stderr); err == nil ||
+	if _, _, _, err := resolveWorkflow(repo, "nope", false, &stderr); err == nil ||
 		!strings.Contains(err.Error(), "council") || !strings.Contains(err.Error(), "wave") {
 		t.Errorf("unknown name err=%v, want it to list the built-ins", err)
 	}
 	for _, bad := range []string{"", "..", `a\b`} {
-		if _, _, _, err := resolveWorkflow(repo, bad, &stderr); err == nil {
+		if _, _, _, err := resolveWorkflow(repo, bad, false, &stderr); err == nil {
 			t.Errorf("bad name %q accepted", bad)
 		}
 	}
@@ -187,7 +187,7 @@ func TestCmdWorkflows(t *testing.T) {
 // argsOf runs buildArgs and decodes the canonical result.
 func argsOf(t *testing.T, vals map[string][]string, stdin string, repo string) map[string]any {
 	t.Helper()
-	raw, err := buildArgs(vals, strings.NewReader(stdin), repo)
+	raw, err := buildArgs(vals, strings.NewReader(stdin), repo, false)
 	if err != nil {
 		t.Fatalf("buildArgs: %v", err)
 	}
@@ -239,10 +239,10 @@ func TestBuildArgsFiles(t *testing.T) {
 	// A non-object top level is refused.
 	arrPath := filepath.Join(repo, "arr.json")
 	mustWrite(t, arrPath, []byte("[1, 2]"))
-	if _, err := buildArgs(map[string][]string{"args": {arrPath}}, strings.NewReader(""), repo); err == nil {
+	if _, err := buildArgs(map[string][]string{"args": {arrPath}}, strings.NewReader(""), repo, false); err == nil {
 		t.Errorf("non-object --args accepted")
 	}
-	if _, err := buildArgs(map[string][]string{"args": {"-"}}, strings.NewReader("[1, 2]"), repo); err == nil {
+	if _, err := buildArgs(map[string][]string{"args": {"-"}}, strings.NewReader("[1, 2]"), repo, false); err == nil {
 		t.Errorf("non-object stdin accepted")
 	}
 }
@@ -277,7 +277,7 @@ func TestBuildArgsFlags(t *testing.T) {
 		{"arg": {"=v"}},
 		{"arg-json": {"a=not json"}},
 	} {
-		if _, err := buildArgs(vals, strings.NewReader(""), repo); err == nil {
+		if _, err := buildArgs(vals, strings.NewReader(""), repo, false); err == nil {
 			t.Errorf("vals %v accepted", vals)
 		}
 	}
@@ -458,7 +458,7 @@ func TestBuildArgsPromptFileFlagCollision(t *testing.T) {
 		{"arg-json": {`prompt_file="both.md"`, `prompt="inline"`}},
 		{"arg-json": {`prompt="inline"`, `prompt_file="both.md"`}},
 	} {
-		if _, err := buildArgs(vals, strings.NewReader(""), repo); err == nil {
+		if _, err := buildArgs(vals, strings.NewReader(""), repo, false); err == nil {
 			t.Errorf("vals %v: prompt_file silently overwrote the explicit prompt", vals)
 		}
 	}
@@ -474,7 +474,7 @@ func TestBuildArgsPromptFilePinsBytes(t *testing.T) {
 	src := filepath.Join(dir, "prompt.md")
 	mustWrite(t, src, []byte("Original.\n"))
 	mustWrite(t, filepath.Join(dir, "p.md"), []byte("Original task.\n"))
-	raw, err := buildArgs(map[string][]string{"args": {argsPath}}, strings.NewReader(""), repo)
+	raw, err := buildArgs(map[string][]string{"args": {argsPath}}, strings.NewReader(""), repo, false)
 	if err != nil {
 		t.Fatalf("buildArgs: %v", err)
 	}
@@ -507,7 +507,7 @@ func TestBuildArgsPromptFileRefusedInDefaultsToml(t *testing.T) {
 			t.Parallel()
 			repo := t.TempDir()
 			writeDeep(t, filepath.Join(repo, ".drover", "defaults.toml"), tc.toml)
-			if _, err := buildArgs(map[string][]string{}, strings.NewReader(""), repo); err == nil ||
+			if _, err := buildArgs(map[string][]string{}, strings.NewReader(""), repo, false); err == nil ||
 				!strings.Contains(err.Error(), tc.want) {
 				t.Errorf("err = %v, want it to contain %q", err, tc.want)
 			}
@@ -545,7 +545,7 @@ func TestBuildArgsPromptFileRefusals(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			argsPath := filepath.Join(dir, "case.json")
 			mustWrite(t, argsPath, []byte(tc.args))
-			_, err := buildArgs(map[string][]string{"args": {argsPath}}, strings.NewReader(""), repo)
+			_, err := buildArgs(map[string][]string{"args": {argsPath}}, strings.NewReader(""), repo, false)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("buildArgs = %v, want an error containing %q", err, tc.want)
 			}
@@ -1050,7 +1050,7 @@ func TestBuildArgsTomlTableArraysRefusedInDefaults(t *testing.T) {
 			t.Parallel()
 			repo := t.TempDir()
 			writeDeep(t, filepath.Join(repo, ".drover", "defaults.toml"), tc.toml)
-			if _, err := buildArgs(map[string][]string{}, strings.NewReader(""), repo); err == nil ||
+			if _, err := buildArgs(map[string][]string{}, strings.NewReader(""), repo, false); err == nil ||
 				!strings.Contains(err.Error(), tc.want) {
 				t.Errorf("err = %v, want it to contain %q", err, tc.want)
 			}
@@ -1096,7 +1096,7 @@ prompt_suffix_file = "suffix.md"
 	} {
 		mustWrite(t, filepath.Join(dir, name), []byte(text))
 	}
-	raw, err := buildArgs(map[string][]string{"args": {argsPath}}, strings.NewReader(""), repo)
+	raw, err := buildArgs(map[string][]string{"args": {argsPath}}, strings.NewReader(""), repo, false)
 	if err != nil {
 		t.Fatalf("buildArgs: %v", err)
 	}
@@ -1165,13 +1165,13 @@ func TestBuildArgsArgPromptFileFlag(t *testing.T) {
 		{"arg": {"prompt=inline", "prompt_file=flag.md"}},
 		{"arg-json": {`prompt="inline"`}, "arg": {"prompt_file=flag.md"}},
 	} {
-		if _, err := buildArgs(vals, strings.NewReader(""), repo); err == nil {
+		if _, err := buildArgs(vals, strings.NewReader(""), repo, false); err == nil {
 			t.Errorf("vals %v: prompt_file silently overwrote an explicit prompt", vals)
 		}
 	}
 	// The pinned flag still lands in args.json as the literal text, not a
 	// reference a later edit of the file could change.
-	raw, err := buildArgs(map[string][]string{"arg": {"prompt_file=flag.md"}}, strings.NewReader(""), repo)
+	raw, err := buildArgs(map[string][]string{"arg": {"prompt_file=flag.md"}}, strings.NewReader(""), repo, false)
 	if err != nil {
 		t.Fatalf("buildArgs: %v", err)
 	}

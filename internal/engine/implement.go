@@ -11,7 +11,7 @@ import (
 var implementOptions = map[string]bool{
 	"model": true, "effort": true, "paths": true, "checks": true,
 	"ignore_globs": true, "label": true, "phase": true, "allow_overlap": true,
-	"allow_fallback": true, "base": true,
+	"allow_fallback": true, "base": true, "deadline": true,
 }
 
 // checkImplementOptionName rejects an implement() option name, with a
@@ -115,14 +115,14 @@ func unpackImplementArgs(args starlark.Tuple, kwargs []starlark.Tuple) (string, 
 			return "", opts, nil, nil, nil, false, fmt.Errorf("implement: %w", err)
 		}
 	}
-	var prompt, model, effort, label, phase, base string
+	var prompt, model, effort, label, phase, base, deadline string
 	var pathsV, checksV, globsV starlark.Value
 	var allowOverlap, allowFallback bool
 	if err := starlark.UnpackArgs("implement", args, kwargs,
 		"prompt", &prompt, "model", &model, "paths", &pathsV, "checks", &checksV,
 		"effort?", &effort, "ignore_globs?", &globsV,
 		"label?", &label, "phase?", &phase, "allow_overlap?", &allowOverlap,
-		"allow_fallback?", &allowFallback, "base?", &base); err != nil {
+		"allow_fallback?", &allowFallback, "base?", &base, "deadline?", &deadline); err != nil {
 		return "", opts, nil, nil, nil, false, err
 	}
 	if prompt == "" {
@@ -147,6 +147,10 @@ func unpackImplementArgs(args starlark.Tuple, kwargs []starlark.Tuple) (string, 
 	}
 	opts.Model, opts.Effort = model, effort
 	opts.Label, opts.Phase = label, phase
+	opts.Deadline, err = parseDeadlineOption(deadline)
+	if err != nil {
+		return "", opts, nil, nil, nil, false, fmt.Errorf("implement: %w", err)
+	}
 	opts.AllowFallback = allowFallback
 	opts.BaseSHA = base
 	return prompt, opts, paths, checks, globs, allowOverlap, nil
@@ -167,6 +171,9 @@ func (h *host) implement(t *starlark.Thread, b *starlark.Builtin, args starlark.
 		return nil, h.r.fail(err)
 	}
 	if err := h.r.composeBase("implement", opts.BaseSHA, baseSet(kwargs, "base")); err != nil {
+		return nil, h.r.fail(err)
+	}
+	if err := h.r.deadlineGate("implement", kwargs); err != nil {
 		return nil, h.r.fail(err)
 	}
 	if opts.Phase == "" {
@@ -197,7 +204,7 @@ func (h *host) implement(t *starlark.Thread, b *starlark.Builtin, args starlark.
 	if err != nil {
 		return nil, h.r.fail(fmt.Errorf("implement: %w", err))
 	}
-	call := DirectCall{Key: key, Path: path, Prompt: prompt, Label: opts.Label, Phase: opts.Phase, Model: opts.Model, RequestedEffort: opts.Effort, Route: route, Direct: spec, AllowFallback: opts.AllowFallback}
+	call := DirectCall{Key: key, Path: path, Prompt: prompt, Label: opts.Label, Phase: opts.Phase, Model: opts.Model, RequestedEffort: opts.Effort, Route: route, Deadline: opts.Deadline, Direct: spec, AllowFallback: opts.AllowFallback}
 	// The enclosing frame's binding carries both the scope and the owner this
 	// call reserves under: the frame's own owner per level (a parallel()
 	// sibling's call key, or a pipeline() item's path that its stage threads

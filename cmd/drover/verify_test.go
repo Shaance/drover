@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,18 +35,22 @@ func TestMetaVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A newer version refuses resume and status before anything else.
-	newer := bytes.Replace(data, []byte(`"version": 1`), []byte(`"version": 9`), 1)
+	// A newer version refuses resume and status before anything else. The
+	// sentinel is metaVersion+1, so it stays "newer than this drover" across
+	// every version bump.
+	newerVersion := metaVersion + 1
+	newer := bytes.Replace(data, []byte(`"version": 1`), []byte(fmt.Sprintf(`"version": %d`, newerVersion)), 1)
 	if bytes.Equal(newer, data) {
 		t.Fatal(`"version": 1 not found in meta.json`)
 	}
 	if err := os.WriteFile(mp, newer, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	wantVersion := fmt.Sprintf("version %d", newerVersion)
 	for _, args := range [][]string{{"resume", e.runs()[0]}, {"status", e.runs()[0]}} {
 		_, stderr, code := e.run(args...)
-		if code != 1 || !strings.Contains(stderr, "version 9") {
-			t.Errorf("%v: exit %d stderr %q, want exit 1 naming version 9", args, code, stderr)
+		if code != 1 || !strings.Contains(stderr, wantVersion) {
+			t.Errorf("%v: exit %d stderr %q, want exit 1 naming %s", args, code, stderr, wantVersion)
 		}
 	}
 	// A v0 meta without the version field stays resumable.

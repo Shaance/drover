@@ -116,10 +116,65 @@ func ScriptUsesComposition(script []byte, modules map[string][]byte) bool {
 	return false
 }
 
+// ScriptUsesDeadline reports whether the root script or any resolved module
+// passes a deadline= keyword argument to a call that could reach agent() or
+// implement(), including through an indirect call's ** splat (the dict can
+// carry the keyword without spelling it). A caller gates the v9
+// per-call-deadline metaVersion on it, so an ordinary script never bumps past
+// its v1-v8 tier. Like ScriptUsesComposition, the callee is checked: a
+// deadline= passed to a user `def` declared in the file, or to a builtin other
+// than agent/implement, never reaches a drover option parser and does NOT
+// stamp v9. A call through a variable, load() or other dynamic binding does,
+// because such a binding can alias agent()/implement(); a pre-v9 binary
+// rejects deadline= as an unknown option, so failing closed there is the
+// intended behavior. The ** splat is counted only on such a non-literal callee
+// (the shape that can alias a flow builtin), so an ordinary `def` helper
+// called with **kwargs keeps the lower tier. A run the static gate still
+// misses refuses deadline= at call time through Config.DisableDeadline.
+func ScriptUsesDeadline(script []byte, modules map[string][]byte) bool {
+	if fileUsesDeadline(script, "script", isPredeclared) {
+		return true
+	}
+	for canonID, src := range modules {
+		if fileUsesDeadline(src, canonID, isModulePredeclared) {
+			return true
+		}
+	}
+	return false
+}
+
+// fileUsesDeadline compiles one file with its resolver surface and walks the
+// resolved AST for a deadline= keyword argument, or a ** splat on a callee
+// that can alias a flow builtin, on a call that can reach a drover builtin.
+func fileUsesDeadline(src []byte, filename string, predeclared func(string) bool) bool {
+	return fileUsesFlowOption(src, filename, predeclared, optionGate{option: "deadline", splat: true})
+}
+
 // fileUsesComposition compiles one file with its resolver surface and walks
 // the resolved AST for a compose_tree() reference or a base= keyword argument
 // on a call that can reach a drover builtin.
 func fileUsesComposition(src []byte, filename string, predeclared func(string) bool) bool {
+	return fileUsesFlowOption(src, filename, predeclared, optionGate{option: "base", builtin: "compose_tree"})
+}
+
+// optionGate is one flow-option version gate: the keyword option it looks for
+// on a call to a builtin-reachable callee, the predeclared builtin name whose
+// bare reference also trips it, and whether a ** splat can carry the option.
+type optionGate struct {
+	option  string
+	builtin string
+	splat   bool
+}
+
+// fileUsesFlowOption is the one AST walk shared by the flow-option gates: it
+// compiles one file with its resolver surface, records the file's own `def`
+// names, and reports whether the file trips the gate — a reference to the
+// gate's predeclared builtin, or a call that could reach agent()/implement()
+// passing the gate's option. A ** splat counts only for a gate that sets it,
+// and only on a non-literal callee (an alias or dynamic binding that can carry
+// the option invisibly); a literal agent(**...) call is rejected by the static
+// checks anyway, so its version tier does not matter.
+func fileUsesFlowOption(src []byte, filename string, predeclared func(string) bool, gate optionGate) bool {
 	file, _, err := starlark.SourceProgramOptions(&syntax.FileOptions{}, filename, src, predeclared)
 	if err != nil {
 		return false
@@ -135,39 +190,103 @@ func fileUsesComposition(src []byte, filename string, predeclared func(string) b
 	syntax.Walk(file, func(n syntax.Node) bool {
 		switch n := n.(type) {
 		case *syntax.Ident:
-			if n.Name == "compose_tree" && predeclaredBinding(n) {
+			if gate.builtin != "" && n.Name == gate.builtin && predeclaredBinding(n) {
 				found = true
+				return false
 			}
 		case *syntax.CallExpr:
-			if !callAcceptsBaseOption(n.Fn, defs) {
+			if !callAcceptsFlowOption(n.Fn, defs) {
 				return true
 			}
-			for _, a := range n.Args {
-				if b, ok := a.(*syntax.BinaryExpr); ok && b.Op == syntax.EQ {
-					if id, ok := b.X.(*syntax.Ident); ok && id.Name == "base" {
-						found = true
-					}
-				}
+			if callUsesFlowOption(n, gate.option, gate.splat && !isLiteralFlowBuiltin(n.Fn)) {
+				found = true
+				return false
 			}
 		}
-		return !found
+		return true
 	})
 	return found
 }
 
-// callAcceptsBaseOption reports whether a base= keyword argument on a call to
-// fn can reach a drover builtin that accepts it. A non-Ident callee (a call
-// result, an index, an attribute) is dynamic, so the callee is unknown and
-// counted. A plain name is excluded only when it is a user `def` declared in
-// this file — the resolver points every reference at the def's own name
+// callUsesFlowOption reports whether one call passes option as a keyword
+// argument, or (when countSplat is set) splats a ** expression that can carry
+// it. A literal splatted dict is inspected for the key, so a ** splat that
+// names some other option (allow_fallback) never stamps the version; an opaque
+// splat (a variable, a call) can carry the key invisibly and counts.
+func callUsesFlowOption(call *syntax.CallExpr, option string, countSplat bool) bool {
+	for _, a := range call.Args {
+		switch a := a.(type) {
+		case *syntax.BinaryExpr:
+			if a.Op != syntax.EQ {
+				continue
+			}
+			if id, ok := a.X.(*syntax.Ident); ok && id.Name == option {
+				return true
+			}
+		case *syntax.UnaryExpr:
+			if countSplat && a.Op == syntax.STARSTAR && splatCarriesOption(a.X, option) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// splatCarriesOption reports whether the ** expression x can carry option as a
+// key: a literal dict with literal keys is checked for that key, while any
+// other expression, a non-entry item, or a computed (non-literal) key can name
+// the option invisibly and counts.
+func splatCarriesOption(x syntax.Expr, option string) bool {
+	dict, ok := unparen(x).(*syntax.DictExpr)
+	if !ok {
+		return true // opaque: the dict's keys are unknown
+	}
+	for _, item := range dict.List {
+		entry, ok := item.(*syntax.DictEntry)
+		if !ok {
+			return true
+		}
+		if _, lit := entry.Key.(*syntax.Literal); !lit {
+			return true // computed key: could name the option
+		}
+		if k, isStr := stringLiteral(entry.Key); isStr && k == option {
+			return true
+		}
+	}
+	return false
+}
+
+// isLiteralFlowBuiltin reports whether a call's callee is the predeclared
+// agent or implement builtin itself, rather than a binding that could alias
+// one. A literal call's option list is checked statically, so a ** splat on
+// it is a static error and needs no version stamp.
+func isLiteralFlowBuiltin(fn syntax.Expr) bool {
+	ident, ok := unparen(fn).(*syntax.Ident)
+	if !ok {
+		return false
+	}
+	if ident.Name != "agent" && ident.Name != "implement" {
+		return false
+	}
+	b, ok := ident.Binding.(*resolve.Binding)
+	return ok && b.Scope == resolve.Predeclared
+}
+
+// callAcceptsFlowOption reports whether an option keyword argument (base= for
+// the v8 composition gate, deadline= for the v9 per-call-deadline gate) on a
+// call to fn can reach a drover builtin that accepts it. A non-Ident callee (a
+// call result, an index, an attribute) is dynamic, so the callee is unknown
+// and counted. A plain name is excluded only when it is a user `def` declared
+// in this file — the resolver points every reference at the def's own name
 // ident — or a builtin other than agent/implement, whose option parser never
-// accepts base=. Every other binding (a local, parameter, load() or module
-// global that could still be an alias of agent/implement, `f = agent;
+// accepts these options. Every other binding (a local, parameter, load() or
+// module global that could still be an alias of agent/implement, `f = agent;
 // f(..., base="")`) is counted: an alias would otherwise stamp a legacy
-// metaVersion for a script a pre-v8 binary rejects at its first base=
-// keyword. An explicit base= on a pre-v8 run also fails closed at call time
-// (composeBase), so a dynamic call the classifier misses still refuses.
-func callAcceptsBaseOption(fn syntax.Expr, defs map[*syntax.Ident]bool) bool {
+// metaVersion for a script a pre-v8/v9 binary rejects at its first option
+// keyword. An explicit option on a pre-v8/v9 run also fails closed at call
+// time (composeBase, deadlineGate), so a dynamic call the classifier misses
+// still refuses.
+func callAcceptsFlowOption(fn syntax.Expr, defs map[*syntax.Ident]bool) bool {
 	ident, ok := unparen(fn).(*syntax.Ident)
 	if !ok {
 		return true
@@ -358,7 +477,29 @@ func checkLiteralCall(cfg Config, what string, call *syntax.CallExpr, checkName 
 			return fmt.Errorf("%s: %s: %w", call.Lparen, what, err)
 		}
 	}
+	if err := checkLiteralDeadline(what, call, kwargs); err != nil {
+		return err
+	}
 	return checkLiteralModel(cfg, what, call, kwargs)
+}
+
+// checkLiteralDeadline validates a literal string deadline= option through the
+// same parser the call-time check uses, so `drover run --check` catches a
+// malformed or non-positive literal deadline upfront. A dynamic expression is
+// left to call time.
+func checkLiteralDeadline(what string, call *syntax.CallExpr, kwargs map[string]syntax.Expr) error {
+	expr, ok := kwargs["deadline"]
+	if !ok {
+		return nil
+	}
+	raw, lit := stringLiteral(expr)
+	if !lit {
+		return nil // dynamic deadline: resolved at call time
+	}
+	if _, err := parseDeadlineOption(raw); err != nil {
+		return fmt.Errorf("%s: %s: %w", call.Lparen, what, err)
+	}
+	return nil
 }
 
 // stringLiteral unwraps parentheses and returns the value of a string literal.
