@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -172,6 +174,431 @@ func appendSyntheticCall(t *testing.T, e *cliEnv, runDir, label, path, key, runR
 	return wt
 }
 
+// synthPacketSpec is one implemented packet the integrated-ship fixture
+// fabricates: the label and call-tree path its implement() call journals under,
+// the phase it ran in, the single file it changes and the paths it was
+// authorized to touch.
+type synthPacketSpec struct {
+	label, path, phase, file, content string
+	paths                             []string
+}
+
+// synthCall is one fabricated settled direct implement() call: the identity its
+// journal pair was written under, the real worktree and snapshot commit its
+// content lives in, and the content binding its verify receipt carries.
+type synthCall struct {
+	label, path, key, runRef, worktree, snap string
+	base                                     string
+	files, checks                            []string
+	tree                                     string
+}
+
+// source is the compose_tree() source the engine's compose replay projects from
+// this call: the journal-derived identity and content binding a composition
+// sidecar record names, with its checks and changed files in the sorted shape
+// compose_tree() records them.
+func (c synthCall) source() engine.ComposeSource {
+	files := slices.Clone(c.files)
+	slices.Sort(files)
+	return engine.ComposeSource{
+		CallPath: c.path, CallKey: c.key, Attempt: 1, HerderRunID: c.runRef,
+		BaseSHA: c.base, Worktree: c.worktree, TreeOID: c.tree,
+		ChangedFiles: files, Checks: sortedChecks(c.checks),
+	}
+}
+
+// synthDispatch and synthSettle are the journal lines the fixture writes, in
+// the exact on-disk shape engine.ReadState decodes back: every field the
+// landing cross-checks a composition source against comes from here.
+type synthDispatch struct {
+	Type    string                 `json:"type"`
+	Time    string                 `json:"time"`
+	Key     string                 `json:"key"`
+	Path    string                 `json:"path"`
+	Attempt int                    `json:"attempt"`
+	Label   string                 `json:"label"`
+	Phase   string                 `json:"phase,omitempty"`
+	Kind    engine.CallKind        `json:"kind,omitempty"`
+	Direct  *engine.DirectSpecJSON `json:"direct,omitempty"`
+	BaseSHA string                 `json:"base_sha,omitempty"`
+}
+
+type synthSettle struct {
+	Type     string                `json:"type"`
+	Time     string                `json:"time"`
+	Key      string                `json:"key"`
+	Path     string                `json:"path"`
+	Attempt  int                   `json:"attempt"`
+	Status   engine.Status         `json:"status"`
+	RunRef   string                `json:"run_ref"`
+	Value    json.RawMessage       `json:"value"`
+	Report   string                `json:"report"`
+	Error    string                `json:"error"`
+	Worktree string                `json:"worktree,omitempty"`
+	Verify   *engine.VerifyReceipt `json:"verify,omitempty"`
+}
+
+// synthShipRun is one fabricated integrated ship.star run under construction:
+// the run directory it is written into, the checkout it was cut from and the
+// artifacts it has accumulated so far.
+type synthShipRun struct {
+	t       *testing.T
+	e       *cliEnv
+	runDir  string
+	pinHead string
+	seq     int
+	runs    int
+	journal []string
+	records []engine.ComposedTree
+}
+
+// stamp returns the next deterministic journal timestamp, so the fixture's
+// dispatch and settle lines order the way a live run's do.
+func (s *synthShipRun) stamp() string {
+	s.seq++
+	return fmt.Sprintf("2026-01-01T00:%02d:%02d.000000000Z", s.seq/60, s.seq%60)
+}
+
+// nextRunRef allocates the next herder run ID, in the shape herder mints.
+func (s *synthShipRun) nextRunRef() string {
+	s.runs++
+	return fmt.Sprintf("stub-%04d", s.runs)
+}
+
+// appendLines marshals the given journal lines onto the run's journal.
+func (s *synthShipRun) appendLines(lines ...any) {
+	s.t.Helper()
+	for _, ln := range lines {
+		data, err := json.Marshal(ln)
+		if err != nil {
+			s.t.Fatal(err)
+		}
+		s.journal = append(s.journal, string(data))
+	}
+}
+
+// writeHerderRun writes the herder state record a direct dispatch leaves: the
+// managed worktree, the source repo it was cut from and its baseline commit,
+// plus the terminal run state a post-run reverify and clean read.
+func (s *synthShipRun) writeHerderRun(c synthCall, paths []string) {
+	s.t.Helper()
+	record := map[string]any{
+		"id": c.runRef, "name": c.label, "repo": c.worktree, "executor": "vibe", "model": "v1",
+		"request_id": "", "attempt": 1, "request_attempts": map[string]int{},
+		"mode": "direct", "source_repo": s.e.repo, "worktree_managed": true,
+		"baseline_commit": c.base, "authorized_paths": paths,
+	}
+	data, err := json.Marshal(record)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	dir := filepath.Join(s.e.herderDir, "runs", c.runRef)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		s.t.Fatal(err)
+	}
+	mustWrite(s.t, filepath.Join(dir, "meta.json"), data)
+	mustWrite(s.t, filepath.Join(dir, "state"), []byte("finished"))
+}
+
+// direct writes one settled direct implement() call: a real linked worktree of
+// the checkout cut from base holding the packet's content in one file, a
+// snapshot of it so the receipt is content-bound, the journal's dispatch/settle
+// pair and the herder state record the run it produced leaves behind.
+func (s *synthShipRun) direct(spec synthPacketSpec, base string) synthCall {
+	s.t.Helper()
+	runRef := s.nextRunRef()
+	wt := filepath.Join(s.e.herderDir, "worktrees", runRef)
+	if err := os.MkdirAll(filepath.Dir(wt), 0o755); err != nil {
+		s.t.Fatal(err)
+	}
+	git(s.t, s.e.repo, "worktree", "add", "--detach", wt, base)
+	target := filepath.Join(wt, filepath.FromSlash(spec.file))
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		s.t.Fatal(err)
+	}
+	writeFile(s.t, target, spec.content)
+	files, err := checkout.LandChangedFiles(context.Background(), wt, base)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	tree, snap, err := checkout.Snapshot(context.Background(), checkout.LandPacket{
+		ID: spec.label, Worktree: wt, BaseSHA: base, ChangedFiles: files})
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	c := synthCall{label: spec.label, path: spec.path, key: synthCallKey(spec), runRef: runRef,
+		worktree: wt, snap: snap, tree: tree, base: base, files: files, checks: []string{"true"}}
+	s.writeHerderRun(c, spec.paths)
+	s.appendLines(
+		synthDispatch{Type: "dispatch", Time: s.stamp(), Key: c.key, Path: spec.path, Attempt: 1,
+			Label: spec.label, Phase: spec.phase, Kind: engine.CallKindDirect,
+			Direct: &engine.DirectSpecJSON{BaseSHA: base, Paths: spec.paths, Checks: c.checks}},
+		synthSettle{Type: "settle", Time: s.stamp(), Key: c.key, Path: spec.path, Attempt: 1,
+			Status: engine.StatusOK, RunRef: runRef, Worktree: wt,
+			Verify: synthReceipt(tree, files, c.checks)},
+	)
+	return c
+}
+
+// synthCallKey is the sha256-hex call key one fixture packet journals under:
+// ComposeKey hashes it, and the landing's journal cross-check compares it
+// against the source's, so it has to be a distinct stable digest per call.
+func synthCallKey(spec synthPacketSpec) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(spec.phase+"/"+spec.path)))
+}
+
+// synthReceipt is the passing verify receipt a settled direct call carries: the
+// checks the fixture ran, the changed files the worktree holds and the TreeOID
+// binding that content.
+func synthReceipt(tree string, files, checks []string) *engine.VerifyReceipt {
+	zero := 0
+	rows := make([]engine.CheckResult, 0, len(checks))
+	for _, c := range checks {
+		rows = append(rows, engine.CheckResult{Cmd: c, ExitCode: &zero, Passed: true})
+	}
+	return &engine.VerifyReceipt{Verdict: "pass", ScopeOK: true, Checks: rows,
+		ChangedFiles: files, TreeOID: tree}
+}
+
+// agent writes one settled read-only review() call at a base-pinned worktree:
+// the journal pair an integrated ship review and recheck leave. The landing
+// reads no receipt from a review call, so the pair carries only the identity,
+// phase and base every ship journal records.
+func (s *synthShipRun) agent(label, phase, base string) {
+	s.t.Helper()
+	path := "main/" + phase + "/" + label
+	key := fmt.Sprintf("%x", sha256.Sum256([]byte(path+"/"+label)))
+	s.appendLines(
+		synthDispatch{Type: "dispatch", Time: s.stamp(), Key: key, Path: path, Attempt: 1,
+			Label: label, Phase: phase, BaseSHA: base},
+		synthSettle{Type: "settle", Time: s.stamp(), Key: key, Path: path, Attempt: 1,
+			Status: engine.StatusOK, RunRef: "stub-review-" + label},
+	)
+}
+
+// compose writes one compose_tree() result: the sources composed onto base
+// inside the object database, committed once deterministically with base as its
+// only parent, packed from the pinned HEAD so `git gc --prune=now` cannot take
+// the unreferenced composed commit, and recorded in the run's sidecar. The
+// composition is the one the composer would have produced — same snapshots,
+// same merge base, same commit message and key — so a landing's re-derivation
+// checks it exactly as it checks a live run's.
+func (s *synthShipRun) compose(path, base string, srcs []synthCall) engine.ComposedTree {
+	s.t.Helper()
+	ctx := context.Background()
+	sources := make([]engine.ComposeSource, 0, len(srcs))
+	cur := base
+	for _, src := range srcs {
+		sources = append(sources, src.source())
+		merged, err := checkout.MergeOnto(ctx, s.e.repo, src.base, cur, src.snap)
+		if err != nil {
+			s.t.Fatalf("compose %s: merging %s onto %s: %v", path, src.label, shortSHA(cur), err)
+		}
+		cur = merged
+	}
+	key := engine.ComposeKey(path, base, sources)
+	commit, err := checkout.CommitTreeDeterministic(ctx, s.e.repo, cur, []string{base},
+		engine.ComposedCommitMessage(path, key))
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	pack, err := checkout.PackCommitRange(ctx, s.e.repo, s.pinHead, commit)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	packPath, err := engine.ComposedPackPath(s.runDir, key)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(packPath), 0o700); err != nil {
+		s.t.Fatal(err)
+	}
+	mustWrite(s.t, packPath, pack)
+	rec := engine.ComposedTree{Key: key, Path: path, BaseSHA: base, CommitOID: commit, TreeOID: cur, Sources: sources}
+	s.records = append(s.records, rec)
+	return rec
+}
+
+// synthRunReceipt is the one field of a ship result's initial/final receipt the
+// landing resolves a packet's verdict by: the herder run that produced it.
+type synthRunReceipt struct {
+	RunID string `json:"run_id"`
+}
+
+// synthResultPacket is one packet a finished integrated run's result.json
+// records: its verdict, whether a fix round replaced its initial receipt and the
+// run IDs the landing matches against the journal.
+type synthResultPacket struct {
+	ID             string          `json:"id"`
+	Status         string          `json:"status"`
+	Fixed          bool            `json:"fixed"`
+	BlockReason    *string         `json:"block_reason"`
+	InitialReceipt synthRunReceipt `json:"initial_receipt"`
+	FinalReceipt   synthRunReceipt `json:"final_receipt"`
+}
+
+// synthComposition is the composed tree an integrated result.json names as the
+// tree the batch landed on.
+type synthComposition struct {
+	Commit  string   `json:"commit"`
+	Tree    string   `json:"tree"`
+	Base    string   `json:"base"`
+	Sources []string `json:"sources"`
+}
+
+// synthShipResult is the integrated ship.star output result.json: the packets'
+// verdicts plus the ready and blocked lists and the composed tree.
+type synthShipResult struct {
+	Packets     []synthResultPacket `json:"packets"`
+	Ready       []string            `json:"ready"`
+	Blocked     []string            `json:"blocked"`
+	ReviewScope string              `json:"review_scope"`
+	Composition synthComposition    `json:"composition"`
+}
+
+// syntheticIntegratedShipRun builds the run directory a finished integrated
+// ship.star run leaves behind — meta.json, journal.jsonl, compositions.json
+// with its packs, result.json, args.json and the herder state run records —
+// over real git worktrees, snapshots and deterministic composed commits in
+// e.repo, without spawning a drover or herder process. It exists so the landing
+// rules below exercise the REAL `drover land` against the same on-disk state a
+// live ship run leaves; TestLandIntegratedShipEndToEnd and
+// TestLandMultiFixSameComposedBase keep driving the real ship.star run, which is
+// where the workflow's own execution belongs.
+//
+// findingPacket is the packet the integrated review's blocking finding is
+// attributed to: "*" is a cross-packet finding and targets both composed
+// packets, any packet id targets that one, and "" is a clean review that raises
+// nothing so no fix round runs and the initial receipts stay final. Each targeted
+// packet gets a fix round cut from the composed commit, and the passing fixes are
+// recomposed into one tree — the recomposition the landing reads as the batch's
+// composed base.
+//
+// Nothing here fakes a check the landing makes: each receipt's TreeOID is a
+// snapshot of the packet's real worktree, each composition record's key
+// reproduces through ComposeKey, each composed commit is the deterministic
+// commit engine.ComposedCommitMessage names for its tree, base and sources, and
+// each pack restores that commit after `git gc --prune=now`.
+func syntheticIntegratedShipRun(t *testing.T, e *cliEnv, findingPacket string) (runID, runDir string) {
+	t.Helper()
+	runID = "20260101-000000-a2a2"
+	runDir = runDirPath(e.stateDir, runID)
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pin, err := checkout.Read(context.Background(), e.repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &synthShipRun{t: t, e: e, runDir: runDir, pinHead: pin.Head}
+
+	impl := map[string]synthCall{
+		"p1": s.direct(synthPacketSpec{label: "p1", path: "main/parallel0[0]/implement0", phase: "implement",
+			file: "a/one.txt", content: "a\n", paths: []string{"a"}}, pin.Head),
+		"p2": s.direct(synthPacketSpec{label: "p2", path: "main/parallel0[1]/implement0", phase: "implement",
+			file: "b/two.txt", content: "b\n", paths: []string{"b"}}, pin.Head),
+	}
+	composed := s.compose("main/compose0", pin.Head, []synthCall{impl["p1"], impl["p2"]})
+	s.agent("review-integrated-ra", "review", composed.CommitOID)
+	s.agent("review-integrated-rb", "review", composed.CommitOID)
+
+	fixSpecs := map[string]synthPacketSpec{
+		"p1": {label: "fix-p1", path: "main/parallel2[0]/implement0", phase: "fix",
+			file: "a/one.txt", content: "a-fixed\n", paths: []string{"a"}},
+		"p2": {label: "fix-p2", path: "main/parallel2[1]/implement0", phase: "fix",
+			file: "b/two.txt", content: "b-fixed\n", paths: []string{"b"}},
+	}
+	// findingPacket "" is the clean integrated review: no finding was raised, so
+	// no fix round runs and both initial receipts stay the verdict's final ones.
+	var targets []string
+	switch findingPacket {
+	case "":
+	case "*":
+		targets = []string{"p1", "p2"}
+	default:
+		targets = []string{findingPacket}
+	}
+	fixed := map[string]synthCall{}
+	var fixes []synthCall
+	for _, tgt := range targets {
+		spec, ok := fixSpecs[tgt]
+		if !ok {
+			t.Fatalf("synthetic integrated ship run: no fix round for finding attribution %q", tgt)
+		}
+		fix := s.direct(spec, composed.CommitOID)
+		fixed[tgt] = fix
+		fixes = append(fixes, fix)
+	}
+	final := composed
+	if len(fixes) > 0 {
+		final = s.compose("main/compose1", composed.CommitOID, fixes)
+		s.agent("recheck-integrated-ra", "recheck", final.CommitOID)
+		s.agent("recheck-integrated-rb", "recheck", final.CommitOID)
+	}
+	writeSyntheticShipRun(t, s, pin, impl, fixed, final)
+	return runID, runDir
+}
+
+// writeSyntheticShipRun writes the remaining artifacts of a fabricated
+// integrated ship run: the journal, the composition sidecar, meta.json,
+// args.json and the authoritative result.json the landing reads its verdicts
+// from.
+func writeSyntheticShipRun(t *testing.T, s *synthShipRun, pin checkout.Pin,
+	impl, fixed map[string]synthCall, final engine.ComposedTree) {
+	t.Helper()
+	res := synthShipResult{Ready: []string{"p1", "p2"}, Blocked: []string{}, ReviewScope: "integrated",
+		Composition: synthComposition{Commit: final.CommitOID, Tree: final.TreeOID, Base: final.BaseSHA}}
+	for _, src := range final.Sources {
+		res.Composition.Sources = append(res.Composition.Sources, src.HerderRunID)
+	}
+	for _, id := range []string{"p1", "p2"} {
+		pkt := synthResultPacket{ID: id, Status: "ready",
+			InitialReceipt: synthRunReceipt{RunID: impl[id].runRef},
+			FinalReceipt:   synthRunReceipt{RunID: impl[id].runRef}}
+		if fix, ok := fixed[id]; ok {
+			pkt.Fixed, pkt.FinalReceipt.RunID = true, fix.runRef
+		}
+		res.Packets = append(res.Packets, pkt)
+	}
+	args := map[string]any{
+		"packets": []map[string]any{
+			{"id": "p1", "prompt": "A.", "model": "pm", "paths": []string{"a"}, "checks": []string{"true"}},
+			{"id": "p2", "prompt": "B.", "model": "qm", "paths": []string{"b"}, "checks": []string{"true"}},
+		},
+		"review": map[string]any{"scope": "integrated", "contract": "Focus on correctness.",
+			"members": []map[string]any{{"model": "ra"}, {"model": "rb"}}},
+	}
+	for name, v := range map[string]any{"result.json": res, "args.json": args} {
+		data, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, filepath.Join(s.runDir, name), data)
+	}
+	recs, err := json.MarshalIndent(s.records, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(s.runDir, "compositions.json"), append(recs, '\n'))
+	mustWrite(t, filepath.Join(s.runDir, "journal.jsonl"), []byte(strings.Join(s.journal, "\n")+"\n"))
+	writeSyntheticShipMeta(t, s, pin)
+}
+
+// writeSyntheticShipMeta writes the finished run's meta.json: a v8 run pinned at
+// the checkout it was cut from, whose recorded script is ship.star and whose
+// status is the terminal "ok" a landing reads its verdicts under.
+func writeSyntheticShipMeta(t *testing.T, s *synthShipRun, pin checkout.Pin) {
+	t.Helper()
+	m := &meta{Version: metaVersionComposed, RunID: filepath.Base(s.runDir), Repo: s.e.repo, Pin: pin,
+		ScriptName: "ship.star", HerderBin: s.e.stubBin, HerderStateDir: s.e.herderDir,
+		MaxCalls: 200, Cap: 8, Deadline: "1h0m0s", VerifyCap: 1, VerifyDeadline: "10m0s",
+		Started: "2026-01-01T00:00:00Z", Status: "ok", Finished: "2026-01-01T00:01:00Z",
+		Title: "ship: p1, p2"}
+	if err := writeMeta(s.runDir, m); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestLandIntegratedShipEndToEnd (PR D2b-2): an integrated ship run with one
 // fix round lands WHOLE — the composed tree's every packet change, the fix
 // applied on top — re-runs the union of every packet's checks in combinedVerify,
@@ -274,7 +701,7 @@ func TestLandComposedBaseDrift(t *testing.T) {
 	t.Run("3-way merge onto an advanced target from the root base", func(t *testing.T) {
 		t.Parallel()
 		e := newCLIEnv(t, herdertest.Scenario{})
-		runID, _ := integratedShipRun(t, e, "fix-p2", "p2", false)
+		runID, _ := syntheticIntegratedShipRun(t, e, "p2")
 		root := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
 		// Advance the target with a DISJOINT file, so the landing is a real
 		// 3-way merge from the root base: a merge base of the composed commit
@@ -320,7 +747,7 @@ func TestLandComposedBaseDrift(t *testing.T) {
 	t.Run("--create-branch seeds at the root base", func(t *testing.T) {
 		t.Parallel()
 		e := newCLIEnv(t, herdertest.Scenario{})
-		runID, runDir := integratedShipRun(t, e, "fix-p2", "p2", false)
+		runID, runDir := syntheticIntegratedShipRun(t, e, "p2")
 		root := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
 		recs, err := engine.ReadCompositions(runDir)
 		if err != nil || len(recs) == 0 {
@@ -470,7 +897,7 @@ func TestLandComposedBaseAfterGC(t *testing.T) {
 	t.Parallel()
 
 	e := newCLIEnv(t, herdertest.Scenario{})
-	runID, runDir := integratedShipRun(t, e, "fix-p2", "p2", false)
+	runID, runDir := syntheticIntegratedShipRun(t, e, "p2")
 	recs, err := engine.ReadCompositions(runDir)
 	if err != nil || len(recs) == 0 {
 		t.Fatalf("ReadCompositions = %v (err %v)", recs, err)
@@ -594,7 +1021,7 @@ func TestLandComposedBaseTamperedSidecarFailsClosed(t *testing.T) {
 	t.Run("dropped check from a source", func(t *testing.T) {
 		t.Parallel()
 		e := newCLIEnv(t, herdertest.Scenario{})
-		runID, runDir := integratedShipRun(t, e, "fix-p2", "p2", false)
+		runID, runDir := syntheticIntegratedShipRun(t, e, "p2")
 		// Drop a check from a source's list while keeping its key: the key still
 		// reproduces (it hashes call_key, attempt and tree_oid only), so only
 		// the journal cross-check can catch the missing check — which is
@@ -613,7 +1040,7 @@ func TestLandComposedBaseTamperedSidecarFailsClosed(t *testing.T) {
 	t.Run("key no longer reproduces", func(t *testing.T) {
 		t.Parallel()
 		e := newCLIEnv(t, herdertest.Scenario{})
-		runID, runDir := integratedShipRun(t, e, "fix-p2", "p2", false)
+		runID, runDir := syntheticIntegratedShipRun(t, e, "p2")
 		// Swap a source's call KEY, which is what the composition key hashes: the
 		// record's own key no longer reproduces from its own fields, so the
 		// self-identity check refuses it before any journal lookup.
@@ -627,7 +1054,7 @@ func TestLandComposedBaseTamperedSidecarFailsClosed(t *testing.T) {
 	t.Run("source names an unknown herder run", func(t *testing.T) {
 		t.Parallel()
 		e := newCLIEnv(t, herdertest.Scenario{})
-		runID, runDir := integratedShipRun(t, e, "fix-p2", "p2", false)
+		runID, runDir := syntheticIntegratedShipRun(t, e, "p2")
 		rewriteSidecar(t, runDir, func(recs []engine.ComposedTree) []engine.ComposedTree {
 			recs[0].Sources[0].HerderRunID = "someone-elses-run"
 			return recs
@@ -638,7 +1065,7 @@ func TestLandComposedBaseTamperedSidecarFailsClosed(t *testing.T) {
 	t.Run("substituted tree", func(t *testing.T) {
 		t.Parallel()
 		e := newCLIEnv(t, herdertest.Scenario{})
-		runID, runDir := integratedShipRun(t, e, "fix-p2", "p2", false)
+		runID, runDir := syntheticIntegratedShipRun(t, e, "p2")
 		// Keep every field the composition key hashes but swap the record's tree
 		// for the repository's HEAD tree: the commit no longer reproduces from
 		// the record's tree, parent and message, so the deterministic-identity
@@ -654,7 +1081,7 @@ func TestLandComposedBaseTamperedSidecarFailsClosed(t *testing.T) {
 	t.Run("substituted commit", func(t *testing.T) {
 		t.Parallel()
 		e := newCLIEnv(t, herdertest.Scenario{})
-		runID, runDir := integratedShipRun(t, e, "fix-p2", "p2", false)
+		runID, runDir := syntheticIntegratedShipRun(t, e, "p2")
 		// Point the composed commit the packet was cut from at an unrelated
 		// commit: the record naming the real base is gone, and a v8+ packet base
 		// that no record names can only be a composed commit, so the landing
@@ -673,7 +1100,7 @@ func TestLandComposedBaseTamperedSidecarFailsClosed(t *testing.T) {
 	t.Run("corrupt sidecar", func(t *testing.T) {
 		t.Parallel()
 		e := newCLIEnv(t, herdertest.Scenario{})
-		runID, runDir := integratedShipRun(t, e, "fix-p2", "p2", false)
+		runID, runDir := syntheticIntegratedShipRun(t, e, "p2")
 		mustWrite(t, filepath.Join(runDir, "compositions.json"), []byte("{not json"))
 		refuse(t, e, runID, "compositions.json")
 	})
@@ -687,7 +1114,7 @@ func TestLandExplicitComposedDuplicateCoverageRefuses(t *testing.T) {
 	t.Parallel()
 
 	e := newCLIEnv(t, herdertest.Scenario{})
-	runID, _ := integratedShipRun(t, e, "fix-p2", "p2", false)
+	runID, _ := syntheticIntegratedShipRun(t, e, "p2")
 	_, stderr, code := e.run("land", runID, "--packet", "p1", "--packet", "fix-p2")
 	if code == 0 {
 		t.Fatal("land accepted a duplicated composed coverage")
@@ -705,7 +1132,7 @@ func TestLandBlockedIntegratedShipRefusesAutoLand(t *testing.T) {
 	t.Parallel()
 
 	e := newCLIEnv(t, herdertest.Scenario{})
-	runID, runDir := integratedShipRun(t, e, "fix-p2", "p2", false)
+	runID, runDir := syntheticIntegratedShipRun(t, e, "p2")
 	// Rewrite the authoritative result.json so p2 is blocked while p1 is ready.
 	result := filepath.Join(runDir, "result.json")
 	data := mustRead(t, result)
@@ -910,7 +1337,7 @@ func TestLandIntegratedShipWithoutVerdictFailsClosed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			e := newCLIEnv(t, herdertest.Scenario{})
-			runID, runDir := integratedShipRun(t, e, "fix-p2", "p2", false)
+			runID, runDir := syntheticIntegratedShipRun(t, e, "p2")
 			tc.spoil(t, runDir)
 			head := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
 			_, stderr, code := e.run("land", runID, "--commit")
@@ -1140,34 +1567,6 @@ func TestLandIntegratedScopeWithoutCompositionRefusesAutoLand(t *testing.T) {
 	}
 }
 
-// integratedCleanShipRun drives a real ship.star run with review.scope
-// "integrated" whose two packets both clear a clean integrated review: no fix
-// round runs, so both initial receipts stay the verdict's ready final receipts
-// and both packets are auto-select candidates.
-func integratedCleanShipRun(t *testing.T, e *cliEnv) (runID, runDir string) {
-	t.Helper()
-	changedA, changedB := []string{"a/one.txt"}, []string{"b/two.txt"}
-	sc := herdertest.Scenario{Rules: []herdertest.Rule{
-		{Cmd: "dispatch", Match: map[string]string{"executor": "vibe"}, Limit: 1,
-			CreateRun: true, SetState: "finished", ChangedFiles: &changedA,
-			WorktreeEdits: []herdertest.FileEdit{{Path: "a/one.txt", Content: "a\n"}}},
-		{Cmd: "dispatch", Match: map[string]string{"executor": "codex"}, Limit: 1,
-			CreateRun: true, SetState: "finished", ChangedFiles: &changedB,
-			WorktreeEdits: []herdertest.FileEdit{{Path: "b/two.txt", Content: "b\n"}}},
-		// Both integrated review members approve, so the batch clears with no
-		// fix round.
-		{Cmd: "dispatch", Match: map[string]string{"executor": "claude"}, Limit: 2,
-			CreateRun: true, SetState: "finished", SetReport: approveJSON()},
-	}}
-	e.scenario = herdertest.WriteScenario(t, t.TempDir(), sc)
-	_, stderr, code := runIntegratedShipTwoPackets(t, e)
-	if code != 0 {
-		t.Fatalf("ship run exit %d\nstderr: %s", code, stderr)
-	}
-	runID = runIDFrom(t, stderr)
-	return runID, runDirPath(e.stateDir, runID)
-}
-
 // runIntegratedShipTwoPackets writes a two-packet integrated ship manifest to
 // args.json and runs ship.star over e with it, returning its stderr and exit
 // code. The run's scenario must already be written into e.scenario.
@@ -1205,7 +1604,7 @@ func TestLandIntegratedShipLandsVerdictReceiptAfterRouteRestore(t *testing.T) {
 	t.Parallel()
 
 	e := newCLIEnv(t, herdertest.Scenario{})
-	runID, runDir := integratedCleanShipRun(t, e)
+	runID, runDir := syntheticIntegratedShipRun(t, e, "")
 	states, err := engine.ReadState(runDir)
 	if err != nil {
 		t.Fatal(err)
@@ -1259,7 +1658,7 @@ func TestLandIntegratedShipIgnoresObsoleteFix(t *testing.T) {
 	t.Parallel()
 
 	e := newCLIEnv(t, herdertest.Scenario{})
-	runID, runDir := integratedShipRun(t, e, "fix-p2", "p2", false)
+	runID, runDir := syntheticIntegratedShipRun(t, e, "p2")
 	recs, err := engine.ReadCompositions(runDir)
 	if err != nil || len(recs) < 2 {
 		t.Fatalf("ReadCompositions = %v (err %v), want the composed tree and its recomposition", recs, err)
@@ -1301,7 +1700,7 @@ func TestLandNonContiguousComposedGroup(t *testing.T) {
 	e := newCLIEnv(t, herdertest.Scenario{})
 	// A screen-level finding attributed to "*" targets BOTH packets, so both
 	// fixes are cut from the same composed commit.
-	runID, runDir := integratedShipRun(t, e, "*", "*", false)
+	runID, runDir := syntheticIntegratedShipRun(t, e, "*")
 	recs, err := engine.ReadCompositions(runDir)
 	if err != nil || len(recs) < 2 {
 		t.Fatalf("ReadCompositions = %v (err %v), want the composed tree and its recomposition", recs, err)
@@ -1509,7 +1908,7 @@ func TestLandIntegratedShipRestoredRouteGateAndArgsContainment(t *testing.T) {
 	t.Parallel()
 
 	e := newCLIEnv(t, herdertest.Scenario{})
-	runID, runDir := integratedCleanShipRun(t, e)
+	runID, runDir := syntheticIntegratedShipRun(t, e, "")
 	states, err := engine.ReadState(runDir)
 	if err != nil {
 		t.Fatal(err)
