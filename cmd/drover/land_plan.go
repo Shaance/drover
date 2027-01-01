@@ -588,24 +588,8 @@ func shipResultSupersession(ship *shipResult, metaStatus string, states []engine
 // receipt) supersedes its original head; every other verdict under
 // review_scope "per_packet" refuses the packet's own unlanded head.
 func shipPacketVerdict(p shipResultPacket, scope string, runs journalRunIndex, landed landedIndex, superseded map[string]bool, origOf map[string]string) error {
-	initID, finalID := p.InitialRunID, p.FinalRunID
-	hasFixPair := p.Fixed && initID != "" && finalID != "" && initID != finalID
-	if hasFixPair {
-		orig, hasOrig := runs.one(initID)
-		fix, hasFix := runs.one(finalID)
-		if hasOrig && hasFix {
-			if p.Status == "ready" {
-				superseded[orig.Path] = true
-				if orig.Path != fix.Path {
-					origOf[fix.Path] = packetID(orig)
-				}
-				return nil
-			}
-			if !landed.doneCall(orig) || !landed.doneCall(fix) {
-				return fmt.Errorf("packet %s is blocked by ship review (status %q); fix it or pass --packet explicitly", p.ID, p.Status)
-			}
-			return nil
-		}
+	if handled, err := shipFixPairVerdict(p, runs, landed, superseded, origOf); handled || err != nil {
+		return err
 	}
 	// An integrated batch clears or blocks whole through integratedShipGate,
 	// and an implement_failed packet never reached review, so neither is judged
@@ -613,15 +597,51 @@ func shipPacketVerdict(p shipResultPacket, scope string, runs journalRunIndex, l
 	if scope == "integrated" || p.Status == "ready" || p.BlockReason == "implement_failed" {
 		return nil
 	}
-	runID := finalID
+	runID := p.FinalRunID
 	if runID == "" {
-		runID = initID
+		runID = p.InitialRunID
 	}
 	cs, ok := runs.one(runID)
-	if !ok || landed.doneCall(cs) || landableErr(cs) != nil {
+	// An already-landed or unlandable head cannot auto-land anyway, so the
+	// ordinary selection rules decide it instead of a review refusal.
+	if !ok || landed.doneCall(cs) || !isLandable(cs) {
 		return nil
 	}
 	return fmt.Errorf("packet %s is blocked by ship review (status %q); fix it or pass --packet explicitly", p.ID, p.Status)
+}
+
+// shipFixPairVerdict applies the verdict of a packet whose fix round produced a
+// distinct fix receipt: a cleared fix supersedes its original head, and a
+// blocked pair refuses automatic landing of BOTH the unfixed original and the
+// blocked fix. handled reports whether the packet carried such a pair at all,
+// so the caller falls through to its per-packet rule.
+func shipFixPairVerdict(p shipResultPacket, runs journalRunIndex, landed landedIndex, superseded map[string]bool, origOf map[string]string) (bool, error) {
+	initID, finalID := p.InitialRunID, p.FinalRunID
+	if !p.Fixed || initID == "" || finalID == "" || initID == finalID {
+		return false, nil
+	}
+	orig, hasOrig := runs.one(initID)
+	fix, hasFix := runs.one(finalID)
+	if !hasOrig || !hasFix {
+		return false, nil
+	}
+	if p.Status == "ready" {
+		superseded[orig.Path] = true
+		if orig.Path != fix.Path {
+			origOf[fix.Path] = packetID(orig)
+		}
+		return true, nil
+	}
+	if !landed.doneCall(orig) || !landed.doneCall(fix) {
+		return true, fmt.Errorf("packet %s is blocked by ship review (status %q); fix it or pass --packet explicitly", p.ID, p.Status)
+	}
+	return true, nil
+}
+
+// isLandable reports whether cs carries everything a landing needs, without
+// naming the reason it does not.
+func isLandable(cs engine.CallState) bool {
+	return landableErr(cs) == nil
 }
 
 // reverifyShipGate is the fail-closed review gate on an AUTO-selected

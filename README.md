@@ -176,8 +176,9 @@ rubric into every review and peer-check prompt, and the run's `threat_model` (ne
 pass it in args) and `deferred` list into every review, peer-check and recheck prompt. `council`'s
 `mode: "recheck"` confines a Round-2+ reviewer to the delta, its enclosing functions and its affected
 callers; `check_mode: "disputed"` spends checkers only where the round is uncertain, and any
-assigned checker that never answered keeps the gate incomplete (fail closed), as does a two-peer
-blocking P1 whose roster could not supply two distinct peer families.
+assigned checker that never answered keeps the gate incomplete (fail closed). A two-peer blocking
+P1 whose roster could not supply two distinct peer families is not settled by the one peer it got:
+it stays `gate.status = "block"` on its author's blocking flag.
 
 **CI runs the same gates you do.** `gofmt -l`, `go vet`, `go build`, `go test -race -shuffle=on`, and
 `golangci-lint run --new-from-rev=<base>` (`.golangci.yml`, Stage-2 complexity lints) run on pushes

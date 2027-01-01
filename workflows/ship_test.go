@@ -1099,98 +1099,119 @@ func TestShipPeerChecksDisputed(t *testing.T) {
 
 	t.Run("both peers refute so the P1 clears without a fix", func(t *testing.T) {
 		t.Parallel()
-		reports := shipPeerReports()
-		reports["check:p1:neon:b1"] = peerRefute
-		reports["check:p1:grok:b1"] = peerRefute
-		h := newDirectRun(t, "ship.star", shipPeerArgs(""), outcomes, reports, nil)
-		res := decodeShip(t, h.run())
-		if strings.Join(res.Ready, ",") != "p1" || len(res.Blocked) != 0 {
-			t.Fatalf("ready %v blocked %v, want [p1] and none (refuted P1 does not block)", res.Ready, res.Blocked)
-		}
-		p := res.Packets[0]
-		if p.Fixed || len(p.BlockingFindings) != 0 || len(p.BacklogFindings) != 0 {
-			t.Errorf("packet %+v, want unfixed with the refuted finding in neither list", p)
-		}
-		if p.ReviewGate == nil || p.ReviewGate.Status != "pass" || len(p.ReviewGate.Refuted) != 1 || p.ReviewGate.Refuted[0] != "p1-C1" {
-			t.Errorf("review_gate %+v, want pass with the refuted cid", p.ReviewGate)
-		}
-		// Two peers, then the verdict clears: one implement call, no fix, no recheck.
-		if n := len(h.fake.directs); n != 1 {
-			t.Errorf("direct calls = %d, want 1 (no fix after a refutation)", n)
-		}
-		by := reviewByLabel(h.fake.calls)
-		for _, label := range []string{"check:p1:neon:b1", "check:p1:grok:b1"} {
-			c, ok := by[label]
-			if !ok {
-				t.Fatalf("no checker call %s; calls: %v", label, by)
-			}
-			if c.Options.Artifact != "" || c.Options.AllowFallback {
-				t.Errorf("%s options %+v, want no artifact and no allow_fallback", label, c.Options)
-			}
-			for _, want := range []string{"Checking findings raised by the review of packet p1.", "Worktree: /wt/p1", "a/x.go", "p1-C1 (P1 at a/x.go:1): Race on counter"} {
-				if !strings.Contains(c.Prompt, want) {
-					t.Errorf("%s prompt misses %q:\n%s", label, want, c.Prompt)
-				}
-			}
-		}
-		if c := by["check:p1:neon:b1"]; c.Options.Model != "neon" || c.Options.BaseSHA != "" {
-			t.Errorf("checker call model %q base %q, want neon and no base", c.Options.Model, c.Options.BaseSHA)
-		}
-		if !strings.Contains(h.progress.String(), "phase: check\n") {
-			t.Errorf("progress %q misses the check phase", h.progress.String())
-		}
+		shipPeerRefuteClears(t, outcomes, peerRefute)
 	})
 
 	t.Run("both peers uphold so the fix and recheck run", func(t *testing.T) {
 		t.Parallel()
-		reports := shipPeerReports()
-		reports["check:p1:neon:b1"] = peerUphold
-		reports["check:p1:grok:b1"] = peerUphold
-		reports["recheck-p1-astra"] = recheckReport("approve")
-		h := newDirectRun(t, "ship.star", shipPeerArgs(""), outcomes, reports, nil)
-		res := decodeShip(t, h.run())
-		if strings.Join(res.Ready, ",") != "p1" || len(res.Blocked) != 0 {
-			t.Fatalf("ready %v blocked %v, want [p1] and none", res.Ready, res.Blocked)
-		}
-		p := res.Packets[0]
-		if !p.Fixed || len(p.BlockingFindings) != 1 || p.BlockingFindings[0].CID != "p1-C1" || p.ReviewGate.Status != "block" {
-			t.Errorf("packet %+v, want fixed with the surviving P1 as blocking", p)
-		}
-		// Only the surviving blocker's author is rechecked.
-		if _, ok := reviewByLabel(h.fake.calls)["recheck-p1-astra"]; !ok {
-			t.Error("no recheck for the author that raised the surviving finding")
-		}
-		for label := range reviewByLabel(h.fake.calls) {
-			if strings.HasPrefix(label, "recheck-p1-") && label != "recheck-p1-astra" {
-				t.Errorf("unexpected recheck %s for a member that raised nothing", label)
-			}
-		}
-		if _, ok := directByLabel(h.fake.directs)["fix-p1"]; !ok {
-			t.Error("no fix call after both peers upheld the blocking finding")
-		}
+		shipPeerUpholdFixes(t, outcomes, peerUphold)
 	})
 
 	t.Run("a missed peer checker leaves the gate incomplete and the packet blocked", func(t *testing.T) {
 		t.Parallel()
-		reports := shipPeerReports()
-		reports["check:p1:neon:b1"] = peerUphold
-		statuses := map[string]engine.Status{"check:p1:grok:b1": engine.StatusFailed}
-		h := newDirectRun(t, "ship.star", shipPeerArgs(""), outcomes, reports, statuses)
-		res := decodeShip(t, h.run())
-		if len(res.Ready) != 0 || strings.Join(res.Blocked, ",") != "p1" {
-			t.Fatalf("ready %v blocked %v, want none and [p1] (incomplete gate fails closed)", res.Ready, res.Blocked)
-		}
-		p := res.Packets[0]
-		if p.BlockReason == nil || *p.BlockReason != "reviewer_failed" {
-			t.Errorf("block_reason = %v, want reviewer_failed for an incomplete gate", p.BlockReason)
-		}
-		if p.ReviewGate == nil || p.ReviewGate.Status != "incomplete" || len(p.ReviewGate.Unchecked) != 1 {
-			t.Errorf("review_gate %+v, want incomplete with one unchecked cid", p.ReviewGate)
-		}
-		if n := len(h.fake.directs); n != 1 {
-			t.Errorf("direct calls = %d, want 1 (no fix on an incomplete gate)", n)
-		}
+		shipPeerMissedBlocks(t, outcomes, peerUphold)
 	})
+}
+
+// shipPeerRefuteClears runs the two-peer refutation: the P1 never triggers a
+// fix round, and the packet clears on the refuted verdict.
+func shipPeerRefuteClears(t *testing.T, outcomes map[string]engine.DirectOutcome, peerRefute string) {
+	t.Helper()
+	reports := shipPeerReports()
+	reports["check:p1:neon:b1"] = peerRefute
+	reports["check:p1:grok:b1"] = peerRefute
+	h := newDirectRun(t, "ship.star", shipPeerArgs(""), outcomes, reports, nil)
+	res := decodeShip(t, h.run())
+	if strings.Join(res.Ready, ",") != "p1" || len(res.Blocked) != 0 {
+		t.Fatalf("ready %v blocked %v, want [p1] and none (refuted P1 does not block)", res.Ready, res.Blocked)
+	}
+	p := res.Packets[0]
+	if p.Fixed || len(p.BlockingFindings) != 0 || len(p.BacklogFindings) != 0 {
+		t.Errorf("packet %+v, want unfixed with the refuted finding in neither list", p)
+	}
+	if p.ReviewGate == nil || p.ReviewGate.Status != "pass" || len(p.ReviewGate.Refuted) != 1 || p.ReviewGate.Refuted[0] != "p1-C1" {
+		t.Errorf("review_gate %+v, want pass with the refuted cid", p.ReviewGate)
+	}
+	// Two peers, then the verdict clears: one implement call, no fix, no recheck.
+	if n := len(h.fake.directs); n != 1 {
+		t.Errorf("direct calls = %d, want 1 (no fix after a refutation)", n)
+	}
+	by := reviewByLabel(h.fake.calls)
+	for _, label := range []string{"check:p1:neon:b1", "check:p1:grok:b1"} {
+		c, ok := by[label]
+		if !ok {
+			t.Fatalf("no checker call %s; calls: %v", label, by)
+		}
+		if c.Options.Artifact != "" || c.Options.AllowFallback {
+			t.Errorf("%s options %+v, want no artifact and no allow_fallback", label, c.Options)
+		}
+		for _, want := range []string{"Checking findings raised by the review of packet p1.", "Worktree: /wt/p1", "a/x.go", "p1-C1 (P1 at a/x.go:1): Race on counter"} {
+			if !strings.Contains(c.Prompt, want) {
+				t.Errorf("%s prompt misses %q:\n%s", label, want, c.Prompt)
+			}
+		}
+	}
+	if c := by["check:p1:neon:b1"]; c.Options.Model != "neon" || c.Options.BaseSHA != "" {
+		t.Errorf("checker call model %q base %q, want neon and no base", c.Options.Model, c.Options.BaseSHA)
+	}
+	if !strings.Contains(h.progress.String(), "phase: check\n") {
+		t.Errorf("progress %q misses the check phase", h.progress.String())
+	}
+}
+
+// shipPeerUpholdFixes runs the two-peer upholding: the surviving blocker
+// triggers its fix round, and only its author rechecks it.
+func shipPeerUpholdFixes(t *testing.T, outcomes map[string]engine.DirectOutcome, peerUphold string) {
+	t.Helper()
+	reports := shipPeerReports()
+	reports["check:p1:neon:b1"] = peerUphold
+	reports["check:p1:grok:b1"] = peerUphold
+	reports["recheck-p1-astra"] = recheckReport("approve")
+	h := newDirectRun(t, "ship.star", shipPeerArgs(""), outcomes, reports, nil)
+	res := decodeShip(t, h.run())
+	if strings.Join(res.Ready, ",") != "p1" || len(res.Blocked) != 0 {
+		t.Fatalf("ready %v blocked %v, want [p1] and none", res.Ready, res.Blocked)
+	}
+	p := res.Packets[0]
+	if !p.Fixed || len(p.BlockingFindings) != 1 || p.BlockingFindings[0].CID != "p1-C1" || p.ReviewGate.Status != "block" {
+		t.Errorf("packet %+v, want fixed with the surviving P1 as blocking", p)
+	}
+	// Only the surviving blocker's author is rechecked.
+	if _, ok := reviewByLabel(h.fake.calls)["recheck-p1-astra"]; !ok {
+		t.Error("no recheck for the author that raised the surviving finding")
+	}
+	for label := range reviewByLabel(h.fake.calls) {
+		if strings.HasPrefix(label, "recheck-p1-") && label != "recheck-p1-astra" {
+			t.Errorf("unexpected recheck %s for a member that raised nothing", label)
+		}
+	}
+	if _, ok := directByLabel(h.fake.directs)["fix-p1"]; !ok {
+		t.Error("no fix call after both peers upheld the blocking finding")
+	}
+}
+
+// shipPeerMissedBlocks runs the missed-checker path: the gate stays incomplete
+// and the packet blocks with block_reason "reviewer_failed".
+func shipPeerMissedBlocks(t *testing.T, outcomes map[string]engine.DirectOutcome, peerUphold string) {
+	t.Helper()
+	reports := shipPeerReports()
+	reports["check:p1:neon:b1"] = peerUphold
+	statuses := map[string]engine.Status{"check:p1:grok:b1": engine.StatusFailed}
+	h := newDirectRun(t, "ship.star", shipPeerArgs(""), outcomes, reports, statuses)
+	res := decodeShip(t, h.run())
+	if len(res.Ready) != 0 || strings.Join(res.Blocked, ",") != "p1" {
+		t.Fatalf("ready %v blocked %v, want none and [p1] (incomplete gate fails closed)", res.Ready, res.Blocked)
+	}
+	p := res.Packets[0]
+	if p.BlockReason == nil || *p.BlockReason != "reviewer_failed" {
+		t.Errorf("block_reason = %v, want reviewer_failed for an incomplete gate", p.BlockReason)
+	}
+	if p.ReviewGate == nil || p.ReviewGate.Status != "incomplete" || len(p.ReviewGate.Unchecked) != 1 {
+		t.Errorf("review_gate %+v, want incomplete with one unchecked cid", p.ReviewGate)
+	}
+	if n := len(h.fake.directs); n != 1 {
+		t.Errorf("direct calls = %d, want 1 (no fix on an incomplete gate)", n)
+	}
 }
 
 // TestShipDisputedTwoFamilyRosterNeverClears (R2-1): under check_mode

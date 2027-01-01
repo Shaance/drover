@@ -716,149 +716,179 @@ func TestShipIntegratedPeerChecks(t *testing.T) {
 
 	t.Run("checker is pinned to the composed commit and a refuted finding clears", func(t *testing.T) {
 		t.Parallel()
-		reports := map[string]string{
-			"review-integrated-astra": shipReviewReport("block", integratedFinding("F1", "p2", "P1", true, "b/y.go:1", "Bug")),
-			"review-integrated-neon":  shipReviewReport("approve"),
-			"review-integrated-grok":  shipReviewReport("approve"),
-			"check:neon:b1":           checkReport(checkResultJSON("C1", "refuted", false, "evN")),
-			"check:grok:b1":           checkReport(checkResultJSON("C1", "refuted", false, "evG")),
-		}
-		h := newIntegratedRun(t, integratedPeerArgs(""), integratedOutcomes(), reports, nil)
-		res := decodeIntegrated(t, h.run())
-		if strings.Join(res.Ready, ",") != "p1,p2" || len(res.Blocked) != 0 {
-			t.Fatalf("ready %v blocked %v, want [p1 p2] and none", res.Ready, res.Blocked)
-		}
-		composed := shipFakeCommit(h.integrated.composes[0].Path)
-		by := reviewByLabel(h.fake.calls)
-		for _, label := range []string{"check:neon:b1", "check:grok:b1"} {
-			c, ok := by[label]
-			if !ok {
-				t.Fatalf("no checker call %s; calls: %v", label, by)
-			}
-			if c.Options.BaseSHA != composed {
-				t.Errorf("%s base = %q, want the composed commit %s", label, c.Options.BaseSHA, composed)
-			}
-			for _, want := range []string{"Composed commit: " + composed, "Base commit: " + waveBaseSHA,
-				"Packet p1:", "a/x.go", "Packet p2:", "b/y.go", "C1 (P1 at b/y.go:1): Bug"} {
-				if !strings.Contains(c.Prompt, want) {
-					t.Errorf("%s prompt misses %q:\n%s", label, want, c.Prompt)
-				}
-			}
-		}
-		if n := len(h.fake.directs); n != 2 {
-			t.Errorf("direct calls = %d, want 2 (no fix after both peers refuted)", n)
-		}
-		if n := len(h.integrated.composes); n != 1 {
-			t.Errorf("compose_tree calls = %d, want 1 (no recompose after a refutation)", n)
-		}
-		if res.ReviewGate == nil || res.ReviewGate.Status != "pass" || !slices.Equal(res.ReviewGate.Refuted, []string{"C1"}) {
-			t.Errorf("review_gate %+v, want pass with C1 refuted", res.ReviewGate)
-		}
-		for _, p := range res.Packets {
-			if len(p.BlockingFindings) != 0 || len(p.BacklogFindings) != 0 {
-				t.Errorf("packet %s findings %+v/%+v, want the refuted finding in neither", p.ID, p.BlockingFindings, p.BacklogFindings)
-			}
-		}
+		shipIntegratedRefutePinsChecker(t)
 	})
 
 	t.Run("a surviving packet-attributed finding keeps its attribution into the fix selection", func(t *testing.T) {
 		t.Parallel()
-		reports := map[string]string{
-			"review-integrated-astra":  shipReviewReport("block", integratedFinding("F1", "p2", "P1", true, "b/y.go:1", "Bug")),
-			"review-integrated-neon":   shipReviewReport("approve"),
-			"review-integrated-grok":   shipReviewReport("approve"),
-			"check:neon:b1":            checkReport(checkResultJSON("C1", "upheld", true, "evN")),
-			"check:grok:b1":            checkReport(checkResultJSON("C1", "upheld", true, "evG")),
-			"recheck-integrated-astra": recheckReport("approve"),
-		}
-		h := newIntegratedRun(t, integratedPeerArgs(""), integratedOutcomes(), reports, nil)
-		res := decodeIntegrated(t, h.run())
-		if strings.Join(res.Ready, ",") != "p1,p2" || len(res.Blocked) != 0 {
-			t.Fatalf("ready %v blocked %v, want [p1 p2] and none", res.Ready, res.Blocked)
-		}
-		// The adjudicated finding still names packet p2, so ONLY fix-p2 runs.
-		byDirect := directByLabel(h.fake.directs)
-		if _, ok := byDirect["fix-p2"]; !ok {
-			t.Error("no fix-p2 after both peers upheld the finding attributed to p2")
-		}
-		if _, ok := byDirect["fix-p1"]; ok {
-			t.Error("fix-p1 ran for a finding attributed to p2 (attribution lost in adjudication)")
-		}
-		if len(res.Packets[1].BlockingFindings) != 1 || res.Packets[1].BlockingFindings[0].Packet != "p2" {
-			t.Errorf("p2 blocking_findings %+v, want the upheld finding with packet p2", res.Packets[1].BlockingFindings)
-		}
-		if res.ReviewGate == nil || res.ReviewGate.Status != "block" || !slices.Equal(res.ReviewGate.Blocking, []string{"C1"}) {
-			t.Errorf("review_gate %+v, want block with C1", res.ReviewGate)
-		}
-		// Only the surviving blocker's author rechecks the recomposed tree.
-		if _, ok := reviewByLabel(h.fake.calls)["recheck-integrated-astra"]; !ok {
-			t.Error("no recheck for the author of the surviving finding")
-		}
+		shipIntegratedSurvivingKeepsAttribution(t)
 	})
 
 	t.Run("a cross-packet finding is checked ONCE and retires on two refutations", func(t *testing.T) {
 		t.Parallel()
-		reports := map[string]string{
-			"review-integrated-astra": shipReviewReport("block", integratedFinding("F1", "*", "P0", true, "a/x.go:1", "Shared helper duplicated")),
-			"review-integrated-neon":  shipReviewReport("approve"),
-			"review-integrated-grok":  shipReviewReport("approve"),
-			"check:neon:b1":           checkReport(checkResultJSON("C1", "refuted", false, "evN")),
-			"check:grok:b1":           checkReport(checkResultJSON("C1", "refuted", false, "evG")),
-		}
-		h := newIntegratedRun(t, integratedPeerArgs(""), integratedOutcomes(), reports, nil)
-		res := decodeIntegrated(t, h.run())
-		if strings.Join(res.Ready, ",") != "p1,p2" || len(res.Blocked) != 0 {
-			t.Fatalf("ready %v blocked %v, want [p1 p2] and none (two peer refutations retire the P0)", res.Ready, res.Blocked)
-		}
-		// One P0 -> two peers, each receiving ONE cid line (not one per packet),
-		// because a "*" finding is checked once for the whole composed tree.
-		for label, c := range reviewByLabel(h.fake.calls) {
-			if !strings.HasPrefix(label, "check:") {
-				continue
-			}
-			if n := strings.Count(c.Prompt, "Shared helper duplicated"); n != 1 {
-				t.Errorf("%s prompt names the cross-packet finding %d time(s), want 1:\n%s", label, n, c.Prompt)
-			}
-		}
-		if n := len(h.fake.calls); n != 5 {
-			t.Errorf("agent calls = %d, want 5 (3 reviews + 2 P0 peers)", n)
-		}
-		if res.ReviewGate == nil || res.ReviewGate.Status != "pass" || !slices.Equal(res.ReviewGate.Refuted, []string{"C1"}) {
-			t.Errorf("review_gate %+v, want pass with C1 refuted", res.ReviewGate)
-		}
+		shipIntegratedCrossPacketRetires(t)
 	})
 
 	t.Run("a surviving cross-packet finding targets every composed packet", func(t *testing.T) {
 		t.Parallel()
-		reports := map[string]string{
-			"review-integrated-astra":  shipReviewReport("block", integratedFinding("F1", "*", "P0", true, "a/x.go:1", "Shared helper duplicated")),
-			"review-integrated-neon":   shipReviewReport("approve"),
-			"review-integrated-grok":   shipReviewReport("approve"),
-			"check:neon:b1":            checkReport(checkResultJSON("C1", "upheld", true, "evN")),
-			"check:grok:b1":            checkReport(checkResultJSON("C1", "upheld", true, "evG")),
-			"recheck-integrated-astra": recheckReport("approve"),
-		}
-		h := newIntegratedRun(t, integratedPeerArgs(""), integratedOutcomes(), reports, nil)
-		res := decodeIntegrated(t, h.run())
-		if strings.Join(res.Ready, ",") != "p1,p2" || len(res.Blocked) != 0 {
-			t.Fatalf("ready %v blocked %v, want [p1 p2] and none", res.Ready, res.Blocked)
-		}
-		// A surviving "*" finding is attached to BOTH packets, so both get a fix.
-		byDirect := directByLabel(h.fake.directs)
-		for _, label := range []string{"fix-p1", "fix-p2"} {
-			if _, ok := byDirect[label]; !ok {
-				t.Errorf("no %s after the cross-packet finding survived", label)
-			}
-		}
-		for _, p := range res.Packets {
-			if len(p.BlockingFindings) != 1 || p.BlockingFindings[0].Packet != "*" {
-				t.Errorf("packet %s blocking_findings = %+v, want the cross-packet * finding", p.ID, p.BlockingFindings)
-			}
-		}
-		if res.ReviewGate == nil || res.ReviewGate.Status != "block" || !slices.Equal(res.ReviewGate.Blocking, []string{"C1"}) {
-			t.Errorf("review_gate %+v, want block with C1", res.ReviewGate)
-		}
+		shipIntegratedCrossPacketSurvives(t)
 	})
+}
+
+// shipIntegratedRefutePinsChecker covers the composed tree's checker: it is
+// pinned to the composed commit, reads the composed packets' context, and two
+// refutations clear the finding.
+func shipIntegratedRefutePinsChecker(t *testing.T) {
+	t.Helper()
+	reports := map[string]string{
+		"review-integrated-astra": shipReviewReport("block", integratedFinding("F1", "p2", "P1", true, "b/y.go:1", "Bug")),
+		"review-integrated-neon":  shipReviewReport("approve"),
+		"review-integrated-grok":  shipReviewReport("approve"),
+		"check:neon:b1":           checkReport(checkResultJSON("C1", "refuted", false, "evN")),
+		"check:grok:b1":           checkReport(checkResultJSON("C1", "refuted", false, "evG")),
+	}
+	h := newIntegratedRun(t, integratedPeerArgs(""), integratedOutcomes(), reports, nil)
+	res := decodeIntegrated(t, h.run())
+	if strings.Join(res.Ready, ",") != "p1,p2" || len(res.Blocked) != 0 {
+		t.Fatalf("ready %v blocked %v, want [p1 p2] and none", res.Ready, res.Blocked)
+	}
+	composed := shipFakeCommit(h.integrated.composes[0].Path)
+	by := reviewByLabel(h.fake.calls)
+	for _, label := range []string{"check:neon:b1", "check:grok:b1"} {
+		c, ok := by[label]
+		if !ok {
+			t.Fatalf("no checker call %s; calls: %v", label, by)
+		}
+		if c.Options.BaseSHA != composed {
+			t.Errorf("%s base = %q, want the composed commit %s", label, c.Options.BaseSHA, composed)
+		}
+		for _, want := range []string{"Composed commit: " + composed, "Base commit: " + waveBaseSHA,
+			"Packet p1:", "a/x.go", "Packet p2:", "b/y.go", "C1 (P1 at b/y.go:1): Bug"} {
+			if !strings.Contains(c.Prompt, want) {
+				t.Errorf("%s prompt misses %q:\n%s", label, want, c.Prompt)
+			}
+		}
+	}
+	if n := len(h.fake.directs); n != 2 {
+		t.Errorf("direct calls = %d, want 2 (no fix after both peers refuted)", n)
+	}
+	if n := len(h.integrated.composes); n != 1 {
+		t.Errorf("compose_tree calls = %d, want 1 (no recompose after a refutation)", n)
+	}
+	if res.ReviewGate == nil || res.ReviewGate.Status != "pass" || !slices.Equal(res.ReviewGate.Refuted, []string{"C1"}) {
+		t.Errorf("review_gate %+v, want pass with C1 refuted", res.ReviewGate)
+	}
+	for _, p := range res.Packets {
+		if len(p.BlockingFindings) != 0 || len(p.BacklogFindings) != 0 {
+			t.Errorf("packet %s findings %+v/%+v, want the refuted finding in neither", p.ID, p.BlockingFindings, p.BacklogFindings)
+		}
+	}
+}
+
+// shipIntegratedSurvivingKeepsAttribution covers the surviving packet-attributed
+// finding: its "packet" attribution survives adjudication, so only the packet it
+// names gets the fix and only its author rechecks the recomposed tree.
+func shipIntegratedSurvivingKeepsAttribution(t *testing.T) {
+	t.Helper()
+	reports := map[string]string{
+		"review-integrated-astra":  shipReviewReport("block", integratedFinding("F1", "p2", "P1", true, "b/y.go:1", "Bug")),
+		"review-integrated-neon":   shipReviewReport("approve"),
+		"review-integrated-grok":   shipReviewReport("approve"),
+		"check:neon:b1":            checkReport(checkResultJSON("C1", "upheld", true, "evN")),
+		"check:grok:b1":            checkReport(checkResultJSON("C1", "upheld", true, "evG")),
+		"recheck-integrated-astra": recheckReport("approve"),
+	}
+	h := newIntegratedRun(t, integratedPeerArgs(""), integratedOutcomes(), reports, nil)
+	res := decodeIntegrated(t, h.run())
+	if strings.Join(res.Ready, ",") != "p1,p2" || len(res.Blocked) != 0 {
+		t.Fatalf("ready %v blocked %v, want [p1 p2] and none", res.Ready, res.Blocked)
+	}
+	// The adjudicated finding still names packet p2, so ONLY fix-p2 runs.
+	byDirect := directByLabel(h.fake.directs)
+	if _, ok := byDirect["fix-p2"]; !ok {
+		t.Error("no fix-p2 after both peers upheld the finding attributed to p2")
+	}
+	if _, ok := byDirect["fix-p1"]; ok {
+		t.Error("fix-p1 ran for a finding attributed to p2 (attribution lost in adjudication)")
+	}
+	if len(res.Packets[1].BlockingFindings) != 1 || res.Packets[1].BlockingFindings[0].Packet != "p2" {
+		t.Errorf("p2 blocking_findings %+v, want the upheld finding with packet p2", res.Packets[1].BlockingFindings)
+	}
+	if res.ReviewGate == nil || res.ReviewGate.Status != "block" || !slices.Equal(res.ReviewGate.Blocking, []string{"C1"}) {
+		t.Errorf("review_gate %+v, want block with C1", res.ReviewGate)
+	}
+	// Only the surviving blocker's author rechecks the recomposed tree.
+	if _, ok := reviewByLabel(h.fake.calls)["recheck-integrated-astra"]; !ok {
+		t.Error("no recheck for the author of the surviving finding")
+	}
+}
+
+// shipIntegratedCrossPacketRetires covers the refuted "*" finding: one check for
+// the whole composed tree, deduplicated into one cid line per prompt.
+func shipIntegratedCrossPacketRetires(t *testing.T) {
+	t.Helper()
+	reports := map[string]string{
+		"review-integrated-astra": shipReviewReport("block", integratedFinding("F1", "*", "P0", true, "a/x.go:1", "Shared helper duplicated")),
+		"review-integrated-neon":  shipReviewReport("approve"),
+		"review-integrated-grok":  shipReviewReport("approve"),
+		"check:neon:b1":           checkReport(checkResultJSON("C1", "refuted", false, "evN")),
+		"check:grok:b1":           checkReport(checkResultJSON("C1", "refuted", false, "evG")),
+	}
+	h := newIntegratedRun(t, integratedPeerArgs(""), integratedOutcomes(), reports, nil)
+	res := decodeIntegrated(t, h.run())
+	if strings.Join(res.Ready, ",") != "p1,p2" || len(res.Blocked) != 0 {
+		t.Fatalf("ready %v blocked %v, want [p1 p2] and none (two peer refutations retire the P0)", res.Ready, res.Blocked)
+	}
+	// One P0 -> two peers, each receiving ONE cid line (not one per packet),
+	// because a "*" finding is checked once for the whole composed tree.
+	for label, c := range reviewByLabel(h.fake.calls) {
+		if !strings.HasPrefix(label, "check:") {
+			continue
+		}
+		if n := strings.Count(c.Prompt, "Shared helper duplicated"); n != 1 {
+			t.Errorf("%s prompt names the cross-packet finding %d time(s), want 1:\n%s", label, n, c.Prompt)
+		}
+	}
+	if n := len(h.fake.calls); n != 5 {
+		t.Errorf("agent calls = %d, want 5 (3 reviews + 2 P0 peers)", n)
+	}
+	if res.ReviewGate == nil || res.ReviewGate.Status != "pass" || !slices.Equal(res.ReviewGate.Refuted, []string{"C1"}) {
+		t.Errorf("review_gate %+v, want pass with C1 refuted", res.ReviewGate)
+	}
+}
+
+// shipIntegratedCrossPacketSurvives covers the surviving "*" finding: it is
+// attached to every composed packet, so every packet gets a fix.
+func shipIntegratedCrossPacketSurvives(t *testing.T) {
+	t.Helper()
+	reports := map[string]string{
+		"review-integrated-astra":  shipReviewReport("block", integratedFinding("F1", "*", "P0", true, "a/x.go:1", "Shared helper duplicated")),
+		"review-integrated-neon":   shipReviewReport("approve"),
+		"review-integrated-grok":   shipReviewReport("approve"),
+		"check:neon:b1":            checkReport(checkResultJSON("C1", "upheld", true, "evN")),
+		"check:grok:b1":            checkReport(checkResultJSON("C1", "upheld", true, "evG")),
+		"recheck-integrated-astra": recheckReport("approve"),
+	}
+	h := newIntegratedRun(t, integratedPeerArgs(""), integratedOutcomes(), reports, nil)
+	res := decodeIntegrated(t, h.run())
+	if strings.Join(res.Ready, ",") != "p1,p2" || len(res.Blocked) != 0 {
+		t.Fatalf("ready %v blocked %v, want [p1 p2] and none", res.Ready, res.Blocked)
+	}
+	// A surviving "*" finding is attached to BOTH packets, so both get a fix.
+	byDirect := directByLabel(h.fake.directs)
+	for _, label := range []string{"fix-p1", "fix-p2"} {
+		if _, ok := byDirect[label]; !ok {
+			t.Errorf("no %s after the cross-packet finding survived", label)
+		}
+	}
+	for _, p := range res.Packets {
+		if len(p.BlockingFindings) != 1 || p.BlockingFindings[0].Packet != "*" {
+			t.Errorf("packet %s blocking_findings = %+v, want the cross-packet * finding", p.ID, p.BlockingFindings)
+		}
+	}
+	if res.ReviewGate == nil || res.ReviewGate.Status != "block" || !slices.Equal(res.ReviewGate.Blocking, []string{"C1"}) {
+		t.Errorf("review_gate %+v, want block with C1", res.ReviewGate)
+	}
 }
 
 // TestShipIntegratedCheckOptIn: an omitted review.check_mode under
