@@ -219,7 +219,7 @@ func (b *Backend) Run(ctx context.Context, call engine.Call) (engine.Outcome, er
 	if call.Reattached {
 		return b.runReattached(ctx, call, id, args)
 	}
-	launch, out, err := b.launchAndWaitRoute(ctx, call.OnLaunched, call.DispatchedAt, dispatchLaunch(id, true), args, call.Options.Schema != nil, call.Options.Model, call.Route)
+	launch, out, err := b.launchAndWaitRoute(ctx, call.OnLaunched, call.Deadline, call.DispatchedAt, dispatchLaunch(id, true), args, call.Options.Schema != nil, call.Options.Model, call.Route)
 	if err != nil {
 		// The attempt stays open.
 		return engine.Outcome{}, err
@@ -301,7 +301,7 @@ func (b *Backend) runReattached(ctx context.Context, call engine.Call, id string
 			turn, sumUsage = t, true
 		}
 	}
-	out, err := b.waitSettledRoute(ctx, launch.runID, b.remaining(call.DispatchedAt), launch.replayed, turn, call.Options.Schema != nil, call.Options.Model, call.Route, sumUsage)
+	out, err := b.waitSettledRoute(ctx, launch.runID, b.remaining(call.Deadline, call.DispatchedAt), launch.replayed, turn, call.Options.Schema != nil, call.Options.Model, call.Route, sumUsage)
 	if err != nil {
 		// The attempt stays open and the live run stays registered so the
 		// Ctrl-C pause message lists it.
@@ -393,7 +393,7 @@ func (b *Backend) RetryInfra(ctx context.Context, call engine.Call, prev engine.
 	if call.OnLaunched != nil {
 		call.OnLaunched(launch.runID)
 	}
-	out, err := b.waitSettledRoute(ctx, launch.runID, b.remaining(call.DispatchedAt), false, launch.turn, call.Options.Schema != nil, call.Options.Model, call.Route, false)
+	out, err := b.waitSettledRoute(ctx, launch.runID, b.remaining(call.Deadline, call.DispatchedAt), false, launch.turn, call.Options.Schema != nil, call.Options.Model, call.Route, false)
 	if err != nil {
 		return engine.Outcome{}, err
 	}
@@ -429,9 +429,10 @@ func dispatchArgs(route engine.Route, label, id string, core, before, after []st
 // onLaunched and waits for settlement. A refused launch returns its failed
 // outcome with launch.failed set and nothing registered; a wait error
 // returns with the possibly-live run still registered so the resume lists it.
+// callDeadline is the call's own per-call deadline (0 means the run default);
 // alias and route ride through only so a rate-limited settlement can record
 // its cooldown against the right model.
-func (b *Backend) launchAndWaitRoute(ctx context.Context, onLaunched func(runRef string), dispatchedAt time.Time, kind launchKind, args []string, allowEmptyReport bool, alias string, route engine.Route) (launchReply, engine.Outcome, error) {
+func (b *Backend) launchAndWaitRoute(ctx context.Context, onLaunched func(runRef string), callDeadline time.Duration, dispatchedAt time.Time, kind launchKind, args []string, allowEmptyReport bool, alias string, route engine.Route) (launchReply, engine.Outcome, error) {
 	launch, err := b.sendLaunch(ctx, kind, args)
 	if err != nil {
 		return launchReply{}, engine.Outcome{}, err
@@ -443,7 +444,7 @@ func (b *Backend) launchAndWaitRoute(ctx context.Context, onLaunched func(runRef
 	if onLaunched != nil {
 		onLaunched(launch.runID)
 	}
-	out, err := b.waitSettledRoute(ctx, launch.runID, b.remaining(dispatchedAt), launch.replayed, launch.turn, allowEmptyReport, alias, route, false)
+	out, err := b.waitSettledRoute(ctx, launch.runID, b.remaining(callDeadline, dispatchedAt), launch.replayed, launch.turn, allowEmptyReport, alias, route, false)
 	if err != nil {
 		return launch, engine.Outcome{}, err
 	}
@@ -477,7 +478,7 @@ func (b *Backend) Correct(ctx context.Context, call engine.Call, prev engine.Out
 	if call.OnLaunched != nil {
 		call.OnLaunched(launch.runID)
 	}
-	out, err := b.waitSettledRoute(ctx, launch.runID, 10*time.Minute, false, launch.turn, call.Options.Schema != nil, call.Options.Model, call.Route, false)
+	out, err := b.waitSettledRoute(ctx, launch.runID, b.remaining(call.Deadline, call.DispatchedAt), false, launch.turn, call.Options.Schema != nil, call.Options.Model, call.Route, false)
 	if err != nil {
 		return engine.Outcome{}, err
 	}

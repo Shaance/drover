@@ -45,8 +45,17 @@ func workflowDirs(repo string) []wfDir {
 // read strictly from the filesystem, never a built-in fallback on a typo; a
 // bare name resolves repo, then user override, then built-ins, with a
 // stderr notice for any override.
-func resolveWorkflow(repo, scriptArg string, stderr io.Writer) (src []byte, scriptName, sourceLabel string, err error) {
-	if strings.ContainsRune(scriptArg, '/') || strings.ContainsRune(scriptArg, os.PathSeparator) || strings.HasSuffix(scriptArg, ".star") {
+//
+// builtinOnly (--builtin) resolves strictly from the embedded built-ins: both
+// override directories are skipped, and an explicit path is refused outright
+// rather than read, so an untrusted repository can never substitute its own
+// script for a built-in name or hand drover a path to read.
+func resolveWorkflow(repo, scriptArg string, builtinOnly bool, stderr io.Writer) (src []byte, scriptName, sourceLabel string, err error) {
+	explicitPath := strings.ContainsRune(scriptArg, '/') || strings.ContainsRune(scriptArg, os.PathSeparator) || strings.HasSuffix(scriptArg, ".star")
+	if explicitPath {
+		if builtinOnly {
+			return nil, "", "", fmt.Errorf("--builtin resolves embedded built-ins only: %q is a script path", scriptArg)
+		}
 		data, err := os.ReadFile(scriptArg)
 		if err != nil {
 			return nil, "", "", fmt.Errorf("reading script %s: %w", scriptArg, err)
@@ -56,22 +65,34 @@ func resolveWorkflow(repo, scriptArg string, stderr io.Writer) (src []byte, scri
 	if scriptArg == "" || scriptArg == ".." || strings.ContainsRune(scriptArg, '\\') {
 		return nil, "", "", fmt.Errorf("bad workflow name %q", scriptArg)
 	}
-	dirs := workflowDirs(repo)
-	for i := len(dirs) - 1; i >= 0; i-- {
-		path := filepath.Join(dirs[i].dir, scriptArg+".star")
-		data, err := os.ReadFile(path)
-		if err == nil {
-			fmt.Fprintf(stderr, "drover: using workflow override %s\n", path)
-			return data, scriptArg + ".star", dirs[i].label + ":" + path, nil
-		}
-		if !os.IsNotExist(err) {
-			return nil, "", "", fmt.Errorf("reading workflow override %s: %w", path, err)
+	if !builtinOnly {
+		if data, name, label, ok, err := overrideWorkflow(repo, scriptArg, stderr); err != nil || ok {
+			return data, name, label, err
 		}
 	}
 	if data, filename, ok := workflows.BuiltinSource(scriptArg); ok {
 		return data, filename, "builtin", nil
 	}
 	return nil, "", "", fmt.Errorf("unknown workflow %q; built-ins: %s", scriptArg, strings.Join(workflows.BuiltinNames(), ", "))
+}
+
+// overrideWorkflow resolves one bare workflow name against the override
+// directories in decreasing precedence (repo wins over user), reporting
+// ok=false when neither holds a script of that name.
+func overrideWorkflow(repo, scriptArg string, stderr io.Writer) (src []byte, scriptName, sourceLabel string, ok bool, err error) {
+	dirs := workflowDirs(repo)
+	for i := len(dirs) - 1; i >= 0; i-- {
+		path := filepath.Join(dirs[i].dir, scriptArg+".star")
+		data, err := os.ReadFile(path)
+		if err == nil {
+			fmt.Fprintf(stderr, "drover: using workflow override %s\n", path)
+			return data, scriptArg + ".star", dirs[i].label + ":" + path, true, nil
+		}
+		if !os.IsNotExist(err) {
+			return nil, "", "", false, fmt.Errorf("reading workflow override %s: %w", path, err)
+		}
+	}
+	return nil, "", "", false, nil
 }
 
 // moduleLookup returns an engine.ModuleLookup backed by the embedded
@@ -294,102 +315,134 @@ func readPromptFile(path string) (string, error) {
 // file bytes land in args.json as literal prompt text, so a resume replays
 // exactly what the run was given. Only those layers are expanded —
 // repository defaults carrying a prompt_file reference are refused outright.
-func buildArgs(vals map[string][]string, stdin io.Reader, repo string) (json.RawMessage, error) {
+//
+// skipRepoDefaults (--builtin) ignores <repo>/.drover/defaults.toml outright,
+// so an untrusted repository can never inject threat_model, deferred or
+// check_mode keys into a run of an embedded workflow.
+func buildArgs(vals map[string][]string, stdin io.Reader, repo string, skipRepoDefaults bool) (json.RawMessage, error) {
 	merged := map[string]any{}
-	if data, err := os.ReadFile(filepath.Join(repo, ".drover", "defaults.toml")); err == nil {
-		if err := decodeArgsInto(data, "defaults.toml", merged); err != nil {
-			return nil, fmt.Errorf("defaults.toml: %w", err)
-		}
-		if err := refusePromptFileKeys(merged); err != nil {
-			return nil, err
-		}
-	} else if !os.IsNotExist(err) {
-		return nil, fmt.Errorf("reading defaults.toml: %w", err)
+	if err := mergeRepoDefaults(merged, repo, skipRepoDefaults); err != nil {
+		return nil, err
 	}
-	if argsVals := vals["args"]; len(argsVals) > 0 {
-		f := argsVals[0]
-		data, err := readArgsSource(f, stdin)
-		if err != nil {
-			return nil, fmt.Errorf("reading --args: %w", err)
-		}
-		layer := map[string]any{}
-		if err := decodeArgsInto(data, f, layer); err != nil {
-			return nil, fmt.Errorf("--args %s: %w", f, err)
-		}
-		// Relative prompt_file references resolve against the args file's own
-		// directory; --args - has none, so they resolve against the cwd.
-		baseDir := ""
-		if f != "-" {
-			baseDir = filepath.Dir(f)
-		}
-		if err := expandPromptFiles(layer, baseDir, "--args "+f); err != nil {
-			return nil, err
-		}
-		for k, v := range layer {
-			merged[k] = v
-		}
+	if err := mergeArgsFlagLayer(merged, vals["args"], stdin); err != nil {
+		return nil, err
 	}
-	seen := map[string]bool{}
-	for _, flag := range []string{"arg", "arg-json"} {
-		for _, kv := range vals[flag] {
-			k, v, ok := strings.Cut(kv, "=")
-			if !ok || k == "" {
-				return nil, fmt.Errorf("--%s wants k=value, got %q", flag, kv)
-			}
-			if seen[k] {
-				return nil, fmt.Errorf("duplicate arg key %q", k)
-			}
-			seen[k] = true
-			if flag == "arg" {
-				// A prompt_file / prompt_suffix_file flag is pinned like the
-				// same key in an --args file: the file's bytes land under
-				// prompt / prompt_suffix and the reference key is dropped,
-				// relative to the cwd. A collision with a prompt /
-				// prompt_suffix set by another flag is refused.
-				if k == "prompt_file" || k == "prompt_suffix_file" {
-					wrapper := map[string]any{k: v}
-					if err := expandPromptFiles(wrapper, "", "--arg "+k); err != nil {
-						return nil, err
-					}
-					for wk, wv := range wrapper {
-						if wk != k && seen[wk] {
-							return nil, fmt.Errorf("--arg %s: %s is already set by another flag", k, wk)
-						}
-						seen[wk] = true
-						merged[wk] = wv
-					}
-					continue
-				}
-				merged[k] = v
-				continue
-			}
-			var j any
-			if err := json.Unmarshal([]byte(v), &j); err != nil {
-				return nil, fmt.Errorf("--arg-json %s: %w", k, err)
-			}
-			// The value is expanded in a wrapper doc under its own key, so a
-			// --arg-json prompt_file, synthesizer, tasks[] or arms[] reference
-			// resolves exactly as the same shape in an --args file would. A
-			// prompt_file flag lands under prompt, which must not silently
-			// overwrite an explicit prompt flag.
-			wrapper := map[string]any{k: j}
-			if err := expandPromptFiles(wrapper, "", "--arg-json "+k); err != nil {
-				return nil, err
-			}
-			for wk, wv := range wrapper {
-				if wk != k && seen[wk] {
-					return nil, fmt.Errorf("--arg-json %s: %s is already set by another flag", k, wk)
-				}
-				seen[wk] = true
-				merged[wk] = wv
-			}
-		}
+	if err := mergeKVFlagLayers(merged, vals); err != nil {
+		return nil, err
 	}
 	out, err := json.Marshal(merged)
 	if err != nil {
 		return nil, fmt.Errorf("encoding args: %w", err)
 	}
 	return json.RawMessage(out), nil
+}
+
+// mergeRepoDefaults reads <repo>/.drover/defaults.toml into merged, the
+// lowest-precedence layer. skipRepoDefaults (--builtin) treats it as absent.
+// A prompt_file reference in repository defaults is refused outright: an
+// untrusted repository must never read local files into a run's arguments.
+func mergeRepoDefaults(merged map[string]any, repo string, skipRepoDefaults bool) error {
+	if skipRepoDefaults {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(repo, ".drover", "defaults.toml"))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("reading defaults.toml: %w", err)
+	}
+	if err := decodeArgsInto(data, "defaults.toml", merged); err != nil {
+		return fmt.Errorf("defaults.toml: %w", err)
+	}
+	return refusePromptFileKeys(merged)
+}
+
+// mergeArgsFlagLayer reads the one --args layer (a JSON/TOML file, or - for
+// stdin) into merged, pinning its prompt_file references against the args
+// file's own directory (or the cwd for --args -) before the merge.
+func mergeArgsFlagLayer(merged map[string]any, argsVals []string, stdin io.Reader) error {
+	if len(argsVals) == 0 {
+		return nil
+	}
+	f := argsVals[0]
+	data, err := readArgsSource(f, stdin)
+	if err != nil {
+		return fmt.Errorf("reading --args: %w", err)
+	}
+	layer := map[string]any{}
+	if err := decodeArgsInto(data, f, layer); err != nil {
+		return fmt.Errorf("--args %s: %w", f, err)
+	}
+	// Relative prompt_file references resolve against the args file's own
+	// directory; --args - has none, so they resolve against the cwd.
+	baseDir := ""
+	if f != "-" {
+		baseDir = filepath.Dir(f)
+	}
+	if err := expandPromptFiles(layer, baseDir, "--args "+f); err != nil {
+		return err
+	}
+	for k, v := range layer {
+		merged[k] = v
+	}
+	return nil
+}
+
+// mergeKVFlagLayers folds the repeatable --arg (literal string) and
+// --arg-json (parsed JSON) flags into merged, refusing a malformed pair, a
+// duplicate key, or a prompt_file expansion colliding with a key another flag
+// already set. seen carries the keys claimed so far so both flags share one
+// duplicate rule.
+func mergeKVFlagLayers(merged map[string]any, vals map[string][]string) error {
+	seen := map[string]bool{}
+	for _, flag := range []string{"arg", "arg-json"} {
+		for _, kv := range vals[flag] {
+			k, v, ok := strings.Cut(kv, "=")
+			if !ok || k == "" {
+				return fmt.Errorf("--%s wants k=value, got %q", flag, kv)
+			}
+			if seen[k] {
+				return fmt.Errorf("duplicate arg key %q", k)
+			}
+			seen[k] = true
+			if err := mergeOneKVFlag(merged, seen, flag, k, v); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// mergeOneKVFlag folds one --arg or --arg-json pair into merged. An --arg
+// value is a literal string (never coerced); an --arg-json value is parsed
+// JSON. Either is expanded in a wrapper doc under its own key so a
+// prompt_file / prompt_suffix_file reference pins exactly as it would in an
+// --args file, and a collision with a key another flag already set is
+// refused.
+func mergeOneKVFlag(merged map[string]any, seen map[string]bool, flag, k, v string) error {
+	var value any = v
+	if flag == "arg-json" {
+		if err := json.Unmarshal([]byte(v), &value); err != nil {
+			return fmt.Errorf("--arg-json %s: %w", k, err)
+		}
+	}
+	if flag == "arg" && k != "prompt_file" && k != "prompt_suffix_file" {
+		merged[k] = value
+		return nil
+	}
+	wrapper := map[string]any{k: value}
+	if err := expandPromptFiles(wrapper, "", "--"+flag+" "+k); err != nil {
+		return err
+	}
+	for wk, wv := range wrapper {
+		if wk != k && seen[wk] {
+			return fmt.Errorf("--%s %s: %s is already set by another flag", flag, k, wk)
+		}
+		seen[wk] = true
+		merged[wk] = wv
+	}
+	return nil
 }
 
 // cmdWorkflows lists every workflow name with its active source, or describes
@@ -448,7 +501,7 @@ func cmdWorkflows(args []string, stdout, stderr io.Writer) int {
 // override, then built-in — the exact lookup drover run uses) and prints its
 // leading header contract comment. An unknown name exits 2.
 func describeWorkflow(repo, name string, jsonOut bool, stdout, stderr io.Writer) int {
-	src, scriptName, sourceLabel, err := resolveWorkflow(repo, name, stderr)
+	src, scriptName, sourceLabel, err := resolveWorkflow(repo, name, false, stderr)
 	if err != nil {
 		return fail(stderr, 2, "%v", err)
 	}

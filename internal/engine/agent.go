@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"time"
 
 	"go.starlark.net/starlark"
 )
@@ -9,7 +10,37 @@ import (
 // allowedOptions is the agent() option set; anything else is rejected.
 var allowedOptions = map[string]bool{
 	"model": true, "effort": true, "schema": true, "label": true, "phase": true, "artifact": true,
-	"allow_fallback": true, "base": true,
+	"allow_fallback": true, "base": true, "deadline": true,
+}
+
+// parseDeadlineOption parses one call's deadline= option value: an empty
+// string means unset (the run default applies), and anything else must be a
+// positive Go duration. A malformed or non-positive value fails closed here,
+// before any dispatch, rather than silently falling back to the run default.
+func parseDeadlineOption(raw string) (time.Duration, error) {
+	if raw == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("deadline %q is not a duration: %w", raw, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("deadline %q must be positive", raw)
+	}
+	return d, nil
+}
+
+// deadlineGate refuses an explicit deadline= keyword on a run whose
+// metaVersion predates the option (Config.DisableDeadline). A pre-v9 binary
+// rejects deadline= as unknown even when its value is empty, so a resumed
+// legacy run must refuse the keyword's PRESENCE here rather than let an
+// indirect **kwargs call slip past the static gate.
+func (r *runner) deadlineGate(kind string, kwargs []starlark.Tuple) error {
+	if !r.cfg.DisableDeadline || !baseSet(kwargs, "deadline") {
+		return nil
+	}
+	return fmt.Errorf("%s: deadline= is disabled for this run (pre-v9 run)", kind)
 }
 
 // checkOptionName rejects an option name, with a specific message for the
@@ -41,13 +72,13 @@ func unpackAgentArgs(args starlark.Tuple, kwargs []starlark.Tuple, t *starlark.T
 			return "", opts, fmt.Errorf("agent: %w", err)
 		}
 	}
-	var prompt, model, effort, label, phase, artifact, base string
+	var prompt, model, effort, label, phase, artifact, base, deadline string
 	var schema starlark.Value
 	var allowFallback bool
 	if err := starlark.UnpackArgs("agent", args, kwargs,
 		"prompt", &prompt, "model", &model, "effort?", &effort,
 		"schema??", &schema, "label?", &label, "phase?", &phase, "artifact?", &artifact,
-		"allow_fallback?", &allowFallback, "base?", &base); err != nil {
+		"allow_fallback?", &allowFallback, "base?", &base, "deadline?", &deadline); err != nil {
 		return "", opts, err
 	}
 	if schema != nil {
@@ -57,6 +88,11 @@ func unpackAgentArgs(args starlark.Tuple, kwargs []starlark.Tuple, t *starlark.T
 		}
 		opts.Schema = raw
 	}
+	d, err := parseDeadlineOption(deadline)
+	if err != nil {
+		return "", opts, fmt.Errorf("agent: %w", err)
+	}
+	opts.Deadline = d
 	opts.Model, opts.Effort = model, effort
 	opts.Label, opts.Phase, opts.Artifact = label, phase, artifact
 	opts.AllowFallback = allowFallback
@@ -76,6 +112,9 @@ func (h *host) agent(t *starlark.Thread, b *starlark.Builtin, args starlark.Tupl
 		return nil, h.r.fail(err)
 	}
 	if err := h.r.composeBase("agent", opts.BaseSHA, baseSet(kwargs, "base")); err != nil {
+		return nil, h.r.fail(err)
+	}
+	if err := h.r.deadlineGate("agent", kwargs); err != nil {
 		return nil, h.r.fail(err)
 	}
 	if opts.Phase == "" {

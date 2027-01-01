@@ -259,11 +259,14 @@ func printLSRows(w io.Writer, rows []runRow, stripStar bool) {
 // printLSRowsView renders the text table: RUN_ID WORKFLOW STATUS CALLS
 // ELAPSED REPO, plus a TITLE column after RUN_ID when human is set (the TTY
 // human view). CALLS is done/seen with !N when failed > 0, "-" when
-// unavailable. When stripStar is set the WORKFLOW column drops the .star
-// suffix for human readability (the drover ls table); the legacy status
-// fallback passes false so piped and --verbose status output keeps the exact
-// script filename. --json always keeps the exact script filename and carries
-// the title as an additive omitempty field either way.
+// unavailable. The TTY human STATUS column shows "partial" for a run whose
+// persisted status is ok but whose calls settled failed (exit 3), while the
+// persisted status, --json and every other reader keep "ok". When stripStar is
+// set the WORKFLOW column drops the .star suffix for human readability (the
+// drover ls table); the legacy status fallback passes false so piped and
+// --verbose status output keeps the exact script filename. --json always keeps
+// the exact script filename and carries the title as an additive omitempty
+// field either way.
 func printLSRowsView(w io.Writer, rows []runRow, stripStar, human bool) {
 	if human {
 		fmt.Fprintf(w, "%-22s %-32s %-18s %-12s %-10s %-8s %s\n", "RUN_ID", "TITLE", "WORKFLOW", "STATUS", "CALLS", "ELAPSED", "REPO")
@@ -288,8 +291,16 @@ func printLSRowsView(w io.Writer, rows []runRow, stripStar, human bool) {
 		// The human view adds the TITLE column after RUN_ID; piped and legacy
 		// output keeps the exact legacy table.
 		if human {
+			// A finished run whose calls settled failed (exit 3: meta.Status
+			// stays "ok" so every reader of the persisted status, --json and
+			// the land gate keep seeing ok) reads "partial" in the human
+			// STATUS column, so a glance at the table shows it needs work.
+			status := r.Status
+			if status == "ok" && r.Failed != nil && *r.Failed > 0 {
+				status = "partial"
+			}
 			fmt.Fprintf(w, "%-22s %-32s %-18s %-12s %-10s %-8s %s\n",
-				r.RunID, titleLine(r.Title, 32), oneLine(script, 18), oneLine(r.Status, 12), calls, elapsed, filepath.Base(r.Repo))
+				r.RunID, titleLine(r.Title, 32), oneLine(script, 18), oneLine(status, 12), calls, elapsed, filepath.Base(r.Repo))
 		} else {
 			fmt.Fprintf(w, "%-22s %-18s %-12s %-10s %-8s %s\n",
 				r.RunID, oneLine(script, 18), oneLine(r.Status, 12), calls, elapsed, filepath.Base(r.Repo))

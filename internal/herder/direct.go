@@ -97,7 +97,7 @@ func (b *Backend) RunDirect(ctx context.Context, call engine.DirectCall) (engine
 	}
 	// allowEmptyReport: a direct writer's deliverable is its worktree diff,
 	// not a report, so an empty report never fails the call.
-	launch, out, err := b.launchAndWaitRoute(ctx, call.OnLaunched, call.DispatchedAt, directDispatchLaunch(id, true), args, true, call.Model, call.Route)
+	launch, out, err := b.launchAndWaitRoute(ctx, call.OnLaunched, call.Deadline, call.DispatchedAt, directDispatchLaunch(id, true), args, true, call.Model, call.Route)
 	if err != nil {
 		// The attempt stays open.
 		return engine.DirectOutcome{}, err
@@ -145,7 +145,7 @@ func (b *Backend) runDirectReattached(ctx context.Context, call engine.DirectCal
 	// stage reads the summed usage the same way the wait did.
 	launch.turn = turn
 	launch.sumUsage = sumUsage
-	out, err := b.waitSettledRoute(ctx, launch.runID, b.remaining(call.DispatchedAt), launch.replayed, turn, true, call.Model, call.Route, sumUsage)
+	out, err := b.waitSettledRoute(ctx, launch.runID, b.remaining(call.Deadline, call.DispatchedAt), launch.replayed, turn, true, call.Model, call.Route, sumUsage)
 	if err != nil {
 		return engine.DirectOutcome{}, err
 	}
@@ -214,7 +214,7 @@ func (b *Backend) RetryInfraDirect(ctx context.Context, call engine.DirectCall, 
 	}
 	// The retry turn's report is a short summary, not the deliverable, so an
 	// empty report never fails the turn.
-	out, err := b.waitSettledRoute(ctx, launch.runID, b.remaining(call.DispatchedAt), false, launch.turn, true, call.Model, call.Route, false)
+	out, err := b.waitSettledRoute(ctx, launch.runID, b.remaining(call.Deadline, call.DispatchedAt), false, launch.turn, true, call.Model, call.Route, false)
 	if err != nil {
 		// The attempt stays open and the live run stays registered so the
 		// Ctrl-C pause message lists it.
@@ -264,7 +264,7 @@ func (b *Backend) CorrectDirect(ctx context.Context, call engine.DirectCall, pre
 	}
 	// The repair turn's report is a short summary, not the deliverable, so an
 	// empty report never fails the turn.
-	out, err := b.waitSettledRoute(ctx, launch.runID, b.cfg.Deadline, false, launch.turn, true, call.Model, call.Route, false)
+	out, err := b.waitSettledRoute(ctx, launch.runID, b.remaining(call.Deadline, call.DispatchedAt), false, launch.turn, true, call.Model, call.Route, false)
 	if err != nil {
 		// The attempt stays open and the live run stays registered so the
 		// Ctrl-C pause message lists it.

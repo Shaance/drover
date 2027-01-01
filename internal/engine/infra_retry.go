@@ -106,7 +106,7 @@ func (r *runner) acquireTurnSlots(h *attemptHeader, forRetry bool) (func(), erro
 // returns errRetryDeadlineFloor immediately, and otherwise clamps the sleep so
 // a retry wait never outlasts the floor.
 func (r *runner) retryWaitSleep(h *attemptHeader, d time.Duration) error {
-	if r.cfg.CallDeadline > 0 {
+	if h.Deadline > 0 {
 		budget := r.deadlineRemaining(h) - r.infraFloor()
 		if budget <= 0 {
 			return errRetryDeadlineFloor
@@ -185,16 +185,18 @@ func (r *runner) infraFloor() time.Duration {
 }
 
 // deadlineRemaining is the attempt's remaining call deadline, negative once
-// expired. CallDeadline <= 0 means no deadline is configured.
+// expired. h.Deadline is the resolved per-attempt deadline (attemptDeadline
+// applied the script's option, the run default and the invocation floor when
+// the header was built); <= 0 means no deadline is configured.
 func (r *runner) deadlineRemaining(h *attemptHeader) time.Duration {
-	return r.cfg.CallDeadline - time.Since(h.DispatchedAt)
+	return h.Deadline - time.Since(h.DispatchedAt)
 }
 
 // infraDeadlineRemaining reports whether the attempt's remaining call
 // deadline still covers the configured floor, so a retry never launches
 // without enough budget left to finish.
 func (r *runner) infraDeadlineRemaining(h *attemptHeader) bool {
-	if r.cfg.CallDeadline <= 0 {
+	if h.Deadline <= 0 {
 		return true // no call deadline configured: no floor to check
 	}
 	return r.deadlineRemaining(h) >= r.infraFloor()
@@ -267,7 +269,7 @@ func (r *runner) infraRetryOnce[O statused](h *attemptHeader, out O, slots *atte
 	}
 	slots.drop()
 	backoff := r.infraBackoff(k, *f.retryAfter)
-	if r.cfg.CallDeadline > 0 && r.deadlineRemaining(h)-backoff < r.infraFloor() {
+	if h.Deadline > 0 && r.deadlineRemaining(h)-backoff < r.infraFloor() {
 		// The proposed backoff would leave less than the floor: never sleep or
 		// retry without enough deadline left to finish.
 		return out, turn, false, nil

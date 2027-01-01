@@ -46,6 +46,9 @@ type runCLI struct {
 	NoGlobalCap    bool     `name:"no-global-cap" help:"Ignore the per-model cross-run slot pool for this invocation."`
 	NoRetry        bool     `name:"no-retry" help:"Disable the bounded in-session infra retry for this run."`
 	FromDirty      bool     `name:"from-dirty" help:"Snapshot an uncommitted dirty working tree into the Git object database as the base for implement() calls."`
+	Builtin        bool     `name:"builtin" help:"Resolve the script strictly from embedded built-ins, ignoring repo and user workflow overrides and repository defaults."`
+	ResultOut      string   `name:"result-out" help:"Write the run's result JSON to this path atomically when the run finishes."`
+	RunIDFile      string   `name:"run-id-file" help:"Write the run ID to this path before the workflow starts."`
 	Check          bool     `name:"check" help:"Preflight only: validate the script, args and routes without creating a run directory."`
 	JSON           bool     `name:"json" help:"JSON output (with --check: structured preflight result)."`
 }
@@ -72,6 +75,9 @@ type resumeCLI struct {
 	MaxTokens string   `name:"max-tokens" help:"Maximum tokens across resumes."`
 	MaxUSD    string   `name:"max-usd" help:"Maximum USD spend across resumes."`
 	Deadline  string   `name:"deadline" help:"Override per-call deadline for this resume (e.g. 60m)."`
+	// ResultOut writes the resumed run's result JSON atomically on the same
+	// terminal condition as <runDir>/result.json.
+	ResultOut string `name:"result-out" help:"Write the run's result JSON to this path atomically when the run finishes."`
 	// NoGlobalCap is per-invocation only and never persisted in meta.json:
 	// it disables the cross-run per-model slot pool for this resume.
 	NoGlobalCap bool `name:"no-global-cap" help:"Ignore the per-model cross-run slot pool for this invocation."`

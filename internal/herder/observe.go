@@ -11,9 +11,26 @@ import (
 	"github.com/Shaance/drover/internal/engine"
 )
 
-// remaining is the call's deadline counted from the journaled dispatch time.
-func (b *Backend) remaining(dispatchedAt time.Time) time.Duration {
-	rem := b.cfg.Deadline - time.Since(dispatchedAt)
+// callDeadline is the deadline that bounds one call: the call's own per-call
+// deadline when the script set one, else the run default from Config.Deadline.
+func (b *Backend) callDeadline(callDeadline time.Duration) time.Duration {
+	if callDeadline > 0 {
+		return callDeadline
+	}
+	return b.cfg.Deadline
+}
+
+// remaining is the call's remaining deadline counted from the journaled
+// dispatch time: the call's own per-call deadline when the script set one,
+// else the run default from Config.Deadline. A zero dispatchedAt (no journaled
+// dispatch time) yields the full deadline rather than subtracting the whole
+// wall clock.
+func (b *Backend) remaining(callDeadline time.Duration, dispatchedAt time.Time) time.Duration {
+	d := b.callDeadline(callDeadline)
+	if dispatchedAt.IsZero() {
+		return d
+	}
+	rem := d - time.Since(dispatchedAt)
 	if rem < 0 {
 		rem = 0
 	}

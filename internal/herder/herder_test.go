@@ -864,7 +864,19 @@ func TestCorrectSavesTurn1BeforeResume(t *testing.T) {
 	if string(resumeEntry.Brief()) != string(delta) || string(delta) != wantDelta {
 		t.Errorf("sent delta differs from the saved literal")
 	}
-	wantWaitArgv := []string{"--json", "wait", corr.RunRef, "--repo", "/repo", "--timeout", "600"}
+	// The corrective wait bounds itself by the call's REMAINING budget from
+	// its journaled dispatch time (the fixture configures a 1m deadline and
+	// testCall sets no per-call deadline), so its timeout is 60 less the
+	// second or two elapsed since dispatch.
+	wantWaitArgv := []string{"--json", "wait", corr.RunRef, "--repo", "/repo", "--timeout", "60"}
+	if len(waitEntry.Argv) == 7 && waitEntry.Argv[5] == "--timeout" {
+		n, err := strconv.Atoi(waitEntry.Argv[6])
+		if err == nil && n <= 60 && n >= 55 {
+			// Normalize the tolerated second-or-two of dispatch drift so the
+			// strict argv comparison below still checks every other flag.
+			waitEntry.Argv[6] = "60"
+		}
+	}
 	if got := waitEntry.Argv; !slices.Equal(got, wantWaitArgv) {
 		t.Errorf("correction wait argv\n got: %q\nwant: %q", got, wantWaitArgv)
 	}
