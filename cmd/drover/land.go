@@ -466,7 +466,7 @@ func publishLanding(ctx context.Context, m *meta, o landOpts, run *landRun, prep
 		PendingPackets: pendingPacketsOf(run.entries), CommitMode: target.Mode.Commits(), LandedAt: now,
 		TreeOID: composed.finalTree, DirtyDelta: dirtyDelta}
 	if err := writeLanded(run.runDir, append(slices.Clone(run.landed.recs), pending)); err != nil {
-		return fmt.Errorf("land: writing landed.json: %w", err)
+		return fmt.Errorf("writing landed.json: %w", err)
 	}
 	o.progressf("updating %s...", target.Ref)
 	if err := materializeLand(ctx, m, target, run, prepared); err != nil {
@@ -520,7 +520,7 @@ func finalizeLanded(run *landRun, now string) error {
 			Commit: composed.perPacket[e.packetIdx], TargetRef: target.Ref, LandedAt: now, Status: "landed", TreeOID: e.treeOID})
 	}
 	if err := writeLanded(run.runDir, finalized); err != nil {
-		return fmt.Errorf("land: writing landed.json: %w", err)
+		return fmt.Errorf("writing landed.json: %w", err)
 	}
 	return nil
 }

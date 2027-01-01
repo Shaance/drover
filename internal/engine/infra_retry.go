@@ -294,7 +294,8 @@ func (r *runner) infraRetryOnce[O statused](h *attemptHeader, out O, slots *atte
 	if next, err = r.infraRetryTurn(h, out, plan, k); err != nil {
 		return out, turn, false, err
 	}
-	return next, mergeRetryOutcome(plan, &next, f, turn), true, nil
+	nextTurn = mergeRetryOutcome(plan, &next, f, turn)
+	return next, nextTurn, true, nil
 }
 
 // infraRetryTurn resumes the run under the keyed /retry<k> request ID and checks
