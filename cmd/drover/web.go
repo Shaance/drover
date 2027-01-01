@@ -235,11 +235,12 @@ func resultLstat(root *os.Root) error {
 	return nil
 }
 
-// resultFileOpen is the one owner of the result.json lookup: the file is opened
-// inside dir (os.OpenRoot, so no path escapes it) and resultLstat's rule holds
-// on both the entry and the opened descriptor. It reads no bytes, so a
-// metadata-only caller pays no body read.
-func resultFileOpen(dir string) (*os.File, error) {
+// resultFile is the one owner of the result.json lookup: the file is opened
+// inside dir (os.OpenRoot, so no path escapes it), resultLstat's rule holds on
+// both the entry and the opened descriptor, and its bytes are returned verbatim
+// — the bytes a served result.json must keep. A missing file reports
+// os.ErrNotExist so each caller can choose its own wording.
+func resultFile(dir string) ([]byte, error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, err
@@ -252,22 +253,10 @@ func resultFileOpen(dir string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer f.Close()
 	if fi, serr := f.Stat(); serr != nil || !fi.Mode().IsRegular() {
-		f.Close()
 		return nil, errResultNotRegular
 	}
-	return f, nil
-}
-
-// resultFile is resultFileOpen plus its contents: the bytes a served
-// result.json must keep verbatim. A missing file reports os.ErrNotExist so
-// each caller can choose its own wording.
-func resultFile(dir string) ([]byte, error) {
-	f, err := resultFileOpen(dir)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
 	return io.ReadAll(f)
 }
 

@@ -58,37 +58,38 @@ func combinedVerify(ctx context.Context, m *meta, commit string, sel []landPacke
 			fmt.Fprintf(os.Stderr, "drover: removing verify worktree %s: %v\n", wt, err)
 		}
 	}()
-	o.progressf("running combined checks (%d check(s))...", landCheckCount(sel))
-	seen := map[string]bool{}
-	for _, p := range sel {
-		for _, c := range landChecksOf(p) {
-			if seen[c] {
-				continue
-			}
-			seen[c] = true
-			if err := runLandCheck(ctx, wt, c); err != nil {
-				return fmt.Errorf("packet %s check %q: %w", p.id, c, err)
-			}
+	checks := dedupChecks(sel)
+	o.progressf("running combined checks (%d check(s))...", len(checks))
+	for _, c := range checks {
+		if err := runLandCheck(ctx, wt, c.cmd); err != nil {
+			return fmt.Errorf("packet %s check %q: %w", c.packetID, c.cmd, err)
 		}
 	}
 	return nil
 }
 
-// landChecksOf is the check set a packet's landing must verify: its own checks
-// plus, for a composed packet, every covered source's journaled checks — the
-// sibling packets whose changes its composed base carries.
-func landChecksOf(p landPacket) []string { return p.effectiveChecks() }
+// landCheck is one check the landing runs, carrying the id of the packet that
+// contributed it so a failing check names that packet.
+type landCheck struct{ packetID, cmd string }
 
-// landCheckCount is the deduplicated union size of the selection's checks (own
-// plus covered), the number combinedVerify actually runs.
-func landCheckCount(sel []landPacket) int {
+// dedupChecks is the deduplicated union of the selection's checks in selection
+// order: each packet's own checks plus, for a composed packet, every covered
+// source's journaled checks — the sibling packets whose changes its composed
+// base carries. It is the one owner of that union, so the count the progress
+// line prints is the count the loop runs.
+func dedupChecks(sel []landPacket) []landCheck {
 	seen := map[string]bool{}
+	var out []landCheck
 	for _, p := range sel {
-		for _, c := range landChecksOf(p) {
+		for _, c := range p.effectiveChecks() {
+			if seen[c] {
+				continue
+			}
 			seen[c] = true
+			out = append(out, landCheck{packetID: p.id, cmd: c})
 		}
 	}
-	return len(seen)
+	return out
 }
 
 // runLandCheck runs one check via sh -c in dir, bounded by the caller's

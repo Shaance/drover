@@ -526,14 +526,17 @@ func CheckCollisions(ctx context.Context, repo, targetHead, finalTree string) er
 
 // RevalidateTarget re-checks the target identity immediately before
 // materializing, closing the TOCTOU window that combined verification opens.
-// Current target: HEAD, branch and cleanliness must be unchanged; uncommitted
-// mode also re-runs the collision check against finalTree — CheckCollisions
-// for a clean target, CheckDirtyDeltaCollisions for a dirty-base one whose
-// HEAD is the snapshot commit rather than the checkout's HEAD. Non-current ref: the
-// branch must not have become a symbolic alias, become the checked-out
-// branch (exact or case-canonical match), become checked out elsewhere, or
-// moved from casOld.
-func RevalidateTarget(ctx context.Context, repo, ref, expectedHead, expectedBranch string, current, commitMode, dirtyDelta bool, casOld, finalTree string) error {
+// expectedHead is the checkout HEAD the target must still stand at: the
+// target's own Head, except for a dirty-delta target, whose Head is the
+// snapshot commit its delta is taken from while the checkout itself stays on
+// the run's pin. A target that is the checkout must still hold the HEAD, branch
+// and cleanliness it was resolved with, and an uncommitted landing re-runs the
+// collision check against finalTree — a dirty-delta target is dirty by
+// construction, so only its identity is re-checked here (the caller re-verifies
+// its pin and runs CheckDirtyDeltaCollisions against the snapshot base). A
+// branch target must not have become a symbolic alias, become the checked-out
+// branch, become checked out elsewhere, or moved from its CasOld.
+func RevalidateTarget(ctx context.Context, repo string, t *TargetInfo, expectedHead, finalTree string) error {
 	ctx = withHookIsolation(ctx, repo)
 	head, err := HeadRev(ctx, repo)
 	if err != nil {
@@ -543,39 +546,51 @@ func RevalidateTarget(ctx context.Context, repo, ref, expectedHead, expectedBran
 	if err != nil {
 		return err
 	}
-	if current {
-		if head != expectedHead {
-			return fmt.Errorf("target HEAD moved from %s to %s during verification; refusing", expectedHead, head)
+	if t.Mode == ModeCommitBranch {
+		return revalidateBranchTarget(ctx, repo, t, curBranch)
+	}
+	return revalidateCurrentTarget(ctx, repo, t, head, expectedHead, curBranch, finalTree)
+}
+
+// revalidateCurrentTarget re-checks a target that IS the checkout: the HEAD and
+// branch it was resolved at are unchanged and the branch is still a real
+// branch. A dirty-delta target is dirty by construction and its HEAD is the
+// run's pin, not the snapshot commit its delta is composed from, so neither the
+// clean-tracked check nor the untracked collision rule applies; an uncommitted
+// landing must still find both.
+func revalidateCurrentTarget(ctx context.Context, repo string, t *TargetInfo, head, expectedHead, curBranch, finalTree string) error {
+	if head != expectedHead {
+		return fmt.Errorf("target HEAD moved from %s to %s during verification; refusing", expectedHead, head)
+	}
+	if curBranch != t.CurBranch {
+		return fmt.Errorf("checked-out branch changed from %q to %q during verification; refusing", t.CurBranch, curBranch)
+	}
+	if curBranch != "" {
+		if alias, err := RefIsSymbolicAlias(ctx, repo, curBranch); err != nil {
+			return err
+		} else if alias {
+			return fmt.Errorf("checked-out branch %s became a symbolic-ref alias during verification; refusing", curBranch)
 		}
-		if curBranch != expectedBranch {
-			return fmt.Errorf("checked-out branch changed from %q to %q during verification; refusing", expectedBranch, curBranch)
-		}
-		if curBranch != "" {
-			if alias, err := RefIsSymbolicAlias(ctx, repo, curBranch); err != nil {
-				return err
-			} else if alias {
-				return fmt.Errorf("checked-out branch %s became a symbolic-ref alias during verification; refusing", curBranch)
-			}
-		}
-		if dirtyDelta {
-			// A dirty-base target is dirty by construction and its HEAD is the
-			// run's pin, not the snapshot commit the delta is composed from, so
-			// neither the clean-tracked check nor the untracked collision rule
-			// applies: the caller re-verifies its pin and runs
-			// CheckDirtyDeltaCollisions against the snapshot base itself.
-			return nil
-		}
-		if err := RequireCleanTracked(ctx, repo); err != nil {
-			return fmt.Errorf("target checkout is no longer clean: %w", err)
-		}
-		if !commitMode {
-			if err := CheckCollisions(ctx, repo, expectedHead, finalTree); err != nil {
-				return fmt.Errorf("target gained a colliding file during verification: %w", err)
-			}
-		}
+	}
+	if t.Mode == ModeDirtyDelta {
 		return nil
 	}
-	branch := strings.TrimPrefix(ref, "refs/heads/")
+	if err := RequireCleanTracked(ctx, repo); err != nil {
+		return fmt.Errorf("target checkout is no longer clean: %w", err)
+	}
+	if t.Mode == ModeUncommitted {
+		if err := CheckCollisions(ctx, repo, expectedHead, finalTree); err != nil {
+			return fmt.Errorf("target gained a colliding file during verification: %w", err)
+		}
+	}
+	return nil
+}
+
+// revalidateBranchTarget re-checks a --into branch that is not the checked-out
+// one: it must still be a real branch spelled exactly, still not be checked out
+// here or elsewhere, and still point at the OID the landing resolved it at.
+func revalidateBranchTarget(ctx context.Context, repo string, t *TargetInfo, curBranch string) error {
+	branch := strings.TrimPrefix(t.Ref, "refs/heads/")
 	if alias, err := RefIsSymbolicAlias(ctx, repo, branch); err != nil {
 		return err
 	} else if alias {
@@ -584,9 +599,11 @@ func RevalidateTarget(ctx context.Context, repo, ref, expectedHead, expectedBran
 	if curBranch != "" && curBranch == branch {
 		return fmt.Errorf("branch %s is now the checked-out branch %q; refusing", branch, curBranch)
 	}
-	if oid, ok, err := RefOID(ctx, repo, branch); err != nil {
+	oid, ok, err := RefOID(ctx, repo, branch)
+	if err != nil {
 		return err
-	} else if ok {
+	}
+	if ok {
 		exact, err := exactBranchExists(ctx, repo, branch)
 		if err != nil {
 			return err
@@ -594,11 +611,11 @@ func RevalidateTarget(ctx context.Context, repo, ref, expectedHead, expectedBran
 		if !exact {
 			return fmt.Errorf("branch %q resolves to an existing ref with different case; pass the exact branch spelling", branch)
 		}
-		if casOld != strings.Repeat("0", 40) && oid != casOld {
-			return fmt.Errorf("branch %s moved from %s during verification; refusing", branch, casOld)
-		}
-	} else if casOld != strings.Repeat("0", 40) {
-		return fmt.Errorf("branch %s moved from %s during verification; refusing", branch, casOld)
+	}
+	// The zero OID in CasOld records a branch this landing creates, so it must
+	// not exist yet; any other CasOld is the OID the branch still has to hold.
+	if t.CasOld != zeroOID && (!ok || oid != t.CasOld) {
+		return fmt.Errorf("branch %s moved from %s during verification; refusing", branch, t.CasOld)
 	}
 	if elsewhere, err := BranchCheckedElsewhere(ctx, repo, branch); err != nil {
 		return err
@@ -608,19 +625,107 @@ func RevalidateTarget(ctx context.Context, repo, ref, expectedHead, expectedBran
 	return nil
 }
 
-// TargetInfo is the resolved landing destination.
+// zeroOID is git's all-zero object name: the old value a compare-and-swap
+// update-ref to a ref that does not exist yet.
+const zeroOID = "0000000000000000000000000000000000000000"
+
+// TargetMode is how a landing publishes its composed tree onto the target: the
+// four ways a target's ref, index and working tree can differ. One enum
+// replaces the three correlated booleans that used to encode it, whose other
+// four combinations — a commit-mode-less --into branch, a dirty-delta landing
+// onto another branch — named nothing.
+type TargetMode uint8
+
+const (
+	// ModeUncommitted stages the composed tree into the checked-out index and
+	// returns it to the working tree, leaving the changes uncommitted.
+	ModeUncommitted TargetMode = iota
+	// ModeDirtyDelta applies the composed tree's delta to a dirty-base
+	// checkout's working tree: the user's staged work survives, so the index
+	// is never touched.
+	ModeDirtyDelta
+	// ModeCommitCurrent commits onto the checked-out branch, fast-forwarding it
+	// to the landing commit.
+	ModeCommitCurrent
+	// ModeCommitBranch commits onto a named --into branch that is not the
+	// checked-out one, moving its ref with a compare-and-swap.
+	ModeCommitBranch
+)
+
+// Commits reports whether the mode publishes the composed tree as commits: the
+// two commit modes do, the uncommitted and dirty-delta ones leave the changes
+// for the operator to commit.
+func (m TargetMode) Commits() bool {
+	switch m {
+	case ModeCommitCurrent, ModeCommitBranch:
+		return true
+	case ModeUncommitted, ModeDirtyDelta:
+		return false
+	}
+	return false
+}
+
+// DriftKind is how far the target had moved from the base the landing composes
+// from: not at all, a fast-forward the 3-way merge composes onto, or a
+// divergence the operator allowed explicitly. It is a closed set: only these
+// three guarantees exist, and the landing reports the weakest of them as it
+// widens.
+type DriftKind uint8
+
+const (
+	// DriftNone: the target is the base itself.
+	DriftNone DriftKind = iota
+	// DriftFastForward: the base is a strict ancestor of the target, so the
+	// landing composes a 3-way merge onto it.
+	DriftFastForward
+	// DriftDivergedAllowed: the target diverged from the base and the operator
+	// passed --allow-drift to compose anyway.
+	DriftDivergedAllowed
+)
+
+// String is the drift name the landing prints and its --json "drift" field
+// carries.
+func (d DriftKind) String() string {
+	switch d {
+	case DriftNone:
+		return "none"
+	case DriftFastForward:
+		return "fast-forward"
+	case DriftDivergedAllowed:
+		return "diverged-allowed"
+	}
+	return "unknown"
+}
+
+// DriftOf reports how far head has moved from base: DriftNone when the two are
+// the same commit, DriftFastForward when base is an ancestor of head, and
+// DriftDivergedAllowed when it is not. It is the one drift classifier, so a
+// target's refusal under ResolveTarget and the drift a landing reports for its
+// packets can never disagree.
+func DriftOf(ctx context.Context, repo, base, head string) (DriftKind, error) {
+	if head == base {
+		return DriftNone, nil
+	}
+	anc, err := IsAncestor(ctx, repo, base, head)
+	if err != nil {
+		return DriftNone, err
+	}
+	if anc {
+		return DriftFastForward, nil
+	}
+	return DriftDivergedAllowed, nil
+}
+
+// TargetInfo is the resolved landing destination: the ref the landing writes,
+// the commit it lands on, the one mode it lands in, and how far the target had
+// drifted from the run base.
 type TargetInfo struct {
-	Ref        string
-	Head       string
-	CurBranch  string
-	Current    bool
-	CommitMode bool
-	CasOld     string
-	Drift      string
-	// DirtyDelta marks an uncommitted landing onto a dirty-base checkout: the
-	// composed tree is applied to the working tree as a delta instead of being
-	// staged into the index, so the user's staged work survives.
-	DirtyDelta bool
+	Ref       string
+	Head      string
+	CurBranch string
+	Mode      TargetMode
+	CasOld    string
+	Drift     DriftKind
 }
 
 // ResolveTarget validates the --into contract and resolves the landing
@@ -633,7 +738,36 @@ func ResolveTarget(ctx context.Context, repo, base, into string, commit, squash,
 	if err != nil {
 		return nil, err
 	}
-	t := &TargetInfo{CurBranch: curBranch, Ref: "HEAD", Current: true, Drift: "none"}
+	t, err := resolveTargetRef(ctx, repo, curBranch, into, commit || squash)
+	if err != nil {
+		return nil, err
+	}
+	if err := resolveTargetHead(ctx, repo, base, t, createBranch); err != nil {
+		return nil, err
+	}
+	if t.Mode != ModeCommitBranch {
+		if err := RequireCleanTracked(ctx, repo); err != nil {
+			return nil, err
+		}
+	}
+	drift, err := DriftOf(ctx, repo, base, t.Head)
+	if err != nil {
+		return nil, err
+	}
+	if drift == DriftDivergedAllowed && !allowDrift {
+		return nil, fmt.Errorf("target %s diverged from the run base %s (pass --allow-drift to compose anyway)", t.Head, base)
+	}
+	t.Drift = drift
+	return t, nil
+}
+
+// resolveTargetRef resolves the ref a landing writes and the mode it lands in:
+// the checked-out branch (HEAD when it is detached) unless --into names another
+// branch, which must be a real branch spelled exactly rather than a case
+// variant of another. A commit style or --into makes the landing commit, and
+// --into a branch that is not the checked-out one lands by compare-and-swap.
+func resolveTargetRef(ctx context.Context, repo, curBranch, into string, commits bool) (*TargetInfo, error) {
+	t := &TargetInfo{CurBranch: curBranch, Ref: "HEAD", Mode: ModeUncommitted}
 	if curBranch != "" {
 		if alias, err := RefIsSymbolicAlias(ctx, repo, curBranch); err != nil {
 			return nil, err
@@ -642,74 +776,70 @@ func ResolveTarget(ctx context.Context, repo, base, into string, commit, squash,
 		}
 		t.Ref = "refs/heads/" + curBranch
 	}
-	if into != "" {
-		if alias, err := RefIsSymbolicAlias(ctx, repo, into); err != nil {
-			return nil, err
-		} else if alias {
-			return nil, fmt.Errorf("branch %s is a symbolic-ref alias; land onto its target directly", into)
+	if into == "" {
+		if commits {
+			t.Mode = ModeCommitCurrent
 		}
-		if _, ok, err := RefOID(ctx, repo, into); err != nil {
-			return nil, err
-		} else if ok {
-			exact, err := exactBranchExists(ctx, repo, into)
-			if err != nil {
-				return nil, err
-			}
-			if !exact {
-				return nil, fmt.Errorf("branch %q resolves to an existing ref with different case; pass the exact branch spelling", into)
-			}
-		}
-		t.Current = into == curBranch
-		t.Ref = "refs/heads/" + into
+		return t, nil
 	}
-	t.CommitMode = commit || squash || into != ""
-	if into != "" && !t.Current {
-		oid, ok, err := RefOID(ctx, repo, into)
+	if alias, err := RefIsSymbolicAlias(ctx, repo, into); err != nil {
+		return nil, err
+	} else if alias {
+		return nil, fmt.Errorf("branch %s is a symbolic-ref alias; land onto its target directly", into)
+	}
+	if _, ok, err := RefOID(ctx, repo, into); err != nil {
+		return nil, err
+	} else if ok {
+		exact, err := exactBranchExists(ctx, repo, into)
 		if err != nil {
 			return nil, err
 		}
-		if !ok {
-			if !createBranch {
-				return nil, fmt.Errorf("branch %s does not exist (pass --create-branch)", into)
-			}
-			t.Head, t.CasOld = base, strings.Repeat("0", 40)
-		} else {
-			elsewhere, err := BranchCheckedElsewhere(ctx, repo, into)
-			if err != nil {
-				return nil, err
-			}
-			if elsewhere {
-				return nil, fmt.Errorf("branch %s is checked out in another worktree", into)
-			}
-			t.Head, t.CasOld = oid, oid
-		}
-	} else {
-		head, err := HeadRev(ctx, repo)
-		if err != nil {
-			return nil, err
-		}
-		t.Head = head
-	}
-	if t.Current {
-		if err := RequireCleanTracked(ctx, repo); err != nil {
-			return nil, err
+		if !exact {
+			return nil, fmt.Errorf("branch %q resolves to an existing ref with different case; pass the exact branch spelling", into)
 		}
 	}
-	if t.Head != base {
-		anc, err := IsAncestor(ctx, repo, base, t.Head)
-		if err != nil {
-			return nil, err
-		}
-		switch {
-		case anc:
-			t.Drift = "fast-forward"
-		case allowDrift:
-			t.Drift = "diverged-allowed"
-		default:
-			return nil, fmt.Errorf("target %s diverged from the run base %s (pass --allow-drift to compose anyway)", t.Head, base)
-		}
+	t.Ref, t.Mode = "refs/heads/"+into, ModeCommitBranch
+	if into == curBranch {
+		t.Mode = ModeCommitCurrent
 	}
 	return t, nil
+}
+
+// resolveTargetHead resolves the commit the landing lands on and, for a branch
+// target, the OID its ref must still point at: a --into branch that does not
+// exist yet is seeded at base and refused unless --create-branch asked for it,
+// an existing one must not be checked out in another worktree, and a target
+// that is the checkout lands on the checked-out HEAD.
+func resolveTargetHead(ctx context.Context, repo, base string, t *TargetInfo, createBranch bool) error {
+	if t.Mode != ModeCommitBranch {
+		head, err := HeadRev(ctx, repo)
+		if err != nil {
+			return err
+		}
+		t.Head = head
+		return nil
+	}
+	into := strings.TrimPrefix(t.Ref, "refs/heads/")
+	oid, ok, err := RefOID(ctx, repo, into)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		if !createBranch {
+			return fmt.Errorf("branch %s does not exist (pass --create-branch)", into)
+		}
+		t.Head, t.CasOld = base, zeroOID
+		return nil
+	}
+	elsewhere, err := BranchCheckedElsewhere(ctx, repo, into)
+	if err != nil {
+		return err
+	}
+	if elsewhere {
+		return fmt.Errorf("branch %s is checked out in another worktree", into)
+	}
+	t.Head, t.CasOld = oid, oid
+	return nil
 }
 
 // PreflightWorktree refuses a packet worktree that moved off the run base or

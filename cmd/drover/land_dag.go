@@ -38,13 +38,78 @@ type composedChain struct {
 	covered  []coveredSource
 }
 
+// journalRunIndex indexes the journal's direct calls by the herder run each
+// produced: the only identity a composition sidecar source may name, and the
+// one mapping the landing's supersession, ship gates and composition
+// cross-check all read. A herder run claimed by two different direct calls
+// names two packets, so the index keeps every claimant in journal order and the
+// readers word their own refusal: none of them may pick among an ambiguous run.
+type journalRunIndex struct {
+	claims map[string][]engine.CallState
+	// order lists the claimed run IDs in journal order, so a refusal names the
+	// same pair every time.
+	order []string
+}
+
+// newJournalRunIndex indexes states by herder run ID. A later state of the SAME
+// call key replaces the attempt before it (one call, one claim); a different
+// call key claiming the same run stays as a second claim.
+func newJournalRunIndex(states []engine.CallState) journalRunIndex {
+	idx := journalRunIndex{claims: map[string][]engine.CallState{}}
+	for _, cs := range states {
+		if cs.Kind != engine.CallKindDirect || cs.RunRef == "" {
+			continue
+		}
+		prior, seen := idx.claims[cs.RunRef]
+		if !seen {
+			idx.order = append(idx.order, cs.RunRef)
+			idx.claims[cs.RunRef] = []engine.CallState{cs}
+			continue
+		}
+		replaced := false
+		for i, prev := range prior {
+			if prev.Key == cs.Key {
+				prior[i], replaced = cs, true
+			}
+		}
+		if !replaced {
+			idx.claims[cs.RunRef] = append(prior, cs)
+		}
+	}
+	return idx
+}
+
+// one returns the single direct call that produced run: ok is false when no
+// call claims it and when more than one does, so a caller that must not guess
+// learns nothing from an ambiguous run.
+func (idx journalRunIndex) one(run string) (engine.CallState, bool) {
+	claims := idx.claims[run]
+	if len(claims) != 1 {
+		return engine.CallState{}, false
+	}
+	return claims[0], true
+}
+
+// ambiguous returns every run ID two or more distinct direct calls claim, in
+// journal order.
+func (idx journalRunIndex) ambiguous() []string {
+	var out []string
+	for _, run := range idx.order {
+		if len(idx.claims[run]) > 1 {
+			out = append(out, run)
+		}
+	}
+	return out
+}
+
 // composeDAG is a run's composition sidecar indexed by composed commit, plus the
 // journal state every source is verified against.
 type composeDAG struct {
-	byCommit map[string]engine.ComposedTree
-	// byRun maps a herder run ID to the settled direct call that produced it:
-	// the only identity a sidecar source may name.
-	byRun map[string]engine.CallState
+	// composed indexes the run's composition sidecar by composed commit; two
+	// records naming one commit already failed closed when it was read.
+	composed compositionIndex
+	// runs indexes the journal's direct calls by herder run ID.
+	runs journalRunIndex
 	// m is the run's metadata: on a v8+ run a packet base that differs from the
 	// run's own base can only be a composed commit, so a missing record fails
 	// closed instead of being read as an ordinary base.
@@ -59,44 +124,29 @@ type composeDAG struct {
 // closed: no landing composes from a record set it cannot trust.
 //
 // A run with no composition records has nothing to cross-check, so the journal
-// index is skipped: the per-run identity check exists only to stop a sidecar
-// source from naming an ambiguous call.
+// ambiguity check is skipped: the per-run identity check exists only to stop a
+// sidecar source from naming an ambiguous call.
 func loadComposeDAG(runDir string, m *meta, states []engine.CallState) (*composeDAG, error) {
-	recs, err := engine.ReadCompositions(runDir)
+	composed, err := readCompositionIndex(runDir)
 	if err != nil {
 		return nil, fmt.Errorf("land: %w", err)
 	}
-	d := &composeDAG{byCommit: make(map[string]engine.ComposedTree, len(recs)),
-		byRun: map[string]engine.CallState{}, m: m, chains: map[string]*composedChain{}}
-	if len(recs) > 0 {
-		for _, cs := range states {
-			if cs.Kind != engine.CallKindDirect || cs.RunRef == "" {
-				continue
-			}
-			if prev, ok := d.byRun[cs.RunRef]; ok && prev.Key != cs.Key {
-				return nil, fmt.Errorf("land: herder run %s is journaled by two direct calls (%s, %s); refusing an ambiguous composition source",
-					cs.RunRef, prev.Path, cs.Path)
-			}
-			d.byRun[cs.RunRef] = cs
-		}
+	d := &composeDAG{composed: composed, runs: newJournalRunIndex(states), m: m,
+		chains: map[string]*composedChain{}}
+	if len(composed) == 0 {
+		return d, nil
 	}
-	for _, rec := range recs {
-		if prev, ok := d.byCommit[rec.CommitOID]; ok {
-			return nil, fmt.Errorf("land: compositions.json records composed commit %s twice (%s, %s); refusing",
-				shortSHA(rec.CommitOID), prev.Path, rec.Path)
-		}
-		d.byCommit[rec.CommitOID] = rec
+	for _, runRef := range d.runs.ambiguous() {
+		claims := d.runs.claims[runRef]
+		return nil, fmt.Errorf("land: herder run %s is journaled by two direct calls (%s, %s); refusing an ambiguous composition source",
+			runRef, claims[0].Path, claims[1].Path)
 	}
 	return d, nil
 }
 
 // isComposed reports whether commitOID is a recorded composed commit.
 func (d *composeDAG) isComposed(commitOID string) bool {
-	if d == nil || commitOID == "" {
-		return false
-	}
-	_, ok := d.byCommit[commitOID]
-	return ok
+	return d.composed.composed(commitOID)
 }
 
 // resolve walks commitOID's composition chain back to the real repository commit
@@ -105,7 +155,7 @@ func (d *composeDAG) isComposed(commitOID string) bool {
 // reproduce from its own fields, an empty base, an incomplete chain and a source
 // the journal does not support all fail closed.
 func (d *composeDAG) resolve(commitOID string) (*composedChain, error) {
-	if d == nil || commitOID == "" {
+	if commitOID == "" {
 		return nil, nil
 	}
 	if c, ok := d.chains[commitOID]; ok {
@@ -116,7 +166,7 @@ func (d *composeDAG) resolve(commitOID string) (*composedChain, error) {
 	var leafFirst []engine.ComposedTree
 	visited := map[string]bool{}
 	for cur := commitOID; ; {
-		rec, ok := d.byCommit[cur]
+		rec, ok := d.composed[cur]
 		if !ok {
 			break
 		}
@@ -140,17 +190,30 @@ func (d *composeDAG) resolve(commitOID string) (*composedChain, error) {
 	// composition built on another one carries the deeper chain's sources too.
 	slices.Reverse(leafFirst)
 	rootBase := leafFirst[0].BaseSHA
-	if _, ok := d.byCommit[rootBase]; ok {
+	if _, ok := d.composed[rootBase]; ok {
 		return nil, fmt.Errorf("land: compositions.json cycle through %s; refusing", shortSHA(rootBase))
 	}
 	// The walk stops at the first commit no record names. On a v8+ run that
 	// commit can only be the run's own base: any other stop means a record
 	// between the chain's root and the run base was removed, and the chain
 	// would silently lose those sources (and their checks) from the landing.
-	if d.m != nil && d.m.Version >= metaVersionComposed && rootBase != d.m.baseSHA() {
+	if d.m.Version >= metaVersionComposed && rootBase != d.m.baseSHA() {
 		return nil, fmt.Errorf("land: compositions.json: composition chain for %s ended at %s, want run base %s (missing intermediate composition record); refusing",
 			shortSHA(commitOID), shortSHA(rootBase), shortSHA(d.m.baseSHA()))
 	}
+	covered, err := d.chainSources(leafFirst)
+	if err != nil {
+		return nil, err
+	}
+	chain := &composedChain{chain: leafFirst, rootBase: rootBase, covered: covered}
+	d.chains[commitOID] = chain
+	return chain, nil
+}
+
+// chainSources projects every source of the chain's records from the journal,
+// root-most record first and deduplicated by call path, so a composition built
+// on another one carries the deeper chain's sources exactly once.
+func (d *composeDAG) chainSources(leafFirst []engine.ComposedTree) ([]coveredSource, error) {
 	covered := make([]coveredSource, 0, len(leafFirst))
 	seen := map[string]bool{}
 	for _, rec := range leafFirst {
@@ -166,9 +229,7 @@ func (d *composeDAG) resolve(commitOID string) (*composedChain, error) {
 			covered = append(covered, cs)
 		}
 	}
-	chain := &composedChain{chain: leafFirst, rootBase: rootBase, covered: covered}
-	d.chains[commitOID] = chain
-	return chain, nil
+	return covered, nil
 }
 
 // unrecordedBase refuses a packet base that a v8+ run's sidecar should name and
@@ -177,10 +238,7 @@ func (d *composeDAG) resolve(commitOID string) (*composedChain, error) {
 // naming it is gone. The only other way a packet base can differ from the run's
 // own base is compose_tree(), so the guard holds with the sidecar missing too.
 func (d *composeDAG) unrecordedBase(id, base string) error {
-	if d == nil || d.m == nil || d.m.Version < metaVersionComposed {
-		return nil
-	}
-	if base == "" || base == d.m.baseSHA() || d.isComposed(base) {
+	if !unrecordedComposedBase(d.m, d.composed, base) {
 		return nil
 	}
 	return fmt.Errorf("packet %s references composed commit %s which is missing from compositions.json", id, shortSHA(base))
@@ -192,10 +250,7 @@ func (d *composeDAG) unrecordedBase(id, base string) error {
 // commit on a v8+ run fails closed, so a deleted sidecar can never turn a
 // composed packet into an ordinary one.
 func (d *composeDAG) ancestry(base string) (rootBase string, covered []coveredSource, err error) {
-	if base == "" {
-		return "", nil, nil
-	}
-	if d == nil || !d.isComposed(base) {
+	if base == "" || !d.isComposed(base) {
 		return base, nil, nil
 	}
 	c, err := d.resolve(base)

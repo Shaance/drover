@@ -292,7 +292,7 @@ func checkHookListAnswersNo(t *testing.T, repo string) {
 	probe.Env = built.Env
 	out, err := probe.CombinedOutput()
 	if err != nil {
-		if strings.Contains(string(out), "is not a git command") {
+		if strings.Contains(string(out), "is not a git command") || strings.Contains(string(out), "unknown subcommand") {
 			t.Skipf("%s has no `git hook list`: %v", gitBin, err)
 		}
 		t.Fatalf("%s hook list: %v\n%s", gitBin, err, out)

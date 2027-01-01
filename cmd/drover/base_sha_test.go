@@ -358,14 +358,15 @@ func TestLandBaseSHAResolution(t *testing.T) {
 		{Path: "main/implement1", Label: "b", Kind: engine.CallKindDirect, Status: engine.StatusOK, RunRef: "h-b", Worktree: "/wt/b",
 			Verify: verify("b.txt")},
 	}
-	got, err := selectPackets("", "finished", "", states, nil, nil, baseB, nil)
+	m := &meta{Status: "finished", Pin: checkout.Pin{Head: baseB}}
+	got, err := selectPackets(m, "", states, newLandedIndex(nil), nil, &composeDAG{m: m})
 	if err != nil {
 		t.Fatalf("selectPackets: %v", err)
 	}
 	if len(got) != 2 || got[0].baseSHA != baseA || got[1].baseSHA != baseB {
 		t.Errorf("packet bases = %q/%q, want %q (journaled) and %q (fallback)", got[0].baseSHA, got[1].baseSHA, baseA, baseB)
 	}
-	if b := sharedPacketBase([]landPacket{{baseSHA: baseA}, {baseSHA: baseA}}, baseB); b != baseA {
+	if b := sharedPacketBase([]landPacket{{rootBase: baseA}, {rootBase: baseA}}, baseB); b != baseA {
 		t.Errorf("shared base = %q, want %q", b, baseA)
 	}
 	if b := sharedPacketBase(got, baseB); b != baseB {

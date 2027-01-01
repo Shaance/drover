@@ -792,6 +792,14 @@ func TestResolveLandBaseFallsBackToRootBase(t *testing.T) {
 	}
 }
 
+// testComposeDAG builds the composition DAG a journal cross-check reads: the
+// run's journal index and metadata, with no sidecar on disk, since these tests
+// hand the record and the source to journalSource directly.
+func testComposeDAG(m *meta, states ...engine.CallState) *composeDAG {
+	return &composeDAG{composed: compositionIndex{}, runs: newJournalRunIndex(states), m: m,
+		chains: map[string]*composedChain{}}
+}
+
 // TestComposeDAGJournalSourceCrossCheck (C5/C17): every field a landing acts on
 // is re-derived from the journaled call, so a sidecar source that names another
 // call's key, a failed call, an unverified receipt, or a base the record does
@@ -808,7 +816,7 @@ func TestComposeDAGJournalSourceCrossCheck(t *testing.T) {
 	)
 	callState := func() engine.CallState {
 		return engine.CallState{Key: callKey, Path: "main/implement0", Label: "p1", Attempt: 1,
-			Status: engine.StatusOK, RunRef: "run-a", Worktree: "/wt/a",
+			Kind: engine.CallKindDirect, Status: engine.StatusOK, RunRef: "run-a", Worktree: "/wt/a",
 			Verify: &engine.VerifyReceipt{Verdict: "pass", ScopeOK: true, TreeOID: treeOID,
 				ChangedFiles: []string{"a.txt"}, Checks: []engine.CheckResult{{Cmd: "true"}}},
 			Direct: &engine.DirectSpecJSON{BaseSHA: baseSHA}}
@@ -824,7 +832,7 @@ func TestComposeDAGJournalSourceCrossCheck(t *testing.T) {
 	}
 	// The untampered triple resolves: the record, the call and the source agree
 	// on every field the landing reads.
-	dag := &composeDAG{byRun: map[string]engine.CallState{"run-a": callState()}}
+	dag := testComposeDAG(&meta{}, callState())
 	if _, err := dag.journalSource(record(baseSHA), 0, source(baseSHA)); err != nil {
 		t.Fatalf("journalSource refused the agreeing source: %v", err)
 	}
@@ -860,7 +868,7 @@ func TestComposeDAGJournalSourceCrossCheck(t *testing.T) {
 			cs, src := callState(), source(baseSHA)
 			rec := record(baseSHA)
 			tc.tamper(&cs, &rec, &src)
-			d := &composeDAG{byRun: map[string]engine.CallState{"run-a": cs}}
+			d := testComposeDAG(&meta{}, cs)
 			_, err := d.journalSource(rec, 0, src)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("journalSource err = %v, want it to contain %q", err, tc.want)
