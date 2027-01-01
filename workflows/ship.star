@@ -16,9 +16,31 @@
 # with non-empty members and unique models and labels (label defaults to model);
 # review.scope: optional "per_packet" (the default) or "integrated"; max_fix_rounds:
 # optional 0 or 1 (default 1); fix_model, fix_effort: optional fix implement() overrides.
-# review.scope "per_packet" is the unchanged v1 behavior: every packet is reviewed on its own
-# worktree, compose_tree() is never called and no call carries a base= keyword, so the call keys,
-# journal lines and result.json shape stay byte-identical. review.scope "integrated" composes
+# review.threat_model: optional string rendered into every review, peer-check and recheck prompt
+# (never read from disk: the workflow takes it as an argument). review.deferred: optional list of
+# already-adjudicated non-blocking {cid?, severity?, location, summary, reason?} items reviewers
+# must not re-raise as blocking. review.check_mode: optional "off" | "disputed" | "all", DEFAULTING
+# TO "off" when neither check_mode nor check is set, so a manifest that names neither dispatches
+# exactly the calls it always did; review.check is the boolean shorthand (true -> "disputed",
+# false -> "off", refused when it contradicts an explicit check_mode), review.check_batch_size
+# (default 5) and review.check_all_p1 (default false) are the remaining peer-check options.
+#
+# A peer check runs once per packet in its own fixed parallel() slot, so a packet that missed
+# its review or failed its implement() never spends a checker and never shifts a sibling's slot:
+# what a packet did not check stays blocked with block_reason "reviewer_failed" (fail closed).
+#
+# Peer checking uses the same calibrated adjudication as @drover/council (workflows/lib/council.star):
+# a P0 needs two distinct peer families to refute it, a lone dissenter's blocking P1 under
+# "disputed" is double-checked by two peer families, an "unverifiable" peer fails closed on the
+# author's blocking flag, and a check that never came back leaves its finding unchecked and the
+# gate incomplete. A refuted or downgraded finding never blocks, so it neither triggers a fix
+# round nor invokes a recheck; an incomplete gate blocks with block_reason "reviewer_failed".
+# Each surviving finding keeps its "packet" attribution under review.scope "integrated".
+#
+# review.scope "per_packet" (the default) reviews every packet on its own worktree and never calls
+# compose_tree() or passes a base= keyword, so an opt-in review.check_mode "off" (the default)
+# reproduces the pre-check v1 dispatch, call paths and journal lines exactly.
+# review.scope "integrated" composes
 # every passing packet into ONE tree with compose_tree() and reviews that tree ONCE per review
 # member (not n * len(members)); each finding names the packet id it belongs to, or "*" for a
 # cross-packet finding. A fix round runs only when every reviewer answered consistently AND at
@@ -32,30 +54,37 @@
 # REVIEW_SCHEMA and RECHECK_SCHEMA are the single source of truth. A finding blocks iff
 # severity == "P0" or (severity == "P1" and blocking == True); P2/P3 and non-blocking P1
 # findings are backlog and never trigger a fix round. REVIEW_RUBRIC (from
-# @drover/lib) is rendered into every review
-# prompt; _consistent() rejects contradictory verdict-vs-findings replies (fail closed).
+# @drover/lib) is rendered into every review prompt; consistent_review() (from @drover/council)
+# rejects contradictory verdict-vs-findings replies (fail closed).
 # Every stage runs as ONE parallel() over a fixed slot per packet (a no-op thunk when the packet
 # has no call in that stage), so call-tree paths and journaled keys stay stable across resume;
 # each stage's own frame keeps implement() path reservations disjoint from every other stage's.
 # Output: {"packets": [{"id", "status", "initial_receipt", "final_receipt", "reviews", "blocking_findings",
-# "backlog_findings", "fixed", "rechecks", "missing_members", "inconsistent_members", "block_reason"}],
-# "ready": [id], "blocked": [id], "overlaps": [{"packets": [a, b], "files": [...]}]}, plus, under
-# review.scope "integrated" only, "review_scope": "integrated" and "composition": the composed tree
-# the batch landed on (null when no packet passed implement()).
+# "backlog_findings", "fixed", "rechecks", "missing_members", "inconsistent_members", "review_gate",
+# "block_reason"}], "ready": [id], "blocked": [id], "overlaps": [{"packets": [a, b], "files": [...]}]},
+# plus, under review.scope "integrated" only, "review_scope": "integrated", "review_gate" and
+# "composition": the composed tree the batch landed on (null when no packet passed implement()).
+# review_gate is {"status": "pass"|"block"|"incomplete", "blocking", "backlog", "refuted",
+# "unchecked"}, the cid lists the adjudication produced; each finding carries its own "cid",
+# "gate", "survives" and "checks". Under review.scope "per_packet" each packet's own gate is
+# reported on its packet entry; under review.scope "integrated" the composed tree is ONE review,
+# so its batch gate is reported at the top level and the packet entries carry none.
 # block_reason is null when status == "ready"; otherwise "implement_failed" (initial receipt not
-# ok), "reviewer_failed" (a reviewer missed or returned an inconsistent verdict), "blocking_findings"
-# (consistent reviews raised blocking findings and no fix ran or passed), or "recheck_unresolved"
-# (the fix passed but the recheck still had missing/inconsistent reviewers or blocking findings).
+# ok), "reviewer_failed" (a reviewer missed, contradicted itself, or the peer-check gate stayed
+# incomplete), "blocking_findings" (consistent reviews raised blocking findings and no fix ran or
+# passed), or "recheck_unresolved" (the fix passed but the recheck still had missing/inconsistent
+# reviewers or blocking findings).
 # Under review.scope "integrated", "integrated_blocked" is a fifth cause: the packet itself raised
 # nothing blocking, but a sibling in the same composed batch blocked it.
 #
 # Example args:
 # {"default_model": "model-a", "packets": [{"id": "p1", "prompt": "Implement the feature.", "paths": ["src/"], "checks": ["make test"]}], "review": {"members": [{"model": "model-b"}, {"model": "model-c"}]}}
-load("@drover/lib", "check_path", "check_name", "overlap", "overlap_pairs", "resolve_flat", "model_entries", "REVIEW_RUBRIC")
+load("@drover/lib", "check_path", "check_name", "overlap", "overlap_pairs", "resolve_flat", "model_entries", "REVIEW_RUBRIC", "with_family")
+load("@drover/council", "APPROVE_WHEN_CLEAN", "calibration_blocks", "consistent_review", "adjudicate_findings", "peer_check_thunks", "collect_peer_checks", "validate_check_opts", "validate_deferred", "validate_threat_model")
 
 # Ship-specific rubric addition (Astra C21): alongside the shared
 # REVIEW_RUBRIC, a ship review with only non-blocking findings must approve.
-SHIP_RUBRIC = REVIEW_RUBRIC + "\nWhen all your findings are non-blocking, your verdict must be approve."
+SHIP_RUBRIC = REVIEW_RUBRIC + "\n" + APPROVE_WHEN_CLEAN
 
 REVIEW_SCHEMA = {
     "type": "object",
@@ -89,17 +118,17 @@ def _integrated_schema(ok_ids):
         "verdict": {"type": "string", "enum": ["approve", "changes_requested", "block"]},
         "findings": {"type": "array", "items": items}},
         "required": ["verdict", "findings"]}
-def _blocking(f):
-    return f["severity"] == "P0" or (f["severity"] == "P1" and f["blocking"])
-def _consistent(r):
-    # Verdict must reconcile with findings: approve requires zero blocking
-    # findings; block/changes_requested requires at least one blocking finding.
-    # A contradictory reply can never clear a packet (fail closed).
-    nb = len([f for f in r["findings"] if _blocking(f)])
-    return nb == 0 if r["verdict"] == "approve" else nb > 0
 def _ctx(title, r, wt_label):
     return "\n".join([title, wt_label + ": " + r["worktree"], "Base SHA: " + r["base_sha"],
         "Changed files: " + ", ".join(r["changed_files"]), "Checks: " + str(r["checks"])])
+# _rubric_prompt appends the shared review bar (the rubric, then the threat model
+# and the deferred list when the manifest sets them) to a review or recheck
+# prompt. Both blocks are absent by default, so a manifest that names neither
+# renders byte-identical prompts.
+def _rubric_prompt(prompt, rubrics):
+    for block in rubrics:
+        prompt += "\n" + block
+    return prompt
 # _resolve_packets normalizes ship's flat single-packet one-liner (Friction #2)
 # into the 1-element packets list the manifest form takes, before any dispatch.
 # prompt and paths are required; id defaults to "packet".
@@ -117,6 +146,13 @@ def _validate():
     mfr = args.get("max_fix_rounds")
     if mfr == None: mfr = 1
     if mfr != 0 and mfr != 1: fail("ship: max_fix_rounds must be 0 or 1")
+    validate_threat_model("ship: args.review", review.get("threat_model"))
+    validate_deferred("ship: args.review", review.get("deferred"))
+    # Peer checking is opt-in: an omitted check_mode and check resolve to "off",
+    # so every manifest written before it existed dispatches the same calls.
+    opts = validate_check_opts("ship: args.review", review, "off", "disputed", ["off", "disputed", "all"], 5)
+    check = {"mode": opts["mode"], "batch_size": opts["batch_size"], "all_p1": opts["all_p1"],
+        "threat_model": review.get("threat_model") or "", "deferred": review.get("deferred") or []}
     default_model, default_effort = args.get("default_model"), args.get("default_effort") or ""
     seen, reserved, resolved = {}, [], []
     for p in packets:
@@ -153,8 +189,16 @@ def _validate():
         check_name("ship", "review member label", label)
         if label in labels: fail("ship: duplicate review member label " + label)
         labels[label] = True
-        members.append({"model": m["model"], "label": label, "role": m.get("role") or "Reviewer", "effort": m.get("effort") or default_effort})
-    return resolved, members, review, mfr
+        if m.get("family") != None and type(m["family"]) != "string":
+            fail("ship: review member family must be a string")
+        member = {"model": m["model"], "label": label,
+            "role": m.get("role") or "Reviewer", "effort": m.get("effort") or default_effort}
+        if m.get("family"):
+            member["family"] = m["family"]
+        # with_family fills in the family a peer checker must not share with the
+        # member that raised the finding.
+        members.append(with_family(member))
+    return resolved, members, review, mfr, check
 
 # _collect_models returns every (model, effort) pair the validated args will
 # dispatch: each packet's resolved model/effort, every review member's, and —
@@ -163,7 +207,8 @@ def _validate():
 # deduplicated in first-seen order. An unused fix_model (max_fix_rounds == 0)
 # is never dispatched, so it is never resolved; an effort-only fix_effort
 # override IS paired with each packet's model, so a bad effort still fails
-# the check.
+# the check. Peer checkers are drawn from the review members, so no separate
+# pair is needed for them.
 def _collect_models(packets, members, mfr):
     pairs = []
     def add(m, e):
@@ -184,10 +229,12 @@ def _collect_models(packets, members, mfr):
 # same _validate as main() (one source of truth) and returns the
 # (model, effort) pairs to resolve plus a one-line summary. No flow builtins.
 def validate():
-    packets, members, review, mfr = _validate()
+    packets, members, review, mfr, check = _validate()
     summary = "ship: " + str(len(packets)) + " packet(s), " + str(len(members)) + " reviewer(s) valid"
     if (review.get("scope") or "per_packet") == "integrated":
         summary += " (integrated review)"
+    if check["mode"] != "off":
+        summary += " (" + check["mode"] + " peer checks)"
     return {"models": model_entries(_collect_models(packets, members, mfr)), "summary": summary}
 # _impl_slot and _agent_slot build one fixed parallel slot per packet and stage: a packet with no
 # call in the stage gets a no-op thunk, so every packet keeps its call-tree position (and its
@@ -204,6 +251,14 @@ def _impl_slot(spec, base):
             checks=spec[4], ignore_globs=spec[5], label=spec[6], allow_fallback=True, base=base)
     return lambda: implement(spec[0], model=spec[1], effort=spec[2], paths=spec[3],
         checks=spec[4], ignore_globs=spec[5], label=spec[6], allow_fallback=True)
+# _check_slot builds one fixed parallel slot per packet for the check stage: the
+# thunks peer_check_thunks planned for THAT packet, run in their own frame so a
+# packet that skipped its review never shifts a sibling checker's call-tree
+# slot. A packet with nothing to check gets a no-op thunk.
+def _check_slot(plan):
+    if plan == None:
+        return lambda: None
+    return lambda: parallel(plan["thunks"])
 def _agent_slot(slot, schema):
     if slot == None:
         return lambda: None
@@ -213,17 +268,55 @@ def _agent_thunk(prompt, model, effort, schema, label, artifact, base):
     if base:
         return lambda: agent(prompt, model=model, effort=effort, schema=schema, label=label, artifact=artifact, base=base)
     return lambda: agent(prompt, model=model, effort=effort, schema=schema, label=label, artifact=artifact)
+# _check_thunk is the dispatch_fn peer_check_thunks calls to build each checker
+# batch: artifact-free, and pinned to `base` only when the caller passes one
+# (integrated scope pins every checker to the composed commit).
+def _check_thunk(base):
+    def dispatch(prompt, model, effort, schema, label):
+        return _agent_thunk(prompt, model, effort, schema, label, "", base)
+    return dispatch
+# _dissenters names the models that asked for changes in one review round:
+# under check_mode "disputed" they decide how much checking the round needs.
+def _dissenters(members, values):
+    return [members[j]["model"] for j in range(len(members))
+        if values[j] != None and values[j]["verdict"] in ("changes_requested", "block")]
+
+# _check_round shapes one review round's peer-check input: the prompt's target
+# context, the findings to check, the batch-label prefix (the packet id in
+# per_packet scope so `drover logs --call` stays unambiguous) and the dissenters
+# "disputed" needs. None when there is nothing to check.
+def _check_round(header, findings, label, members, values):
+    if len(findings) == 0:
+        return None
+    dissent = _dissenters(members, values)
+    return {"header": header, "findings": findings, "label": label, "dissenters": dissent,
+        "lone_author": dissent[0] if len(dissent) == 1 else None}
+
+def _finding(cid, m, f, packet):
+    # One finding record, shaped for @drover/council's adjudication: `author`
+    # is the roster model whose family decides which checkers are eligible,
+    # `reviewer` is the member label the fix and recheck prompts name, and
+    # `packet` is the integrated-scope attribution (absent in per_packet).
+    e = {"cid": cid, "reviewer": m["label"], "author": m["model"], "id": f["id"], "severity": f["severity"],
+        "blocking": f["blocking"], "location": f["location"], "summary": f["summary"],
+        "checks": [], "check": None, "survives": True, "gate": ""}
+    if packet != None:
+        e["packet"] = packet
+    return e
+
 def main():
-    packets, members, review, mfr = _validate()
+    packets, members, review, mfr, check = _validate()
     if (review.get("scope") or "per_packet") == "integrated":
-        return _main_integrated(packets, members, review, mfr)
-    return _main_per_packet(packets, members, review, mfr)
-def _main_per_packet(packets, members, review, mfr):
+        return _main_integrated(packets, members, review, mfr, check)
+    return _main_per_packet(packets, members, review, mfr, check)
+
+def _main_per_packet(packets, members, review, mfr, check):
     contract = review.get("contract") or ""
     artifact_dir = review.get("artifact_dir") or ""
     fix_model, fix_effort = args.get("fix_model") or "", args.get("fix_effort") or ""
+    rubrics = calibration_blocks(review.get("threat_model"), review.get("deferred"))
     n = len(packets)
-    plan(["implement", "review", "fix?", "recheck?"])
+    plan(["implement", "review", "check?", "fix?", "recheck?"])
     phase("implement")
     receipts = parallel([_impl_slot([p["prompt"], p["model"], p["effort"], p["paths"], p["checks"], p["ignore_globs"], p["id"]], "") for p in packets])
     # Review stage: one fixed slot per packet, all packets reviewed concurrently.
@@ -237,15 +330,14 @@ def _main_per_packet(packets, members, review, mfr):
         pid = packets[i]["id"]
         prompt = _ctx("Read-only review of packet " + pid + ": edit no files.", r, "Worktree")
         if contract: prompt += "\n" + contract
-        prompt += "\n" + SHIP_RUBRIC
+        prompt = _rubric_prompt(prompt + "\n" + SHIP_RUBRIC, rubrics)
         mins = []
         for m in members:
             artifact = artifact_dir + "/" + pid + "-" + m["label"] + ".md" if artifact_dir else ""
             mins.append([prompt + "\n\nYou are the " + m["role"] + ".", m["model"], m["effort"], "review-" + pid + "-" + m["label"], artifact])
         rinputs.append({"mins": mins})
     rvalues = parallel([_agent_slot(s, REVIEW_SCHEMA) for s in rinputs])
-    reviews, blocking, backlog = [[] for _ in range(n)], [[] for _ in range(n)], [[] for _ in range(n)]
-    raising = [{} for _ in range(n)]
+    reviews, findings = [[] for _ in range(n)], [[] for _ in range(n)]
     missing, inconsistent = [[] for _ in range(n)], [[] for _ in range(n)]
     for i in range(n):
         if rinputs[i] == None: continue
@@ -255,16 +347,49 @@ def _main_per_packet(packets, members, review, mfr):
             if v == None:
                 missing[i].append(m["label"])
                 continue
-            if not _consistent(v):
+            if not consistent_review(v):
                 inconsistent[i].append(m["label"])
             for f in v["findings"]:
-                e = {"reviewer": m["label"], "id": f["id"], "severity": f["severity"], "blocking": f["blocking"], "location": f["location"], "summary": f["summary"]}
-                if _blocking(f): blocking[i].append(e); raising[i][m["label"]] = True
-                else: backlog[i].append(e)
+                # The cid names the packet: one check wave spans every packet, so
+                # its cids must stay unique across rounds.
+                findings[i].append(_finding(packets[i]["id"] + "-C" + str(len(findings[i]) + 1), m, f, None))
+    # Peer check stage: one cross-family wave per packet, in its own fixed parallel()
+    # slot. A packet whose review is untrustworthy (a missed or self-contradicting
+    # reviewer already blocks it) or whose implement() never settled spends no
+    # checker: its finding stays unchecked and its gate incomplete, so a packet
+    # that recovers on resume fills its own slot instead of shifting a sibling's.
+    trusted = [len(missing[i]) == 0 and len(inconsistent[i]) == 0 for i in range(n)]
+    expected, required, checks_by_cid = {}, {}, {}
+    if check["mode"] != "off":
+        rounds = []
+        for i in range(n):
+            if rinputs[i] == None or not trusted[i]:
+                rounds.append(None)
+                continue
+            rounds.append(_check_round(_ctx("Checking findings raised by the review of packet " + packets[i]["id"] + ".", receipts[i], "Worktree"),
+                findings[i], packets[i]["id"], members, rvalues[i]))
+        plans = [peer_check_thunks(rd, members, check, _check_thunk("")) if rd != None else None for rd in rounds]
+        if any([pl != None and len(pl["thunks"]) > 0 for pl in plans]):
+            phase("check")
+        cvalues = parallel([_check_slot(pl) for pl in plans])
+        for i in range(n):
+            if plans[i] == None:
+                continue
+            collected = collect_peer_checks(cvalues[i], plans[i], findings[i])
+            expected.update(collected["expected"])
+            required.update(collected["required"])
+            checks_by_cid.update(collected["checks"])
+    gates = [adjudicate_findings(findings[i], expected, required, checks_by_cid, rinputs[i] == None or not trusted[i]) for i in range(n)]
+    blocking = [[e for e in findings[i] if e["gate"] == "block"] for i in range(n)]
+    backlog = [[e for e in findings[i] if e["gate"] == "backlog"] for i in range(n)]
+    raising = [{} for _ in range(n)]
+    for i in range(n):
+        for e in blocking[i]:
+            raising[i][e["reviewer"]] = True
     # Fix stage: one fixed slot per packet; only packets with blocking findings on an ok
     # initial receipt get a real fix call.
     fixes = [None] * n
-    fixable = [mfr == 1 and receipts[i]["status"] == "ok" and len(missing[i]) == 0 and len(inconsistent[i]) == 0 and len(blocking[i]) > 0 for i in range(n)]
+    fixable = [mfr == 1 and receipts[i]["status"] == "ok" and len(missing[i]) == 0 and len(inconsistent[i]) == 0 and gates[i]["status"] != "incomplete" and len(blocking[i]) > 0 for i in range(n)]
     if any(fixable):
         phase("fix")
         finputs = []
@@ -283,7 +408,7 @@ def _main_per_packet(packets, members, review, mfr):
         for i in range(n):
             if finputs[i] != None: fixes[i] = fvalues[i]
     # Recheck stage: one fixed slot per packet; only packets whose fix passed get real
-    # recheck calls, scoped to the raising reviewers.
+    # recheck calls, scoped to the reviewers whose blocking findings survived the gate.
     rechecks = [[] for _ in range(n)]
     recheck_missing = [[] for _ in range(n)]
     ok_fix = [fixes[i] != None and fixes[i]["status"] == "ok" for i in range(n)]
@@ -311,6 +436,7 @@ def _main_per_packet(packets, members, review, mfr):
                 "Do NOT re-audit untouched files. Do NOT re-run the full test suite: herder verify already passed and its receipt is attached; only <5s probes and targeted single-test repros are acceptable.",
                 "This workflow owns packet readiness (ready/blocked) only; it never stamps PR merges.",
             ])
+            prompt = _rubric_prompt(prompt, rubrics)
             raisers = [m for m in members if m["label"] in raising[i]]
             mins = [[prompt + "\n\nYou are the " + m["role"] + ".", m["model"], m["effort"], "recheck-" + p["id"] + "-" + m["label"], ""] for m in raisers]
             cinputs.append({"mins": mins, "models": [m["model"] for m in raisers], "labels": [m["label"] for m in raisers]})
@@ -323,14 +449,14 @@ def _main_per_packet(packets, members, review, mfr):
                     recheck_missing[i].append(cinputs[i]["labels"][j])
     # Landing: fail closed unless the final receipt is ok and the review or the recheck clearly
     # cleared the packet. Every review member must have answered consistently in R1 (no missing,
-    # no contradictory verdict-vs-findings); then either zero blocking findings (clean clearance)
-    # or the fix passed and every raising reviewer approved the recheck with nothing unresolved
-    # and no recheck reviewer missing.
+    # no contradictory verdict-vs-findings) and the adjudicated gate must not be incomplete; then
+    # either zero finding survived blocking (clean clearance) or the fix passed and every raising
+    # reviewer approved the recheck with nothing unresolved and no recheck reviewer missing.
     entries, ready, blocked, changed = [], [], [], []
     for i in range(n):
         pid = packets[i]["id"]
         final = fixes[i] if fixes[i] != None else receipts[i]
-        r1_ok = len(missing[i]) == 0 and len(inconsistent[i]) == 0
+        r1_ok = len(missing[i]) == 0 and len(inconsistent[i]) == 0 and gates[i]["status"] != "incomplete"
         clean = r1_ok and len(blocking[i]) == 0
         approves = [c for c in rechecks[i] if c["value"] != None and c["value"]["verdict"] == "approve" and len(c["value"]["unresolved"]) == 0]
         recheck_ok = (r1_ok and fixes[i] != None and fixes[i]["status"] == "ok" and len(rechecks[i]) > 0
@@ -340,9 +466,10 @@ def _main_per_packet(packets, members, review, mfr):
         (ready if status == "ready" else blocked).append(pid)
         if final["status"] == "ok": changed.append([pid, final["changed_files"]])
         # block_reason names why a blocked packet did not land, in priority
-        # order: the implement itself failed, a reviewer missed or contradicted
-        # itself, the fix passed but the recheck stayed unresolved, or blocking
-        # findings stood with no fix (max_fix_rounds == 0) or a failed fix.
+        # order: the implement itself failed, a reviewer missed, contradicted
+        # itself or left the gate incomplete, the fix passed but the recheck
+        # stayed unresolved, or blocking findings stood with no fix
+        # (max_fix_rounds == 0) or a failed fix.
         if status == "ready":
             block_reason = None
         elif receipts[i]["status"] != "ok":
@@ -357,7 +484,7 @@ def _main_per_packet(packets, members, review, mfr):
             "reviews": reviews[i], "blocking_findings": blocking[i], "backlog_findings": backlog[i],
             "fixed": fixes[i] != None, "rechecks": rechecks[i],
             "missing_members": missing[i] + recheck_missing[i], "inconsistent_members": inconsistent[i],
-            "block_reason": block_reason})
+            "review_gate": gates[i], "block_reason": block_reason})
     # Overlaps reflect the final receipts, after any fix round.
     overlaps = overlap_pairs(changed)
     return {"packets": entries, "ready": ready, "blocked": blocked, "overlaps": overlaps}
@@ -366,7 +493,7 @@ def _main_per_packet(packets, members, review, mfr):
 # The integrated flow composes every passing packet into ONE tree and reviews that tree once per
 # review member, attributing each finding to a packet id or "*". Slots stay fixed per packet in the
 # fix stage, so a resume replays settled calls instead of re-dispatching them.
-def _integrated_prompt(packets, receipts, ok_indices, composed, contract):
+def _integrated_prompt(packets, receipts, ok_indices, composed, contract, rubrics):
     lines = ["Read-only review of the composed tree of " + str(len(ok_indices)) + " packet(s): edit no files.",
         "Composed commit: " + composed["commit"], "Base commit: " + composed["base"],
         "This worktree is a detached checkout of the composed commit: one commit on top of the base carrying every packet's changes below."]
@@ -377,6 +504,7 @@ def _integrated_prompt(packets, receipts, ok_indices, composed, contract):
     if contract:
         lines.append(contract)
     lines.append(SHIP_RUBRIC)
+    lines += rubrics
     lines.append("Attribute every finding to the packet it belongs to: put that packet's id in the finding's \"packet\" field, or \"*\" when the finding is cross-packet or shared (a boundary between packets, a duplicated helper, a glue change no single packet owns).")
     return "\n".join(lines)
 
@@ -386,7 +514,7 @@ def _integrated_fix_prompt(p, composed, findings):
         "Blocking findings to resolve:"]
     return "\n".join(lines + ["- [" + f["severity"] + "] " + f["location"] + ": " + f["summary"] + " (raised by " + f["reviewer"] + ")" for f in findings])
 
-def _integrated_recheck_prompt(packets, ok_indices, blocking, composed, recomposed, targeted, fixes):
+def _integrated_recheck_prompt(ok_indices, blocking, composed, recomposed, targeted, fixes, rubrics):
     files = []
     for i in targeted:
         files += fixes[i]["changed_files"]
@@ -411,26 +539,41 @@ def _integrated_recheck_prompt(packets, ok_indices, blocking, composed, recompos
     lines += ["Also inspect the full enclosing function around each modified hunk for new regressions introduced by the fix.",
         "Do NOT re-audit untouched files. Do NOT re-run the full test suite: herder verify already passed on each fix and its receipt is attached; only <5s probes and targeted single-test repros are acceptable.",
         "This workflow owns packet readiness (ready/blocked) only; it never stamps PR merges."]
+    return "\n".join(lines + rubrics)
+
+# _integrated_check_header is the checker prompt's target context for the composed tree: the
+# composed commit and base, plus each composed packet's worktree, so a checker can open the code
+# the finding cites.
+def _integrated_check_header(packets, receipts, ok_indices, composed):
+    lines = ["Composed commit: " + composed["commit"], "Base commit: " + composed["base"],
+        "This tree is a detached checkout of the composed commit: one commit on top of the base carrying every packet's changes below."]
+    for i in ok_indices:
+        r = receipts[i]
+        lines.append("Packet " + packets[i]["id"] + ": worktree " + r["worktree"] + ", changed files: "
+            + ", ".join(r["changed_files"]) + ", checks: " + str(r["checks"]))
     return "\n".join(lines)
 
-def _main_integrated(packets, members, review, mfr):
+def _main_integrated(packets, members, review, mfr, check):
     contract = review.get("contract") or ""
     artifact_dir = review.get("artifact_dir") or ""
     fix_model, fix_effort = args.get("fix_model") or "", args.get("fix_effort") or ""
+    rubrics = calibration_blocks(review.get("threat_model"), review.get("deferred"))
     n = len(packets)
-    plan(["implement", "review", "fix?", "recheck?"])
+    plan(["implement", "review", "check?", "fix?", "recheck?"])
     phase("implement")
     receipts = parallel([_impl_slot([p["prompt"], p["model"], p["effort"], p["paths"], p["checks"], p["ignore_globs"], p["id"]], "") for p in packets])
     ok_indices = [i for i in range(n) if receipts[i]["status"] == "ok"]
     reviews, blocking, backlog = [[] for _ in range(n)], [[] for _ in range(n)], [[] for _ in range(n)]
     missing, inconsistent = [[] for _ in range(n)], [[] for _ in range(n)]
+    records, targets_of = [], {}
+    expected, required, checks_by_cid = {}, {}, {}
     raising_all, composed = {}, None
-    r1_ok, any_blocking = False, False
+    trusted = False
     if len(ok_indices) > 0:
         phase("review")
         composed = compose_tree([receipts[i] for i in ok_indices])
         schema = _integrated_schema([packets[i]["id"] for i in ok_indices])
-        prompt = _integrated_prompt(packets, receipts, ok_indices, composed, contract)
+        prompt = _integrated_prompt(packets, receipts, ok_indices, composed, contract, rubrics)
         mins = []
         for m in members:
             artifact = artifact_dir + "/integrated-" + m["label"] + ".md" if artifact_dir else ""
@@ -442,24 +585,44 @@ def _main_integrated(packets, members, review, mfr):
                 reviews[i].append({"model": m["model"], "role": m["role"], "value": v})
                 if v == None:
                     missing[i].append(m["label"])
-                elif not _consistent(v):
+                elif not consistent_review(v):
                     inconsistent[i].append(m["label"])
             if v == None:
                 continue
             for f in v["findings"]:
                 targets = ok_indices if f["packet"] == "*" else [i for i in ok_indices if packets[i]["id"] == f["packet"]]
-                for i in targets:
-                    e = {"reviewer": m["label"], "id": f["id"], "severity": f["severity"], "blocking": f["blocking"],
-                        "location": f["location"], "summary": f["summary"], "packet": f["packet"]}
-                    if _blocking(f):
-                        blocking[i].append(e)
-                        raising_all[m["label"]] = True
-                    else:
-                        backlog[i].append(e)
+                cid = "C" + str(len(records) + 1)
+                records.append(_finding(cid, m, f, f["packet"]))
+                targets_of[cid] = targets
         # Fail closed on the batch: one missing or contradictory reviewer blocks every composed
         # packet, exactly as one blocked packet blocks its clean siblings below.
-        r1_ok = len(missing[ok_indices[0]]) == 0 and len(inconsistent[ok_indices[0]]) == 0
-        any_blocking = len([i for i in ok_indices if len(blocking[i]) > 0]) > 0
+        trusted = len(missing[ok_indices[0]]) == 0 and len(inconsistent[ok_indices[0]]) == 0
+        # Peer check stage: one round over the composed commit, so every checker is pinned to the
+        # same tree the reviewers read and a finding is checked ONCE however many packets share it.
+        if check["mode"] != "off":
+            rd = None
+            if trusted:
+                rd = _check_round(_integrated_check_header(packets, receipts, ok_indices, composed),
+                    records, "", members, rvalues)
+            cplan = peer_check_thunks(rd, members, check, _check_thunk(composed["commit"])) if rd != None else None
+            if cplan != None and len(cplan["thunks"]) > 0:
+                phase("check")
+            results = parallel(cplan["thunks"]) if cplan != None else parallel([])
+            if cplan != None:
+                collected = collect_peer_checks(results, cplan, records)
+                expected, required, checks_by_cid = collected["expected"], collected["required"], collected["checks"]
+    # The composed tree is one review, so it has ONE adjudicated gate; each packet's own view is
+    # the slice of it over the findings attributed to that packet.
+    batch_gates = adjudicate_findings(records, expected, required, checks_by_cid, not trusted)
+    for e in records:
+        for i in targets_of[e["cid"]]:
+            if e["gate"] == "block":
+                blocking[i].append(e)
+                raising_all[e["reviewer"]] = True
+            elif e["gate"] == "backlog":
+                backlog[i].append(e)
+    r1_ok = trusted and batch_gates["status"] != "incomplete"
+    any_blocking = len([i for i in ok_indices if len(blocking[i]) > 0]) > 0
     # Fix stage: only when the R1 review is trustworthy and raised something blocking; one fixed
     # slot per packet, each cut from the composed commit so the fix carries its siblings.
     targeted = [i for i in ok_indices if len(blocking[i]) > 0]
@@ -487,7 +650,7 @@ def _main_integrated(packets, members, review, mfr):
         phase("recheck")
         recomposed = compose_tree([fixes[i] for i in targeted])
         raisers = [m for m in members if m["label"] in raising_all]
-        prompt = _integrated_recheck_prompt(packets, ok_indices, blocking, composed, recomposed, targeted, fixes)
+        prompt = _integrated_recheck_prompt(ok_indices, blocking, composed, recomposed, targeted, fixes, rubrics)
         mins = [[prompt + "\n\nYou are the " + m["role"] + ".", m["model"], m["effort"], "recheck-integrated-" + m["label"], ""] for m in raisers]
         cvalues = parallel([_agent_thunk(m[0], m[1], m[2], RECHECK_SCHEMA, m[3], m[4], recomposed["commit"]) for m in mins])
         for j in range(len(raisers)):
@@ -527,6 +690,8 @@ def _main_integrated(packets, members, review, mfr):
             block_reason = "blocking_findings"
         else:
             block_reason = "integrated_blocked"
+        # The composed tree is ONE review, so its adjudicated gate is reported once at the top
+        # level; each packet's entry keeps its own blocking/backlog slice of that gate.
         entries.append({"id": pid, "status": status, "initial_receipt": receipts[i], "final_receipt": final,
             "reviews": reviews[i], "blocking_findings": blocking[i], "backlog_findings": backlog[i],
             "fixed": fixes[i] != None, "rechecks": rechecks[i],
@@ -534,4 +699,5 @@ def _main_integrated(packets, members, review, mfr):
             "block_reason": block_reason})
     overlaps = overlap_pairs(changed)
     return {"packets": entries, "ready": ready, "blocked": blocked, "overlaps": overlaps,
-        "review_scope": "integrated", "composition": recomposed if recomposed != None else composed}
+        "review_scope": "integrated", "review_gate": batch_gates,
+        "composition": recomposed if recomposed != None else composed}

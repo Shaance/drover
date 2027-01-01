@@ -1095,8 +1095,18 @@ func shipFixPair(id, recheckStatus string) ([]fakePacket, []fakeAgentCall) {
 // twins without the ship phase structure keep the normal rules, and explicit
 // --packet selection is untouched.
 // writeShipResult writes an authoritative ship.star result.json binding the
-// initial and final herder run IDs from the fabricated journal.
+// initial and final herder run IDs from the fabricated journal: the ship fix
+// shape, where the packet DID run a fix round (`fixed: true`).
 func writeShipResult(t *testing.T, runDir, id, status string) {
+	t.Helper()
+	writeShipResultVerdict(t, runDir, id, status, true, "")
+}
+
+// writeShipResultVerdict writes an authoritative ship.star result.json for ONE
+// packet with an explicit `fixed` flag and `block_reason`, so a test can pin a
+// verdict the fix pair does not produce: a per_packet run with no fix round at
+// all, blocked by its review (`fixed: false`, block_reason "reviewer_failed").
+func writeShipResultVerdict(t *testing.T, runDir, id, status string, fixed bool, blockReason string) {
 	t.Helper()
 	if m, err := readMeta(runDir); err == nil {
 		m.Status = "ok"
@@ -1123,13 +1133,17 @@ func writeShipResult(t *testing.T, runDir, id, status string) {
 	} else {
 		blocked = append(blocked, id)
 	}
+	packet := map[string]any{
+		"id": id, "status": status, "fixed": fixed,
+		"initial_receipt": map[string]any{"run_id": initID},
+		"final_receipt":   map[string]any{"run_id": finalID},
+	}
+	if blockReason != "" {
+		packet["block_reason"] = blockReason
+	}
 	payload := map[string]any{
 		"ready": ready, "blocked": blocked, "overlaps": []any{},
-		"packets": []map[string]any{{
-			"id": id, "status": status, "fixed": true,
-			"initial_receipt": map[string]any{"run_id": initID},
-			"final_receipt":   map[string]any{"run_id": finalID},
-		}},
+		"review_scope": "per_packet", "packets": []map[string]any{packet},
 	}
 	data, err := json.Marshal(payload)
 	if err != nil {
@@ -1390,6 +1404,81 @@ func TestLandAutoPrefersFixPacket(t *testing.T) {
 // structure the supersession reads, and drover land must select ONLY fix-p1.
 // This pins the feature against the engine's actual journal shape, not a
 // fabricated one.
+// TestLandBlockedPerPacketShipRefusesAutoLand (C9): under review_scope
+// "per_packet" the ship verdict alone decides a packet, so a VERIFIED PASSING
+// implementation that ship still blocked (no fix round ran: `fixed: false`,
+// block_reason "reviewer_failed") must never auto-land on the strength of its
+// verify receipt — a review verdict cannot be inferred from a passing verify.
+// Explicit --packet selection stays the operator's override and still lands it.
+func TestLandBlockedPerPacketShipRefusesAutoLand(t *testing.T) {
+	t.Parallel()
+	t.Run("automatic land refuses, explicit --packet still lands", func(t *testing.T) {
+		t.Parallel()
+
+		e := newCLIEnv(t, herdertest.Scenario{})
+		// One passing packet with NO fix round: the fix pair's fix packet is
+		// simply absent from the journal, exactly as a run blocked before its
+		// fix round looks.
+		packets := []fakePacket{
+			{id: "p1", phase: "implement", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+				writeFile(t, filepath.Join(wt, "file.txt"), "p1\n")
+			}},
+		}
+		agents := []fakeAgentCall{
+			{label: "review-p1-astra", phase: "review"},
+			{label: "review-p1-neon", phase: "review"},
+		}
+		runDir, base, _ := fabricateRun(t, e, "land-blocked-perpkt", packets, agents)
+		writeShipResultVerdict(t, runDir, "p1", "blocked", false, "reviewer_failed")
+
+		_, stderr, code := e.run("land", "land-blocked-perpkt")
+		if code != 1 || !strings.Contains(stderr, "blocked by ship review") {
+			t.Fatalf("automatic land exit %d stderr %q, want the blocked-by-ship refusal", code, stderr)
+		}
+		if got := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD")); got != base {
+			t.Errorf("HEAD moved on refused landing: %s", got)
+		}
+		if got := git(t, e.repo, "status", "--porcelain"); got != "" {
+			t.Errorf("checkout dirty after refused landing: %q", got)
+		}
+		// The blocking verdict names the packet, so the operator knows which
+		// --packet to pass.
+		if !strings.Contains(stderr, "packet p1 is blocked by ship review") {
+			t.Errorf("stderr %q, want it to name packet p1", stderr)
+		}
+
+		// Explicit selection is the override: it still lands the verified head.
+		_, stderr, code = e.run("land", "land-blocked-perpkt", "--packet", "p1")
+		if code != 0 {
+			t.Fatalf("explicit --packet land exit %d\n%s", code, stderr)
+		}
+		if data, _ := os.ReadFile(filepath.Join(e.repo, "file.txt")); string(data) != "p1\n" {
+			t.Errorf("file.txt = %q, want the explicitly selected packet's content", data)
+		}
+	})
+	t.Run("an implement_failed verdict keeps the ordinary selection rules", func(t *testing.T) {
+		t.Parallel()
+
+		e := newCLIEnv(t, herdertest.Scenario{})
+		// A second, independent passing packet pairs with an implement_failed
+		// verdict: that packet never reached review, so it must not refuse the
+		// auto-land of the sibling that DID clear.
+		packets := []fakePacket{
+			{id: "ok1", phase: "implement", checks: []string{"true"}, setup: func(t *testing.T, wt string) {
+				writeFile(t, filepath.Join(wt, "ok\n"), "ok\n")
+			}},
+		}
+		runDir, _, _ := fabricateRun(t, e, "land-implement-failed", packets, nil)
+		writeShipResultVerdict(t, runDir, "ok1", "blocked", false, "implement_failed")
+		// The single head's receipt is landable, so the packet lands: the
+		// implement_failed verdict is not a review refusal.
+		_, stderr, code := e.run("land", "land-implement-failed")
+		if code != 0 {
+			t.Fatalf("land exit %d stderr %q, want the ordinary landing (implement_failed is not a review refusal)", code, stderr)
+		}
+	})
+}
+
 func TestLandShipFixEndToEnd(t *testing.T) {
 	t.Parallel()
 	reviewReport := "Review done.\n\n```json\n" +

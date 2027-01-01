@@ -1,6 +1,6 @@
 # Drover: one workflow runtime for Vibe, Codex and Claude
 
-Status: Draft r7 (2026-12-26). r2 addressed council design round 1 (E8); r3 recorded Chris's decisions on the script language (Starlark), routes, Claude on isolated checkouts, publishing and dogfooding; r4 applies the lifecycle model check (E10): settle `failed` only from herder's run state, wait for a killed drover's herder processes before resuming, and treat an executor error as an unknown outcome; it also records the build-vs-adopt decision after a prior-art survey (D14). r5 applies lessons from the prior-art code (E12): pin the reviewed code, keep the first report after a correction, cap calls until F1, treat Ctrl-C as a pause (D15), lock the run, and default a per-call deadline with a wrap-up turn; the CLIs' structured-output flags are deferred. r6 applies the packets design council (E13): `herder wait` stays read-only, the wrap-up turn is deferred, the first report is saved before a correction so a crash cannot lose it, mutating herder commands are never killed, deadlines are per run, and implementation waves become the milestone after v0 (D16). r7 records decisions from the M2b blind reviews: exit code 3 when calls failed, the herder store recorded per run, and a pin that never runs git filters. The repo name and license stay open.
+Status: Draft r8 (2026-12-31). r2 addressed council design round 1 (E8); r3 recorded Chris's decisions on the script language (Starlark), routes, Claude on isolated checkouts, publishing and dogfooding; r4 applies the lifecycle model check (E10): settle `failed` only from herder's run state, wait for a killed drover's herder processes before resuming, and treat an executor error as an unknown outcome; it also records the build-vs-adopt decision after a prior-art survey (D14). r5 applies lessons from the prior-art code (E12): pin the reviewed code, keep the first report after a correction, cap calls until F1, treat Ctrl-C as a pause (D15), lock the run, and default a per-call deadline with a wrap-up turn; the CLIs' structured-output flags are deferred. r6 applies the packets design council (E13): `herder wait` stays read-only, the wrap-up turn is deferred, the first report is saved before a correction so a crash cannot lose it, mutating herder commands are never killed, deadlines are per run, and implementation waves become the milestone after v0 (D16). r7 records decisions from the M2b blind reviews: exit code 3 when calls failed, the herder store recorded per run, and a pin that never runs git filters. r8 (2026-12-31) refreshes the document against what has shipped since v0: `reverify`, `--from-dirty`, `compose_tree()` with `base=`, `ship`'s integrated review scope, council's calibrated adjudication and scoped recheck, the shared `@drover/council` helpers, and the golangci-lint CI gate. The repo name and license stay open.
 
 **In one sentence:** drover runs a workflow script (`agent()`, `parallel()`, `pipeline()`) and sends each agent call to Vibe, Codex or Claude through herder, so one panel or swarm definition works for every harness.
 
@@ -95,6 +95,8 @@ Drover accepts an option only where it can enforce it on every executor the rout
 | `schema` | Brief contract + drover validation | Yes | Yes | Yes |
 | `label`, `phase` | `--name`; drover progress only | Yes | Yes | Yes |
 | `artifact` | None: drover writes the full report to this path | Yes | Yes | Yes |
+| `allow_fallback` | None: drover spills to the route's fallback chain when its primary route is saturated | Yes | Yes | Yes |
+| `base` | Pin the call's worktree to a recorded composed commit (v8 runs only) | Yes | Yes | Yes |
 | `disallowedTools` | None: review mode is read-only for Codex only | Rejected | No-op (already read-only) | Rejected |
 | `isolation: 'worktree'` | `--worktree` | Out of v0 (D10) | Out of v0 | Out of v0 |
 
@@ -107,6 +109,9 @@ Drover accepts an option only where it can enforce it on every executor the rout
 | `.../script`, `args.json`, `briefs/` | Exact inputs and rendered briefs | Resume, audit |
 | `.../journal.jsonl` | Append-only, fsync per line: key, request ID, herder run ID, status `ok, schema_null, failed, unresolved`, result, usage | Resume, budget |
 | `.../result.json` | The script's return value | Caller |
+| `.../compositions.json` | The run's `compose_tree()` records: composed commit, tree, base and the source runs. `base=` and `drover reverify` resolve a composed commit from it | Resume, `drover land`, `drover reverify` |
+| `.../reverify.json` | The sidecar `drover reverify` writes for a failed packet it re-verified; `drover land` promotes the packet only through it, and only when ship's own verdict allows | `drover land` |
+| `.../landed.json` | Crash-safe landing intents and their finalized rows, with the target ref, tree OID and (for a dirty-base land) the delta flag | `drover land` |
 
 `$DROVER_STATE_DIR` defaults to `~/.local/state/drover`. Herder keeps owning everything per agent run.
 
@@ -119,6 +124,21 @@ Drover accepts an option only where it can enforce it on every executor the rout
 | At most one launch per call attempt | A dispatch interrupted after herder accepted it is recovered under the same request ID. A call is `unresolved` only when, after the killed drover's herder processes have exited, herder holds a receipt whose run was never published; it needs a human decision, never a silent relaunch | Herder receipts (E5); orphan wait on resume (E10) |
 | Determinism | The script receives no time, randomness, file or network value. Statically invalid scripts fail before any dispatch; a runtime violation stops further dispatch and keeps the recorded prefix | Starlark has none of these built-ins, and drover adds none |
 | Budget | v0: a run stops before dispatching more than `max_calls` attempts (default 200), counted from the journal across resumes. With F1: before each dispatch, completed usage plus a fixed reservation per in-flight call must fit the budget, counting every turn including corrective and wrap-up ones; usage a CLI does not report counts as unknown and stops new dispatches | v0: journal dispatch lines; F1: journal usage |
+
+### Shipped capabilities
+
+The sections above describe the v0 core. These capabilities shipped on top of it, each additive to the journal, the replay keys and the result shapes described above rather than a change to them.
+
+| Capability | What it does | Envelope it moves |
+|---|---|---|
+| `drover reverify` | Re-runs `herder verify` on a failed packet's worktree after a fix and writes `reverify.json`. `drover land` reads that sidecar to promote a re-verified packet, while the ship review verdict still gates auto-landing: a fresh verify receipt never substitutes for a review. | Sidecar only; the journal is never mutated |
+| `drover run --from-dirty` (v7) | Snapshots an uncommitted working tree into the Git object database and uses the snapshot commit as the base for `implement()`, so reviewed work need not be committed first. The landing applies the delta to the working tree without touching the index. | `metaVersion` 7 |
+| `compose_tree()` and `base=` (v8) | Composes settled `implement()` packets into one tree under a commit in the run's repo, recorded in `compositions.json` and restorable on resume. `implement(..., base=)` and `agent(..., base=)` pin a call to it. `ship`'s `review.scope: "integrated"` reviews that tree; `drover land` lands the batch as one. | `metaVersion` 8 |
+| `ship` integrated scope | Composes every passing packet and reviews the composed tree ONCE per member instead of once per packet, attributing each finding to a packet id or `"*"`. Batch readiness is all-or-nothing. | Additive `review_scope`, `review_gate`, `composition` in `result.json` |
+| Council calibration | `consistent_review` counts blocking findings (P0 plus P1 `blocking=true`); `check_mode: "disputed"` spends checkers where the round is uncertain; `threat_model` and `deferred` carry the review bar into every prompt; `mode: "recheck"` confines a Round-2+ reviewer to the delta, its enclosing functions and its callers. | Additive args and result fields |
+| `ship` calibrated review | `review.check_mode` (`"off"` by default, `"disputed"`, `"all"`), `review.check`, `review.check_batch_size`, `review.check_all_p1`, `review.threat_model` and `review.deferred` give every ship review the same peer-check and gate rules as council. A refuted or peer-downgraded finding never triggers a fix, and any assigned checker that never answered keeps the gate incomplete (fail closed) and blocks with `block_reason: "reviewer_failed"`. | Additive `review_gate` in `result.json` |
+| Shared `@drover/council` helpers | `ship` loads the same adjudication (`consistent_review`, `validate_check_opts`, `peer_check_thunks`, `collect_peer_checks`, `adjudicate_findings`) instead of keeping its own copy, so both workflows judge findings against one bar. The library stays composition-free so a standalone council run keeps `metaVersion` 5. | Library only |
+| CI gates | `gofmt`, `go vet`, `go build`, `go test -race -shuffle=on` and `golangci-lint run --new-from-rev=<base>` (`.golangci.yml`: Stage-2 complexity lints depguard, errorlint, exhaustive, gocognit, nestif, nilerr, nolintlint, unparam, unused) run on pushes to `master` and on every pull request. | None |
 
 ### Failure and recovery
 

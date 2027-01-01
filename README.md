@@ -28,7 +28,7 @@ Matches `drover --help`.
 
 | Command | Description |
 | --- | --- |
-| `run` | Run a workflow script. |
+| `run` | Run a workflow script. `--check` validates the script, args and routes without creating a run. |
 | `workflows` | List available workflows. |
 | `ls` | List runs. |
 | `resume` | Resume a run. |
@@ -36,11 +36,22 @@ Matches `drover --help`.
 | `result` | Print a finished run's result. |
 | `logs` | Show a call's output. |
 | `land` | Land verified packets. |
+| `reverify` | Re-run `herder verify` on a failed packet's worktree. |
+| `limits` | Show per-model concurrency limits and live slots. |
+| `routes` | Show the resolved routing table offline. |
+| `rm` | Remove finished run directories. |
+| `gc` | Prune old finished run directories. |
 | `web` | Serve the read-only localhost dashboard. |
 
 `status -w` follows runs live, and with no run ID it watches every live run. `status`, `ls`,
-`workflows` and `land` take `--json` for the machine contract; `status -v` and piped output stay
-lossless. Run `drover <command> --help` for the full flag list.
+`workflows`, `land` and `reverify` take `--json` for the machine contract; `status -v` and piped
+output stay lossless. Run `drover <command> --help` for the full flag list.
+
+`drover run --from-dirty` snapshots an uncommitted working tree into the Git object database and
+uses that snapshot as the base for `implement()` calls, so a run can review and land work that is
+not committed yet. `drover reverify` re-runs a failed packet's verification after a fix and writes a
+sidecar receipt that `drover land` reads, with the ship review verdict still deciding whether the
+packet may auto-land.
 
 ## Built-in workflows
 
@@ -53,7 +64,7 @@ lossless. Run `drover <command> --help` for the full flag list.
 | `debate` | Two-round blind debate with an optional synthesizer. |
 | `panel` | Generic structured multi-model panel for any prompt or brief. |
 | `race` | Best-of-N implementation race in isolated worktrees, judged blind on the diffs. |
-| `ship` | Implement, cross-family review, one bounded fix round, scoped recheck. |
+| `ship` | Implement, cross-family review, one bounded fix round, scoped recheck. `review.scope: "integrated"` reviews one composed tree and `review.check_mode` adds calibrated peer checks. |
 | `swarm` | Read-only parallel fan-out over independent tasks, optional synthesizer. |
 | `wave` | Manifest-driven parallel implementation wave with an optional review stage. |
 
@@ -82,6 +93,14 @@ def main():
 them. `./` specifiers resolve inside the script's own directory. Arguments come from
 `.drover/defaults.toml` in the repo, then `--args <file.json|.toml|->`, then `--arg k=v` and
 `--arg-json k=<json>`.
+
+`@drover/council` exports both the runnable `run_council` and the calibrated adjudication helpers
+(`consistent_review`, `validate_check_opts`, `peer_check_thunks`, `collect_peer_checks`, `adjudicate_findings`, the
+`threat_model` / `deferred` validation and prompt blocks) that `ship` shares, so both workflows
+judge findings against the same bar: verdict-vs-findings consistency, two cross-family peers for a
+P0 and for a lone dissenter's blocking P1 under `check_mode: "disputed"`, and a fail-closed
+incomplete gate when a checker never answers. `load("@drover/council", "run_council")` composes the
+whole council into your own script; `@drover/lib` holds the shared path, naming and rubric helpers.
 
 ## Quickstart
 
@@ -143,9 +162,27 @@ calls. A `verify_failed` call is terminal and is not retried.
 `127.0.0.1` or `[::1]` Host headers, and serves GET and HEAD only, so it cannot mutate a run.
 
 **Read-only steps stay side-effect-free.** `status`, `ls` and `logs --diff` never touch your
-checkout or run repo-controlled programs. `drover land` composes inside Git's object database and,
-when combined verification is needed or requested, verifies in an ephemeral detached worktree before
-touching HEAD, index or working tree.
+checkout or run repo-controlled programs. `drover land` composes inside Git's object database with
+`merge-tree --write-tree`, and when combined verification is needed or requested, verifies in an
+ephemeral detached worktree before touching HEAD, index or working tree.
+
+**Composed trees are addressable commits.** `compose_tree()` composes settled `implement()` packets
+into one tree under a commit in the run's repository, recorded in the run's sidecar and restorable on
+resume; `implement(..., base=<commit>)` and `agent(..., base=<commit>)` pin a call to it. This is
+what `ship`'s `review.scope: "integrated"` reviews and what `drover land` lands as one batch.
+
+**Every review bar is calibrated, never guessed.** `council` and `ship` render the same severity
+rubric into every review and peer-check prompt, and the run's `threat_model` (never read from disk:
+pass it in args) and `deferred` list into every review, peer-check and recheck prompt. `council`'s
+`mode: "recheck"` confines a Round-2+ reviewer to the delta, its enclosing functions and its affected
+callers; `check_mode: "disputed"` spends checkers only where the round is uncertain, and any
+assigned checker that never answered keeps the gate incomplete (fail closed). A two-peer blocking
+P1 whose roster could not supply two distinct peer families is not settled by the one peer it got:
+it stays `gate.status = "block"` on its author's blocking flag.
+
+**CI runs the same gates you do.** `gofmt -l`, `go vet`, `go build`, `go test -race -shuffle=on`, and
+`golangci-lint run --new-from-rev=<base>` (`.golangci.yml`, Stage-2 complexity lints) run on pushes
+to `master` and on every pull request.
 
 **Artifacts must be git-ignored.** A run pins the checkout's tracked and untracked files, so an
 `artifact_dir` written inside the reviewed repo has to be ignored (for example `.vibe-council/` in

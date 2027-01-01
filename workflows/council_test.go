@@ -1722,6 +1722,109 @@ func TestCouncilDisputedOneDissenter(t *testing.T) {
 	})
 }
 
+// TestCouncilDisputedNeedsTwoPeerFamilies (R2-1): the two-peer rule for a lone
+// dissenter's blocking P1's whole point is TWO DISTINCT families. When the
+// roster only holds ONE eligible peer family (a two-member panel), that single
+// peer must never retire or downgrade the finding: the blocking P1 keeps its
+// author's blocking flag and the gate blocks, exactly like a P0 only one peer
+// can ever check. An assigned peer that does answer still records its check,
+// and nothing is reported unchecked.
+func TestCouncilDisputedNeedsTwoPeerFamilies(t *testing.T) {
+	t.Parallel()
+
+	// Two members on two families: the lone dissenter (opus) has exactly one
+	// eligible peer family (openai/astra), never the two the disputed rule asks for.
+	args := argsJSON("src/a.go", `, "check_mode": "disputed"`,
+		memberJSON("opus", "max", "Reviewer", "anthropic"),
+		memberJSON("astra", "high", "Reviewer", "openai"))
+	reports := func(peerVerdict string, peerBlocking bool) map[string]string {
+		return map[string]string{
+			"opus":           reviewReport("changes_requested", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:1", "Blocking P1", true)),
+			"astra":          reviewReport("approve", 0, 0, 0),
+			"check:astra:b1": checkReport(checkResultJSON("C1", peerVerdict, peerBlocking, "evA")),
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		verdict  string
+		blocking bool
+	}{
+		{"the lone peer refutes", "refuted", false},
+		{"the lone peer downgrades to backlog", "upheld", false},
+		{"the lone peer upholds blocking", "upheld", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newHarness(t, args, reports(tc.verdict, tc.blocking), nil, nil)
+			res := decodeResult(t, h.run())
+			if n := h.checkCallCount(); n != 1 {
+				t.Fatalf("a two-family roster dispatched %d checker calls, want 1 (the one eligible peer)", n)
+			}
+			f := res.Findings[0]
+			if !f.Survives || f.Gate != "block" {
+				t.Errorf("finding: survives %v gate %q, want survives + block (one peer cannot settle a two-peer rule)", f.Survives, f.Gate)
+			}
+			if len(f.Checks) != 1 || f.Checks[0].Verdict != tc.verdict {
+				t.Errorf("finding checks %+v, want the lone peer's %s check recorded", f.Checks, tc.verdict)
+			}
+			if res.Gate.Status != "block" || !slices.Equal(res.Gate.Blocking, []string{"C1"}) || len(res.Gate.Unchecked) != 0 {
+				t.Errorf("gate = %+v, want block with [C1] and nothing unchecked", res.Gate)
+			}
+		})
+	}
+	// A P0 in the same short roster keeps the same fail-closed shape: one
+	// refutation can never retire it.
+	t.Run("a P0 in a two-family roster keeps blocking after one refutation", func(t *testing.T) {
+		t.Parallel()
+		reportsP0 := map[string]string{
+			"opus":           reviewReport("block", 1, 0, 0, findingJSON("F1", "P0", "src/a.go:1", "Critical", true)),
+			"astra":          reviewReport("approve", 0, 0, 0),
+			"check:astra:b1": checkReport(checkResultJSON("C1", "refuted", false, "evA")),
+		}
+		h := newHarness(t, args, reportsP0, nil, nil)
+		res := decodeResult(t, h.run())
+		f := res.Findings[0]
+		if !f.Survives || f.Gate != "block" {
+			t.Errorf("P0 finding: survives %v gate %q, want survives + block", f.Survives, f.Gate)
+		}
+		if res.Gate.Status != "block" {
+			t.Errorf("gate = %+v, want block", res.Gate)
+		}
+	})
+}
+
+// TestCouncilUnansweredCheckerAlwaysIncomplete (R2-2): ANY assigned checker that
+// never answered makes the gate incomplete, not just one checking a P0 or a
+// blocking P1. With check_all_p1 a retry of that checker can later promote an
+// originally non-blocking P1 to blocking, so the round it missed must not read
+// as settled. A downgraded non-blocking P1 stays backlogged either way.
+func TestCouncilUnansweredCheckerAlwaysIncomplete(t *testing.T) {
+	t.Parallel()
+
+	members := []string{
+		memberJSON("opus", "max", "Reviewer", "anthropic"),
+		memberJSON("astra", "high", "Reviewer", "openai"),
+	}
+	reports := map[string]string{
+		// C1 is a non-blocking P1 opted into checking by check_all_p1.
+		"opus":  reviewReport("approve", 0, 1, 0, findingJSON("F1", "P1", "src/a.go:1", "Rare edge case", false)),
+		"astra": reviewReport("approve", 0, 0, 0),
+	}
+	statuses := map[string]engine.Status{"check:astra:b1": engine.StatusFailed}
+	h := newHarness(t, argsJSON("src/a.go", `, "check_all_p1": true`, members...), reports, nil, statuses)
+	res := decodeResult(t, h.run())
+	if n := h.checkCallCount(); n != 1 {
+		t.Fatalf("check_all_p1 dispatched %d checker calls, want 1", n)
+	}
+	f := res.Findings[0]
+	if len(f.Checks) != 0 || f.Gate != "backlog" {
+		t.Errorf("finding: checks %+v gate %q, want unchecked + backlog", f.Checks, f.Gate)
+	}
+	if res.Gate.Status != "incomplete" || !slices.Equal(res.Gate.Unchecked, []string{"C1"}) {
+		t.Errorf("gate = %+v, want incomplete with C1 unchecked (any missed checker leaves the round unsettled)", res.Gate)
+	}
+}
+
 // recheckArgs builds a mode="recheck" council over a pinned prior round.
 func recheckArgs(extra string) string {
 	r1 := `{"r1_identity": "` + testIdentity + `", "r1_head": "a70bb39deadbeef", "findings": [` +
@@ -1816,5 +1919,51 @@ func TestCouncilRecheckValidation(t *testing.T) {
 				t.Errorf("invalid args dispatched %d calls, want 0", n)
 			}
 		})
+	}
+}
+
+// TestCouncilUsesNoComposition: workflows/lib/council.star is loaded by the
+// standalone council.star, and ScriptUsesComposition walks EVERY loaded module.
+// A compose_tree() reference or a base= keyword inside the library would bump a
+// council run from metaVersion 5 to 8, silently refusing resume for pre-v8
+// binaries. The library therefore keeps no composition surface at all, while the
+// ship workflow that composes trees does (its own entrypoint is unaffected by
+// this invariant).
+func TestCouncilUsesNoComposition(t *testing.T) {
+	t.Parallel()
+
+	script, err := os.ReadFile("council.star")
+	if err != nil {
+		t.Fatalf("reading council.star: %v", err)
+	}
+	modules, err := engine.ResolveModules(script, "", "", ModuleSource)
+	if err != nil {
+		t.Fatalf("ResolveModules: %v", err)
+	}
+	if _, ok := modules["@drover/council"]; !ok {
+		t.Fatalf("resolved modules %v, want @drover/council among them", modules)
+	}
+	if engine.ScriptUsesComposition(script, modules) {
+		t.Error("ScriptUsesComposition(council.star + its modules) = true, want false: the council library must stay composition-free so a standalone council run keeps metaVersion 5")
+	}
+}
+
+// TestShipUsesComposition guards the other half of the same contract: the ship
+// workflow DOES compose trees and pass base=, so ScriptUsesComposition must be
+// true there — a refactor that moved every base= out of ship.star would
+// silently downgrade an integrated ship run's metaVersion.
+func TestShipUsesComposition(t *testing.T) {
+	t.Parallel()
+
+	script, err := os.ReadFile("ship.star")
+	if err != nil {
+		t.Fatalf("reading ship.star: %v", err)
+	}
+	modules, err := engine.ResolveModules(script, "", "", ModuleSource)
+	if err != nil {
+		t.Fatalf("ResolveModules: %v", err)
+	}
+	if !engine.ScriptUsesComposition(script, modules) {
+		t.Error("ScriptUsesComposition(ship.star + its modules) = false, want true: ship composes trees and pins base=")
 	}
 }
