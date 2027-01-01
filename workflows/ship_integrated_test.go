@@ -1,11 +1,14 @@
 package workflows
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -137,11 +140,13 @@ func integratedOutcomes() map[string]engine.DirectOutcome {
 	}
 }
 
-// integratedResult decodes the standard ship result plus the two integrated
-// fields (review_scope and the composition the batch landed on).
+// integratedResult decodes the standard ship result plus the integrated-only
+// fields: review_scope, the adjudicated batch gate, and the composition the
+// batch landed on.
 type integratedResult struct {
 	shipResult
-	ReviewScope string `json:"review_scope"`
+	ReviewScope string    `json:"review_scope"`
+	ReviewGate  *shipGate `json:"review_gate"`
 	Composition *struct {
 		Commit  string   `json:"commit"`
 		Tree    string   `json:"tree"`
@@ -210,7 +215,7 @@ func TestShipIntegratedScopeValidation(t *testing.T) {
 				t.Errorf("invalid scope dispatched %d calls, want 0", n)
 			}
 			// The same args fail drover's pure validate() preflight hook.
-			if sum := engine.Check(h.cfg, "ship.star", h.code, moduleSourceMap(t), json.RawMessage(argsJSON)); sum.OK ||
+			if sum := engine.Check(h.cfg, "ship.star", h.code, moduleSourceMap(t, h.code), json.RawMessage(argsJSON)); sum.OK ||
 				!strings.Contains(sum.Error, `review.scope must be "per_packet" or "integrated"`) {
 				t.Errorf("validate() summary = %+v, want the scope refusal", sum)
 			}
@@ -218,7 +223,7 @@ func TestShipIntegratedScopeValidation(t *testing.T) {
 	}
 	// validate() still passes (and names the integrated scope) for the valid value.
 	h := newIntegratedRun(t, integratedArgs("integrated"), nil, nil, nil)
-	sum := engine.Check(h.cfg, "ship.star", h.code, moduleSourceMap(t), json.RawMessage(integratedArgs("integrated")))
+	sum := engine.Check(h.cfg, "ship.star", h.code, moduleSourceMap(t, h.code), json.RawMessage(integratedArgs("integrated")))
 	if !sum.OK || !strings.Contains(sum.Summary, "integrated review") {
 		t.Errorf("validate() summary = %+v, want ok naming the integrated review", sum)
 	}
@@ -627,15 +632,16 @@ func TestShipIntegratedReplay(t *testing.T) {
 	}
 }
 
-// moduleSourceMap exposes the embedded module sources to the tests that drive
-// engine.Check directly, so a validate() preflight sees a real @drover/lib.
-func moduleSourceMap(t *testing.T) map[string][]byte {
+// moduleSourceMap resolves a script's real transitive @drover/* module graph,
+// so a validate() preflight driven through engine.Check sees exactly the
+// modules a run loads (@drover/lib and @drover/council today).
+func moduleSourceMap(t *testing.T, script []byte) map[string][]byte {
 	t.Helper()
-	src, id, ok := ModuleSource("lib")
-	if !ok {
-		t.Fatal("ModuleSource(lib) not ok")
+	mods, err := engine.ResolveModules(script, "", "", ModuleSource)
+	if err != nil {
+		t.Fatalf("ResolveModules: %v", err)
 	}
-	return map[string][]byte{id: src}
+	return mods
 }
 
 // TestShipIntegratedBlockReasons: under review.scope "integrated", a packet
@@ -684,5 +690,242 @@ func TestShipIntegratedRecheckPromptDedupesCrossPacketFindings(t *testing.T) {
 	}
 	if n := strings.Count(c.Prompt, "Shared helper duplicated"); n != 1 {
 		t.Errorf("recheck prompt names the cross-packet finding %d time(s), want exactly 1:\n%s", n, c.Prompt)
+	}
+}
+
+// integratedPeerArgs is the integrated manifest with peer checking on, so the
+// composed tree is checked by cross-family peers pinned to the composed commit.
+func integratedPeerArgs(extra string) string {
+	return `{
+		"default_model": "opus",
+		"packets": [
+			{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["make a"]},
+			{"id": "p2", "prompt": "B.", "paths": ["b"], "checks": ["make b"]}
+		],
+		"review": {"scope": "integrated", "members": [{"model": "astra", "role": "Skeptic"}, {"model": "neon", "role": "Advisor"}, {"model": "grok", "role": "Reviewer"}],
+			"contract": "Focus on correctness.", "check_mode": "disputed"` + extra + `}
+	}`
+}
+
+// TestShipIntegratedPeerChecks: under review.scope "integrated" the checker is
+// pinned to the composed commit (base=), one finding attributed to a packet is
+// checked ONCE however many packets the batch holds, and a surviving finding
+// keeps its "packet" attribution (including "*") into the fix selection.
+func TestShipIntegratedPeerChecks(t *testing.T) {
+	t.Parallel()
+
+	t.Run("checker is pinned to the composed commit and a refuted finding clears", func(t *testing.T) {
+		t.Parallel()
+		reports := map[string]string{
+			"review-integrated-astra": shipReviewReport("block", integratedFinding("F1", "p2", "P1", true, "b/y.go:1", "Bug")),
+			"review-integrated-neon":  shipReviewReport("approve"),
+			"review-integrated-grok":  shipReviewReport("approve"),
+			"check:neon:b1":           checkReport(checkResultJSON("C1", "refuted", false, "evN")),
+			"check:grok:b1":           checkReport(checkResultJSON("C1", "refuted", false, "evG")),
+		}
+		h := newIntegratedRun(t, integratedPeerArgs(""), integratedOutcomes(), reports, nil)
+		res := decodeIntegrated(t, h.run())
+		if strings.Join(res.Ready, ",") != "p1,p2" || len(res.Blocked) != 0 {
+			t.Fatalf("ready %v blocked %v, want [p1 p2] and none", res.Ready, res.Blocked)
+		}
+		composed := shipFakeCommit(h.integrated.composes[0].Path)
+		by := reviewByLabel(h.fake.calls)
+		for _, label := range []string{"check:neon:b1", "check:grok:b1"} {
+			c, ok := by[label]
+			if !ok {
+				t.Fatalf("no checker call %s; calls: %v", label, by)
+			}
+			if c.Options.BaseSHA != composed {
+				t.Errorf("%s base = %q, want the composed commit %s", label, c.Options.BaseSHA, composed)
+			}
+			for _, want := range []string{"Composed commit: " + composed, "Base commit: " + waveBaseSHA,
+				"Packet p1:", "a/x.go", "Packet p2:", "b/y.go", "C1 (P1 at b/y.go:1): Bug"} {
+				if !strings.Contains(c.Prompt, want) {
+					t.Errorf("%s prompt misses %q:\n%s", label, want, c.Prompt)
+				}
+			}
+		}
+		if n := len(h.fake.directs); n != 2 {
+			t.Errorf("direct calls = %d, want 2 (no fix after both peers refuted)", n)
+		}
+		if n := len(h.integrated.composes); n != 1 {
+			t.Errorf("compose_tree calls = %d, want 1 (no recompose after a refutation)", n)
+		}
+		if res.ReviewGate == nil || res.ReviewGate.Status != "pass" || !slices.Equal(res.ReviewGate.Refuted, []string{"C1"}) {
+			t.Errorf("review_gate %+v, want pass with C1 refuted", res.ReviewGate)
+		}
+		for _, p := range res.Packets {
+			if len(p.BlockingFindings) != 0 || len(p.BacklogFindings) != 0 {
+				t.Errorf("packet %s findings %+v/%+v, want the refuted finding in neither", p.ID, p.BlockingFindings, p.BacklogFindings)
+			}
+		}
+	})
+
+	t.Run("a surviving packet-attributed finding keeps its attribution into the fix selection", func(t *testing.T) {
+		t.Parallel()
+		reports := map[string]string{
+			"review-integrated-astra":  shipReviewReport("block", integratedFinding("F1", "p2", "P1", true, "b/y.go:1", "Bug")),
+			"review-integrated-neon":   shipReviewReport("approve"),
+			"review-integrated-grok":   shipReviewReport("approve"),
+			"check:neon:b1":            checkReport(checkResultJSON("C1", "upheld", true, "evN")),
+			"check:grok:b1":            checkReport(checkResultJSON("C1", "upheld", true, "evG")),
+			"recheck-integrated-astra": recheckReport("approve"),
+		}
+		h := newIntegratedRun(t, integratedPeerArgs(""), integratedOutcomes(), reports, nil)
+		res := decodeIntegrated(t, h.run())
+		if strings.Join(res.Ready, ",") != "p1,p2" || len(res.Blocked) != 0 {
+			t.Fatalf("ready %v blocked %v, want [p1 p2] and none", res.Ready, res.Blocked)
+		}
+		// The adjudicated finding still names packet p2, so ONLY fix-p2 runs.
+		byDirect := directByLabel(h.fake.directs)
+		if _, ok := byDirect["fix-p2"]; !ok {
+			t.Error("no fix-p2 after both peers upheld the finding attributed to p2")
+		}
+		if _, ok := byDirect["fix-p1"]; ok {
+			t.Error("fix-p1 ran for a finding attributed to p2 (attribution lost in adjudication)")
+		}
+		if len(res.Packets[1].BlockingFindings) != 1 || res.Packets[1].BlockingFindings[0].Packet != "p2" {
+			t.Errorf("p2 blocking_findings %+v, want the upheld finding with packet p2", res.Packets[1].BlockingFindings)
+		}
+		if res.ReviewGate == nil || res.ReviewGate.Status != "block" || !slices.Equal(res.ReviewGate.Blocking, []string{"C1"}) {
+			t.Errorf("review_gate %+v, want block with C1", res.ReviewGate)
+		}
+		// Only the surviving blocker's author rechecks the recomposed tree.
+		if _, ok := reviewByLabel(h.fake.calls)["recheck-integrated-astra"]; !ok {
+			t.Error("no recheck for the author of the surviving finding")
+		}
+	})
+
+	t.Run("a cross-packet finding is checked ONCE and retires on two refutations", func(t *testing.T) {
+		t.Parallel()
+		reports := map[string]string{
+			"review-integrated-astra": shipReviewReport("block", integratedFinding("F1", "*", "P0", true, "a/x.go:1", "Shared helper duplicated")),
+			"review-integrated-neon":  shipReviewReport("approve"),
+			"review-integrated-grok":  shipReviewReport("approve"),
+			"check:neon:b1":           checkReport(checkResultJSON("C1", "refuted", false, "evN")),
+			"check:grok:b1":           checkReport(checkResultJSON("C1", "refuted", false, "evG")),
+		}
+		h := newIntegratedRun(t, integratedPeerArgs(""), integratedOutcomes(), reports, nil)
+		res := decodeIntegrated(t, h.run())
+		if strings.Join(res.Ready, ",") != "p1,p2" || len(res.Blocked) != 0 {
+			t.Fatalf("ready %v blocked %v, want [p1 p2] and none (two peer refutations retire the P0)", res.Ready, res.Blocked)
+		}
+		// One P0 -> two peers, each receiving ONE cid line (not one per packet),
+		// because a "*" finding is checked once for the whole composed tree.
+		for label, c := range reviewByLabel(h.fake.calls) {
+			if !strings.HasPrefix(label, "check:") {
+				continue
+			}
+			if n := strings.Count(c.Prompt, "Shared helper duplicated"); n != 1 {
+				t.Errorf("%s prompt names the cross-packet finding %d time(s), want 1:\n%s", label, n, c.Prompt)
+			}
+		}
+		if n := len(h.fake.calls); n != 5 {
+			t.Errorf("agent calls = %d, want 5 (3 reviews + 2 P0 peers)", n)
+		}
+		if res.ReviewGate == nil || res.ReviewGate.Status != "pass" || !slices.Equal(res.ReviewGate.Refuted, []string{"C1"}) {
+			t.Errorf("review_gate %+v, want pass with C1 refuted", res.ReviewGate)
+		}
+	})
+
+	t.Run("a surviving cross-packet finding targets every composed packet", func(t *testing.T) {
+		t.Parallel()
+		reports := map[string]string{
+			"review-integrated-astra":  shipReviewReport("block", integratedFinding("F1", "*", "P0", true, "a/x.go:1", "Shared helper duplicated")),
+			"review-integrated-neon":   shipReviewReport("approve"),
+			"review-integrated-grok":   shipReviewReport("approve"),
+			"check:neon:b1":            checkReport(checkResultJSON("C1", "upheld", true, "evN")),
+			"check:grok:b1":            checkReport(checkResultJSON("C1", "upheld", true, "evG")),
+			"recheck-integrated-astra": recheckReport("approve"),
+		}
+		h := newIntegratedRun(t, integratedPeerArgs(""), integratedOutcomes(), reports, nil)
+		res := decodeIntegrated(t, h.run())
+		if strings.Join(res.Ready, ",") != "p1,p2" || len(res.Blocked) != 0 {
+			t.Fatalf("ready %v blocked %v, want [p1 p2] and none", res.Ready, res.Blocked)
+		}
+		// A surviving "*" finding is attached to BOTH packets, so both get a fix.
+		byDirect := directByLabel(h.fake.directs)
+		for _, label := range []string{"fix-p1", "fix-p2"} {
+			if _, ok := byDirect[label]; !ok {
+				t.Errorf("no %s after the cross-packet finding survived", label)
+			}
+		}
+		for _, p := range res.Packets {
+			if len(p.BlockingFindings) != 1 || p.BlockingFindings[0].Packet != "*" {
+				t.Errorf("packet %s blocking_findings = %+v, want the cross-packet * finding", p.ID, p.BlockingFindings)
+			}
+		}
+		if res.ReviewGate == nil || res.ReviewGate.Status != "block" || !slices.Equal(res.ReviewGate.Blocking, []string{"C1"}) {
+			t.Errorf("review_gate %+v, want block with C1", res.ReviewGate)
+		}
+	})
+}
+
+// TestShipIntegratedCheckOptIn: an omitted review.check_mode under
+// review.scope "integrated" resolves to "off", so the composed review
+// dispatches zero checkers and returns the same result bytes an explicit
+// check_mode "off" does. The finding is a blocking P1 an eligible peer WOULD
+// check under either check mode, so a manifest that predates review.check_mode
+// never pays for a check wave it did not ask for.
+func TestShipIntegratedCheckOptIn(t *testing.T) {
+	t.Parallel()
+
+	reports := map[string]string{
+		"review-integrated-astra":  shipReviewReport("changes_requested", integratedFinding("F1", "p1", "P1", true, "a/x.go:10", "Race on counter")),
+		"review-integrated-neon":   shipReviewReport("approve"),
+		"recheck-integrated-astra": recheckReport("approve"),
+	}
+	var results []json.RawMessage
+	for _, extra := range []string{"", `, "check_mode": "off"`} {
+		argsJSON := strings.Replace(integratedArgs("integrated"), `"scope": "integrated"`, `"scope": "integrated"`+extra, 1)
+		h := newIntegratedRun(t, argsJSON, integratedOutcomes(), reports, nil)
+		results = append(results, h.run())
+		for _, c := range h.fake.calls {
+			if strings.HasPrefix(c.Options.Label, "check:") {
+				t.Errorf("args %q dispatched checker %s although checking is off", extra, c.Options.Label)
+			}
+		}
+		// Two reviews (one per member) and, because an unchecked blocking P1
+		// still blocks, the fix round's recheck — no checker anywhere.
+		if n := len(h.fake.calls); n != 3 {
+			t.Errorf("args %q made %d agent calls, want 3 (2 reviews + 1 recheck, no checker)", extra, n)
+		}
+		if strings.Contains(h.progress.String(), "phase: check") {
+			t.Errorf("args %q entered the check phase although checking is off", extra)
+		}
+	}
+	if !bytes.Equal(results[0], results[1]) {
+		t.Errorf("omitted check_mode differs from explicit off:\n omitted: %s\nexplicit: %s", results[0], results[1])
+	}
+}
+
+// TestShipIntegratedReviewBar: review.threat_model and review.deferred reach
+// the integrated reviewer AND its peer checker on the composed tree.
+func TestShipIntegratedReviewBar(t *testing.T) {
+	t.Parallel()
+
+	const threat = "Single-UID local CLI; repo-controlled hooks are P0."
+	extra := `, "threat_model": ` + strconv.Quote(threat) +
+		`, "deferred": [{"cid": "C7", "severity": "P2", "location": "b/y.go:9", "summary": "Naming nit", "reason": "backlogged"}]`
+	reports := map[string]string{
+		"review-integrated-astra": shipReviewReport("block", integratedFinding("F1", "p2", "P1", true, "b/y.go:1", "Bug")),
+		"review-integrated-neon":  shipReviewReport("approve"),
+		"review-integrated-grok":  shipReviewReport("approve"),
+		"check:neon:b1":           checkReport(checkResultJSON("C1", "refuted", false, "evN")),
+		"check:grok:b1":           checkReport(checkResultJSON("C1", "refuted", false, "evG")),
+	}
+	h := newIntegratedRun(t, integratedPeerArgs(extra), integratedOutcomes(), reports, nil)
+	decodeIntegrated(t, h.run())
+	by := reviewByLabel(h.fake.calls)
+	for _, label := range []string{"review-integrated-astra", "check:neon:b1", "check:grok:b1"} {
+		c, ok := by[label]
+		if !ok {
+			t.Fatalf("no call labeled %s", label)
+		}
+		for _, want := range []string{"Threat model:\n" + threat, "C7 P2 at b/y.go:9: Naming nit (reason: backlogged)"} {
+			if !strings.Contains(c.Prompt, want) {
+				t.Errorf("%s prompt misses %q:\n%s", label, want, c.Prompt)
+			}
+		}
 	}
 }
