@@ -76,7 +76,7 @@ func TestDebateFullRounds(t *testing.T) {
 	t.Parallel()
 
 	reports := debateReports()
-	h := newScriptRun(t, "debate.star", debateArgs(), reports, nil, nil)
+	h := newScriptRun(t, "debate.star", debateArgs(), reports, nil)
 	res := decodeDebate(t, h.run())
 	if len(res.Round1) != 2 || len(res.Round2) != 2 {
 		t.Fatalf("round1 %d round2 %d entries, want 2 each", len(res.Round1), len(res.Round2))
@@ -174,7 +174,7 @@ func TestDebateNoSynthesizer(t *testing.T) {
 		"r1-opus": "POSITION-OPUS: yes.", "r1-astra": "POSITION-ASTRA: no.",
 		"r2-opus": "UPDATED-OPUS.", "r2-astra": "UPDATED-ASTRA.",
 	}
-	h := newScriptRun(t, "debate.star", argsJSON, reports, nil, nil)
+	h := newScriptRun(t, "debate.star", argsJSON, reports, nil)
 	res := decodeDebate(t, h.run())
 	if res.Synthesis != nil {
 		t.Errorf("synthesis %+v, want null without a synthesizer", res.Synthesis)
@@ -211,7 +211,7 @@ func TestDebatePartialRound1(t *testing.T) {
 		"r2-opp":  "UPDATED-OPP.",
 	}
 	statuses := map[string]engine.Status{"r1-opp": engine.StatusFailed}
-	h := newScriptRun(t, "debate.star", argsJSON, reports, nil, statuses)
+	h := newScriptRun(t, "debate.star", argsJSON, reports, statuses)
 	res := decodeDebate(t, h.run())
 	if len(res.Round1) != 2 || res.Round1[1].Status != "incomplete" || string(res.Round1[1].Value) != "null" {
 		t.Errorf("round1 %+v, want opp incomplete with a null value", res.Round1)
@@ -249,7 +249,7 @@ func TestDebateUpfrontValidation(t *testing.T) {
 		{"synthesizer label collides", `{"prompt": "P.", "artifact_dir": "out", ` + twoMembers + `, "synthesizer": {"model": "neon", "label": "prop"}}`, "collides with a member label"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newScriptRun(t, "debate.star", tc.argsJSON, nil, nil, nil)
+			h := newScriptRun(t, "debate.star", tc.argsJSON, nil, nil)
 			err := h.runErr()
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want it to contain %q", err, tc.want)

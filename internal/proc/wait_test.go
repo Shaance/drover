@@ -1,6 +1,7 @@
 package proc
 
 import (
+	"errors"
 	"os/exec"
 	"sync"
 	"testing"
@@ -56,7 +57,7 @@ func TestChildJoinOnce(t *testing.T) {
 	if first == nil {
 		t.Fatal("join of a killed child returned nil error")
 	}
-	if second := c.join(t); second != first {
+	if second := c.join(t); !errors.Is(second, first) {
 		t.Errorf("second join = %v, want the first Wait's outcome %v", second, first)
 	}
 }

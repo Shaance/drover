@@ -123,7 +123,7 @@ func TestABEvalPairedUnblinding(t *testing.T) {
 		[]int{1, 2},
 		[]string{"X", "Y"},
 	)
-	h := newScriptRun(t, "ab_eval.star", abEvalArgs(2, []any{false, true}), reports, nil, nil)
+	h := newScriptRun(t, "ab_eval.star", abEvalArgs(2, []any{false, true}), reports, nil)
 	res := decodeABEval(t, h.run())
 
 	if res.Summary.Cases != 2 {
@@ -210,7 +210,7 @@ func TestABEvalSwapAutoBalance(t *testing.T) {
 		[]string{"tie_both_partial", "tie_both_partial", "tie_both_partial", "tie_both_partial"},
 	)
 	// No explicit swaps: all auto-balanced.
-	h := newScriptRun(t, "ab_eval.star", abEvalArgs(n, nil), reports, nil, nil)
+	h := newScriptRun(t, "ab_eval.star", abEvalArgs(n, nil), reports, nil)
 	res := decodeABEval(t, h.run())
 	wantSwap := []bool{false, true, false, true}
 	for i, row := range res.Rows {
@@ -243,8 +243,7 @@ func TestABEvalMissingJudgeFailClosed(t *testing.T) {
 		[]string{"X", "X"},
 	)
 	// c1's judge call fails: no value returned.
-	h := newScriptRun(t, "ab_eval.star", abEvalArgs(2, []any{false, false}), reports, nil,
-		map[string]engine.Status{"judge-c1": engine.StatusFailed})
+	h := newScriptRun(t, "ab_eval.star", abEvalArgs(2, []any{false, false}), reports, map[string]engine.Status{"judge-c1": engine.StatusFailed})
 	res := decodeABEval(t, h.run())
 
 	r0 := res.Rows[0]
@@ -295,8 +294,7 @@ func TestABEvalMissingSolveFailClosed(t *testing.T) {
 		[]string{"X", "X"},
 	)
 	// c0's treatment solve fails: the judge slot for c0 becomes a no-op.
-	h := newScriptRun(t, "ab_eval.star", abEvalArgs(2, []any{false, false}), reports, nil,
-		map[string]engine.Status{"solve-treatment-c0": engine.StatusFailed})
+	h := newScriptRun(t, "ab_eval.star", abEvalArgs(2, []any{false, false}), reports, map[string]engine.Status{"solve-treatment-c0": engine.StatusFailed})
 	res := decodeABEval(t, h.run())
 
 	r0 := res.Rows[0]
@@ -351,7 +349,7 @@ func TestABEvalContradictoryJudgeFailClosed(t *testing.T) {
 				[]int{tc.yScore},
 				[]string{tc.winner},
 			)
-			h := newScriptRun(t, "ab_eval.star", abEvalArgs(1, []any{false}), reports, nil, nil)
+			h := newScriptRun(t, "ab_eval.star", abEvalArgs(1, []any{false}), reports, nil)
 			res := decodeABEval(t, h.run())
 			r := res.Rows[0]
 			if r.Outcome != "incomplete" {
@@ -413,7 +411,7 @@ func TestABEvalConsistentTies(t *testing.T) {
 				[]int{tc.score},
 				[]string{tc.winner},
 			)
-			h := newScriptRun(t, "ab_eval.star", abEvalArgs(1, []any{false}), reports, nil, nil)
+			h := newScriptRun(t, "ab_eval.star", abEvalArgs(1, []any{false}), reports, nil)
 			res := decodeABEval(t, h.run())
 			r := res.Rows[0]
 			if r.Outcome != "ok" || !r.Consistent {
@@ -442,7 +440,7 @@ func TestABEvalJudgePromptContract(t *testing.T) {
 		[]int{1, 1},
 		[]string{"X", "X"},
 	)
-	h := newScriptRun(t, "ab_eval.star", abEvalArgs(2, []any{false, true}), reports, nil, nil)
+	h := newScriptRun(t, "ab_eval.star", abEvalArgs(2, []any{false, true}), reports, nil)
 	h.run()
 
 	byLabel := callByLabel(h.fake.calls)
@@ -523,7 +521,7 @@ func TestABEvalUpfrontValidation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			h := newScriptRun(t, "ab_eval.star", tc.args, nil, nil, nil)
+			h := newScriptRun(t, "ab_eval.star", tc.args, nil, nil)
 			err := h.runErr()
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("got err %v, want it to contain %q", err, tc.want)
@@ -546,7 +544,7 @@ func TestABEvalReplay(t *testing.T) {
 		[]int{1, 2},
 		[]string{"X", "Y"},
 	)
-	h := newScriptRun(t, "ab_eval.star", abEvalArgs(2, []any{false, true}), reports, nil, nil)
+	h := newScriptRun(t, "ab_eval.star", abEvalArgs(2, []any{false, true}), reports, nil)
 	result1 := h.run()
 	if n := len(h.fake.calls); n != 6 {
 		t.Fatalf("run 1: got %d calls, want 6 (2 solves + 1 judge per case)", n)

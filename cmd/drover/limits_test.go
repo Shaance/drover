@@ -19,8 +19,8 @@ import (
 )
 
 // writeRoutesTOML writes a routes.toml under the test HOME's config dir, the
-// location routeSources reads, and returns its path.
-func (e *cliEnv) writeRoutesTOML(t *testing.T, content string) string {
+// location routeSources reads.
+func (e *cliEnv) writeRoutesTOML(t *testing.T, content string) {
 	t.Helper()
 	dir := filepath.Join(e.home, ".config", "drover")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -30,7 +30,6 @@ func (e *cliEnv) writeRoutesTOML(t *testing.T, content string) string {
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	return path
 }
 
 // limitsFixture writes routes.toml with one explicit limit and one gateway

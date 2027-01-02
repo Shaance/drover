@@ -74,9 +74,9 @@ func TestReverifyTerminalRunsPass(t *testing.T) {
 			var out engine.DirectOutcome
 			var err error
 			if tc.failed {
-				out, err = b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
+				out, err = b.RunDirect(context.Background(), directCall(t, head, "true"))
 			} else {
-				out, err = b.RunDirect(context.Background(), directCall(t, head, 1, "false"))
+				out, err = b.RunDirect(context.Background(), directCall(t, head, "false"))
 			}
 			if err != nil {
 				t.Fatalf("RunDirect: %v", err)
@@ -131,7 +131,7 @@ func TestReverifyFailClosed(t *testing.T) {
 			{Cmd: "wait", SetState: "finished"},
 		}, verifyRules...)}
 		b := newDirectBackendAt(t, repo, head, runDir, stateDir, sc, nil, 0)
-		out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "false"))
+		out, err := b.RunDirect(context.Background(), directCall(t, head, "false"))
 		if err != nil || out.Status() != engine.StatusVerifyFailed {
 			t.Fatalf("setup RunDirect: status %s err %v, want verify_failed", out.Status(), err)
 		}
@@ -251,7 +251,7 @@ func TestReverifyFailClosed(t *testing.T) {
 			{Cmd: "verify", Envelope: json.RawMessage(envelope)},
 		}}
 		b := newDirectBackendAt(t, repo, head, runDir, stateDir, sc, nil, 0)
-		out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "false"))
+		out, err := b.RunDirect(context.Background(), directCall(t, head, "false"))
 		if err != nil || out.Status() != engine.StatusVerifyFailed {
 			t.Fatalf("setup RunDirect: status %s err %v", out.Status(), err)
 		}

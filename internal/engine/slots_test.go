@@ -388,7 +388,7 @@ func seedOpenDispatch(t *testing.T, runDir, script string, res Resolver, model s
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := mustCallKey(t, script, model, route)
+	key := mustCallKey(t, script)
 	line := `{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"` + key +
 		`","path":"main/agent0","attempt":1,"route":{"executor":"` + route.Executor +
 		`","model":"` + route.Model + `","effort":"","profile":""}}` + "\n"
@@ -400,7 +400,7 @@ func seedOpenDispatch(t *testing.T, runDir, script string, res Resolver, model s
 // mustCallKey computes the engine's call key for the single agent() call in
 // script by running it against a fresh diskless-ish run dir with a stub
 // executor that reports the key it was called with.
-func mustCallKey(t *testing.T, script, model string, _ Route) string {
+func mustCallKey(t *testing.T, script string) string {
 	t.Helper()
 	cap := &keyCapture{}
 	dir := t.TempDir()
@@ -748,7 +748,7 @@ func TestFallbackReattachOpenAttempt(t *testing.T) {
 	// Seed the crash window: an unsettled spilled dispatch line whose key
 	// hashed the PRIMARY route but whose route and chosen_alias record the
 	// fallback that actually ran.
-	key := mustCallKey(t, script, "primary", Route{})
+	key := mustCallKey(t, script)
 	line := `{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"` + key +
 		`","path":"main/agent0","attempt":1,"route":{"executor":"fake","model":"fallback","effort":"","profile":""},` +
 		`"label":"a1","chosen_alias":"fallback"}` + "\n"

@@ -91,7 +91,7 @@ func Probe(path string) (held bool, pid int, err error) {
 		unix.Flock(int(f.Fd()), unix.LOCK_UN)
 		return false, 0, nil
 	}
-	if err == unix.EWOULDBLOCK {
+	if errors.Is(err, unix.EWOULDBLOCK) {
 		return true, readPid(f), nil
 	}
 	return false, 0, err

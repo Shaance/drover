@@ -747,7 +747,7 @@ func TestBasePinnedReviewDiffUsesComposedBase(t *testing.T) {
 		fmt.Sprintf(`{"type":"dispatch","time":%q,"key":%q,"path":"main/agent0","attempt":1,`+
 			`"route":{"executor":"claude","model":"m","effort":"","profile":""},"label":"rv","base_sha":%q}`,
 			now, key, composed),
-		obsSettle(key, "main/agent0", now, 1, "ok", "h-rv", `,"worktree":`+fmt.Sprintf("%q", wt)),
+		obsSettle(key, "main/agent0", now, "ok", "h-rv", `,"worktree":`+fmt.Sprintf("%q", wt)),
 	)
 
 	stdout, stderr, code := e.run("logs", runID, "--call", "rv", "--diff")

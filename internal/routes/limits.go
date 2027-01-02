@@ -98,7 +98,7 @@ func gatewayFromTOML(routesPath string, doc tomlGateway) (GatewayConfig, error) 
 	if doc.CacheTTL != "" {
 		d, err := time.ParseDuration(doc.CacheTTL)
 		if err != nil {
-			return GatewayConfig{}, &FileError{Path: routesPath, Err: fmt.Errorf("gateway.cache_ttl %q: %v", doc.CacheTTL, err)}
+			return GatewayConfig{}, &FileError{Path: routesPath, Err: fmt.Errorf("gateway.cache_ttl %q: %w", doc.CacheTTL, err)}
 		}
 		if d < 0 {
 			return GatewayConfig{}, &FileError{Path: routesPath, Err: fmt.Errorf("gateway.cache_ttl %q: must not be negative", doc.CacheTTL)}
@@ -390,7 +390,7 @@ func cacheFresh(fetchedAt string, ttl time.Duration) bool {
 func gatewayRoot(baseURL string) (string, error) {
 	u, err := url.Parse(baseURL)
 	if err != nil {
-		return "", fmt.Errorf("gateway base_url %q: %v", baseURL, err)
+		return "", fmt.Errorf("gateway base_url %q: %w", baseURL, err)
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return "", fmt.Errorf("gateway base_url %q: scheme must be http or https", baseURL)
@@ -411,7 +411,7 @@ func fetchGatewayModels(ctx context.Context, root, apiKeyEnv string) (map[string
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, root+"/model/info", nil)
 	if err != nil {
-		return nil, fmt.Errorf("gateway model/info: %v", err)
+		return nil, fmt.Errorf("gateway model/info: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
 	if apiKeyEnv == "" {
@@ -433,7 +433,7 @@ func fetchGatewayModels(ctx context.Context, root, apiKeyEnv string) (map[string
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("gateway model/info: %v", err)
+		return nil, fmt.Errorf("gateway model/info: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -443,7 +443,7 @@ func fetchGatewayModels(ctx context.Context, root, apiKeyEnv string) (map[string
 		Data []gatewayModelInfoEntry `json:"data"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&body); err != nil {
-		return nil, fmt.Errorf("gateway model/info: unreadable reply: %v", err)
+		return nil, fmt.Errorf("gateway model/info: unreadable reply: %w", err)
 	}
 	models := make(map[string]GatewayModelInfo, len(body.Data))
 	for _, e := range body.Data {

@@ -69,7 +69,7 @@ func TestCallDiffUsesCallBaseSHA(t *testing.T) {
 			e := newCLIEnv(t, herdertest.Scenario{})
 			craftRun(t, e, tc.runID, &meta{Status: "ok", Repo: e.repo, Pin: checkout.Pin{Head: tc.pin}},
 				directDispatchLine("k1", "main/implement0", now, tc.journalBase),
-				obsSettle("k1", "main/implement0", now, 1, "ok", "h1", `,"worktree":`+fmt.Sprintf("%q", wt)),
+				obsSettle("k1", "main/implement0", now, "ok", "h1", `,"worktree":`+fmt.Sprintf("%q", wt)),
 			)
 			// The CLI view prints the base it diffed against.
 			stdout, stderr, code := e.run("logs", tc.runID, "--call", "impl", "--diff")

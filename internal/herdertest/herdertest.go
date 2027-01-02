@@ -243,7 +243,7 @@ func BuildStub(tb TB) string {
 		cmd := exec.Command("go", "build", "-o", stubPath, "github.com/Shaance/drover/testdata/herder/stub")
 		cmd.Env = buildEnv
 		if out, err := cmd.CombinedOutput(); err != nil {
-			stubErr = fmt.Errorf("building stub herder: %v\n%s", err, out)
+			stubErr = fmt.Errorf("building stub herder: %w\n%s", err, out)
 		}
 	})
 	if stubErr != nil {

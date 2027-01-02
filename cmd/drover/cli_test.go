@@ -51,7 +51,7 @@ func buildDrover(t *testing.T) string {
 		cmd := exec.Command("go", "build", "-o", droverPath, "github.com/Shaance/drover/cmd/drover")
 		cmd.Env = buildEnv
 		if out, err := cmd.CombinedOutput(); err != nil {
-			droverErr = fmt.Errorf("building drover: %v\n%s", err, out)
+			droverErr = fmt.Errorf("building drover: %w\n%s", err, out)
 		}
 	})
 	if droverErr != nil {
@@ -195,7 +195,8 @@ func exitCodeOf(err error) int {
 	if err == nil {
 		return 0
 	}
-	if ee, ok := err.(*exec.ExitError); ok {
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
 		return ee.ExitCode()
 	}
 	return -1

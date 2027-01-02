@@ -137,9 +137,9 @@ func retryableFail(label string, turn int, usage *Usage) Outcome {
 	return out
 }
 
-func retryableDirectFail(label string, turn int, usage *Usage) DirectOutcome {
-	out := DirectFailed("", "run-"+label, "/wt/"+label, fmt.Sprintf("provider_error (HTTP 500): high demand (herder run run-%s)", label)).WithUsage(usage)
-	out.Turn = turn
+func retryableDirectFail(usage *Usage) DirectOutcome {
+	out := DirectFailed("", "run-a", "/wt/a", "provider_error (HTTP 500): high demand (herder run run-a)").WithUsage(usage)
+	out.Turn = 1
 	out.RetryableInfra = true
 	out.ResumableSession = true
 	return out
@@ -147,9 +147,9 @@ func retryableDirectFail(label string, turn int, usage *Usage) DirectOutcome {
 
 // infraConfig is a test config with the infra retry enabled, a deterministic
 // zero backoff and a generous call deadline.
-func infraConfig(t *testing.T, exec Executor, res Resolver) Config {
+func infraConfig(t *testing.T, exec Executor) Config {
 	t.Helper()
-	cfg := testConfig(t, exec, res)
+	cfg := testConfig(t, exec, fakeResolver{})
 	cfg.MaxInfraRetries = 2
 	cfg.CallDeadline = time.Hour
 	cfg.InfraRetryBackoff = func(retry int, retryAfter time.Duration) time.Duration { return 0 }
@@ -227,7 +227,7 @@ func TestInfraRetryAgentSucceeds(t *testing.T) {
 			}()},
 		},
 	}
-	cfg := infraConfig(t, fake, fakeResolver{})
+	cfg := infraConfig(t, fake)
 	res, err := runScript(t, cfg, oneAgentLabelScript, "")
 	if err != nil {
 		t.Fatalf("run: %v", err)
@@ -305,7 +305,7 @@ func TestInfraRetryAgentTwoRetries(t *testing.T) {
 			},
 		},
 	}
-	cfg := infraConfig(t, fake, fakeResolver{})
+	cfg := infraConfig(t, fake)
 	res, err := runScript(t, cfg, oneAgentLabelScript, "")
 	if err != nil {
 		t.Fatalf("run: %v", err)
@@ -369,7 +369,7 @@ func TestInfraRetryExhausted(t *testing.T) {
 			},
 		},
 	}
-	cfg := infraConfig(t, fake, fakeResolver{})
+	cfg := infraConfig(t, fake)
 	cfg.MaxInfraRetries = 2
 	_, err := runScript(t, cfg, oneAgentLabelScript, "")
 	if err != nil {
@@ -401,7 +401,7 @@ func TestInfraRetryBudgetBlocks(t *testing.T) {
 	fake := &infraFake{
 		runScript: map[string][]Outcome{"a": {retryableFail("a", 1, tokUsage(20, 0))}},
 	}
-	cfg := infraConfig(t, fake, fakeResolver{})
+	cfg := infraConfig(t, fake)
 	cfg.MaxTokens = 15
 	_, err := runScript(t, cfg, oneAgentLabelScript, "")
 	if err == nil {
@@ -450,7 +450,7 @@ func TestInfraRetryDeadlineFloor(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			fake := &infraFake{runScript: map[string][]Outcome{"a": {retryableFail("a", 1, tokUsage(10, 0))}}}
-			cfg := infraConfig(t, fake, fakeResolver{})
+			cfg := infraConfig(t, fake)
 			cfg.CallDeadline = tc.deadline
 			cfg.InfraRetryMinDeadline = tc.floor
 			_, err := runScript(t, cfg, oneAgentLabelScript, "")
@@ -478,7 +478,7 @@ func TestInfraRetryTerminatedNever(t *testing.T) {
 	terminated.RetryableInfra = false
 	terminated.ResumableSession = true
 	fake := &infraFake{runScript: map[string][]Outcome{"a": {terminated}}}
-	cfg := infraConfig(t, fake, fakeResolver{})
+	cfg := infraConfig(t, fake)
 	_, err := runScript(t, cfg, oneAgentLabelScript, "")
 	if err != nil {
 		t.Fatalf("run: %v", err)
@@ -503,7 +503,7 @@ func TestInfraRetryNoResumableSession(t *testing.T) {
 	noRef.RunRef = ""
 	for name, out := range map[string]Outcome{"no session": noSession, "no run ref": noRef} {
 		fake := &infraFake{runScript: map[string][]Outcome{"a": {out}}}
-		cfg := infraConfig(t, fake, fakeResolver{})
+		cfg := infraConfig(t, fake)
 		if _, err := runScript(t, cfg, oneAgentLabelScript, ""); err != nil {
 			t.Errorf("%s: run: %v", name, err)
 			continue
@@ -615,7 +615,7 @@ func TestInfraRetryReleasesSlotsDuringBackoff(t *testing.T) {
 			}()},
 		},
 	}
-	cfg := infraConfig(t, fake, fakeResolver{})
+	cfg := infraConfig(t, fake)
 	cfg.Cap = 1
 	cfg.Limiter = limiter
 	cfg.InfraRetryBackoff = func(retry int, retryAfter time.Duration) time.Duration {
@@ -691,7 +691,7 @@ func TestInfraRetryDirectSucceeds(t *testing.T) {
 
 	fake := &infraFake{
 		directScript: map[string][]DirectOutcome{
-			"a": {retryableDirectFail("a", 1, tokUsage(10, 5))},
+			"a": {retryableDirectFail(tokUsage(10, 5))},
 		},
 		directRetry: map[string][]DirectOutcome{
 			"a": {func() DirectOutcome {
@@ -701,7 +701,7 @@ func TestInfraRetryDirectSucceeds(t *testing.T) {
 			}()},
 		},
 	}
-	cfg := infraConfig(t, fake, fakeResolver{})
+	cfg := infraConfig(t, fake)
 	cfg.BaseSHA = strings.Repeat("1", 40)
 	cfg.DirectRepair = true
 	res, err := runScript(t, cfg, oneImplementScript, "")
@@ -746,7 +746,7 @@ func TestInfraRetryDirectThenRepair(t *testing.T) {
 	const repairOutput = "$ make check\nexit 1\nboom: x.go:42: undefined: widget"
 	fake := &infraFake{
 		directScript: map[string][]DirectOutcome{
-			"a": {retryableDirectFail("a", 1, tokUsage(10, 0))},
+			"a": {retryableDirectFail(tokUsage(10, 0))},
 		},
 		directRetry: map[string][]DirectOutcome{
 			"a": {func() DirectOutcome {
@@ -768,7 +768,7 @@ func TestInfraRetryDirectThenRepair(t *testing.T) {
 			}(),
 		},
 	}
-	cfg := infraConfig(t, fake, fakeResolver{})
+	cfg := infraConfig(t, fake)
 	cfg.BaseSHA = strings.Repeat("1", 40)
 	cfg.DirectRepair = true
 	res, err := runScript(t, cfg, oneImplementScript, "")
@@ -833,10 +833,10 @@ func TestInfraRetryDirectThenRepair(t *testing.T) {
 func TestInfraRetryDirectNoWorktree(t *testing.T) {
 	t.Parallel()
 
-	out := retryableDirectFail("a", 1, tokUsage(10, 0))
+	out := retryableDirectFail(tokUsage(10, 0))
 	out.Worktree = ""
 	fake := &infraFake{directScript: map[string][]DirectOutcome{"a": {out}}}
-	cfg := infraConfig(t, fake, fakeResolver{})
+	cfg := infraConfig(t, fake)
 	cfg.BaseSHA = strings.Repeat("1", 40)
 	if _, err := runScript(t, cfg, oneImplementScript, ""); err != nil {
 		t.Fatalf("run: %v", err)
@@ -902,7 +902,7 @@ func TestInfraRetryReattachContinuesBound(t *testing.T) {
 		runScript: map[string][]Outcome{"a": {retryableFail("a", 1, tokUsage(10, 0))}},
 		retryErr:  map[string]error{"a": errors.New("simulated crash during the retry launch")},
 	}
-	cfg := infraConfig(t, fake, fakeResolver{})
+	cfg := infraConfig(t, fake)
 	if _, err := runScript(t, cfg, oneAgentLabelScript, ""); err == nil {
 		t.Fatal("first run error = nil, want the simulated crash")
 	}
@@ -966,7 +966,7 @@ func TestInfraRetryDisabled(t *testing.T) {
 	t.Parallel()
 
 	fake := &infraFake{runScript: map[string][]Outcome{"a": {retryableFail("a", 1, tokUsage(10, 0))}}}
-	cfg := infraConfig(t, fake, fakeResolver{})
+	cfg := infraConfig(t, fake)
 	cfg.MaxInfraRetries = 0
 	_, err := runScript(t, cfg, oneAgentLabelScript, "")
 	if err != nil {
@@ -990,7 +990,7 @@ func TestInfraRetryExecutorWithoutInterface(t *testing.T) {
 	t.Parallel()
 
 	fake := &fakeExec{failFor: map[string]bool{"a": true}}
-	cfg := infraConfig(t, fake, fakeResolver{})
+	cfg := infraConfig(t, fake)
 	_, err := runScript(t, cfg, oneAgentLabelScript, "")
 	if err != nil {
 		t.Fatalf("run: %v", err)
@@ -1018,7 +1018,7 @@ func TestInfraRetryRetryTurnOwnText(t *testing.T) {
 		runScript:   map[string][]Outcome{"a": {failed}},
 		retryScript: map[string][]Outcome{"a": {emptyRetry}},
 	}
-	cfg := infraConfig(t, fake, fakeResolver{})
+	cfg := infraConfig(t, fake)
 	script := `def main():
     return agent("review", model="m", label="a", schema={"type": "object", "properties": {"verdict": {"type": "string"}}})
 `
@@ -1061,7 +1061,7 @@ func TestInfraRetryPlainRetryTextStable(t *testing.T) {
 	}
 	// Live: the retry turn is witnessed in the same invocation.
 	live := newFake()
-	cfg := infraConfig(t, live, fakeResolver{})
+	cfg := infraConfig(t, live)
 	res, err := runScript(t, cfg, oneAgentLabelScript, "")
 	if err != nil {
 		t.Fatalf("live run: %v", err)
@@ -1074,7 +1074,7 @@ func TestInfraRetryPlainRetryTextStable(t *testing.T) {
 	// the recovered turn-2 outcome and must return the same text.
 	crashed := newFake()
 	crashed.retryErr = map[string]error{"a": errors.New("simulated crash during the retry launch")}
-	cfg2 := infraConfig(t, crashed, fakeResolver{})
+	cfg2 := infraConfig(t, crashed)
 	if _, err := runScript(t, cfg2, oneAgentLabelScript, ""); err == nil {
 		t.Fatal("first run error = nil, want the simulated crash")
 	}
@@ -1100,7 +1100,7 @@ func TestInfraRetryBackoffCrossesFloor(t *testing.T) {
 	t.Parallel()
 
 	fake := &infraFake{runScript: map[string][]Outcome{"a": {retryableFail("a", 1, tokUsage(10, 0))}}}
-	cfg := infraConfig(t, fake, fakeResolver{})
+	cfg := infraConfig(t, fake)
 	cfg.CallDeadline = 10 * time.Second
 	cfg.InfraRetryMinDeadline = 5 * time.Second
 	backoffCalls := 0
@@ -1156,7 +1156,7 @@ func TestInfraRetrySiblingStopDuringBackoff(t *testing.T) {
 			}()},
 		},
 	}
-	cfg := infraConfig(t, fake, fakeResolver{})
+	cfg := infraConfig(t, fake)
 	cfg.Cap = 1
 	cfg.Limiter = limiter
 	cfg.InfraRetryBackoff = func(retry int, retryAfter time.Duration) time.Duration {
@@ -1220,7 +1220,7 @@ func TestInfraRetrySiblingSpendDuringBackoff(t *testing.T) {
 			}()},
 		},
 	}
-	cfg := infraConfig(t, fake, fakeResolver{})
+	cfg := infraConfig(t, fake)
 	cfg.MaxTokens = 25
 	cfg.Limiter = limiter
 	cfg.InfraRetryBackoff = func(retry int, retryAfter time.Duration) time.Duration {
@@ -1300,7 +1300,7 @@ func TestInfraRetryNoLaunchRefusalPreservesKnownSpendAndRunRef(t *testing.T) {
     b = agent("b", model="m", label="b")
     return {"a": a, "b": b}
 `
-		cfg := infraConfig(t, fake, fakeResolver{})
+		cfg := infraConfig(t, fake)
 		cfg.MaxTokens = 50
 		if _, err := runScript(t, cfg, script, ""); err != nil {
 			t.Fatalf("Run failed (unknown spend from NoLaunch refusal blocked budgeted b): %v", err)
@@ -1333,7 +1333,7 @@ func TestInfraRetryNoLaunchRefusalPreservesKnownSpendAndRunRef(t *testing.T) {
 		uB := tokUsage(4, 2)
 		fake := &infraFake{
 			directScript: map[string][]DirectOutcome{
-				"a": {retryableDirectFail("a", 1, uA)},
+				"a": {retryableDirectFail(uA)},
 				"b": {DirectOK("ok-b", "run-b", "/wt/b", VerifyReceipt{Verdict: "pass", ScopeOK: true, Checks: []CheckResult{{Cmd: "true", Passed: true}}}).WithUsage(uB)},
 			},
 			directRetry: map[string][]DirectOutcome{
@@ -1345,7 +1345,7 @@ func TestInfraRetryNoLaunchRefusalPreservesKnownSpendAndRunRef(t *testing.T) {
     b = implement("b", model="m", paths=["b"], checks=["true"], label="b")
     return {"a": a["status"], "b": b["status"]}
 `
-		cfg := infraConfig(t, fake, fakeResolver{})
+		cfg := infraConfig(t, fake)
 		cfg.BaseSHA = "1111111111111111111111111111111111111111"
 		cfg.MaxTokens = 50
 		if _, err := runScript(t, cfg, script, ""); err != nil {
@@ -1413,7 +1413,7 @@ func TestInfraRetrySlotReacquireStopsAtDeadlineFloor(t *testing.T) {
 			"a": {retryableFail("a", 1, tokUsage(10, 5))},
 		},
 	}
-	cfg := infraConfig(t, fake, fakeResolver{})
+	cfg := infraConfig(t, fake)
 	cfg.Limiter = lim
 	cfg.CallDeadline = 120 * time.Millisecond
 	cfg.InfraRetryMinDeadline = 80 * time.Millisecond

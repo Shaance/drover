@@ -145,6 +145,8 @@ func (o DirectOutcome) Verify() *VerifyReceipt {
 	switch o.status {
 	case StatusOK, StatusVerifyFailed:
 		return &o.verify
+	case StatusSchemaNull, StatusFailed, StatusUnresolved:
+		return nil
 	}
 	return nil
 }

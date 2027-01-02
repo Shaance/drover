@@ -250,7 +250,7 @@ func TestCorrectDirectInFlightDuringResume(t *testing.T) {
 			Envelope: json.RawMessage(`{"ok":false,"data":null,"error":"reply lost"}`)},
 	}}
 	b := newDirectBackendAt(t, repo, head, runDir, stateDir, sc, nil, 0)
-	call := directCall(t, head, 1, "false")
+	call := directCall(t, head, "false")
 	prev, err := b.RunDirect(context.Background(), call)
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)
@@ -287,7 +287,7 @@ func TestCorrectDirectSettledClearsInFlight(t *testing.T) {
 		{Cmd: "verify"},
 	}}
 	b := newDirectBackendAt(t, repo, head, runDir, stateDir, sc, nil, 0)
-	call := directCall(t, head, 1, "false")
+	call := directCall(t, head, "false")
 	prev, err := b.RunDirect(context.Background(), call)
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)
@@ -351,7 +351,7 @@ func TestCorrectDirectDeltaWrittenBeforeTurn1Record(t *testing.T) {
 	repo, head := newDirectRepo(t)
 	stateDir, runDir := t.TempDir(), t.TempDir()
 	b := newDirectBackendAt(t, repo, head, runDir, stateDir, directHappyScenario(), nil, 0)
-	call := directCall(t, head, 1, "false")
+	call := directCall(t, head, "false")
 	prev, err := b.RunDirect(context.Background(), call)
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)

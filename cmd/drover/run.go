@@ -141,7 +141,7 @@ func positiveDuration(raw, label string, def time.Duration, stored bool) (time.D
 	d, err := time.ParseDuration(raw)
 	if err != nil {
 		if stored {
-			return 0, fmt.Errorf("meta.json: bad %s %q: %v", label, raw, err)
+			return 0, fmt.Errorf("meta.json: bad %s %q: %w", label, raw, err)
 		}
 		return 0, fmt.Errorf("bad %s %q", label, raw)
 	}
@@ -429,13 +429,13 @@ func scriptRoot(raw, sourceLabel string) (dir, rel string, err error) {
 	if strings.ContainsRune(raw, '/') || strings.ContainsRune(raw, os.PathSeparator) || strings.HasSuffix(raw, ".star") {
 		abs, err := filepath.Abs(raw)
 		if err != nil {
-			return "", "", fmt.Errorf("script path: %v", err)
+			return "", "", fmt.Errorf("script path: %w", err)
 		}
 		// Resolve symlinks BEFORE Dir/Base so a symlink followed by ".."
 		// cannot select helpers outside the script's physical directory.
 		abs, err = filepath.EvalSymlinks(abs)
 		if err != nil {
-			return "", "", fmt.Errorf("script path: %v", err)
+			return "", "", fmt.Errorf("script path: %w", err)
 		}
 		return filepath.Dir(abs), filepath.Base(abs), nil
 	}
@@ -446,7 +446,7 @@ func scriptRoot(raw, sourceLabel string) (dir, rel string, err error) {
 	}
 	resolved, err := filepath.EvalSymlinks(sourceLabel[i+1:])
 	if err != nil {
-		return "", "", fmt.Errorf("script path: %v", err)
+		return "", "", fmt.Errorf("script path: %w", err)
 	}
 	return filepath.Dir(resolved), filepath.Base(resolved), nil
 }
@@ -565,17 +565,17 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	repo := cli.Repo
 	if repo == "" {
 		if repo, err = os.Getwd(); err != nil {
-			return checkFail(2, fmt.Errorf("cwd: %v", err))
+			return checkFail(2, fmt.Errorf("cwd: %w", err))
 		}
 	}
 	// The canonical checkout (absolute, symlinks resolved) is what every
 	// herder call and the pin use, so a resume from another directory cannot
 	// silently accept a different clone.
 	if repo, err = absNoClean(repo); err != nil {
-		return checkFail(2, fmt.Errorf("cwd: %v", err))
+		return checkFail(2, fmt.Errorf("cwd: %w", err))
 	}
 	if repo, err = filepath.EvalSymlinks(repo); err != nil {
-		return checkFail(2, fmt.Errorf("repo: %v", err))
+		return checkFail(2, fmt.Errorf("repo: %w", err))
 	}
 	// Resolve each output path ONCE to its canonical physical path, applying
 	// the repo boundary (symlink-free, git-ignored, never .git). Every later
@@ -1259,6 +1259,8 @@ func rekeyCount(states []engine.CallState, alias string, o, n routes.SnapshotEnt
 	for _, cs := range states {
 		switch cs.Status {
 		case engine.StatusOK, engine.StatusSchemaNull, engine.StatusVerifyFailed:
+		case engine.StatusFailed, engine.StatusUnresolved:
+			continue
 		default:
 			continue
 		}
@@ -1623,6 +1625,7 @@ func rollupPhases(states []engine.CallState) []metaPhase {
 			p.Done++
 		case settleBad:
 			p.Failed++
+		case settleNone:
 		}
 	}
 	for i := range out {
@@ -1665,6 +1668,7 @@ func rollupCalls(states []engine.CallState) (done, seen, failed int) {
 			done++
 		case settleBad:
 			failed++
+		case settleNone:
 		}
 	}
 	return done, seen, failed

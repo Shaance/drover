@@ -38,13 +38,13 @@ func TestRunDirectPreVerifyReusePrefersStatusUsage(t *testing.T) {
 	// settle — the crash-between-append-and-settle window.
 	drift := errors.New("drift")
 	checkPin := func(context.Context) error {
-		if logHasCommand(stateDir, "verify") {
+		if logHasCommand(stateDir) {
 			return drift
 		}
 		return nil
 	}
 	b1 := newDirectBackendAt(t, repo, head, runDir, stateDir, sc, checkPin, 0)
-	call := directCall(t, head, 1, "true")
+	call := directCall(t, head, "true")
 	if _, err := b1.RunDirect(context.Background(), call); !errors.Is(err, drift) {
 		t.Fatalf("phase 1 err = %v, want the drift error", err)
 	}
@@ -85,8 +85,8 @@ func TestRunDirectVerifyReplyVerificationTurnMismatch(t *testing.T) {
 		{Cmd: "wait", SetState: "finished"},
 		{Cmd: "verify", Envelope: json.RawMessage(mismatch)},
 	}}
-	b, stateDir, _ := newDirectBackend(t, repo, head, sc, nil, 0)
-	_, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
+	b, stateDir, _ := newDirectBackend(t, repo, head, sc)
+	_, err := b.RunDirect(context.Background(), directCall(t, head, "true"))
 	if err == nil || !strings.Contains(err.Error(), "verification for attempt 2") {
 		t.Fatalf("err = %v, want the top-level verification turn mismatch rejection", err)
 	}
@@ -109,8 +109,8 @@ func TestRunDirectFailedWriterFallsBackToStatusUsage(t *testing.T) {
 			{Attempt: 1, EffectiveModel: "m", InputTokens: int64p(7), OutputTokens: int64p(3)},
 		}},
 	}}
-	b, _, _ := newDirectBackend(t, repo, head, sc, nil, 0)
-	out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
+	b, _, _ := newDirectBackend(t, repo, head, sc)
+	out, err := b.RunDirect(context.Background(), directCall(t, head, "true"))
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)
 	}
@@ -143,13 +143,13 @@ func TestRunDirectReattachedNoTreeOID(t *testing.T) {
 	// settle — the crash-between-append-and-settle window.
 	drift := errors.New("drift")
 	checkPin := func(context.Context) error {
-		if logHasCommand(stateDir, "verify") {
+		if logHasCommand(stateDir) {
 			return drift
 		}
 		return nil
 	}
 	b1 := newDirectBackendAt(t, repo, head, runDir, stateDir, sc, checkPin, 0)
-	call := directCall(t, head, 1, "true")
+	call := directCall(t, head, "true")
 	if _, err := b1.RunDirect(context.Background(), call); !errors.Is(err, drift) {
 		t.Fatalf("phase 1 err = %v, want the drift error", err)
 	}

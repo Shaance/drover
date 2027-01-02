@@ -76,7 +76,7 @@ func parseInv(argv []string) (invocation, error) {
 	if b := inv.flags["brief"]; b != "" {
 		data, err := os.ReadFile(b)
 		if err != nil {
-			return inv, fmt.Errorf("stub herder: reading brief: %v", err)
+			return inv, fmt.Errorf("stub herder: reading brief: %w", err)
 		}
 		inv.brief = data
 	}

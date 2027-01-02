@@ -361,7 +361,7 @@ func (g *verifyGate) finishVerify(werr error) ([]byte, error) {
 	}
 	if werr != nil {
 		stderr, _ := readCapped(g.errFile, stderrCap)
-		return out, fmt.Errorf("%w: %v: %s", errVerifyExit, werr, strings.TrimSpace(string(stderr)))
+		return out, fmt.Errorf("%w: %w: %s", errVerifyExit, werr, strings.TrimSpace(string(stderr)))
 	}
 	return out, nil
 }
@@ -487,6 +487,7 @@ func reapOrphanVerifies(runDir, bootID string, stderr io.Writer, grace time.Dura
 				rec.PGID, rec.RunID, rec.HerderRunID, rec.Started.Format(time.RFC3339))
 			os.Remove(path)
 			continue
+		case groupMatch:
 		}
 		fmt.Fprintf(stderr, "drover: reaping orphan herder verify process group %d (run %s, herder run %s, started %s)\n",
 			rec.PGID, rec.RunID, rec.HerderRunID, rec.Started.Format(time.RFC3339))

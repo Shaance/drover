@@ -78,7 +78,7 @@ func TestDirectRepairHappyPath(t *testing.T) {
 			}).WithUsage(tokUsage(40, 0)),
 		},
 	}
-	cfg := directConfig(t, fake, fakeResolver{})
+	cfg := directConfig(t, fake)
 	cfg.DirectRepair = true
 	result, err := runScript(t, cfg, oneImplementScript, "")
 	if err != nil {
@@ -174,7 +174,7 @@ func TestDirectRepairNeverTriggers(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := &fakeRepairDirect{fakeDirect: fakeDirect{outcomes: map[string]DirectOutcome{"a": tc.out}}}
-			cfg := directConfig(t, fake, fakeResolver{})
+			cfg := directConfig(t, fake)
 			cfg.DirectRepair = tc.repairEnabled
 			result, err := runScript(t, cfg, oneImplementScript, "")
 			if err != nil {
@@ -213,7 +213,7 @@ func TestDirectRepairTurn2CheckFailsTerminal(t *testing.T) {
 			}, "check failed: make a (exit 3)"),
 		},
 	}
-	cfg := directConfig(t, fake, fakeResolver{})
+	cfg := directConfig(t, fake)
 	cfg.DirectRepair = true
 	result, err := runScript(t, cfg, oneImplementScript, "")
 	if err != nil {
@@ -285,7 +285,7 @@ func TestDirectRepairTurn2NotOK(t *testing.T) {
 				}},
 				corrOutcomes: map[string]DirectOutcome{"a": tc.corr},
 			}
-			cfg := directConfig(t, fake, fakeResolver{})
+			cfg := directConfig(t, fake)
 			cfg.DirectRepair = true
 			result, err := runScript(t, cfg, oneImplementScript, "")
 			if tc.wantAbort {
@@ -327,7 +327,7 @@ func TestDirectRepairGoErrorLeavesAttemptOpen(t *testing.T) {
 		}},
 		corrErrs: map[string]error{"a": errors.New("resume lost")},
 	}
-	cfg := directConfig(t, fake, fakeResolver{})
+	cfg := directConfig(t, fake)
 	cfg.DirectRepair = true
 	if _, err := runScript(t, cfg, oneImplementScript, ""); err == nil || !strings.Contains(err.Error(), "resume lost") {
 		t.Fatalf("run error = %v, want the repair Go error", err)
@@ -370,7 +370,7 @@ func TestDirectRepairAlreadyCorrectingSkipsBudgetAdmission(t *testing.T) {
 		"a": DirectVerifyFailed("", "run-a", "/wt/a", failedCheckReceipt("a/x.go"), "check failed").
 			WithUsage(tokUsage(60, 0)),
 	}}}
-	cfg := directConfig(t, fake1, fakeResolver{})
+	cfg := directConfig(t, fake1)
 	cfg.DirectRepair = true
 	cfg.MaxTokens = 50
 	if _, err := runScript(t, cfg, oneImplementScript, ""); err == nil || !strings.Contains(err.Error(), "refusing the corrective turn") {

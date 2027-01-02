@@ -132,10 +132,10 @@ func (r *runner) gate(d *dispatchLine, t time.Time) (time.Time, bool, error) {
 	// reservation (reserveCheck) count too.
 	tal := r.j.usageTally()
 	if err := tal.check(r.cfg.MaxTokens, r.cfg.MaxUSD); err != nil {
-		return time.Time{}, false, fmt.Errorf("%s: refusing dispatch of %s attempt %d", err, d.Path, d.Attempt)
+		return time.Time{}, false, fmt.Errorf("%w: refusing dispatch of %s attempt %d", err, d.Path, d.Attempt)
 	}
 	if err := r.reserveCheck(tal, r.inFlight); err != nil {
-		return time.Time{}, false, fmt.Errorf("%s: refusing dispatch of %s attempt %d", err, d.Path, d.Attempt)
+		return time.Time{}, false, fmt.Errorf("%w: refusing dispatch of %s attempt %d", err, d.Path, d.Attempt)
 	}
 	if err := r.j.appendDispatch(d); err != nil {
 		return time.Time{}, false, err
@@ -241,14 +241,14 @@ func (r *runner) admitCorrection(kind, key, path string, attempt, turn int, u *U
 	}
 	t, _ := r.j.admissionTally(attemptID{key, attempt, normTurn(turn)})
 	if err := t.check(r.cfg.MaxTokens, r.cfg.MaxUSD); err != nil {
-		return nowReserved, fmt.Errorf("%s %s: %s: refusing the %s", kind, path, err, phase)
+		return nowReserved, fmt.Errorf("%s %s: %w: refusing the %s", kind, path, err, phase)
 	}
 	otherInFlight := r.inFlight
 	if alreadyReserved {
 		otherInFlight--
 	}
 	if err := r.reserveCheck(t, otherInFlight); err != nil {
-		return nowReserved, fmt.Errorf("%s %s: %s: refusing the %s", kind, path, err, phase)
+		return nowReserved, fmt.Errorf("%s %s: %w: refusing the %s", kind, path, err, phase)
 	}
 	if !alreadyReserved {
 		r.inFlight++

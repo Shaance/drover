@@ -27,6 +27,11 @@ func summarizeOverflow(rows []*callView) string {
 			if slowest == nil || c.ElapsedS > slowest.ElapsedS {
 				slowest = c
 			}
+		case stRunning, stCorrecting, stFailed, stVerifyFailed, stUnresolved:
+			other++
+			if slowest == nil || c.ElapsedS > slowest.ElapsedS {
+				slowest = c
+			}
 		default:
 			other++
 			if slowest == nil || c.ElapsedS > slowest.ElapsedS {
@@ -96,6 +101,7 @@ func footerLines(s *snapshot, o renderOpts) []string {
 		return []string{fmt.Sprintf("run: drover resume %s retries the failed calls", s.RunID)}
 	case actCheckError:
 		return []string{fmt.Sprintf("check the run error; drover resume %s retries open calls", s.RunID)}
+	case actNone, actWaitIdle, actWait, actCompletedOK:
 	}
 	// actWaitIdle, actWait and any other live run keep the watch hint, except
 	// on compact TTY where the routine watch:/json: line is noise; actionable

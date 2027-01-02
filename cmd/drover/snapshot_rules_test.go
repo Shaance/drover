@@ -796,7 +796,7 @@ func TestCallStateExhaustive(t *testing.T) {
 			t.Errorf("state %q rank() = %d, want 0..6", state, r)
 		}
 		c := &callView{Path: "p", Key: "k", Attempt: 1, State: state, StateLabel: state.label()}
-		if out := renderCall(&snapshot{}, c, now); out == "" {
+		if out := renderCall(c, now); out == "" {
 			t.Errorf("state %q renders empty renderCall output", state)
 		}
 	}
@@ -913,11 +913,11 @@ func TestRenderCorrectingDirectVsReview(t *testing.T) {
 	base := callView{Path: "main/implement0", Key: "k", Attempt: 1, State: stCorrecting, startedAt: now.Add(-time.Second), reqID: "req-1"}
 	direct := base
 	direct.Kind = engine.CallKindDirect
-	if got := renderCall(&snapshot{}, &direct, now); !strings.Contains(got, "correcting (repairing verification)") {
+	if got := renderCall(&direct, now); !strings.Contains(got, "correcting (repairing verification)") {
 		t.Errorf("direct correcting row = %q, want the repair phrasing", got)
 	}
 	review := base
-	if got := renderCall(&snapshot{}, &review, now); !strings.Contains(got, "correcting (schema fix)") {
+	if got := renderCall(&review, now); !strings.Contains(got, "correcting (schema fix)") {
 		t.Errorf("review correcting row = %q, want the schema-fix phrasing", got)
 	}
 }

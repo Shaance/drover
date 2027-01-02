@@ -50,7 +50,7 @@ func TestRateLimitedStructuredFields(t *testing.T) {
 			`{"ok":false,"data":{"outcome":"run","rate_limited":true,"retry_after_seconds":45,"runs":[{"id":"{{run_id}}","state":"failed","attempt":1}]},"error":null}`)},
 	}
 	b, rec := rateLimitBackend(t, rules)
-	out := mustRun(t, b, testCall(1))
+	out := mustRun(t, b, testCall())
 	if out.Status() != engine.StatusFailed {
 		t.Fatalf("status = %s, want failed", out.Status())
 	}
@@ -93,7 +93,7 @@ func TestRateLimitedObservationEvidence(t *testing.T) {
 					`{"ok":true,"data":{"outcome":"run","run":{"id":"{{run_id}}","attempt":1},"observation":{"state":"failed","evidence":"` + phrase + `"}},"error":null}`)},
 			}
 			b, rec := rateLimitBackend(t, rules)
-			out := mustRun(t, b, testCall(1))
+			out := mustRun(t, b, testCall())
 			if out.Status() != engine.StatusFailed {
 				t.Fatalf("status = %s, want failed", out.Status())
 			}
@@ -125,7 +125,7 @@ func TestBare429DoesNotTrigger(t *testing.T) {
 					`{"ok":true,"data":{"outcome":"run","run":{"id":"{{run_id}}","attempt":1},"observation":{"state":"failed","evidence":"` + evidence + `"}},"error":null}`)},
 			}
 			b, rec := rateLimitBackend(t, rules)
-			out := mustRun(t, b, testCall(1))
+			out := mustRun(t, b, testCall())
 			if out.Status() != engine.StatusFailed {
 				t.Fatalf("status = %s, want failed", out.Status())
 			}
@@ -150,7 +150,7 @@ func TestRateLimitedOnFinishedDoesNotTrip(t *testing.T) {
 			`{"ok":true,"data":{"outcome":"run","rate_limited":true,"retry_after_seconds":30,"runs":[{"id":"{{run_id}}","state":"finished","attempt":1}]},"error":null}`)},
 	}
 	b, rec := rateLimitBackend(t, rules)
-	out := mustRun(t, b, testCall(1))
+	out := mustRun(t, b, testCall())
 	if out.Status() != engine.StatusOK {
 		t.Fatalf("status = %s, want ok", out.Status())
 	}
@@ -169,7 +169,7 @@ func TestRateLimitedWithoutCallbackStillTags(t *testing.T) {
 		{Cmd: "wait", Limit: 1, SetState: "failed", SetReport: "partial", Exit: &exit1, Envelope: json.RawMessage(
 			`{"ok":false,"data":{"outcome":"run","rate_limited":true,"runs":[{"id":"{{run_id}}","state":"failed","attempt":1}]},"error":null}`)},
 	}}, nil)
-	out := mustRun(t, b, testCall(1))
+	out := mustRun(t, b, testCall())
 	if !strings.HasPrefix(out.Error, "rate_limited (HTTP 429): ") {
 		t.Errorf("error = %q, want the rate_limited prefix", out.Error)
 	}
@@ -187,10 +187,10 @@ func TestRateLimitedDirectOutcome(t *testing.T) {
 		{Cmd: "wait", Limit: 1, SetState: "failed", SetReport: "partial", Exit: &exit1, Envelope: json.RawMessage(
 			`{"ok":false,"data":{"outcome":"run","rate_limited":true,"retry_after_seconds":20,"runs":[{"id":"{{run_id}}","state":"failed","attempt":1}]},"error":null}`)},
 	}}
-	b, _, _ := newDirectBackend(t, repo, head, sc, nil, 0)
+	b, _, _ := newDirectBackend(t, repo, head, sc)
 	rec := &rateLimitRecorder{}
 	b.cfg.OnRateLimit = rec.record
-	call := directCall(t, head, 1, "true")
+	call := directCall(t, head, "true")
 	call.Model = "fast"
 	out, err := b.RunDirect(context.Background(), call)
 	if err != nil {

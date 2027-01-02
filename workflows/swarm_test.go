@@ -84,7 +84,7 @@ func TestSwarmFanout(t *testing.T) {
 		"t1":      "Auth audit.\n\n```json\n{\"summary\": \"ok\", \"findings\": [\"F1\"]}\n```\n",
 		"billing": "Billing audit.\n\n```json\n{\"summary\": \"issues\", \"findings\": [\"F2\"]}\n```\n",
 	}
-	h := newScriptRun(t, "swarm.star", argsJSON, reports, nil, nil)
+	h := newScriptRun(t, "swarm.star", argsJSON, reports, nil)
 	result := h.run()
 	// Exact result bytes: entries in task order with sorted keys, null
 	// synthesis without a synthesizer, values the validated json blocks,
@@ -144,7 +144,7 @@ func TestSwarmSynthesizer(t *testing.T) {
 	t.Parallel()
 
 	reports := swarmSynReports()
-	h := newScriptRun(t, "swarm.star", swarmSynArgs(), reports, nil, nil)
+	h := newScriptRun(t, "swarm.star", swarmSynArgs(), reports, nil)
 	tasks, synthesis := decodeSwarm(t, h.run())
 	if len(tasks) != 2 || tasks[0].Status != "ok" || tasks[1].Status != "ok" {
 		t.Fatalf("tasks: %+v, want two ok tasks", tasks)
@@ -212,7 +212,7 @@ func TestSwarmPartialFailure(t *testing.T) {
 		"synthesize": "One audit missing.\n",
 	}
 	statuses := map[string]engine.Status{"t2": engine.StatusFailed}
-	h := newScriptRun(t, "swarm.star", argsJSON, reports, nil, statuses)
+	h := newScriptRun(t, "swarm.star", argsJSON, reports, statuses)
 	tasks, synthesis := decodeSwarm(t, h.run())
 	if len(tasks) != 2 {
 		t.Fatalf("got %d tasks, want 2", len(tasks))
@@ -244,7 +244,7 @@ func TestSwarmPartialFailure(t *testing.T) {
 func TestSwarmMissingModel(t *testing.T) {
 	t.Parallel()
 
-	h := newScriptRun(t, "swarm.star", `{"tasks": [{"id": "t1", "prompt": "Audit."}]}`, nil, nil, nil)
+	h := newScriptRun(t, "swarm.star", `{"tasks": [{"id": "t1", "prompt": "Audit."}]}`, nil, nil)
 	err := h.runErr()
 	if err == nil || !strings.Contains(err.Error(), "swarm: task t1 has no model and no default_model") {
 		t.Errorf("err = %v, want the clean missing-model failure", err)
@@ -282,7 +282,7 @@ func TestSwarmDuplicateArtifact(t *testing.T) {
 		}`, "synthesizer artifact swarm-out/t1.md collides with a task artifact"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newScriptRun(t, "swarm.star", tc.argsJSON, nil, nil, nil)
+			h := newScriptRun(t, "swarm.star", tc.argsJSON, nil, nil)
 			err := h.runErr()
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("err = %v, want it to contain %q", err, tc.want)
@@ -344,7 +344,7 @@ func TestSwarmDefaultModelsStriping(t *testing.T) {
 
 	const n = 10
 	argsJSON := swarmStripedArgs(`["alpha-model", {"model": "beta-model", "weight": 4}]`, n)
-	h := newScriptRun(t, "swarm.star", argsJSON, swarmReportsFor(n), nil, nil)
+	h := newScriptRun(t, "swarm.star", argsJSON, swarmReportsFor(n), nil)
 	h.run()
 	models, efforts := swarmModelSeq(t, h, n)
 	counts := map[string]int{}
@@ -380,7 +380,7 @@ func TestSwarmStripingExplicitModelDoesNotAdvance(t *testing.T) {
 	t.Parallel()
 
 	pool := `["alpha-model", {"model": "beta-model", "effort": "max", "weight": 4}]`
-	baseline := newScriptRun(t, "swarm.star", swarmStripedArgs(pool, 4), swarmReportsFor(4), nil, nil)
+	baseline := newScriptRun(t, "swarm.star", swarmStripedArgs(pool, 4), swarmReportsFor(4), nil)
 	baseline.run()
 	wantModels, wantEfforts := swarmModelSeq(t, baseline, 4)
 	// The beta slot carries effort max; the bare alpha entry carries none, so
@@ -406,7 +406,7 @@ func TestSwarmStripingExplicitModelDoesNotAdvance(t *testing.T) {
 		`{"id": "t3", "prompt": "Audit module 3."}]}`
 	reports := swarmReportsFor(4)
 	reports["pinned"] = "Pinned."
-	h := newScriptRun(t, "swarm.star", pinned, reports, nil, nil)
+	h := newScriptRun(t, "swarm.star", pinned, reports, nil)
 	h.run()
 	byLabel := callByLabel(h.fake.calls)
 	for i := 0; i < 4; i++ {
@@ -436,7 +436,7 @@ func TestSwarmSlotEffortInheritance(t *testing.T) {
 			{"id": "t2", "prompt": "Audit B.", "effort": "medium"}
 		]
 	}`
-	h := newScriptRun(t, "swarm.star", argsJSON, map[string]string{"t1": "A.", "t2": "B."}, nil, nil)
+	h := newScriptRun(t, "swarm.star", argsJSON, map[string]string{"t1": "A.", "t2": "B."}, nil)
 	h.run()
 	byLabel := callByLabel(h.fake.calls)
 	if got := byLabel["t1"].Options.Effort; got != "max" {
@@ -478,7 +478,7 @@ func TestSwarmDefaultModelsValidation(t *testing.T) {
 		{"bool weight", `[{"model": "alpha-model", "weight": true}]`, "weight must be an integer 1..100"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newScriptRun(t, "swarm.star", swarmStripedArgs(tc.defaultModels, 1), nil, nil, nil)
+			h := newScriptRun(t, "swarm.star", swarmStripedArgs(tc.defaultModels, 1), nil, nil)
 			err := h.runErr()
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("err = %v, want it to contain %q", err, tc.want)
@@ -500,7 +500,7 @@ func TestSwarmDefaultModelAndModelsConflict(t *testing.T) {
 		"default_models": ["beta-model"],
 		"tasks": [{"id": "t1", "prompt": "Audit A."}]
 	}`
-	h := newScriptRun(t, "swarm.star", argsJSON, nil, nil, nil)
+	h := newScriptRun(t, "swarm.star", argsJSON, nil, nil)
 	err := h.runErr()
 	if err == nil || !strings.Contains(err.Error(), "swarm: specify either default_model or default_models, not both") {
 		t.Errorf("err = %v, want the mutual-exclusion failure", err)
@@ -524,7 +524,7 @@ func TestSwarmCustomPhaseMatchesPlan(t *testing.T) {
 		]
 	}`
 	reports := map[string]string{"t1": "Auth audit.\n"}
-	h := newScriptRun(t, "swarm.star", argsJSON, reports, nil, nil)
+	h := newScriptRun(t, "swarm.star", argsJSON, reports, nil)
 	h.run()
 	want := []engine.PlanStage{{Name: "audit"}, {Name: "synthesize", Optional: true}}
 	if got := planStages(t, h.cfg.RunDir); !reflect.DeepEqual(got, want) {
@@ -542,7 +542,7 @@ func TestSwarmFlatPrompt(t *testing.T) {
 
 	argsJSON := `{"default_model": "opus", "default_effort": "high", "prompt": "Audit the auth module."}`
 	reports := map[string]string{"task": "Auth audit.\n"}
-	h := newScriptRun(t, "swarm.star", argsJSON, reports, nil, nil)
+	h := newScriptRun(t, "swarm.star", argsJSON, reports, nil)
 	tasks, synthesis := decodeSwarm(t, h.run())
 	if len(tasks) != 1 || tasks[0].ID != "task" || tasks[0].Status != "ok" {
 		t.Fatalf("tasks = %+v, want one ok task with default id", tasks)
@@ -561,7 +561,7 @@ func TestSwarmFlatPrompt(t *testing.T) {
 	// An explicit id/model/effort overrides every default.
 	h = newScriptRun(t, "swarm.star",
 		`{"default_model": "opus", "default_effort": "high", "prompt": "Audit.", "id": "auth", "model": "model-a", "effort": "max"}`,
-		map[string]string{"auth": "Auth audit.\n"}, nil, nil)
+		map[string]string{"auth": "Auth audit.\n"}, nil)
 	h.run()
 	if c := callByLabel(h.fake.calls)["auth"].Options; c.Model != "model-a" || c.Effort != "max" {
 		t.Errorf("explicit flat overrides: model %q effort %q, want model-a max", c.Model, c.Effort)
@@ -585,7 +585,7 @@ func TestSwarmFlatModelsBroadcast(t *testing.T) {
 		"vendor-alpha-1-2": "B.\n",
 		"beta-2":           "C.\n",
 	}
-	h := newScriptRun(t, "swarm.star", argsJSON, reports, nil, nil)
+	h := newScriptRun(t, "swarm.star", argsJSON, reports, nil)
 	tasks, _ := decodeSwarm(t, h.run())
 	if len(tasks) != 3 {
 		t.Fatalf("tasks = %+v, want 3 broadcast tasks", tasks)
@@ -626,7 +626,7 @@ func TestSwarmFlatDefaultModelsPool(t *testing.T) {
 		"default_effort": "high",
 		"prompt": "Audit the auth module."
 	}`
-	h := newScriptRun(t, "swarm.star", argsJSON, map[string]string{"task": "A.\n"}, nil, nil)
+	h := newScriptRun(t, "swarm.star", argsJSON, map[string]string{"task": "A.\n"}, nil)
 	tasks, _ := decodeSwarm(t, h.run())
 	if len(tasks) != 1 || tasks[0].ID != "task" {
 		t.Fatalf("tasks = %+v, want one task", tasks)
@@ -666,7 +666,7 @@ func TestSwarmFlatValidation(t *testing.T) {
 		{"empty tasks list", `{"default_model": "opus", "tasks": []}`, "swarm: args needs a non-empty tasks list"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newScriptRun(t, "swarm.star", tc.argsJSON, nil, nil, nil)
+			h := newScriptRun(t, "swarm.star", tc.argsJSON, nil, nil)
 			err := h.runErr()
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("err = %v, want it to contain %q", err, tc.want)
@@ -689,7 +689,7 @@ func TestSwarmTaskIDPathEscape(t *testing.T) {
 		{"flat id", `{"default_model": "opus", "prompt": "A.", "id": "../escape"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newScriptRun(t, "swarm.star", tc.argsJSON, nil, nil, nil)
+			h := newScriptRun(t, "swarm.star", tc.argsJSON, nil, nil)
 			err := h.runErr()
 			if err == nil || !strings.Contains(err.Error(), "forbidden path character") {
 				t.Errorf("err = %v, want the check_name rejection", err)
@@ -714,7 +714,7 @@ func TestSwarmFlatReplay(t *testing.T) {
 // the synthesizer call never does.
 func TestSwarmAllowFallback(t *testing.T) {
 	t.Parallel()
-	h := newScriptRun(t, "swarm.star", swarmSynArgs(), swarmSynReports(), nil, nil)
+	h := newScriptRun(t, "swarm.star", swarmSynArgs(), swarmSynReports(), nil)
 	h.run()
 	if n := len(h.fake.calls); n != 3 {
 		t.Fatalf("want 3 agent calls (2 tasks + 1 synthesizer), got %d", n)
@@ -745,7 +745,7 @@ func TestSwarmCompletenessGate(t *testing.T) {
 
 	t.Run("complete fan-out reports complete true", func(t *testing.T) {
 		t.Parallel()
-		h := newScriptRun(t, "swarm.star", swarmSynArgs(), swarmSynReports(), nil, nil)
+		h := newScriptRun(t, "swarm.star", swarmSynArgs(), swarmSynReports(), nil)
 		result := h.run()
 		var out struct {
 			Complete      bool     `json:"complete"`
@@ -764,7 +764,7 @@ func TestSwarmCompletenessGate(t *testing.T) {
 		reports := swarmSynReports()
 		delete(reports, "t2") // t2 returns no canned report: the call fails
 		h := newScriptRun(t, "swarm.star", swarmSynArgs(), reports,
-			nil, map[string]engine.Status{"t2": engine.StatusFailed})
+			map[string]engine.Status{"t2": engine.StatusFailed})
 		result := h.run()
 		var out struct {
 			Tasks         []swarmTask     `json:"tasks"`
@@ -793,7 +793,7 @@ func TestSwarmCompletenessGate(t *testing.T) {
 		reports := swarmSynReports()
 		delete(reports, "t2")
 		h := newScriptRun(t, "swarm.star", argsJSON, reports,
-			nil, map[string]engine.Status{"t2": engine.StatusFailed})
+			map[string]engine.Status{"t2": engine.StatusFailed})
 		result := h.run()
 		var out struct {
 			Synthesis     json.RawMessage `json:"synthesis"`
@@ -824,7 +824,7 @@ func TestSwarmCompletenessGate(t *testing.T) {
 		t.Parallel()
 		argsJSON := strings.Replace(swarmSynArgs(), `"default_model": "opus",`,
 			`"default_model": "opus", "require_complete": "yes",`, 1)
-		h := newScriptRun(t, "swarm.star", argsJSON, nil, nil, nil)
+		h := newScriptRun(t, "swarm.star", argsJSON, nil, nil)
 		err := h.runErr()
 		if err == nil || !strings.Contains(err.Error(), "require_complete must be a boolean") {
 			t.Errorf("err = %v, want a require_complete boolean failure", err)

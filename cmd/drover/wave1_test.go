@@ -17,9 +17,9 @@ import (
 
 // writeRunMeta writes a minimal meta.json for a fabricated run directory and
 // returns the record so a test can flip its status mid-watch.
-func writeRunMeta(t *testing.T, runDir, runID, status string) *meta {
+func writeRunMeta(t *testing.T, runDir, status string) *meta {
 	t.Helper()
-	m := &meta{RunID: runID, Status: status, ScriptName: "s.star", Cap: 4, MaxCalls: 200, Deadline: "30m0s"}
+	m := &meta{RunID: "r1", Status: status, ScriptName: "s.star", Cap: 4, MaxCalls: 200, Deadline: "30m0s"}
 	if err := writeMeta(runDir, m); err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +88,7 @@ func TestLiveViewConcurrentTickWriteClose(t *testing.T) {
 	t.Parallel()
 
 	runDir := t.TempDir()
-	writeRunMeta(t, runDir, "r1", "running")
+	writeRunMeta(t, runDir, "running")
 	f, err := os.Create(filepath.Join(t.TempDir(), "tty"))
 	if err != nil {
 		t.Fatal(err)
@@ -128,7 +128,7 @@ func TestLiveViewDrawTruncatesToTermWidth(t *testing.T) {
 	t.Parallel()
 
 	runDir := t.TempDir()
-	writeRunMeta(t, runDir, "r1", "running")
+	writeRunMeta(t, runDir, "running")
 	longPath := "main/" + strings.Repeat("x", 200)
 	tm := time.Now().UTC().Format(time.RFC3339Nano)
 	writeJournalLines(t, runDir,
@@ -195,7 +195,7 @@ func TestWatchStatusImmediateFirstFrame(t *testing.T) {
 	t.Parallel()
 
 	runDir := t.TempDir()
-	writeRunMeta(t, runDir, "r1", "ok")
+	writeRunMeta(t, runDir, "ok")
 	var out, errBuf bytes.Buffer
 	start := time.Now()
 	code := watchStatus(runDir, "r1", 5*time.Second, false, true, &out, &errBuf)
@@ -223,7 +223,7 @@ func TestWatchStatusSubSecondIntervalJSON(t *testing.T) {
 	t.Parallel()
 
 	runDir := t.TempDir()
-	m := writeRunMeta(t, runDir, "r1", "running")
+	m := writeRunMeta(t, runDir, "running")
 	var out, errBuf bytes.Buffer
 	go func() {
 		time.Sleep(350 * time.Millisecond)
@@ -257,7 +257,7 @@ func TestWatchStatusJSONNoStaleRepeat(t *testing.T) {
 	t.Parallel()
 
 	runDir := t.TempDir()
-	m := writeRunMeta(t, runDir, "r1", "running")
+	m := writeRunMeta(t, runDir, "running")
 	var out, errBuf bytes.Buffer
 	go func() {
 		time.Sleep(1500 * time.Millisecond)
@@ -380,7 +380,7 @@ func TestSnapshotStaleQueuedAfterStart(t *testing.T) {
 		t.Parallel()
 
 		runDir := t.TempDir()
-		writeRunMeta(t, runDir, "r1", "running")
+		writeRunMeta(t, runDir, "running")
 		writeProgress(t, runDir,
 			`{"type":"start","time":`+fmt.Sprintf("%q", tm)+`}`,
 			queuedLine("kOld", "main/agent9"),
@@ -405,7 +405,7 @@ func TestSnapshotStaleQueuedAfterStart(t *testing.T) {
 		t.Parallel()
 
 		runDir := t.TempDir()
-		writeRunMeta(t, runDir, "r1", "running")
+		writeRunMeta(t, runDir, "running")
 		writeProgress(t, runDir, queuedLine("kOld", "main/agent9"))
 		s, err := buildSnapshot(runDir, "r1", time.Now(), false)
 		if err != nil {
@@ -447,7 +447,7 @@ func TestUnresolvedRecommendationWording(t *testing.T) {
 	if !strings.Contains(out, "herder status hr1") {
 		t.Errorf("rendered frame misses the herder status ref:\n%s", out)
 	}
-	if row := renderCall(s, c, time.Now()); strings.Contains(row, "drover resume") {
+	if row := renderCall(c, time.Now()); strings.Contains(row, "drover resume") {
 		t.Errorf("unresolved row recommends resume: %q", row)
 	}
 }
