@@ -15,7 +15,7 @@ import (
 // the dispatch invocation's argv.
 func reviewArgv(t *testing.T, call engine.Call) []string {
 	t.Helper()
-	b, stateDir, _ := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWait(validReport)}}, nil)
+	b, stateDir, _ := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWait()}}, nil)
 	if out := mustRun(t, b, call); out.Status() != engine.StatusOK {
 		t.Fatalf("status = %s, want ok (error %q)", out.Status(), out.Error)
 	}
@@ -36,11 +36,11 @@ func TestReviewBaseWorktreeArgs(t *testing.T) {
 	t.Parallel()
 
 	const composed = "0123456789abcdef0123456789abcdef01234567"
-	plain := reviewArgv(t, testCall(1))
+	plain := reviewArgv(t, testCall())
 	if slices.Contains(plain, "--worktree") {
 		t.Fatalf("plain review argv carries --worktree: %q", plain)
 	}
-	baseCall := testCall(1)
+	baseCall := testCall()
 	baseCall.Options.BaseSHA = composed
 	withBase := reviewArgv(t, baseCall)
 	idx := slices.Index(withBase, "--worktree")
@@ -82,7 +82,7 @@ func TestReviewBaseFailsClosedWithoutExpectedHead(t *testing.T) {
 		ExtraEnv: []string{"HOME=" + t.TempDir(), "DROVER_STUB_SCENARIO=" + herdertest.WriteScenario(t, stateDir, herdertest.Scenario{})},
 	}
 	b := New(cfg, noopCheckPin)
-	call := testCall(1)
+	call := testCall()
 	call.Options.BaseSHA = "0123456789abcdef0123456789abcdef01234567"
 	if _, err := b.Run(context.Background(), call); err == nil || !strings.Contains(err.Error(), "no expected head") {
 		t.Fatalf("Run = %v, want the expected-head refusal", err)

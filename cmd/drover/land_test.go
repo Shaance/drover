@@ -158,7 +158,7 @@ func fabricateRun(t *testing.T, e *cliEnv, runID string, packets []fakePacket, a
 // landTwoPacketEnv builds an env whose run has two disjoint packets: alpha
 // modifies file.txt and adds alpha.txt; beta deletes deleteme.txt and adds an
 // executable, a symlink and a binary file.
-func landTwoPacketEnv(t *testing.T, runID string) (*cliEnv, string, map[string]string) {
+func landTwoPacketEnv(t *testing.T, runID string) (*cliEnv, string) {
 	t.Helper()
 	e := newCLIEnv(t, herdertest.Scenario{})
 	writeFile(t, filepath.Join(e.repo, "deleteme.txt"), "bye\n")
@@ -185,9 +185,8 @@ func landTwoPacketEnv(t *testing.T, runID string) (*cliEnv, string, map[string]s
 			}
 		}},
 	}
-	runDir, base, wts := fabricateLandRun(t, e, runID, packets)
-	_ = runDir
-	return e, base, wts
+	_, base, _ := fabricateLandRun(t, e, runID, packets)
+	return e, base
 }
 
 func readLandedFile(t *testing.T, e *cliEnv, runID string) []landedRecord {
@@ -206,7 +205,7 @@ func TestLandModes(t *testing.T) {
 	t.Parallel()
 
 	t.Run("uncommitted", func(t *testing.T) {
-		e, base, _ := landTwoPacketEnv(t, "land-uncommitted")
+		e, base := landTwoPacketEnv(t, "land-uncommitted")
 		stdout, stderr, code := e.run("land", "land-uncommitted")
 		if code != 0 {
 			t.Fatalf("land exit %d\n%s\n%s", code, stdout, stderr)
@@ -241,7 +240,7 @@ func TestLandModes(t *testing.T) {
 		}
 	})
 	t.Run("commit", func(t *testing.T) {
-		e, base, _ := landTwoPacketEnv(t, "land-commit")
+		e, base := landTwoPacketEnv(t, "land-commit")
 		_, stderr, code := e.run("land", "land-commit", "--commit")
 		if code != 0 {
 			t.Fatalf("land --commit exit %d\n%s", code, stderr)
@@ -264,7 +263,7 @@ func TestLandModes(t *testing.T) {
 		}
 	})
 	t.Run("squash", func(t *testing.T) {
-		e, base, _ := landTwoPacketEnv(t, "land-squash")
+		e, base := landTwoPacketEnv(t, "land-squash")
 		_, stderr, code := e.run("land", "land-squash", "--squash")
 		if code != 0 {
 			t.Fatalf("land --squash exit %d\n%s", code, stderr)
@@ -461,7 +460,7 @@ func TestLandIntoCreateBranch(t *testing.T) {
 func TestLandDryRunAndDoubleLand(t *testing.T) {
 	t.Parallel()
 
-	e, base, _ := landTwoPacketEnv(t, "land-dry")
+	e, base := landTwoPacketEnv(t, "land-dry")
 	stdout, stderr, code := e.run("land", "land-dry", "--dry-run")
 	if code != 0 || !strings.Contains(stdout, "alpha") || !strings.Contains(stdout, "beta") || !strings.Contains(stdout, "dry-run") {
 		t.Fatalf("exit %d\nstdout %s\nstderr %s", code, stdout, stderr)
@@ -503,7 +502,7 @@ func TestLandDryRunAndDoubleLand(t *testing.T) {
 func TestLandCleanAfterSuccess(t *testing.T) {
 	t.Parallel()
 
-	e, _, _ := landTwoPacketEnv(t, "land-clean")
+	e, _ := landTwoPacketEnv(t, "land-clean")
 	_, stderr, code := e.run("land", "land-clean", "--clean")
 	if code != 0 {
 		t.Fatalf("land --clean exit %d\n%s", code, stderr)
@@ -838,7 +837,7 @@ func TestLandSymlinkRunDir(t *testing.T) {
 func TestLandJSONNeverNull(t *testing.T) {
 	t.Parallel()
 
-	e, _, _ := landTwoPacketEnv(t, "land-json-null")
+	e, _ := landTwoPacketEnv(t, "land-json-null")
 	// Uncommitted mode: commits is empty.
 	stdout, _, code := e.run("land", "land-json-null", "--dry-run", "--json")
 	if code != 0 {
@@ -1579,7 +1578,7 @@ func TestLandShipFixEndToEnd(t *testing.T) {
 func TestLandProgressLines(t *testing.T) {
 	t.Parallel()
 
-	e, _, _ := landTwoPacketEnv(t, "land-progress")
+	e, _ := landTwoPacketEnv(t, "land-progress")
 	_, stderr, code := e.run("land", "land-progress", "--clean")
 	if code != 0 {
 		t.Fatalf("land exit %d\n%s", code, stderr)
@@ -1598,7 +1597,7 @@ func TestLandProgressLines(t *testing.T) {
 			t.Errorf("stderr missing progress %q\n%s", want, stderr)
 		}
 	}
-	e2, _, _ := landTwoPacketEnv(t, "land-progress-json")
+	e2, _ := landTwoPacketEnv(t, "land-progress-json")
 	stdout, jstderr, code := e2.run("land", "land-progress-json", "--clean", "--json")
 	var out map[string]any
 	if code != 0 || json.Unmarshal([]byte(strings.TrimSpace(stdout)), &out) != nil || jstderr != "" {
@@ -1622,7 +1621,7 @@ func TestLandMonorepoTimeouts(t *testing.T) {
 func TestLandMessageUsageAndCommit(t *testing.T) {
 	t.Parallel()
 
-	e, _, _ := landTwoPacketEnv(t, "land-message-usage")
+	e, _ := landTwoPacketEnv(t, "land-message-usage")
 	for _, tc := range []struct {
 		args []string
 		want string
@@ -1636,7 +1635,7 @@ func TestLandMessageUsageAndCommit(t *testing.T) {
 		}
 	}
 
-	es, _, _ := landTwoPacketEnv(t, "land-msg-squash")
+	es, _ := landTwoPacketEnv(t, "land-msg-squash")
 	if _, stderr, code := es.run("land", "land-msg-squash", "--squash", "-m", "custom squash subject"); code != 0 {
 		t.Fatalf("squash exit %d\n%s", code, stderr)
 	}
@@ -1655,7 +1654,7 @@ func TestLandMessageUsageAndCommit(t *testing.T) {
 		t.Errorf("commit subject = %q", got)
 	}
 
-	ea, _, _ := landTwoPacketEnv(t, "land-msg-args")
+	ea, _ := landTwoPacketEnv(t, "land-msg-args")
 	mustWrite(t, filepath.Join(runDirPath(ea.stateDir, "land-msg-args"), "args.json"),
 		[]byte(`{"packets":[{"id":"alpha","commit_message":"alpha from args"},{"id":"beta","commit_message":"beta from args"}]}`))
 	if _, stderr, code := ea.run("land", "land-msg-args", "--commit"); code != 0 {

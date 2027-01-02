@@ -135,7 +135,7 @@ func TestInfraFailureDetailCauseFirst(t *testing.T) {
 			b, stateDir, _ := newInfraBackend(t, sc, func(_ string, _ engine.Route, after time.Duration) {
 				rateCalls = append(rateCalls, after)
 			})
-			out := mustRun(t, b, testCall(1))
+			out := mustRun(t, b, testCall())
 			runID := herdertest.RunIDs(t, stateDir)[0]
 			if out.Status() != engine.StatusFailed {
 				t.Fatalf("status = %s, want failed", out.Status())
@@ -197,7 +197,7 @@ func TestReattachedRecoversRetryTurn(t *testing.T) {
 	t.Parallel()
 
 	b, stateDir, _ := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWaitOnce("turn one report")}}, nil)
-	call := testCall(1)
+	call := testCall()
 	first := mustRun(t, b, call)
 	if first.Status() != engine.StatusOK {
 		t.Fatalf("first run status = %s", first.Status())
@@ -273,7 +273,7 @@ func TestReattachedRecoversFixAfterRetry(t *testing.T) {
 			AttemptUsage: []herdertest.AttemptUsage{usage(1, 10, 5), usage(2, 20, 7), usage(3, 30, 9)}},
 	}}
 	b, stateDir, _ := newTestBackend(t, sc, nil)
-	call := testCall(1)
+	call := testCall()
 	base := RequestID("run1", testKey, 1)
 
 	// Invocation 1: turn 1 fails retryably, the infra retry resumes /retry1
@@ -365,7 +365,7 @@ func TestRetryInfraResume(t *testing.T) {
 		{Cmd: "resume", SetReport: "retried report"},
 	}}
 	b, stateDir, runDir := newTestBackend(t, sc, nil)
-	call := testCall(1)
+	call := testCall()
 	failed := mustRun(t, b, call)
 	if failed.Status() != engine.StatusFailed || !failed.RetryableInfra {
 		t.Fatalf("first run = %s retryable=%v, want a retryable failure", failed.Status(), failed.RetryableInfra)
@@ -441,8 +441,8 @@ func TestReattachedDirectRecoversRetryTurn(t *testing.T) {
 		{Cmd: "report", Limit: 1, Envelope: launchedReportEnvelope(2,
 			`,"attempt_usage":[{"attempt":1,"input_tokens":10,"output_tokens":5},{"attempt":2,"input_tokens":20,"output_tokens":7}]`)},
 	}}
-	b, stateDir, _ := newDirectBackend(t, repo, head, sc, nil, 0)
-	call := directCall(t, head, 1, "test -f src/app.txt")
+	b, stateDir, _ := newDirectBackend(t, repo, head, sc)
+	call := directCall(t, head, "test -f src/app.txt")
 	first, err := b.RunDirect(context.Background(), call)
 	if err != nil {
 		t.Fatalf("first RunDirect: %v", err)
@@ -510,7 +510,7 @@ func TestTurn1RecordCarriesRetryTurn(t *testing.T) {
 			AttemptUsage: []herdertest.AttemptUsage{usage(1, 10, 5), usage(2, 20, 7)}},
 	}}
 	b, stateDir, _ := newTestBackend(t, sc, nil)
-	call := testCall(1)
+	call := testCall()
 
 	failed := mustRun(t, b, call)
 	if failed.Status() != engine.StatusFailed || !failed.RetryableInfra {
@@ -591,8 +591,8 @@ func TestReattachedDirectFinishedWriterFreshVerify(t *testing.T) {
 	t.Parallel()
 
 	repo, head := newDirectRepo(t)
-	b, stateDir, _ := newDirectBackend(t, repo, head, directRetrySeedScenario(), nil, 0)
-	call := directCall(t, head, 1, "test -f src/app.txt")
+	b, stateDir, _ := newDirectBackend(t, repo, head, directRetrySeedScenario())
+	call := directCall(t, head, "test -f src/app.txt")
 	first, err := b.RunDirect(context.Background(), call)
 	if err != nil {
 		t.Fatalf("first RunDirect: %v", err)
@@ -645,8 +645,8 @@ func TestReattachedDirectFinishedWriterVerifyReuse(t *testing.T) {
 	t.Parallel()
 
 	repo, head := newDirectRepo(t)
-	b, stateDir, _ := newDirectBackend(t, repo, head, directRetrySeedScenario(), nil, 0)
-	call := directCall(t, head, 1, "test -f src/app.txt")
+	b, stateDir, _ := newDirectBackend(t, repo, head, directRetrySeedScenario())
+	call := directCall(t, head, "test -f src/app.txt")
 	first, err := b.RunDirect(context.Background(), call)
 	if err != nil {
 		t.Fatalf("first RunDirect: %v", err)
@@ -724,7 +724,7 @@ func TestResumableSessionRequiresLaunchedNative(t *testing.T) {
 				{Cmd: "report", Envelope: report},
 			}}
 			b, stateDir, _ := newTestBackend(t, sc, nil)
-			out := mustRun(t, b, testCall(1))
+			out := mustRun(t, b, testCall())
 			runID := herdertest.RunIDs(t, stateDir)[0]
 			if out.Status() != engine.StatusFailed {
 				t.Fatalf("status = %s, want failed", out.Status())
@@ -811,7 +811,7 @@ func TestRetryBriefsPassLinter(t *testing.T) {
 
 	dir := t.TempDir()
 	review := filepath.Join(dir, "retry-review.md")
-	call := testCall(1)
+	call := testCall()
 	if err := os.WriteFile(review, renderRetryBrief(call, 1), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -852,7 +852,7 @@ func TestRetryInfraIsolatedRefusalSetsNoLaunch(t *testing.T) {
 	b, _, _ := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "resume", Envelope: isolated},
 	}}, nil)
-	call := testCall(1)
+	call := testCall()
 	prev := engine.Failed("", "run-1", "rate_limited")
 	out, err := b.RetryInfra(context.Background(), call, prev, 1)
 	if err != nil {
@@ -865,8 +865,8 @@ func TestRetryInfraIsolatedRefusalSetsNoLaunch(t *testing.T) {
 	repo, head := newDirectRepo(t)
 	bd, _, _ := newDirectBackend(t, repo, head, herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "resume", Envelope: isolated},
-	}}, nil, 0)
-	dcall := directCall(t, head, 1, "true")
+	}})
+	dcall := directCall(t, head, "true")
 	dprev := engine.DirectFailed("", "run-d1", "/wt/d1", "rate_limited")
 	dout, err := bd.RetryInfraDirect(context.Background(), dcall, dprev, 1)
 	if err != nil {

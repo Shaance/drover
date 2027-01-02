@@ -48,9 +48,9 @@ func (f *fakeDirect) numDirects() int {
 func intPtr(n int) *int { return &n }
 
 // directConfig is a test config with the pinned base SHA implement() needs.
-func directConfig(t *testing.T, exec Executor, res Resolver) Config {
+func directConfig(t *testing.T, exec Executor) Config {
 	t.Helper()
-	cfg := testConfig(t, exec, res)
+	cfg := testConfig(t, exec, fakeResolver{})
 	cfg.BaseSHA = strings.Repeat("1", 40)
 	return cfg
 }
@@ -82,7 +82,7 @@ func TestImplementParallelReceipts(t *testing.T) {
 			ChangedFiles: []string{"b/y.go"},
 		}),
 	}}
-	cfg := directConfig(t, fake, fakeResolver{})
+	cfg := directConfig(t, fake)
 	result, err := runScript(t, cfg, twoImplementScript, "")
 	if err != nil {
 		t.Fatalf("run: %v", err)
@@ -140,7 +140,7 @@ func TestImplementOverlapGuard(t *testing.T) {
     ])
 `
 		fake := &fakeDirect{}
-		cfg := directConfig(t, fake, fakeResolver{})
+		cfg := directConfig(t, fake)
 		_, err := runScript(t, cfg, script, "")
 		if err == nil || !strings.Contains(err.Error(), "overlap") {
 			t.Fatalf("err = %v, want an overlap refusal", err)
@@ -157,7 +157,7 @@ func TestImplementOverlapGuard(t *testing.T) {
     ])
 `
 		fake := &fakeDirect{}
-		cfg := directConfig(t, fake, fakeResolver{})
+		cfg := directConfig(t, fake)
 		if _, err := runScript(t, cfg, script, ""); err == nil || !strings.Contains(err.Error(), "overlap") {
 			t.Fatalf("err = %v, want an overlap refusal", err)
 		}
@@ -170,7 +170,7 @@ func TestImplementOverlapGuard(t *testing.T) {
     ])
 `
 		fake := &fakeDirect{}
-		cfg := directConfig(t, fake, fakeResolver{})
+		cfg := directConfig(t, fake)
 		if _, err := runScript(t, cfg, script, ""); err != nil {
 			t.Fatalf("run: %v", err)
 		}
@@ -185,7 +185,7 @@ func TestImplementOverlapGuard(t *testing.T) {
     return [a, b]
 `
 		fake := &fakeDirect{}
-		cfg := directConfig(t, fake, fakeResolver{})
+		cfg := directConfig(t, fake)
 		if _, err := runScript(t, cfg, script, ""); err != nil {
 			t.Fatalf("run: %v", err)
 		}
@@ -207,7 +207,7 @@ func TestPipelineOverlapGuard(t *testing.T) {
     return pipeline(["a", "b"], lambda item, idx: implement("do " + item, model="m", paths=["x" if item == "a" else "x/y"], checks=["c"], label=item))
 `
 		fake := &fakeDirect{}
-		cfg := directConfig(t, fake, fakeResolver{})
+		cfg := directConfig(t, fake)
 		_, err := runScript(t, cfg, script, "")
 		if err == nil || !strings.Contains(err.Error(), "overlap") {
 			t.Fatalf("err = %v, want an overlap refusal", err)
@@ -221,7 +221,7 @@ func TestPipelineOverlapGuard(t *testing.T) {
     return pipeline(["a", "b"], lambda item, idx: implement("do " + item, model="m", paths=["x"], checks=["c"], label=item, allow_overlap=True))
 `
 		fake := &fakeDirect{}
-		cfg := directConfig(t, fake, fakeResolver{})
+		cfg := directConfig(t, fake)
 		if _, err := runScript(t, cfg, script, ""); err != nil {
 			t.Fatalf("run: %v", err)
 		}
@@ -234,7 +234,7 @@ func TestPipelineOverlapGuard(t *testing.T) {
     return pipeline(["a", "b"], lambda item, idx: implement("do " + item, model="m", paths=["x/" + item], checks=["c"], label=item))
 `
 		fake := &fakeDirect{}
-		cfg := directConfig(t, fake, fakeResolver{})
+		cfg := directConfig(t, fake)
 		if _, err := runScript(t, cfg, script, ""); err != nil {
 			t.Fatalf("run: %v", err)
 		}
@@ -262,7 +262,7 @@ func TestPipelineStagePathScope(t *testing.T) {
     return pipeline(["a", "b"], stage0, stage1)
 `
 		fake := &fakeDirect{}
-		cfg := directConfig(t, fake, fakeResolver{})
+		cfg := directConfig(t, fake)
 		if _, err := runScript(t, cfg, script, ""); err != nil {
 			t.Fatalf("run: %v", err)
 		}
@@ -280,7 +280,7 @@ func TestPipelineStagePathScope(t *testing.T) {
     return pipeline(["a", "b"], stage0, stage1)
 `
 		fake := &fakeDirect{}
-		cfg := directConfig(t, fake, fakeResolver{})
+		cfg := directConfig(t, fake)
 		_, err := runScript(t, cfg, script, "")
 		if err == nil || !strings.Contains(err.Error(), "overlap") {
 			t.Fatalf("err = %v, want an overlap refusal between items", err)
@@ -309,7 +309,7 @@ func TestPipelineStagePathScope(t *testing.T) {
     return pipeline(["only"], stage0)
 `
 		fake := &fakeDirect{}
-		cfg := directConfig(t, fake, fakeResolver{})
+		cfg := directConfig(t, fake)
 		_, err := runScript(t, cfg, script, "")
 		if err == nil || !strings.Contains(err.Error(), "overlap") {
 			t.Fatalf("err = %v, want an overlap refusal between parallel siblings in a stage", err)
@@ -371,7 +371,7 @@ func TestImplementValidation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := &fakeDirect{}
-			cfg := directConfig(t, fake, fakeResolver{})
+			cfg := directConfig(t, fake)
 			_, err := runScript(t, cfg, tc.script, "")
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want it to contain %q", err, tc.want)
@@ -393,7 +393,7 @@ func TestImplementCleanTracks(t *testing.T) {
 	t.Run("implement refused, agent ignored", func(t *testing.T) {
 		var cleans int
 		fake := &fakeDirect{}
-		cfg := directConfig(t, fake, fakeResolver{})
+		cfg := directConfig(t, fake)
 		cfg.CleanTracks = func(context.Context) error { cleans++; return dirty }
 		if _, err := runScript(t, cfg, `def main():
     return implement("p", model="m", paths=["a"], checks=["c"], label="a")
@@ -407,7 +407,7 @@ func TestImplementCleanTracks(t *testing.T) {
 			t.Errorf("refused run dispatched %d direct calls, want 0", n)
 		}
 		// A review-only run never consults CleanTracks.
-		cfg2 := directConfig(t, &fakeExec{}, fakeResolver{})
+		cfg2 := directConfig(t, &fakeExec{})
 		cfg2.CleanTracks = func(context.Context) error { cleans++; return dirty }
 		if _, err := runScript(t, cfg2, `def main():
     return agent("p", model="m", label="r")
@@ -421,7 +421,7 @@ func TestImplementCleanTracks(t *testing.T) {
 	t.Run("once across sibling calls", func(t *testing.T) {
 		var cleans int
 		fake := &fakeDirect{}
-		cfg := directConfig(t, fake, fakeResolver{})
+		cfg := directConfig(t, fake)
 		cfg.CleanTracks = func(context.Context) error { cleans++; return dirty }
 		_, _ = runScript(t, cfg, twoImplementScript, "")
 		if cleans != 1 {
@@ -430,7 +430,7 @@ func TestImplementCleanTracks(t *testing.T) {
 	})
 	t.Run("terminal replay never checks", func(t *testing.T) {
 		fake := &fakeDirect{}
-		cfg := directConfig(t, fake, fakeResolver{})
+		cfg := directConfig(t, fake)
 		cfg.CleanTracks = func(context.Context) error { return nil }
 		script := `def main():
     return implement("p", model="m", paths=["a"], checks=["c"], label="a")
@@ -469,7 +469,7 @@ func TestImplementVerifyFailedTerminal(t *testing.T) {
 			Checks:       []CheckResult{{Cmd: "make", ExitCode: intPtr(1), Passed: false}},
 			ChangedFiles: []string{"a/x.go"}}, "check failed"),
 	}}
-	cfg := directConfig(t, fake1, fakeResolver{})
+	cfg := directConfig(t, fake1)
 	result1, err := runScript(t, cfg, script, "")
 	if err != nil {
 		t.Fatalf("run 1: %v", err)
@@ -512,7 +512,7 @@ func TestImplementFailedRetried(t *testing.T) {
 	fake1 := &fakeDirect{outcomes: map[string]DirectOutcome{
 		"a": DirectFailed("", "run-a", "", "launch failed"),
 	}}
-	cfg := directConfig(t, fake1, fakeResolver{})
+	cfg := directConfig(t, fake1)
 	result1, err := runScript(t, cfg, script, "")
 	if err != nil {
 		t.Fatalf("run 1: %v", err)
@@ -551,7 +551,7 @@ func TestImplementReattachOpenAttempt(t *testing.T) {
     return implement("p", model="m", paths=["a"], checks=["c"], label="a")
 `
 	fake1 := &fakeDirect{errs: map[string]error{"a": errors.New("crash mid-attempt")}}
-	cfg := directConfig(t, fake1, fakeResolver{})
+	cfg := directConfig(t, fake1)
 	if _, err := runScript(t, cfg, script, ""); err == nil {
 		t.Fatal("run 1: want an error")
 	}
@@ -620,7 +620,7 @@ func TestImplementTrailingSlashPath(t *testing.T) {
 	t.Parallel()
 
 	fake := &fakeDirect{}
-	cfg := directConfig(t, fake, fakeResolver{})
+	cfg := directConfig(t, fake)
 	_, err := runScript(t, cfg, `def main():
     return implement("p", model="m", paths=["pkg/slug/"], checks=["c"], label="a")
 `, "")
@@ -635,7 +635,7 @@ func TestImplementTrailingSlashPath(t *testing.T) {
 	}
 	for _, bad := range []string{"/", "pkg//", "pkg//slug", "./pkg", "pkg/./slug", "pkg/../slug"} {
 		fake2 := &fakeDirect{}
-		cfg2 := directConfig(t, fake2, fakeResolver{})
+		cfg2 := directConfig(t, fake2)
 		script := `def main():
     return implement("p", model="m", paths=["` + bad + `"], checks=["c"])
 `
@@ -783,7 +783,7 @@ func TestPipelineItemPathsAccumulateAcrossStages(t *testing.T) {
 			}
 		}
 	}
-	cfg := directConfig(t, fake, fakeResolver{})
+	cfg := directConfig(t, fake)
 	_, err := runScript(t, cfg, script, "")
 	if err == nil || !strings.Contains(err.Error(), "overlap") {
 		t.Fatalf("err = %v, want an overlap refusal: p2's stage 1 must conflict with p1's stage-0 reservation", err)
@@ -821,7 +821,7 @@ func TestParallelInPipelineStageSharesItemOwner(t *testing.T) {
     return pipeline(["a"], stage0, stage1)
 `
 		fake := &fakeDirect{}
-		cfg := directConfig(t, fake, fakeResolver{})
+		cfg := directConfig(t, fake)
 		if _, err := runScript(t, cfg, script, ""); err != nil {
 			t.Fatalf("run: %v (a stage 0 and a nested parallel() thunk of one item share its reservation)", err)
 		}
@@ -842,7 +842,7 @@ func TestParallelInPipelineStageSharesItemOwner(t *testing.T) {
     return pipeline(["a"], stage0, stage1)
 `
 		fake := &fakeDirect{}
-		cfg := directConfig(t, fake, fakeResolver{})
+		cfg := directConfig(t, fake)
 		_, err := runScript(t, cfg, script, "")
 		if err == nil || !strings.Contains(err.Error(), "overlap") {
 			t.Fatalf("err = %v, want an overlap refusal between the parallel siblings", err)
@@ -860,7 +860,7 @@ func TestParallelInPipelineStageSharesItemOwner(t *testing.T) {
     return pipeline(["a", "b"], stage0, stage1)
 `
 		fake := &fakeDirect{}
-		cfg := directConfig(t, fake, fakeResolver{})
+		cfg := directConfig(t, fake)
 		_, err := runScript(t, cfg, script, "")
 		if err == nil || !strings.Contains(err.Error(), "overlap") {
 			t.Fatalf("err = %v, want an overlap refusal between the two items", err)
@@ -910,7 +910,7 @@ func TestImplementPathGlobRejectedUpfront(t *testing.T) {
     return implement("p", model="m", paths=["cmd/*"], checks=["c"], label="a")
 `
 	fake := &fakeDirect{}
-	cfg := directConfig(t, fake, fakeResolver{})
+	cfg := directConfig(t, fake)
 	_, err := runScript(t, cfg, script, "")
 	if err == nil || !strings.Contains(err.Error(), "glob pattern") {
 		t.Fatalf("err = %v, want the upfront glob rejection", err)
@@ -970,7 +970,7 @@ func TestImplementNestedParallelOverlap(t *testing.T) {
     ])
 `
 	fake := &fakeDirect{}
-	cfg := directConfig(t, fake, fakeResolver{})
+	cfg := directConfig(t, fake)
 	_, err := runScript(t, cfg, script, "")
 	if err == nil || !strings.Contains(err.Error(), "overlap") {
 		t.Fatalf("err = %v, want an overlap refusal across the nested frame", err)
@@ -991,7 +991,7 @@ func TestImplementTerminalReplayReserves(t *testing.T) {
 	t.Parallel()
 
 	fake1 := &fakeDirect{}
-	cfg := directConfig(t, fake1, fakeResolver{})
+	cfg := directConfig(t, fake1)
 	script1 := `def main():
     return parallel([
         lambda: implement("do a", model="m", paths=["x"], checks=["c"], label="a"),

@@ -109,22 +109,22 @@ func shipOkTree(run, wt, tree string, files ...string) engine.DirectOutcome {
 
 // integratedFinding is a review finding carrying the packet attribution the
 // integrated schema requires: a packet id, or "*" for a cross-packet finding.
-func integratedFinding(id, packet, severity string, blocking bool, location, summary string) map[string]any {
-	f := finding(id, severity, blocking, location, summary)
+func integratedFinding(packet, severity string, blocking bool, location, summary string) map[string]any {
+	f := finding("F1", severity, blocking, location, summary)
 	f["packet"] = packet
 	return f
 }
 
 // integratedArgs is a two-packet ship manifest under review.scope
 // "integrated": two reviewers, one optional fix round, and an artifact dir.
-func integratedArgs(scope string) string {
+func integratedArgs() string {
 	return `{
 		"default_model": "opus",
 		"packets": [
 			{"id": "p1", "prompt": "A.", "paths": ["a"], "checks": ["make a"]},
 			{"id": "p2", "prompt": "B.", "paths": ["b"], "checks": ["make b"]}
 		],
-		"review": {"scope": "` + scope + `", "members": [{"model": "astra", "role": "Skeptic"}, {"model": "neon", "role": "Advisor"}],
+		"review": {"scope": "integrated", "members": [{"model": "astra", "role": "Skeptic"}, {"model": "neon", "role": "Advisor"}],
 			"contract": "Focus on correctness.", "artifact_dir": "review-out"}
 	}`
 }
@@ -205,7 +205,7 @@ func TestShipIntegratedScopeValidation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			argsJSON := strings.Replace(integratedArgs("integrated"), `"scope": "integrated"`, `"scope": `+tc.scope, 1)
+			argsJSON := strings.Replace(integratedArgs(), `"scope": "integrated"`, `"scope": `+tc.scope, 1)
 			h := newIntegratedRun(t, argsJSON, nil, nil, nil)
 			err := h.runErr()
 			if err == nil || !strings.Contains(err.Error(), `review.scope must be "per_packet" or "integrated"`) {
@@ -222,8 +222,8 @@ func TestShipIntegratedScopeValidation(t *testing.T) {
 		})
 	}
 	// validate() still passes (and names the integrated scope) for the valid value.
-	h := newIntegratedRun(t, integratedArgs("integrated"), nil, nil, nil)
-	sum := engine.Check(h.cfg, "ship.star", h.code, moduleSourceMap(t, h.code), json.RawMessage(integratedArgs("integrated")))
+	h := newIntegratedRun(t, integratedArgs(), nil, nil, nil)
+	sum := engine.Check(h.cfg, "ship.star", h.code, moduleSourceMap(t, h.code), json.RawMessage(integratedArgs()))
 	if !sum.OK || !strings.Contains(sum.Summary, "integrated review") {
 		t.Errorf("validate() summary = %+v, want ok naming the integrated review", sum)
 	}
@@ -238,10 +238,10 @@ func TestShipIntegratedCleanApproval(t *testing.T) {
 
 	reports := map[string]string{
 		"review-integrated-astra": shipReviewReport("approve",
-			integratedFinding("F1", "p1", "P2", false, "a/x.go:10", "Unclear naming")),
+			integratedFinding("p1", "P2", false, "a/x.go:10", "Unclear naming")),
 		"review-integrated-neon": shipReviewReport("approve"),
 	}
-	h := newIntegratedRun(t, integratedArgs("integrated"), integratedOutcomes(), reports, nil)
+	h := newIntegratedRun(t, integratedArgs(), integratedOutcomes(), reports, nil)
 	res := decodeIntegrated(t, h.run())
 	if strings.Join(res.Ready, ",") != "p1,p2" || len(res.Blocked) != 0 {
 		t.Fatalf("ready %v blocked %v, want [p1 p2] and none", res.Ready, res.Blocked)
@@ -317,11 +317,11 @@ func TestShipIntegratedBlockingFixRecheck(t *testing.T) {
 
 	reports := map[string]string{
 		"review-integrated-astra": shipReviewReport("block",
-			integratedFinding("F1", "p2", "P0", true, "b/y.go:1", "Bug")),
+			integratedFinding("p2", "P0", true, "b/y.go:1", "Bug")),
 		"review-integrated-neon":   shipReviewReport("approve"),
 		"recheck-integrated-astra": recheckReport("approve"),
 	}
-	h := newIntegratedRun(t, integratedArgs("integrated"), integratedOutcomes(), reports, nil)
+	h := newIntegratedRun(t, integratedArgs(), integratedOutcomes(), reports, nil)
 	res := decodeIntegrated(t, h.run())
 	if strings.Join(res.Ready, ",") != "p1,p2" || len(res.Blocked) != 0 {
 		t.Fatalf("ready %v blocked %v, want [p1 p2] and none", res.Ready, res.Blocked)
@@ -388,11 +388,11 @@ func TestShipIntegratedCrossPacketFinding(t *testing.T) {
 	t.Parallel()
 
 	reports := map[string]string{
-		"review-integrated-astra":  shipReviewReport("block", integratedFinding("F1", "*", "P1", true, "a/x.go:1", "Shared helper duplicated")),
+		"review-integrated-astra":  shipReviewReport("block", integratedFinding("*", "P1", true, "a/x.go:1", "Shared helper duplicated")),
 		"review-integrated-neon":   shipReviewReport("approve"),
 		"recheck-integrated-astra": recheckReport("approve"),
 	}
-	h := newIntegratedRun(t, integratedArgs("integrated"), integratedOutcomes(), reports, nil)
+	h := newIntegratedRun(t, integratedArgs(), integratedOutcomes(), reports, nil)
 	res := decodeIntegrated(t, h.run())
 	if strings.Join(res.Ready, ",") != "p1,p2" || len(res.Blocked) != 0 {
 		t.Fatalf("ready %v blocked %v, want [p1 p2] and none", res.Ready, res.Blocked)
@@ -434,10 +434,10 @@ func TestShipIntegratedFailClosed(t *testing.T) {
 		outcomes["fix-p2"] = engine.DirectVerifyFailed("", "run-fix-p2", "/wt/p2-fix",
 			engine.VerifyReceipt{Verdict: "fail", ScopeOK: true, ChangedFiles: []string{"b/y.go"}, TreeOID: "tree-fix-p2"}, "check failed")
 		reports := map[string]string{
-			"review-integrated-astra": shipReviewReport("block", integratedFinding("F1", "p2", "P0", true, "b/y.go:1", "Bug")),
+			"review-integrated-astra": shipReviewReport("block", integratedFinding("p2", "P0", true, "b/y.go:1", "Bug")),
 			"review-integrated-neon":  shipReviewReport("approve"),
 		}
-		h := newIntegratedRun(t, integratedArgs("integrated"), outcomes, reports, nil)
+		h := newIntegratedRun(t, integratedArgs(), outcomes, reports, nil)
 		res := decodeIntegrated(t, h.run())
 		if len(res.Ready) != 0 || strings.Join(res.Blocked, ",") != "p1,p2" {
 			t.Fatalf("ready %v blocked %v, want none and [p1 p2] (fail closed)", res.Ready, res.Blocked)
@@ -466,7 +466,7 @@ func TestShipIntegratedFailClosed(t *testing.T) {
 			"fix-p1":                  "unused",
 		}
 		statuses := map[string]engine.Status{"review-integrated-neon": engine.StatusFailed}
-		h := newIntegratedRun(t, integratedArgs("integrated"), integratedOutcomes(), reports, statuses)
+		h := newIntegratedRun(t, integratedArgs(), integratedOutcomes(), reports, statuses)
 		res := decodeIntegrated(t, h.run())
 		if len(res.Ready) != 0 || strings.Join(res.Blocked, ",") != "p1,p2" {
 			t.Fatalf("ready %v blocked %v, want none and [p1 p2]", res.Ready, res.Blocked)
@@ -488,10 +488,10 @@ func TestShipIntegratedFailClosed(t *testing.T) {
 		t.Parallel()
 		reports := map[string]string{
 			// approve with a blocking finding is inconsistent.
-			"review-integrated-astra": shipReviewReport("approve", integratedFinding("F1", "p1", "P0", true, "a/x.go:1", "Critical")),
+			"review-integrated-astra": shipReviewReport("approve", integratedFinding("p1", "P0", true, "a/x.go:1", "Critical")),
 			"review-integrated-neon":  shipReviewReport("approve"),
 		}
-		h := newIntegratedRun(t, integratedArgs("integrated"), integratedOutcomes(), reports, nil)
+		h := newIntegratedRun(t, integratedArgs(), integratedOutcomes(), reports, nil)
 		res := decodeIntegrated(t, h.run())
 		if len(res.Ready) != 0 || strings.Join(res.Blocked, ",") != "p1,p2" {
 			t.Fatalf("ready %v blocked %v, want none and [p1 p2]", res.Ready, res.Blocked)
@@ -510,7 +510,7 @@ func TestShipIntegratedFailClosed(t *testing.T) {
 		outcomes["p1"] = engine.DirectFailed("", "run-p1", "/wt/p1", "writer crashed")
 		reports := map[string]string{"review-integrated-astra": shipReviewReport("approve"),
 			"review-integrated-neon": shipReviewReport("approve")}
-		h := newIntegratedRun(t, integratedArgs("integrated"), outcomes, reports, nil)
+		h := newIntegratedRun(t, integratedArgs(), outcomes, reports, nil)
 		res := decodeIntegrated(t, h.run())
 		if strings.Join(res.Blocked, ",") != "p1" || strings.Join(res.Ready, ",") != "p2" {
 			t.Fatalf("ready %v blocked %v, want [p2] ready and [p1] blocked", res.Ready, res.Blocked)
@@ -530,7 +530,7 @@ func TestShipIntegratedFailClosed(t *testing.T) {
 			"p1": engine.DirectFailed("", "run-p1", "/wt/p1", "writer crashed"),
 			"p2": engine.DirectFailed("", "run-p2", "/wt/p2", "writer crashed"),
 		}
-		h := newIntegratedRun(t, integratedArgs("integrated"), outcomes, nil, nil)
+		h := newIntegratedRun(t, integratedArgs(), outcomes, nil, nil)
 		res := decodeIntegrated(t, h.run())
 		if n := len(h.integrated.composes); n != 0 {
 			t.Errorf("compose_tree calls = %d, want 0", n)
@@ -602,12 +602,12 @@ func TestShipIntegratedReplay(t *testing.T) {
 	t.Parallel()
 
 	reports := map[string]string{
-		"review-integrated-astra":  shipReviewReport("block", integratedFinding("F1", "p2", "P0", true, "b/y.go:1", "Bug")),
+		"review-integrated-astra":  shipReviewReport("block", integratedFinding("p2", "P0", true, "b/y.go:1", "Bug")),
 		"review-integrated-neon":   shipReviewReport("approve"),
 		"recheck-integrated-astra": recheckReport("approve"),
 	}
 	run := func() (json.RawMessage, *integratedRun) {
-		h := newIntegratedRun(t, integratedArgs("integrated"), integratedOutcomes(), reports, nil)
+		h := newIntegratedRun(t, integratedArgs(), integratedOutcomes(), reports, nil)
 		return h.run(), h
 	}
 	first, h := run()
@@ -653,11 +653,11 @@ func TestShipIntegratedBlockReasons(t *testing.T) {
 	t.Parallel()
 
 	reports := map[string]string{
-		"review-integrated-astra":  shipReviewReport("block", integratedFinding("F1", "p2", "P0", true, "b/y.go:1", "Bug")),
+		"review-integrated-astra":  shipReviewReport("block", integratedFinding("p2", "P0", true, "b/y.go:1", "Bug")),
 		"review-integrated-neon":   shipReviewReport("approve"),
 		"recheck-integrated-astra": recheckReport("changes_requested", "F1"),
 	}
-	h := newIntegratedRun(t, integratedArgs("integrated"), integratedOutcomes(), reports, nil)
+	h := newIntegratedRun(t, integratedArgs(), integratedOutcomes(), reports, nil)
 	res := decodeIntegrated(t, h.run())
 	if len(res.Ready) != 0 || strings.Join(res.Blocked, ",") != "p1,p2" {
 		t.Fatalf("ready %v blocked %v, want none and [p1 p2]", res.Ready, res.Blocked)
@@ -678,11 +678,11 @@ func TestShipIntegratedRecheckPromptDedupesCrossPacketFindings(t *testing.T) {
 	t.Parallel()
 
 	reports := map[string]string{
-		"review-integrated-astra":  shipReviewReport("block", integratedFinding("F1", "*", "P1", true, "a/x.go:1", "Shared helper duplicated")),
+		"review-integrated-astra":  shipReviewReport("block", integratedFinding("*", "P1", true, "a/x.go:1", "Shared helper duplicated")),
 		"review-integrated-neon":   shipReviewReport("approve"),
 		"recheck-integrated-astra": recheckReport("approve"),
 	}
-	h := newIntegratedRun(t, integratedArgs("integrated"), integratedOutcomes(), reports, nil)
+	h := newIntegratedRun(t, integratedArgs(), integratedOutcomes(), reports, nil)
 	decodeIntegrated(t, h.run())
 	c, ok := reviewByLabel(h.fake.calls)["recheck-integrated-astra"]
 	if !ok {
@@ -741,7 +741,7 @@ func TestShipIntegratedPeerChecks(t *testing.T) {
 func shipIntegratedRefutePinsChecker(t *testing.T) {
 	t.Helper()
 	reports := map[string]string{
-		"review-integrated-astra": shipReviewReport("block", integratedFinding("F1", "p2", "P1", true, "b/y.go:1", "Bug")),
+		"review-integrated-astra": shipReviewReport("block", integratedFinding("p2", "P1", true, "b/y.go:1", "Bug")),
 		"review-integrated-neon":  shipReviewReport("approve"),
 		"review-integrated-grok":  shipReviewReport("approve"),
 		"check:neon:b1":           checkReport(checkResultJSON("C1", "refuted", false, "evN")),
@@ -791,7 +791,7 @@ func shipIntegratedRefutePinsChecker(t *testing.T) {
 func shipIntegratedSurvivingKeepsAttribution(t *testing.T) {
 	t.Helper()
 	reports := map[string]string{
-		"review-integrated-astra":  shipReviewReport("block", integratedFinding("F1", "p2", "P1", true, "b/y.go:1", "Bug")),
+		"review-integrated-astra":  shipReviewReport("block", integratedFinding("p2", "P1", true, "b/y.go:1", "Bug")),
 		"review-integrated-neon":   shipReviewReport("approve"),
 		"review-integrated-grok":   shipReviewReport("approve"),
 		"check:neon:b1":            checkReport(checkResultJSON("C1", "upheld", true, "evN")),
@@ -828,7 +828,7 @@ func shipIntegratedSurvivingKeepsAttribution(t *testing.T) {
 func shipIntegratedCrossPacketRetires(t *testing.T) {
 	t.Helper()
 	reports := map[string]string{
-		"review-integrated-astra": shipReviewReport("block", integratedFinding("F1", "*", "P0", true, "a/x.go:1", "Shared helper duplicated")),
+		"review-integrated-astra": shipReviewReport("block", integratedFinding("*", "P0", true, "a/x.go:1", "Shared helper duplicated")),
 		"review-integrated-neon":  shipReviewReport("approve"),
 		"review-integrated-grok":  shipReviewReport("approve"),
 		"check:neon:b1":           checkReport(checkResultJSON("C1", "refuted", false, "evN")),
@@ -862,7 +862,7 @@ func shipIntegratedCrossPacketRetires(t *testing.T) {
 func shipIntegratedCrossPacketSurvives(t *testing.T) {
 	t.Helper()
 	reports := map[string]string{
-		"review-integrated-astra":  shipReviewReport("block", integratedFinding("F1", "*", "P0", true, "a/x.go:1", "Shared helper duplicated")),
+		"review-integrated-astra":  shipReviewReport("block", integratedFinding("*", "P0", true, "a/x.go:1", "Shared helper duplicated")),
 		"review-integrated-neon":   shipReviewReport("approve"),
 		"review-integrated-grok":   shipReviewReport("approve"),
 		"check:neon:b1":            checkReport(checkResultJSON("C1", "upheld", true, "evN")),
@@ -901,13 +901,13 @@ func TestShipIntegratedCheckOptIn(t *testing.T) {
 	t.Parallel()
 
 	reports := map[string]string{
-		"review-integrated-astra":  shipReviewReport("changes_requested", integratedFinding("F1", "p1", "P1", true, "a/x.go:10", "Race on counter")),
+		"review-integrated-astra":  shipReviewReport("changes_requested", integratedFinding("p1", "P1", true, "a/x.go:10", "Race on counter")),
 		"review-integrated-neon":   shipReviewReport("approve"),
 		"recheck-integrated-astra": recheckReport("approve"),
 	}
 	var results []json.RawMessage
 	for _, extra := range []string{"", `, "check_mode": "off"`} {
-		argsJSON := strings.Replace(integratedArgs("integrated"), `"scope": "integrated"`, `"scope": "integrated"`+extra, 1)
+		argsJSON := strings.Replace(integratedArgs(), `"scope": "integrated"`, `"scope": "integrated"`+extra, 1)
 		h := newIntegratedRun(t, argsJSON, integratedOutcomes(), reports, nil)
 		results = append(results, h.run())
 		for _, c := range h.fake.calls {
@@ -938,7 +938,7 @@ func TestShipIntegratedReviewBar(t *testing.T) {
 	extra := `, "threat_model": ` + strconv.Quote(threat) +
 		`, "deferred": [{"cid": "C7", "severity": "P2", "location": "b/y.go:9", "summary": "Naming nit", "reason": "backlogged"}]`
 	reports := map[string]string{
-		"review-integrated-astra": shipReviewReport("block", integratedFinding("F1", "p2", "P1", true, "b/y.go:1", "Bug")),
+		"review-integrated-astra": shipReviewReport("block", integratedFinding("p2", "P1", true, "b/y.go:1", "Bug")),
 		"review-integrated-neon":  shipReviewReport("approve"),
 		"review-integrated-grok":  shipReviewReport("approve"),
 		"check:neon:b1":           checkReport(checkResultJSON("C1", "refuted", false, "evN")),

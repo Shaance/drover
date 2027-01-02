@@ -53,14 +53,14 @@ func craftRun(t *testing.T, e *cliEnv, id string, m *meta, journalLines ...strin
 	return runDir
 }
 
-func obsDispatch(key, path, label, tm string, attempt int) string {
-	return fmt.Sprintf(`{"type":"dispatch","time":%q,"key":%q,"path":%q,"attempt":%d,`+
-		`"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":%q}`, tm, key, path, attempt, label)
+func obsDispatch(key, path, label, tm string) string {
+	return fmt.Sprintf(`{"type":"dispatch","time":%q,"key":%q,"path":%q,"attempt":1,`+
+		`"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":%q}`, tm, key, path, label)
 }
 
-func obsSettle(key, path, tm string, attempt int, status, runRef, extra string) string {
-	return fmt.Sprintf(`{"type":"settle","time":%q,"key":%q,"path":%q,"attempt":%d,`+
-		`"status":%q,"run_ref":%q,"value":null,"report":"","error":""%s}`, tm, key, path, attempt, status, runRef, extra)
+func obsSettle(key, path, tm, status, runRef, extra string) string {
+	return fmt.Sprintf(`{"type":"settle","time":%q,"key":%q,"path":%q,"attempt":1,`+
+		`"status":%q,"run_ref":%q,"value":null,"report":"","error":""%s}`, tm, key, path, status, runRef, extra)
 }
 
 // ---- validRunID ----
@@ -98,10 +98,10 @@ func TestLSListsRuns(t *testing.T) {
 	at := func(d time.Duration) string { return now.Add(-d).UTC().Format(time.RFC3339Nano) }
 	// Live run with one ok and one failed call (done/seen/failed projection).
 	liveDir := craftRun(t, e, "run-live", &meta{Status: "running", ScriptName: "w.star", Repo: "/other/repo", Started: at(time.Minute)},
-		obsDispatch("k1", "main/a0", "x", at(2*time.Minute), 1),
-		obsSettle("k1", "main/a0", at(90*time.Second), 1, "ok", "h1", ""),
-		obsDispatch("k2", "main/a1", "y", at(2*time.Minute), 1),
-		obsSettle("k2", "main/a1", at(80*time.Second), 1, "failed", "h2", ""),
+		obsDispatch("k1", "main/a0", "x", at(2*time.Minute)),
+		obsSettle("k1", "main/a0", at(90*time.Second), "ok", "h1", ""),
+		obsDispatch("k2", "main/a1", "y", at(2*time.Minute)),
+		obsSettle("k2", "main/a1", at(80*time.Second), "failed", "h2", ""),
 	)
 	lock, err := proc.TryLock(lockPath(liveDir))
 	if err != nil {
@@ -328,8 +328,8 @@ func TestLSPreUpgradeMetaShowsDash(t *testing.T) {
 	// settled call: ls shows "-" for CALLS and ELAPSED and never opens the
 	// journal for a non-live row.
 	craftRun(t, e, "run-old", &meta{Status: "ok", ScriptName: "old.star", Repo: "/other/repo", Started: at(10 * time.Minute)},
-		obsDispatch("k1", "main/a0", "x", at(9*time.Minute), 1),
-		obsSettle("k1", "main/a0", at(8*time.Minute), 1, "ok", "h1", ""),
+		obsDispatch("k1", "main/a0", "x", at(9*time.Minute)),
+		obsSettle("k1", "main/a0", at(8*time.Minute), "ok", "h1", ""),
 	)
 	stdout, _, code := e.run("ls")
 	if code != 0 {
@@ -587,7 +587,6 @@ func TestRenderCallLabelGlossNonTTY(t *testing.T) {
 	now := time.Now()
 	tok := int64(1500)
 	cost := 0.03
-	s := &snapshot{RunID: "run0001"}
 	base := func(state callState, label string) *callView {
 		return &callView{
 			Path: "main/agent0", Key: "k1", Label: label, Phase: "Wave", State: state,
@@ -606,7 +605,7 @@ func TestRenderCallLabelGlossNonTTY(t *testing.T) {
 		{stRunning, "main/agent0: open attempt 1 (dispatched 12s ago, request ID drover:run0001:k1:1)"},
 		{stCorrecting, "main/agent0: open attempt 1 (dispatched 12s ago, request ID drover:run0001:k1:1)"},
 	} {
-		got := renderCall(s, base(tc.state, "reviewer-7"), now)
+		got := renderCall(base(tc.state, "reviewer-7"), now)
 		if !strings.HasPrefix(got, tc.wantPrefix) {
 			t.Errorf("%s row %q, want the legacy prefix %q intact", tc.state, got, tc.wantPrefix)
 		}
@@ -615,20 +614,20 @@ func TestRenderCallLabelGlossNonTTY(t *testing.T) {
 		}
 	}
 	// A label repeating the path adds nothing: no duplicated path gloss.
-	if got := renderCall(s, base(stOK, "main/agent0"), now); strings.Contains(got, " · main/agent0") {
+	if got := renderCall(base(stOK, "main/agent0"), now); strings.Contains(got, " · main/agent0") {
 		t.Errorf("path-equal label duplicated the path: %q", got)
 	}
 	// An empty label keeps the legacy row byte-identical.
 	want := "main/agent0: ok (attempt 1, herder run h1) · 12s · 1.5k tok · $0.03"
-	if got := renderCall(s, base(stOK, ""), now); got != want {
+	if got := renderCall(base(stOK, ""), now); got != want {
 		t.Errorf("label-less ok row = %q, want the legacy %q", got, want)
 	}
 	// The unresolved row keeps its request-ID identity, no label gloss.
-	if got := renderCall(s, base(stUnresolved, "reviewer-7"), now); strings.Contains(got, "reviewer-7") {
+	if got := renderCall(base(stUnresolved, "reviewer-7"), now); strings.Contains(got, "reviewer-7") {
 		t.Errorf("unresolved row gained a label gloss: %q", got)
 	}
 	// The queued row already rendered its label; it still does.
-	if got := renderCall(s, base(stQueued, "reviewer-7"), now); !strings.Contains(got, "queued · reviewer-7 · waiting for a slot") {
+	if got := renderCall(base(stQueued, "reviewer-7"), now); !strings.Contains(got, "queued · reviewer-7 · waiting for a slot") {
 		t.Errorf("queued row = %q, want the label between the state and the wait gloss", got)
 	}
 	// The non-TTY status frame carries the labeled row end to end.
@@ -743,10 +742,10 @@ func TestLogsRefusesAmbiguousLabel(t *testing.T) {
 	e := newCLIEnv(t, herdertest.Scenario{})
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	craftRun(t, e, "run-amb", &meta{Status: "ok"},
-		obsDispatch("k1", "main/a0", "rev", now, 1),
-		obsSettle("k1", "main/a0", now, 1, "ok", "h1", ""),
-		obsDispatch("k2", "main/a1", "rev", now, 1),
-		obsSettle("k2", "main/a1", now, 1, "ok", "h2", ""),
+		obsDispatch("k1", "main/a0", "rev", now),
+		obsSettle("k1", "main/a0", now, "ok", "h1", ""),
+		obsDispatch("k2", "main/a1", "rev", now),
+		obsSettle("k2", "main/a1", now, "ok", "h2", ""),
 	)
 	_, stderr, code := e.run("logs", "run-amb", "--call", "rev")
 	if code != 2 {
@@ -771,8 +770,8 @@ func TestLogsTail(t *testing.T) {
 	tailEnv := json.RawMessage(`{"ok":true,"data":{"tail":{"lines":["line one","line two"]}},"error":null}`)
 	e := newCLIEnv(t, herdertest.Scenario{Rules: []herdertest.Rule{{Cmd: "status", Envelope: tailEnv}}})
 	craftRun(t, e, "run-t", &meta{Status: "ok"},
-		obsDispatch("k1", "main/agent0", "rev", now, 1),
-		obsSettle("k1", "main/agent0", now, 1, "ok", "h1", ""),
+		obsDispatch("k1", "main/agent0", "rev", now),
+		obsSettle("k1", "main/agent0", now, "ok", "h1", ""),
 	)
 	stdout, stderr, code := e.run("logs", "run-t", "--call", "rev", "--tail", "5")
 	if code != 0 || stdout != "line one\nline two\n" {
@@ -809,8 +808,8 @@ func TestLogsTailEmptyAndQueued(t *testing.T) {
 			{Cmd: "status", Envelope: json.RawMessage(`{"ok":true,"data":{},"error":null}`)},
 		}})
 		craftRun(t, e, "run-e", &meta{Status: "ok"},
-			obsDispatch("k1", "main/agent0", "rev", now, 1),
-			obsSettle("k1", "main/agent0", now, 1, "ok", "h1", ""),
+			obsDispatch("k1", "main/agent0", "rev", now),
+			obsSettle("k1", "main/agent0", now, "ok", "h1", ""),
 		)
 		stdout, _, code := e.run("logs", "run-e", "--call", "rev")
 		if code != 0 || !strings.Contains(stdout, "no output recorded") {
@@ -822,7 +821,7 @@ func TestLogsTailEmptyAndQueued(t *testing.T) {
 
 		e := newCLIEnv(t, herdertest.Scenario{})
 		craftRun(t, e, "run-q", &meta{Status: "running"},
-			obsDispatch("k1", "main/agent0", "rev", now, 1),
+			obsDispatch("k1", "main/agent0", "rev", now),
 		)
 		stdout, _, code := e.run("logs", "run-q", "--call", "rev")
 		if code != 0 || !strings.Contains(stdout, "no herder run yet") {
@@ -840,8 +839,8 @@ func TestLogsReport(t *testing.T) {
 
 		e := newCLIEnv(t, herdertest.Scenario{})
 		runDir := craftRun(t, e, "run-r", &meta{Status: "ok"},
-			obsDispatch("k1", "main/agent0", "rev", now, 1),
-			obsSettle("k1", "main/agent0", now, 1, "ok", "h1", `,"report":"reports/k1-1.md"`),
+			obsDispatch("k1", "main/agent0", "rev", now),
+			obsSettle("k1", "main/agent0", now, "ok", "h1", `,"report":"reports/k1-1.md"`),
 		)
 		mustMkdir(t, filepath.Join(runDir, "reports"))
 		mustWrite(t, filepath.Join(runDir, "reports", "k1-1.md"), []byte("LOCAL REPORT"))
@@ -860,8 +859,8 @@ func TestLogsReport(t *testing.T) {
 			{Cmd: "report", Envelope: json.RawMessage(`{"ok":true,"data":{"report":{"content":"HERDER BODY"}},"error":null}`)},
 		}})
 		craftRun(t, e, "run-r2", &meta{Status: "ok"},
-			obsDispatch("k1", "main/agent0", "rev", now, 1),
-			obsSettle("k1", "main/agent0", now, 1, "ok", "h1", ""),
+			obsDispatch("k1", "main/agent0", "rev", now),
+			obsSettle("k1", "main/agent0", now, "ok", "h1", ""),
 		)
 		stdout, _, code := e.run("logs", "run-r2", "--call", "rev", "--report")
 		if code != 0 || !strings.Contains(stdout, "HERDER BODY") {
@@ -876,8 +875,8 @@ func TestLogsReport(t *testing.T) {
 			{Cmd: "report", Envelope: json.RawMessage(`{"ok":false,"data":{"report":{"message":"no report yet"}},"error":null}`), Exit: &exit1},
 		}})
 		craftRun(t, e, "run-nr", &meta{Status: "ok"},
-			obsDispatch("k1", "main/agent0", "rev", now, 1),
-			obsSettle("k1", "main/agent0", now, 1, "ok", "h1", ""),
+			obsDispatch("k1", "main/agent0", "rev", now),
+			obsSettle("k1", "main/agent0", now, "ok", "h1", ""),
 		)
 		stdout, stderr, code := e.run("logs", "run-nr", "--call", "rev", "--report")
 		if code != 0 || !strings.Contains(stdout, "no report yet") {
@@ -900,8 +899,8 @@ func TestLogsDiffUntracked(t *testing.T) {
 
 	e := newCLIEnv(t, herdertest.Scenario{})
 	craftRun(t, e, "run-diff", &meta{Status: "ok", Pin: checkout.Pin{Head: head}},
-		obsDispatch("k1", "main/implement0", "impl", now, 1),
-		obsSettle("k1", "main/implement0", now, 1, "ok", "h1", `,"worktree":`+fmt.Sprintf("%q", wt)),
+		obsDispatch("k1", "main/implement0", "impl", now),
+		obsSettle("k1", "main/implement0", now, "ok", "h1", `,"worktree":`+fmt.Sprintf("%q", wt)),
 	)
 	stdout, stderr, code := e.run("logs", "run-diff", "--call", "impl", "--diff")
 	if code != 0 {
@@ -925,7 +924,7 @@ func TestLogsDiffUntracked(t *testing.T) {
 			t.Fatal(err)
 		}
 		runDir := craftRun(t, e, "run-live-diff", &meta{Status: "running", Repo: canon, Pin: checkout.Pin{Head: head}},
-			obsDispatch("k1", "main/implement0", "impl", now, 1),
+			obsDispatch("k1", "main/implement0", "impl", now),
 		)
 		mustWrite(t, filepath.Join(runDir, "progress.jsonl"), []byte(
 			fmt.Sprintf("{\"type\":\"launched\",\"time\":%q,\"key\":\"k1\",\"attempt\":1,\"run_ref\":\"h9\"}\n", now)))
@@ -969,8 +968,8 @@ func TestLogsDiffUntrackedSymlink(t *testing.T) {
 	}
 	e := newCLIEnv(t, herdertest.Scenario{})
 	craftRun(t, e, "run-sym", &meta{Status: "ok", Pin: checkout.Pin{Head: head}},
-		obsDispatch("k1", "main/implement0", "impl", now, 1),
-		obsSettle("k1", "main/implement0", now, 1, "ok", "h1", `,"worktree":`+fmt.Sprintf("%q", wt)),
+		obsDispatch("k1", "main/implement0", "impl", now),
+		obsSettle("k1", "main/implement0", now, "ok", "h1", `,"worktree":`+fmt.Sprintf("%q", wt)),
 	)
 	stdout, stderr, code := e.run("logs", "run-sym", "--call", "impl", "--diff")
 	if code != 0 {
@@ -992,9 +991,9 @@ func TestStatusJSONRequestID(t *testing.T) {
 	e := newCLIEnv(t, herdertest.Scenario{})
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	craftRun(t, e, "run-j", &meta{Status: "running"},
-		obsDispatch("k1", "main/open0", "a", now, 1),
-		obsDispatch("k2", "main/done0", "b", now, 1),
-		obsSettle("k2", "main/done0", now, 1, "ok", "h2", ""),
+		obsDispatch("k1", "main/open0", "a", now),
+		obsDispatch("k2", "main/done0", "b", now),
+		obsSettle("k2", "main/done0", now, "ok", "h2", ""),
 	)
 	stdout, _, code := e.run("status", "run-j", "--json")
 	if code != 0 {

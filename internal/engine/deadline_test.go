@@ -113,7 +113,7 @@ func TestDeadlineOptionInvalidFailsClosed(t *testing.T) {
 	}
 	// implement() enforces the same option policy at call time.
 	exec := &fakeDirect{}
-	cfg := directConfig(t, exec, fakeResolver{})
+	cfg := directConfig(t, exec)
 	script := `def main():
     return implement("do it", model="m", paths=["a"], checks=["true"], deadline=args["d"])
 `
@@ -174,7 +174,7 @@ func TestDeadlineDisabledForLegacyRun(t *testing.T) {
 		t.Parallel()
 
 		exec := &fakeDirect{}
-		cfg := directConfig(t, exec, fakeResolver{})
+		cfg := directConfig(t, exec)
 		cfg.DisableDeadline = true
 		script := `def main():
     fn = implement
@@ -286,7 +286,7 @@ func TestImplementDeadlineReachesExecutor(t *testing.T) {
 	t.Parallel()
 
 	exec := &fakeDirect{}
-	cfg := directConfig(t, exec, fakeResolver{})
+	cfg := directConfig(t, exec)
 	cfg.CallDeadline = time.Hour
 	script := `def main():
     return implement("do it", model="m", paths=["a"], checks=["true"], deadline="12m")
@@ -361,7 +361,7 @@ func TestInfraRetryHonorsPerCallDeadline(t *testing.T) {
 	exec := &infraFake{
 		runScript: map[string][]Outcome{"a": {retryableFail("a", 1, nil)}},
 	}
-	cfg := infraConfig(t, exec, fakeResolver{})
+	cfg := infraConfig(t, exec)
 	cfg.InfraRetryMinDeadline = time.Minute
 	script := `def main():
     return agent("one", model="m", label="a", deadline="1ns")
@@ -380,7 +380,7 @@ func TestInfraRetryHonorsPerCallDeadline(t *testing.T) {
 	exec2 := &infraFake{
 		runScript: map[string][]Outcome{"a": {retryableFail("a", 1, nil)}},
 	}
-	cfg2 := infraConfig(t, exec2, fakeResolver{})
+	cfg2 := infraConfig(t, exec2)
 	cfg2.InfraRetryMinDeadline = time.Minute
 	if _, err := runScript(t, cfg2, oneAgentLabelScript, ""); err != nil {
 		t.Fatalf("run: %v", err)

@@ -55,6 +55,7 @@ func (s *snapshot) projectCall(cs engine.CallState, events []engine.ProgressEven
 				if e.RunRef != "" {
 					c.HerderRunID = e.RunRef
 				}
+			case engine.ProgressStart, engine.ProgressPhase, engine.ProgressQueued, engine.ProgressPlan:
 			}
 		}
 	}

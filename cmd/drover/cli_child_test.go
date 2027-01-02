@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -26,17 +27,17 @@ const serialThree = `def main():
 var threeRoutes = []string{"m1=vibe:v1", "m2=codex:c2", "m3=claude:cl3"}
 
 func runArgs(e *cliEnv, script string) []string {
-	return append([]string{"run", script, "--repo", e.repo}, prefixArgs("--route", threeRoutes)...)
+	return append([]string{"run", script, "--repo", e.repo}, prefixArgs(threeRoutes)...)
 }
 
-func resumeArgs(e *cliEnv, runID string) []string {
-	return append([]string{"resume", runID}, prefixArgs("--route", threeRoutes)...)
+func resumeArgs(runID string) []string {
+	return append([]string{"resume", runID}, prefixArgs(threeRoutes)...)
 }
 
-func prefixArgs(flag string, vals []string) []string {
+func prefixArgs(vals []string) []string {
 	var out []string
 	for _, v := range vals {
-		out = append(out, flag, v)
+		out = append(out, "--route", v)
 	}
 	return out
 }
@@ -111,7 +112,7 @@ func TestCLIKillDuringThirdDispatch(t *testing.T) {
 	}
 	// Resume: the orphan gate (statechart rule 4) announces itself on stderr
 	// when it finds the killed drover's live dispatch, before any replay.
-	rc := e.startChild(resumeArgs(e, runID)...)
+	rc := e.startChild(resumeArgs(runID)...)
 	waitForCondition(t, "the resume to wait at the orphan gate", func() bool {
 		return strings.Contains(rc.stderr.String(), "waiting up to")
 	})
@@ -170,14 +171,14 @@ func TestCLIKillAfterAllAccepted(t *testing.T) {
 	}
 	e := newCLIEnv(t, herdertest.Scenario{Rules: rules})
 	script := e.writeScript("panel.star", panelScript)
-	c := e.startChild(append([]string{"run", script, "--repo", e.repo}, prefixArgs("--route", panelRoutes)...)...)
+	c := e.startChild(append([]string{"run", script, "--repo", e.repo}, prefixArgs(panelRoutes)...)...)
 	e.waitLogAtLeast("wait", 3)
 	c.kill(t)
 	if ids := herdertest.RunIDs(t, e.herderDir); len(ids) != 3 {
 		t.Fatalf("herder runs %v, want 3 accepted", ids)
 	}
 	runID := runIDFrom(t, c.stderr.String())
-	rc := e.startChild(append([]string{"resume", runID}, prefixArgs("--route", panelRoutes)...)...)
+	rc := e.startChild(append([]string{"resume", runID}, prefixArgs(panelRoutes)...)...)
 	// The resume ends the three stale observer waits, replays the three
 	// dispatches from their receipts (no new runs) and blocks on the FIFOs
 	// again for the fresh waits.
@@ -684,8 +685,8 @@ func TestWaitOrphansUnit(t *testing.T) {
 			t.Fatalf("handleOrphans: %v", err)
 		}
 		c.join(t, 5*time.Second)
-		ee, ok := c.err.(*exec.ExitError)
-		if !ok {
+		var ee *exec.ExitError
+		if !errors.As(c.err, &ee) {
 			t.Fatalf("observer exit %v, want a signal death", c.err)
 		}
 		ws := ee.Sys().(syscall.WaitStatus)

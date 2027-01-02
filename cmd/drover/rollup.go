@@ -52,6 +52,7 @@ func (s *snapshot) countAndGroup() {
 			p.Failed++
 		case stQueued:
 			p.Queued++
+		case stRunning, stCorrecting:
 		}
 	}
 	s.SlotsUsed = s.Counts.Running + s.Counts.Correcting
@@ -389,6 +390,8 @@ func (s *snapshot) recommend() string {
 		return "none (completed ok)"
 	case actCheckError:
 		return fmt.Sprintf("check the run error; drover resume %s retries open calls", s.RunID)
+	case actNone:
+		return "none"
 	default:
 		return "none"
 	}

@@ -184,7 +184,7 @@ func TestRealHerderContract(t *testing.T) {
 		repo, head := realHerderRepo(t, root, "")
 		stubExecutorScripts(t, root, "review report text\n")
 		b := realHerderBackend(t, bin, root, repo, head)
-		call := testCall(1)
+		call := testCall()
 		call.Options.Model = "m"
 		call.Options.BaseSHA = head
 		out, err := b.Run(context.Background(), call)

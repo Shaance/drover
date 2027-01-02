@@ -60,7 +60,7 @@ func TestDirectSpecJournalRoundTrip(t *testing.T) {
     return implement("p", model="m", paths=["pkg/slug/"], checks=["make"], ignore_globs=["*.tmp"], label="a")
 `
 	fake := &fakeDirect{}
-	cfg := directConfig(t, fake, fakeResolver{})
+	cfg := directConfig(t, fake)
 	result1, err := runScript(t, cfg, script, "")
 	if err != nil {
 		t.Fatalf("run: %v", err)

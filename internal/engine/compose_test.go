@@ -92,9 +92,9 @@ func (f *composeFake) ensureCallsMade() []string {
 }
 
 // composeConfig is a directConfig with the composition callbacks wired.
-func composeConfig(t *testing.T, f *composeFake, res Resolver) Config {
+func composeConfig(t *testing.T, f *composeFake) Config {
 	t.Helper()
-	cfg := directConfig(t, f, res)
+	cfg := directConfig(t, f)
 	cfg.Compose = f.Compose
 	cfg.EnsureComposed = f.EnsureComposed
 	return cfg
@@ -144,7 +144,7 @@ func TestComposeTreeResolvesFromJournalAndPersists(t *testing.T) {
 	t.Parallel()
 
 	fake := newComposeFake(t)
-	cfg := composeConfig(t, fake, fakeResolver{})
+	cfg := composeConfig(t, fake)
 	result, err := runScript(t, cfg, composeScript, "")
 	if err != nil {
 		t.Fatalf("run: %v", err)
@@ -202,7 +202,7 @@ func TestComposeTreeReplayRestoresWithoutComposing(t *testing.T) {
 	t.Parallel()
 
 	fake := newComposeFake(t)
-	cfg := composeConfig(t, fake, fakeResolver{})
+	cfg := composeConfig(t, fake)
 	script := `def main():
     rs = parallel([
         lambda: implement("do a", model="m", paths=["a"], checks=["make a"], label="a"),
@@ -351,7 +351,7 @@ func (f *reviewCleanerFake) scope() []string {
 func reviewBaseSetup(t *testing.T, exec Executor) (Config, string) {
 	t.Helper()
 	seed := newComposeFake(t)
-	cfg := composeConfig(t, seed, fakeResolver{})
+	cfg := composeConfig(t, seed)
 	if _, err := runScript(t, cfg, composeScript, ""); err != nil {
 		t.Fatalf("seed run: %v", err)
 	}
@@ -397,7 +397,7 @@ func TestAgentBaseKeyAndCleanAfterSettle(t *testing.T) {
 	}
 	baseKey := sc.calls[len(sc.calls)-1].Key
 	plain := &composeFake{fakeDirect: fakeDirect{outcomes: map[string]DirectOutcome{}}}
-	cfgPlain := composeConfig(t, plain, fakeResolver{})
+	cfgPlain := composeConfig(t, plain)
 	if _, err := runScript(t, cfgPlain, `def main():
     return agent("review it", model="m", label="rv")
 `, ""); err != nil {
@@ -511,7 +511,7 @@ func TestCompositionFailClosed(t *testing.T) {
 		t.Parallel()
 
 		fake := newComposeFake(t)
-		cfg := composeConfig(t, fake, fakeResolver{})
+		cfg := composeConfig(t, fake)
 		// Two journaled direct packets settled ok whose journaled direct
 		// bases disagree: compose_tree refuses to mix bases.
 		craftDirectJournal(t, cfg.RunDir, []craftedDirect{
@@ -584,7 +584,7 @@ func TestCompositionFailClosed(t *testing.T) {
 			t.Parallel()
 
 			fake := newComposeFake(t)
-			cfg := composeConfig(t, fake, fakeResolver{})
+			cfg := composeConfig(t, fake)
 			if tc.setup != nil {
 				tc.setup(fake, &cfg)
 			}
@@ -660,7 +660,7 @@ def main():
 // runner owns its own Config copy, which is what the stop tests mutate.
 func composeRunner(t *testing.T, fake *composeFake) (*runner, Config) {
 	t.Helper()
-	cfg := composeConfig(t, fake, fakeResolver{})
+	cfg := composeConfig(t, fake)
 	r, err := openRunner(context.Background(), cfg, 8)
 	if err != nil {
 		t.Fatalf("openRunner: %v", err)
@@ -687,7 +687,7 @@ func TestComposeTreeRefusesStoppedRun(t *testing.T) {
 		r, cfg := composeRunner(t, fake)
 		defer r.close()
 		r.stop(errors.New("sibling failed"))
-		if _, err := r.composeAndReplay(nil, "main/compose0", cfg.BaseSHA, sources); err == nil ||
+		if _, err := r.composeAndReplay("main/compose0", cfg.BaseSHA, sources); err == nil ||
 			!strings.Contains(err.Error(), "already stopping") {
 			t.Fatalf("composeAndReplay err = %v, want the stop-latch refusal", err)
 		}
@@ -703,7 +703,7 @@ func TestComposeTreeRefusesStoppedRun(t *testing.T) {
 		t.Parallel()
 
 		fake := newComposeFake(t)
-		cfg := composeConfig(t, fake, fakeResolver{})
+		cfg := composeConfig(t, fake)
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		r, err := openRunner(ctx, cfg, 8)
@@ -711,7 +711,7 @@ func TestComposeTreeRefusesStoppedRun(t *testing.T) {
 			t.Fatalf("openRunner: %v", err)
 		}
 		defer r.close()
-		if _, err := r.composeAndReplay(nil, "main/compose0", cfg.BaseSHA, sources); !errors.Is(err, context.Canceled) {
+		if _, err := r.composeAndReplay("main/compose0", cfg.BaseSHA, sources); !errors.Is(err, context.Canceled) {
 			t.Fatalf("composeAndReplay err = %v, want context.Canceled", err)
 		}
 		if n := fake.numComposes(); n != 0 {
@@ -739,7 +739,7 @@ func TestComposeTreeRefusesStoppedRun(t *testing.T) {
 		}
 		base := r.cfg.BaseSHA
 		r.cfg.Compose = stopping
-		if _, err := r.composeAndReplay(nil, "main/compose0", base, sources); err == nil ||
+		if _, err := r.composeAndReplay("main/compose0", base, sources); err == nil ||
 			!strings.Contains(err.Error(), "already stopping") {
 			t.Fatalf("composeAndReplay err = %v, want the post-Compose stop refusal", err)
 		}
@@ -794,7 +794,7 @@ func TestComposeTreeReplayRefusesTamperedSidecar(t *testing.T) {
 			t.Parallel()
 
 			fake := newComposeFake(t)
-			cfg := composeConfig(t, fake, fakeResolver{})
+			cfg := composeConfig(t, fake)
 			if _, err := runScript(t, cfg, composeScript, ""); err != nil {
 				t.Fatalf("seed run: %v", err)
 			}
@@ -840,7 +840,7 @@ func TestComposeTreeReplayRefusesSharedHerderRunID(t *testing.T) {
 	t.Parallel()
 
 	fake := newComposeFake(t)
-	cfg := composeConfig(t, fake, fakeResolver{})
+	cfg := composeConfig(t, fake)
 	const now = "2026-01-01T00:00:00Z"
 	craftDirectJournal(t, cfg.RunDir, []craftedDirect{
 		{Path: "main/implement0", Label: "a", RunID: "run-shared", Time: now, BaseSHA: cfg.BaseSHA},
@@ -999,7 +999,7 @@ func TestComposeTreeRefusesSymlinkedComposedDir(t *testing.T) {
 	t.Parallel()
 
 	fake := newComposeFake(t)
-	cfg := composeConfig(t, fake, fakeResolver{})
+	cfg := composeConfig(t, fake)
 	outside := t.TempDir()
 	if err := os.Symlink(outside, filepath.Join(cfg.RunDir, "composed")); err != nil {
 		t.Skipf("symlink: %v", err)

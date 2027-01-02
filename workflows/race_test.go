@@ -44,6 +44,7 @@ func (f *directFake) Run(_ context.Context, call engine.Call) (engine.Outcome, e
 			return engine.OK(text, "run-"+call.Options.Label), nil
 		case engine.StatusFailed:
 			return engine.Failed(text, "run-"+call.Options.Label, "canned failure"), nil
+		case engine.StatusSchemaNull, engine.StatusVerifyFailed, engine.StatusUnresolved:
 		}
 		return engine.Outcome{}, fmt.Errorf("directFake: no outcome constructor for status %q", status)
 	}

@@ -170,11 +170,12 @@ func (b *Backend) settleDirectLaunch(ctx context.Context, call engine.DirectCall
 		// A stopped or failed writer keeps the managed worktree herder
 		// published at launch, read best-effort, and the reply's attempt
 		// usage rescues the spend the report omitted.
-		return b.failedDirectOutcome(ctx, call, launch, out), nil
+		return b.failedDirectOutcome(ctx, launch, out), nil
 	case engine.StatusUnresolved:
 		// An unresolved replay (rule 4) never published a run.
 		b.unregister(launch.runID)
 		return engine.DirectUnresolved(out.RunRef), nil
+	case engine.StatusSchemaNull, engine.StatusVerifyFailed:
 	}
 	return engine.DirectOutcome{}, fmt.Errorf("direct call %s: writer settled with no usable state; the attempt stays open", call.Path)
 }
@@ -280,10 +281,11 @@ func (b *Backend) CorrectDirect(ctx context.Context, call engine.DirectCall, pre
 		return verified, nil
 	case engine.StatusFailed:
 		b.unregister(launch.runID)
-		return b.failedDirectOutcome(ctx, call, launch, out), nil
+		return b.failedDirectOutcome(ctx, launch, out), nil
 	case engine.StatusUnresolved:
 		b.unregister(launch.runID)
 		return engine.DirectUnresolved(out.RunRef), nil
+	case engine.StatusSchemaNull, engine.StatusVerifyFailed:
 	}
 	return engine.DirectOutcome{}, fmt.Errorf("direct call %s: repair turn settled with no usable state; the attempt stays open", call.Path)
 }
@@ -295,7 +297,7 @@ func (b *Backend) CorrectDirect(ctx context.Context, call engine.DirectCall, pre
 // validation failure leaves the worktree empty. The writer outcome's infra
 // retry hints and turn number carry over so the engine's bounded retry can
 // act on them.
-func (b *Backend) failedDirectOutcome(ctx context.Context, call engine.DirectCall, launch launchReply, out engine.Outcome) engine.DirectOutcome {
+func (b *Backend) failedDirectOutcome(ctx context.Context, launch launchReply, out engine.Outcome) engine.DirectOutcome {
 	worktree := ""
 	usage := out.Usage
 	var st directStatusData

@@ -41,6 +41,7 @@ func receiptOf(call DirectCall, out DirectOutcome, report string) receipt {
 		if out.verify.ChangedFiles != nil {
 			r.ChangedFiles = out.verify.ChangedFiles
 		}
+	case StatusSchemaNull, StatusFailed, StatusUnresolved:
 	}
 	return r
 }
@@ -302,6 +303,7 @@ func mergeDirectOutcome(prev, corr DirectOutcome) DirectOutcome {
 		if merged.Worktree == "" {
 			merged.Worktree = prev.Worktree
 		}
+	case StatusSchemaNull, StatusUnresolved:
 	}
 	return merged
 }

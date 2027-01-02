@@ -39,7 +39,7 @@ func TestRunHonorsPerCallDeadline(t *testing.T) {
 	t.Parallel()
 
 	b, stateDir := okBackend(t) // Config.Deadline = 1m
-	call := testCall(1)
+	call := testCall()
 	call.Deadline = 42 * time.Minute
 	if _, err := b.Run(context.Background(), call); err != nil {
 		t.Fatal(err)
@@ -49,7 +49,7 @@ func TestRunHonorsPerCallDeadline(t *testing.T) {
 	}
 	// Without a per-call deadline the config value still applies.
 	b2, stateDir2 := okBackend(t)
-	if _, err := b2.Run(context.Background(), testCall(1)); err != nil {
+	if _, err := b2.Run(context.Background(), testCall()); err != nil {
 		t.Fatal(err)
 	}
 	if got := lastWaitTimeout(t, stateDir2); got != "60" {
@@ -70,7 +70,7 @@ func TestCorrectHonorsPerCallDeadline(t *testing.T) {
 		finishedWaitOnce("turn one without a json block"),
 		{Cmd: "resume", RequireFileGlob: runDir + "/briefs/*-turn1.json", SetReport: validReport},
 	}}, nil)
-	call := testCall(1)
+	call := testCall()
 	call.Deadline = 90 * time.Second
 	first := mustRun(t, b, call)
 	if first.Status() != engine.StatusOK {
@@ -115,8 +115,8 @@ func TestRunDirectHonorsPerCallDeadline(t *testing.T) {
 	t.Parallel()
 
 	repo, head := newDirectRepo(t)
-	b, stateDir, _ := newDirectBackend(t, repo, head, directHappyScenario(), nil, 0)
-	call := directCall(t, head, 1, "true")
+	b, stateDir, _ := newDirectBackend(t, repo, head, directHappyScenario())
+	call := directCall(t, head, "true")
 	call.Deadline = 30 * time.Minute
 	if _, err := b.RunDirect(context.Background(), call); err != nil {
 		t.Fatal(err)
@@ -144,7 +144,7 @@ func TestCorrectDirectHonorsPerCallDeadline(t *testing.T) {
 		{Cmd: "verify"},
 	}}
 	b := newDirectBackendAt(t, repo, head, runDir, stateDir, sc, nil, 0)
-	call := directCall(t, head, 1, "false")
+	call := directCall(t, head, "false")
 	call.Deadline = 45 * time.Minute
 	prev, err := b.RunDirect(context.Background(), call)
 	if err != nil {

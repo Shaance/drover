@@ -63,22 +63,22 @@ func newDirectBackendAt(t *testing.T, repo, head, runDir, stateDir string, sc he
 	}, checkPin)
 }
 
-func newDirectBackend(t *testing.T, repo, head string, sc herdertest.Scenario, checkPin func(context.Context) error, verifyDeadline time.Duration) (*Backend, string, string) {
+func newDirectBackend(t *testing.T, repo, head string, sc herdertest.Scenario) (*Backend, string, string) {
 	t.Helper()
 	stateDir, runDir := t.TempDir(), t.TempDir()
-	return newDirectBackendAt(t, repo, head, runDir, stateDir, sc, checkPin, verifyDeadline), stateDir, runDir
+	return newDirectBackendAt(t, repo, head, runDir, stateDir, sc, nil, 0), stateDir, runDir
 }
 
 // directCall is one implement() call pinned at head, editing src/ and
 // verified by the given checks.
-func directCall(t *testing.T, head string, attempt int, checks ...string) engine.DirectCall {
+func directCall(t *testing.T, head string, checks ...string) engine.DirectCall {
 	t.Helper()
 	spec, err := engine.NewDirectSpec(head, []string{"src"}, checks, nil, false)
 	if err != nil {
 		t.Fatalf("NewDirectSpec: %v", err)
 	}
 	return engine.DirectCall{
-		Key: testKey, Path: "main/implement0", Attempt: attempt,
+		Key: testKey, Path: "main/implement0", Attempt: 1,
 		DispatchedAt: time.Now(),
 		Prompt:       "implement the feature",
 		Label:        "impl",
@@ -108,9 +108,9 @@ func readLogRaw(stateDir string) []herdertest.LogEntry {
 
 // logHasCommand reports whether the stub log already holds one invocation of
 // the named herder command.
-func logHasCommand(stateDir, cmd string) bool {
+func logHasCommand(stateDir string) bool {
 	for _, e := range readLogRaw(stateDir) {
-		if e.Command() == cmd {
+		if e.Command() == "verify" {
 			return true
 		}
 	}
@@ -166,7 +166,7 @@ func TestRenderDirectBriefContract(t *testing.T) {
 	if _, err := os.Stat(script); err != nil {
 		t.Skipf("check_brief.sh not available: %v", err)
 	}
-	call := directCall(t, strings.Repeat("a", 40), 1, "go build ./...", "go test ./internal/herder/")
+	call := directCall(t, strings.Repeat("a", 40), "go build ./...", "go test ./internal/herder/")
 	spec, err := engine.NewDirectSpec(strings.Repeat("a", 40), []string{"src/", "internal/herder/"},
 		[]string{"go build ./...", "go test ./internal/herder/"}, []string{"*.tmp"}, false)
 	if err != nil {
@@ -214,8 +214,8 @@ func TestRunDirectHappyPath(t *testing.T) {
 	t.Parallel()
 
 	repo, head := newDirectRepo(t)
-	b, stateDir, runDir := newDirectBackend(t, repo, head, directHappyScenario(), nil, 0)
-	call := directCall(t, head, 1, "true")
+	b, stateDir, runDir := newDirectBackend(t, repo, head, directHappyScenario())
+	call := directCall(t, head, "true")
 	out, err := b.RunDirect(context.Background(), call)
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)
@@ -306,8 +306,8 @@ func TestRunDirectVerifyFailed(t *testing.T) {
 	t.Parallel()
 
 	repo, head := newDirectRepo(t)
-	b, _, _ := newDirectBackend(t, repo, head, directHappyScenario(), nil, 0)
-	out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "false"))
+	b, _, _ := newDirectBackend(t, repo, head, directHappyScenario())
+	out, err := b.RunDirect(context.Background(), directCall(t, head, "false"))
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)
 	}
@@ -333,8 +333,8 @@ func TestRunDirectScopeViolation(t *testing.T) {
 
 	repo, head := newDirectRepo(t)
 	sc := directHappyScenario(herdertest.FileEdit{Path: "other/evil.txt", Content: "no\n"})
-	b, _, _ := newDirectBackend(t, repo, head, sc, nil, 0)
-	out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
+	b, _, _ := newDirectBackend(t, repo, head, sc)
+	out, err := b.RunDirect(context.Background(), directCall(t, head, "true"))
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)
 	}
@@ -353,10 +353,10 @@ func TestRunDirectNullExitCode(t *testing.T) {
 	t.Parallel()
 
 	repo, head := newDirectRepo(t)
-	b, _, _ := newDirectBackend(t, repo, head, directHappyScenario(), nil, 0)
+	b, _, _ := newDirectBackend(t, repo, head, directHappyScenario())
 	// A check killed by a signal records exit_code null, like herder's
 	// Option<i32> Check.exit_code.
-	out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "kill -TERM $$"))
+	out, err := b.RunDirect(context.Background(), directCall(t, head, "kill -TERM $$"))
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)
 	}
@@ -383,8 +383,8 @@ func TestRunDirectPermanentDispatchRejection(t *testing.T) {
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{
 		{Cmd: "dispatch", Envelope: json.RawMessage(`{"ok": false, "data": null, "error": "brief missing <task>"}`), Exit: &two},
 	}}
-	b, stateDir, _ := newDirectBackend(t, repo, head, sc, nil, 0)
-	_, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
+	b, stateDir, _ := newDirectBackend(t, repo, head, sc)
+	_, err := b.RunDirect(context.Background(), directCall(t, head, "true"))
 	if err == nil {
 		t.Fatal("RunDirect succeeded on a permanent dispatch rejection")
 	}
@@ -430,7 +430,7 @@ func TestRunDirectVerifyTimeout(t *testing.T) {
 	stateDir, runDir := t.TempDir(), t.TempDir()
 	var pinSawVerify bool
 	checkPin := func(context.Context) error {
-		if logHasCommand(stateDir, "verify") {
+		if logHasCommand(stateDir) {
 			pinSawVerify = true
 		}
 		return nil
@@ -443,7 +443,7 @@ func TestRunDirectVerifyTimeout(t *testing.T) {
 	go func() {
 		deadline := time.Now().Add(10 * time.Second)
 		for time.Now().Before(deadline) {
-			if logHasCommand(stateDir, "verify") {
+			if logHasCommand(stateDir) {
 				data, err := os.ReadFile(filepath.Join(VerifyPGIDDir(runDir), key16(testKey)+"-1-t1.json"))
 				if err == nil {
 					var rec pgidRecord
@@ -456,7 +456,7 @@ func TestRunDirectVerifyTimeout(t *testing.T) {
 			time.Sleep(5 * time.Millisecond)
 		}
 	}()
-	out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
+	out, err := b.RunDirect(context.Background(), directCall(t, head, "true"))
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)
 	}
@@ -524,7 +524,7 @@ func TestRunDirectCtrlC(t *testing.T) {
 			time.Sleep(5 * time.Millisecond)
 		}
 	}()
-	out, err := b.RunDirect(ctx, directCall(t, head, 1, "true"))
+	out, err := b.RunDirect(ctx, directCall(t, head, "true"))
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
@@ -547,13 +547,13 @@ func TestRunDirectPinDriftAfterVerify(t *testing.T) {
 	stateDir, runDir := t.TempDir(), t.TempDir()
 	drift := errors.New("checkout drifted")
 	checkPin := func(context.Context) error {
-		if logHasCommand(stateDir, "verify") {
+		if logHasCommand(stateDir) {
 			return drift
 		}
 		return nil
 	}
 	b := newDirectBackendAt(t, repo, head, runDir, stateDir, directHappyScenario(), checkPin, 0)
-	out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
+	out, err := b.RunDirect(context.Background(), directCall(t, head, "true"))
 	if !errors.Is(err, drift) {
 		t.Fatalf("err = %v, want the pin drift error after verify", err)
 	}
@@ -572,13 +572,13 @@ func TestRunDirectPreVerifyReuse(t *testing.T) {
 	// settle — the crash-between-append-and-settle window.
 	drift := errors.New("drift")
 	checkPin := func(context.Context) error {
-		if logHasCommand(stateDir, "verify") {
+		if logHasCommand(stateDir) {
 			return drift
 		}
 		return nil
 	}
 	b1 := newDirectBackendAt(t, repo, head, runDir, stateDir, sc, checkPin, 0)
-	call := directCall(t, head, 1, "true")
+	call := directCall(t, head, "true")
 	if _, err := b1.RunDirect(context.Background(), call); !errors.Is(err, drift) {
 		t.Fatalf("phase 1 err = %v, want the drift error", err)
 	}
@@ -616,8 +616,8 @@ func TestRunDirectProfileDispatch(t *testing.T) {
 	t.Parallel()
 
 	repo, head := newDirectRepo(t)
-	b, stateDir, _ := newDirectBackend(t, repo, head, directHappyScenario(), nil, 0)
-	call := directCall(t, head, 1, "true")
+	b, stateDir, _ := newDirectBackend(t, repo, head, directHappyScenario())
+	call := directCall(t, head, "true")
 	call.Route.Profile = "claude-prod"
 	out, err := b.RunDirect(context.Background(), call)
 	if err != nil {
@@ -652,8 +652,8 @@ func TestRunDirectFailedKeepsWorktree(t *testing.T) {
 		{Cmd: "dispatch", WorktreeEdits: []herdertest.FileEdit{{Path: "src/new.txt", Content: "hello\n"}}},
 		{Cmd: "wait", SetState: "stopped"},
 	}}
-	b, stateDir, _ := newDirectBackend(t, repo, head, sc, nil, 0)
-	out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
+	b, stateDir, _ := newDirectBackend(t, repo, head, sc)
+	out, err := b.RunDirect(context.Background(), directCall(t, head, "true"))
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)
 	}
@@ -682,8 +682,8 @@ func TestRunDirectChangedFilesVerbatim(t *testing.T) {
 		herdertest.FileEdit{Path: "src/quo\"te.txt", Content: "b\n"},
 		herdertest.FileEdit{Path: "src/trailing ", Content: "c\n"},
 	)
-	b, _, _ := newDirectBackend(t, repo, head, sc, nil, 0)
-	out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
+	b, _, _ := newDirectBackend(t, repo, head, sc)
+	out, err := b.RunDirect(context.Background(), directCall(t, head, "true"))
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)
 	}
@@ -709,8 +709,8 @@ func TestRunDirectPreVerifyStatusTurnMismatch(t *testing.T) {
 		{Cmd: "wait", SetState: "finished"},
 		{Cmd: "status", Envelope: json.RawMessage(stale)},
 	}}
-	b, stateDir, _ := newDirectBackend(t, repo, head, sc, nil, 0)
-	_, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
+	b, stateDir, _ := newDirectBackend(t, repo, head, sc)
+	_, err := b.RunDirect(context.Background(), directCall(t, head, "true"))
 	if err == nil || !strings.Contains(err.Error(), "records run attempt 2") {
 		t.Fatalf("err = %v, want the advanced-turn rejection", err)
 	}
@@ -732,8 +732,8 @@ func TestRunDirectVerifyReplyTurnMismatch(t *testing.T) {
 		{Cmd: "wait", SetState: "finished"},
 		{Cmd: "verify", Envelope: json.RawMessage(advanced)},
 	}}
-	b, stateDir, _ := newDirectBackend(t, repo, head, sc, nil, 0)
-	_, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
+	b, stateDir, _ := newDirectBackend(t, repo, head, sc)
+	_, err := b.RunDirect(context.Background(), directCall(t, head, "true"))
 	if err == nil || !strings.Contains(err.Error(), "reply records run attempt 2") {
 		t.Fatalf("err = %v, want the advanced-turn rejection", err)
 	}
@@ -755,13 +755,13 @@ func TestRunDirectReuseRejectsStrippedBuiltins(t *testing.T) {
 	sc := directHappyScenario()
 	drift := errors.New("drift")
 	checkPin := func(context.Context) error {
-		if logHasCommand(stateDir, "verify") {
+		if logHasCommand(stateDir) {
 			return drift
 		}
 		return nil
 	}
 	b1 := newDirectBackendAt(t, repo, head, runDir, stateDir, sc, checkPin, 0)
-	call := directCall(t, head, 1, "true")
+	call := directCall(t, head, "true")
 	if _, err := b1.RunDirect(context.Background(), call); !errors.Is(err, drift) {
 		t.Fatalf("phase 1 err = %v, want the drift error", err)
 	}
@@ -842,9 +842,9 @@ func TestRunDirectVerifyReapsGrandchildOnExit(t *testing.T) {
 		{Cmd: "wait", SetState: "finished"},
 		{Cmd: "verify", SpawnGrandchild: "sleep 300", GrandchildPIDFile: pidFile},
 	}}
-	b, _, runDir := newDirectBackend(t, repo, head, sc, nil, 0)
+	b, _, runDir := newDirectBackend(t, repo, head, sc)
 	b.cfg.VerifyTermGrace = 100 * time.Millisecond
-	out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
+	out, err := b.RunDirect(context.Background(), directCall(t, head, "true"))
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)
 	}

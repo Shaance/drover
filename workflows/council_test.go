@@ -72,6 +72,7 @@ func (f *fakeExec) Run(_ context.Context, call engine.Call) (engine.Outcome, err
 			return engine.Failed("", "run-"+call.Options.Label, ""), nil
 		case engine.StatusUnresolved:
 			return engine.Unresolved("", "run-"+call.Options.Label), nil
+		case engine.StatusSchemaNull, engine.StatusVerifyFailed:
 		}
 		return engine.Outcome{}, fmt.Errorf("fakeExec: no outcome constructor for status %q", status)
 	}

@@ -368,7 +368,7 @@ func webLiveRun(t *testing.T, e *cliEnv, id string) string {
 		Started: at(10 * time.Minute),
 	},
 		`{"type":"dispatch","time":`+fmt.Sprintf("%q", at(9*time.Minute))+`,"key":"k1","path":"main/implement0","attempt":1,"route":{"executor":"vibe","model":"m1","effort":"high","profile":""},"label":"impl","phase":"implement"}`,
-		obsSettle("k1", "main/implement0", at(8*time.Minute), 1, "ok", "h1", `,"worktree":"`+e.repo+`"`),
+		obsSettle("k1", "main/implement0", at(8*time.Minute), "ok", "h1", `,"worktree":"`+e.repo+`"`),
 		`{"type":"dispatch","time":`+fmt.Sprintf("%q", at(7*time.Minute))+`,"key":"k2","path":"main/review0","attempt":1,"route":{"executor":"vibe","model":"m2","effort":"","profile":""},"label":"rev","phase":"review"}`,
 	)
 	lock, err := proc.TryLock(lockPath(dir))
@@ -598,9 +598,9 @@ func TestWebCallDiff(t *testing.T) {
 		Pin: checkout.Pin{Head: head},
 	},
 		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k1","path":"main/implement0","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"impl","phase":"implement"}`,
-		obsSettle("k1", "main/implement0", "2026-01-01T00:01:00Z", 1, "ok", "h1", `,"worktree":"`+e.repo+`"`),
+		obsSettle("k1", "main/implement0", "2026-01-01T00:01:00Z", "ok", "h1", `,"worktree":"`+e.repo+`"`),
 		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k2","path":"main/review0","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"rev","phase":"review"}`,
-		obsSettle("k2", "main/review0", "2026-01-01T00:02:00Z", 1, "ok", "h2", ""),
+		obsSettle("k2", "main/review0", "2026-01-01T00:02:00Z", "ok", "h2", ""),
 	)
 	srv := webTestServer(t, e)
 
@@ -720,7 +720,7 @@ func TestWebCallTail(t *testing.T) {
 	webCraftRun(t, e, "run-tail", &meta{Status: "running", ScriptName: "w.star", Repo: e.repo},
 		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k1","path":"main/a0","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"r1"}`,
 		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k2","path":"main/a1","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"r2"}`,
-		obsSettle("k2", "main/a1", "2026-01-01T00:01:00Z", 1, "ok", "h-unknown", ""),
+		obsSettle("k2", "main/a1", "2026-01-01T00:01:00Z", "ok", "h-unknown", ""),
 	)
 	// The stub answers status with a scripted stream for h-stream.
 	sc := herdertest.Scenario{Rules: []herdertest.Rule{{
@@ -731,7 +731,7 @@ func TestWebCallTail(t *testing.T) {
 	t.Setenv("DROVER_STUB_SCENARIO", herdertest.WriteScenario(t, t.TempDir(), sc))
 	webCraftRun(t, e, "run-tail2", &meta{Status: "running", ScriptName: "w.star", Repo: e.repo},
 		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k3","path":"main/a2","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"r3"}`,
-		obsSettle("k3", "main/a2", "2026-01-01T00:01:00Z", 1, "ok", "h-stream", ""),
+		obsSettle("k3", "main/a2", "2026-01-01T00:01:00Z", "ok", "h-stream", ""),
 	)
 	srv := webTestServer(t, e)
 
@@ -1175,7 +1175,7 @@ func TestWebRunsPhasesLegacyCacheAndInvalidation(t *testing.T) {
 		Finished: time.Now().UTC().Format(time.RFC3339Nano),
 	},
 		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k1","path":"main/implement0","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"impl","phase":"implement"}`,
-		obsSettle("k1", "main/implement0", "2026-01-01T00:01:00Z", 1, "ok", "h1", ""),
+		obsSettle("k1", "main/implement0", "2026-01-01T00:01:00Z", "ok", "h1", ""),
 	)
 	srv := webTestServer(t, e)
 	phasesOf := func() []any {
@@ -1207,9 +1207,9 @@ func TestWebRunsPhasesLegacyCacheAndInvalidation(t *testing.T) {
 	// the entry recomputes instead of serving the stale rollup.
 	mustWrite(t, filepath.Join(dir, "journal.jsonl"), []byte(strings.Join([]string{
 		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k1","path":"main/implement0","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"impl","phase":"implement"}`,
-		obsSettle("k1", "main/implement0", "2026-01-01T00:01:00Z", 1, "ok", "h1", ""),
+		obsSettle("k1", "main/implement0", "2026-01-01T00:01:00Z", "ok", "h1", ""),
 		`{"type":"dispatch","time":"2026-01-01T00:02:00Z","key":"k2","path":"main/review0","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"rev","phase":"review"}`,
-		obsSettle("k2", "main/review0", "2026-01-01T00:03:00Z", 1, "ok", "h2", ""),
+		obsSettle("k2", "main/review0", "2026-01-01T00:03:00Z", "ok", "h2", ""),
 	}, "\n")+"\n"))
 	if second := phasesOf(); len(second) != 2 {
 		t.Errorf("after journal rewrite phases=%v, want 2 (cache invalidated)", second)
@@ -1277,7 +1277,7 @@ func TestWebRunsStallAgeS(t *testing.T) {
 	},
 		`{"type":"dispatch","time":`+fmt.Sprintf("%q", at(55*time.Minute))+`,"key":"k1","path":"main/implement0","attempt":1,"route":{"executor":"vibe","model":"m1","effort":"high","profile":""},"label":"impl","phase":"implement"}`,
 		// Last settle 40 minutes ago: past stallAfter (20m), so the run is stalled.
-		obsSettle("k1", "main/implement0", at(40*time.Minute), 1, "ok", "h1", ``),
+		obsSettle("k1", "main/implement0", at(40*time.Minute), "ok", "h1", ``),
 		`{"type":"dispatch","time":`+fmt.Sprintf("%q", at(5*time.Minute))+`,"key":"k2","path":"main/review0","attempt":1,"route":{"executor":"vibe","model":"m2","effort":"","profile":""},"label":"rev","phase":"review"}`,
 	)
 	lock, err := proc.TryLock(lockPath(dir))
@@ -1383,7 +1383,7 @@ func TestWebConcurrentRunsAndEvents(t *testing.T) {
 	webLiveRun(t, e, "run-race")
 	webCraftRun(t, e, "run-race-finished", &meta{Status: "ok", ScriptName: "ship.star", Repo: e.repo},
 		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k1","path":"main/a0","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"a","phase":"p"}`,
-		obsSettle("k1", "main/a0", "2026-01-01T00:01:00Z", 1, "ok", "h1", ""),
+		obsSettle("k1", "main/a0", "2026-01-01T00:01:00Z", "ok", "h1", ""),
 	)
 	srv := webTestServer(t, e)
 	done := make(chan struct{})
@@ -1562,7 +1562,7 @@ func TestWebTailEventsStructured(t *testing.T) {
 	t.Setenv("DROVER_STUB_SCENARIO", herdertest.WriteScenario(t, t.TempDir(), sc))
 	webCraftRun(t, e, "run-ev", &meta{Status: "running", ScriptName: "w.star", Repo: e.repo},
 		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k1","path":"main/a0","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"r1"}`,
-		obsSettle("k1", "main/a0", "2026-01-01T00:01:00Z", 1, "ok", "h-events", ""),
+		obsSettle("k1", "main/a0", "2026-01-01T00:01:00Z", "ok", "h-events", ""),
 	)
 	srv := webTestServer(t, e)
 	code, _, body := webGet(t, srv, "/api/runs/run-ev/calls/h-events/tail?lines=120")
@@ -1675,7 +1675,7 @@ func TestWebTailLinesFallbackHTTP(t *testing.T) {
 	t.Setenv("DROVER_STUB_SCENARIO", herdertest.WriteScenario(t, t.TempDir(), sc))
 	webCraftRun(t, e, "run-lines", &meta{Status: "running", ScriptName: "w.star", Repo: e.repo},
 		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k1","path":"main/a0","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"r1"}`,
-		obsSettle("k1", "main/a0", "2026-01-01T00:01:00Z", 1, "ok", "h-lines", ""),
+		obsSettle("k1", "main/a0", "2026-01-01T00:01:00Z", "ok", "h-lines", ""),
 	)
 	srv := webTestServer(t, e)
 	code, _, body := webGet(t, srv, "/api/runs/run-lines/calls/h-lines/tail?lines=120")
@@ -1712,7 +1712,7 @@ func TestWebTailEmptyEventsAuthoritative(t *testing.T) {
 	t.Setenv("DROVER_STUB_SCENARIO", herdertest.WriteScenario(t, t.TempDir(), sc))
 	webCraftRun(t, e, "run-empty-ev", &meta{Status: "running", ScriptName: "w.star", Repo: e.repo},
 		`{"type":"dispatch","time":"2026-01-01T00:00:00Z","key":"k1","path":"main/a0","attempt":1,"route":{"executor":"vibe","model":"m","effort":"","profile":""},"label":"r1"}`,
-		obsSettle("k1", "main/a0", "2026-01-01T00:01:00Z", 1, "ok", "h-empty-events", ""),
+		obsSettle("k1", "main/a0", "2026-01-01T00:01:00Z", "ok", "h-empty-events", ""),
 	)
 	srv := webTestServer(t, e)
 	code, _, body := webGet(t, srv, "/api/runs/run-empty-ev/calls/h-empty-events/tail?lines=120")

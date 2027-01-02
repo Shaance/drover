@@ -336,6 +336,9 @@ func preProcessArgs(args []string, meta *flagMeta) ([]string, error) {
 			if seen[name] {
 				return nil, fmt.Errorf("flag --%s given more than once", name)
 			}
+		case flagRepeat:
+			// A repeatable slice flag: never rejected as a duplicate; the value
+			// handling below runs exactly as for flagValue.
 		}
 		seen[name] = true
 		if !hasValue {

@@ -54,12 +54,18 @@ jobs:
   # Stage-0 structural and correctness lints (.golangci.yml). Only ubuntu: the
   # linters are go-level, so a second runner re-reports the same findings.
   #
-  # --new-from-rev restricts the run to findings in lines this change touches,
-  # which is what lets the config land with a baseline of pre-existing findings
-  # in untouched files (errorlint/unparam/exhaustive/nilerr elsewhere) instead
-  # of one sweeping refactor mixed into a lint-adoption change. The gate is
-  # therefore exact: every line a pull request adds is lint-clean. A master push
-  # is compared against its own parent, so it is held to the same standard.
+  # Two passes, because the gates cover different scopes:
+  #
+  #   * the incremental pass (--new-from-rev) runs every linter, gocognit and
+  #     nestif included, on the lines this change touches: every line a pull
+  #     request adds is lint-clean, and the untouched legacy complexity
+  #     baseline cannot block an unrelated change. A master push is compared
+  #     against its own parent, so it is held to the same standard.
+  #   * the full-repo correctness pass disables the two complexity linters (the
+  #     baseline of 77 legacy functions this ratchet has not reached yet) and
+  #     runs the rest — errorlint, exhaustive, nilerr, unparam, unused,
+  #     depguard, nolintlint — over the whole repo at zero issues, so a
+  #     correctness regression can never hide in a file the diff did not touch.
   lint:
     name: lint (golangci-lint)
     runs-on: ubuntu-latest
@@ -100,4 +106,11 @@ jobs:
           # args makes golangci-lint treat the second one as a path argument
           # (exit 7, stat ./run: directory not found).
           args: --new-from-rev=${{ steps.base.outputs.rev }} ./...
+
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.16.0
+          # Correctness/hygiene linters over the whole repo at zero issues: the
+          # complexity pair is disabled here and enforced incrementally above.
+          args: --disable=gocognit,nestif ./...
 

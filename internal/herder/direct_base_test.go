@@ -34,7 +34,7 @@ func TestRunDirectDecoupledExpectedHead(t *testing.T) {
 	stateDir, runDir := t.TempDir(), t.TempDir()
 	b := newDirectBackendAt(t, repo, headB, runDir, stateDir, directHappyScenario(), nil, 0)
 	// The direct call's base is A, while the backend's ExpectedHead is B.
-	out, err := b.RunDirect(context.Background(), directCall(t, baseA, 1, "true"))
+	out, err := b.RunDirect(context.Background(), directCall(t, baseA, "true"))
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)
 	}
@@ -87,7 +87,7 @@ func TestRunDirectMissingExpectedHeadFailsClosed(t *testing.T) {
 	repo, head := newDirectRepo(t)
 	stateDir, runDir := t.TempDir(), t.TempDir()
 	b := newDirectBackendAt(t, repo, "", runDir, stateDir, directHappyScenario(), nil, 0)
-	_, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
+	_, err := b.RunDirect(context.Background(), directCall(t, head, "true"))
 	if err == nil {
 		t.Fatal("RunDirect with no ExpectedHead returned nil error, want a refusal")
 	}

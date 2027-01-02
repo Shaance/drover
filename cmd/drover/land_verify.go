@@ -118,7 +118,7 @@ func runLandCheck(ctx context.Context, dir, command string) error {
 		if err == nil {
 			return nil
 		}
-		return fmt.Errorf("%v: %s", err, readTail(out, landCheckTail))
+		return fmt.Errorf("%w: %s", err, readTail(out, landCheckTail))
 	case <-ctx.Done():
 		pgid := cmd.Process.Pid
 		syscall.Kill(-pgid, syscall.SIGTERM)
@@ -182,7 +182,7 @@ func herderClean(ctx context.Context, m *meta, runRef string) error {
 	cmd.Env = append(os.Environ(), "HERDER_STATE_DIR="+m.HerderStateDir)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }

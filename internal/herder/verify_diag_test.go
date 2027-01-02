@@ -136,8 +136,8 @@ func TestRunDirectOutOfScopeTrackedIgnoredFile(t *testing.T) {
 		}},
 		{Cmd: "wait", SetState: "finished", ChangedFiles: &changed},
 	}}
-	b, _, _ := newDirectBackend(t, repo, head, sc, nil, 0)
-	call := directCall(t, head, 1, "true")
+	b, _, _ := newDirectBackend(t, repo, head, sc)
+	call := directCall(t, head, "true")
 	call.Direct = spec
 	out, err := b.RunDirect(context.Background(), call)
 	if err != nil {
@@ -178,8 +178,8 @@ func TestRunDirectScopeDiagnostics(t *testing.T) {
 			{Cmd: "wait", SetState: "finished"},
 			{Cmd: "verify", ChangedFiles: &empty},
 		}}
-		b, _, _ := newDirectBackend(t, repo, head, sc, nil, 0)
-		out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
+		b, _, _ := newDirectBackend(t, repo, head, sc)
+		out, err := b.RunDirect(context.Background(), directCall(t, head, "true"))
 		if err != nil {
 			t.Fatalf("RunDirect: %v", err)
 		}
@@ -199,8 +199,8 @@ func TestRunDirectScopeDiagnostics(t *testing.T) {
 			{Cmd: "dispatch", WorktreeEdits: []herdertest.FileEdit{{Path: "other/evil.txt", Content: "no\n"}}},
 			{Cmd: "wait", SetState: "finished"},
 		}}
-		b, _, _ := newDirectBackend(t, repo, head, sc, nil, 0)
-		out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
+		b, _, _ := newDirectBackend(t, repo, head, sc)
+		out, err := b.RunDirect(context.Background(), directCall(t, head, "true"))
 		if err != nil {
 			t.Fatalf("RunDirect: %v", err)
 		}
@@ -232,8 +232,8 @@ func TestRunDirectScopeDiagnostics(t *testing.T) {
 			}},
 			{Cmd: "wait", SetState: "finished"},
 		}}
-		b, _, _ := newDirectBackend(t, repo, head, sc, nil, 0)
-		call := directCall(t, head, 1, "true")
+		b, _, _ := newDirectBackend(t, repo, head, sc)
+		call := directCall(t, head, "true")
 		call.Direct = spec
 		out, err := b.RunDirect(context.Background(), call)
 		if err != nil {
@@ -265,7 +265,7 @@ func TestDirectRepairTransport(t *testing.T) {
 		{Cmd: "resume", SetReport: "fixed it\n", ChangedFiles: &changed,
 			WorktreeEdits: []herdertest.FileEdit{{Path: "src/fix.txt", Content: "fixed\n"}}},
 	}})
-	call := directCall(t, head, 1, "test -f src/fix.txt")
+	call := directCall(t, head, "test -f src/fix.txt")
 	out1, err := b.RunDirect(context.Background(), call)
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)
@@ -337,8 +337,8 @@ func TestCorrectDirectRejections(t *testing.T) {
 			{Cmd: "wait", SetState: "finished"},
 			{Cmd: "resume", Exit: &two, Envelope: json.RawMessage(`{"ok":false,"data":null,"error":"brief rejected"}`)},
 		}}
-		b, stateDir, runDir := newDirectBackend(t, repo, head, sc, nil, 0)
-		call := directCall(t, head, 1, "false")
+		b, stateDir, runDir := newDirectBackend(t, repo, head, sc)
+		call := directCall(t, head, "false")
 		out1, err := b.RunDirect(context.Background(), call)
 		if err != nil {
 			t.Fatalf("RunDirect: %v", err)
@@ -367,8 +367,8 @@ func TestCorrectDirectRejections(t *testing.T) {
 			{Cmd: "resume", WorktreeEdits: []herdertest.FileEdit{{Path: "src/mutated.txt", Content: "half\n"}}},
 			{Cmd: "wait", Limit: 1, SetState: "stopped", SetReport: "gave up\n"},
 		}}
-		b, _, _ := newDirectBackend(t, repo, head, sc, nil, 0)
-		call := directCall(t, head, 1, "false")
+		b, _, _ := newDirectBackend(t, repo, head, sc)
+		call := directCall(t, head, "false")
 		out1, err := b.RunDirect(context.Background(), call)
 		if err != nil {
 			t.Fatalf("RunDirect: %v", err)
@@ -414,7 +414,7 @@ func TestRunDirectReattachedAfterTurn1Record(t *testing.T) {
 			{Cmd: "wait", Limit: 1, Exit: &one, Envelope: json.RawMessage(`{"ok":false,"data":null,"error":"reply lost"}`)},
 		}}
 		b := newDirectBackendAt(t, repo, head, runDir, stateDir, sc, nil, 0)
-		call := directCall(t, head, 1, "test -f src/fix.txt")
+		call := directCall(t, head, "test -f src/fix.txt")
 		out1, err := b.RunDirect(context.Background(), call)
 		if err != nil {
 			t.Fatalf("RunDirect: %v", err)
@@ -454,8 +454,8 @@ func TestRunDirectReattachedAfterTurn1Record(t *testing.T) {
 			{Cmd: "dispatch", WorktreeEdits: []herdertest.FileEdit{{Path: "src/new.txt", Content: "hello\n"}}},
 			{Cmd: "wait", SetState: "finished"},
 		}}
-		b, stateDir, runDir := newDirectBackend(t, repo, head, sc, nil, 0)
-		call := directCall(t, head, 1, "false")
+		b, stateDir, runDir := newDirectBackend(t, repo, head, sc)
+		call := directCall(t, head, "false")
 		out1, err := b.RunDirect(context.Background(), call)
 		if err != nil {
 			t.Fatalf("RunDirect: %v", err)

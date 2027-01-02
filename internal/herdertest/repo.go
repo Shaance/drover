@@ -95,7 +95,7 @@ func buildTemplateRepo(names []string, tpl RepoTemplate) (string, error) {
 		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
 		cmd.Env = cleanGitEnv(dir)
 		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("git %v: %v\n%s", args, err, out)
+			return fmt.Errorf("git %v: %w\n%s", args, err, out)
 		}
 		return nil
 	}

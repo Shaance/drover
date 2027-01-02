@@ -200,7 +200,7 @@ func renderPhases(b *strings.Builder, s *snapshot, o renderOpts, now time.Time) 
 		if renderPhaseHeader(b, p, o) {
 			continue // folded to its summary line in the live repaint
 		}
-		renderRows(b, s, byPhase[p.Name], diags, o, now)
+		renderRows(b, byPhase[p.Name], diags, o, now)
 	}
 }
 
@@ -279,7 +279,7 @@ func renderPlanTree(b *strings.Builder, s *snapshot, byPhase map[string][]*callV
 		if o.Watch && !o.All && ps.Status == planDone {
 			continue // folded to its summary line in the live repaint
 		}
-		renderRows(b, s, byPhase[ps.Name], diags, o, now)
+		renderRows(b, byPhase[ps.Name], diags, o, now)
 	}
 	// Unplanned phases (runtime phase() names not in the plan) append in
 	// their existing order, keeping the legacy header format.
@@ -290,7 +290,7 @@ func renderPlanTree(b *strings.Builder, s *snapshot, byPhase map[string][]*callV
 		if renderPhaseHeader(b, p, o) {
 			continue
 		}
-		renderRows(b, s, byPhase[p.Name], diags, o, now)
+		renderRows(b, byPhase[p.Name], diags, o, now)
 	}
 }
 
@@ -380,7 +380,32 @@ func compactDisplayName(c *callView, dup bool) string {
 	return name
 }
 
-func renderRows(b *strings.Builder, s *snapshot, calls []*callView, diags map[string][]*callView, o renderOpts, now time.Time) {
+func renderRows(b *strings.Builder, calls []*callView, diags map[string][]*callView, o renderOpts, now time.Time) {
+	sortCalls(calls)
+	dup := dupCallLabels(calls, o)
+	row := rowRenderer(calls, o, now, dup)
+	emitted := 0
+	var overflow []*callView
+	for _, c := range calls {
+		if o.Watch && emitted >= maxRowsPerPhase && c.State.rank() >= 4 {
+			overflow = append(overflow, c)
+			continue
+		}
+		b.WriteString(row(c) + "\n")
+		emitted++
+		for _, d := range diags[c.Path] {
+			b.WriteString(row(d) + "\n")
+			emitted++
+		}
+	}
+	if len(overflow) > 0 {
+		b.WriteString(summarizeOverflow(overflow) + "\n")
+	}
+}
+
+// sortCalls orders one phase's rows worst-news-first, then by start time for
+// two open attempts, then by path so the order is deterministic.
+func sortCalls(calls []*callView) {
 	slices.SortStableFunc(calls, func(a, b *callView) int {
 		if ra, rb := a.State.rank(), b.State.rank(); ra != rb {
 			return ra - rb
@@ -390,25 +415,34 @@ func renderRows(b *strings.Builder, s *snapshot, calls []*callView, diags map[st
 		}
 		return strings.Compare(a.Path, b.Path)
 	})
-	// Compact rows lead with the label; two non-superseded calls in one phase
-	// sharing a label get their path appended so the collision is obvious. The
-	// key is the sanitized label, matching what compactDisplayName displays,
-	// so two calls whose sanitized labels collide still disambiguate.
+}
+
+// dupCallLabels marks the sanitized labels two or more calls in the phase
+// share, so compact rows can append the path and disambiguate them. Empty
+// outside the compact layout.
+func dupCallLabels(calls []*callView, o renderOpts) map[string]bool {
 	dup := map[string]bool{}
-	if o.Compact {
-		seen := map[string]int{}
-		for _, c := range calls {
-			if lbl := sanitizeCallLabel(c.Label); lbl != "" {
-				seen[lbl]++
-			}
-		}
-		for l, n := range seen {
-			dup[l] = n > 1
+	if !o.Compact {
+		return dup
+	}
+	seen := map[string]int{}
+	for _, c := range calls {
+		if lbl := sanitizeCallLabel(c.Label); lbl != "" {
+			seen[lbl]++
 		}
 	}
-	// Column widths for the aligned compact layout: the label column caps at
-	// 32 cells, the state column fits the widest state label in the phase,
-	// and the elapsed column right-aligns to the widest elapsed text.
+	for l, n := range seen {
+		dup[l] = n > 1
+	}
+	return dup
+}
+
+// rowRenderer binds the compact column widths and the duplicate-label set once
+// for a phase, returning the one-call row renderer both layouts share. Column
+// widths: the label column caps at 32 cells, the state column fits the widest
+// state label in the phase, and the elapsed column right-aligns to the widest
+// elapsed text.
+func rowRenderer(calls []*callView, o renderOpts, now time.Time, dup map[string]bool) func(*callView) string {
 	labelWidth, stateWidth, elapsedWidth := 0, 0, 0
 	if o.Compact {
 		for _, c := range calls {
@@ -426,28 +460,11 @@ func renderRows(b *strings.Builder, s *snapshot, calls []*callView, diags map[st
 			labelWidth = 32
 		}
 	}
-	row := func(c *callView) string {
+	return func(c *callView) string {
 		if o.Compact {
 			return "  " + renderCallCompact(c, now, dup[sanitizeCallLabel(c.Label)], labelWidth, stateWidth, elapsedWidth)
 		}
-		return renderCall(s, c, now)
-	}
-	emitted := 0
-	var overflow []*callView
-	for _, c := range calls {
-		if o.Watch && emitted >= maxRowsPerPhase && c.State.rank() >= 4 {
-			overflow = append(overflow, c)
-			continue
-		}
-		b.WriteString(row(c) + "\n")
-		emitted++
-		for _, d := range diags[c.Path] {
-			b.WriteString(row(d) + "\n")
-			emitted++
-		}
-	}
-	if len(overflow) > 0 {
-		b.WriteString(summarizeOverflow(overflow) + "\n")
+		return renderCall(c, now)
 	}
 }
 
@@ -509,7 +526,7 @@ func failingCheckExcerpt(c *callView) []string {
 // canonical enum stays in --json. A stVerifyFailed row whose verify receipt
 // carries a failed check with captured output appends a bounded excerpt of
 // that output on indented lines underneath the row.
-func renderCall(s *snapshot, c *callView, now time.Time) string {
+func renderCall(c *callView, now time.Time) string {
 	switch {
 	case c.Superseded && c.State == stUnresolved:
 		return fmt.Sprintf("%s: unresolved (attempt %d, request ID %s, superseded by attempt %d)",

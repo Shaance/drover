@@ -30,7 +30,7 @@ type scriptRun struct {
 	progress *bytes.Buffer
 }
 
-func newScriptRun(t *testing.T, name, argsJSON string, reports, fixes map[string]string, statuses map[string]engine.Status) *scriptRun {
+func newScriptRun(t *testing.T, name, argsJSON string, reports map[string]string, statuses map[string]engine.Status) *scriptRun {
 	t.Helper()
 	code, err := os.ReadFile(name)
 	if err != nil {
@@ -38,7 +38,7 @@ func newScriptRun(t *testing.T, name, argsJSON string, reports, fixes map[string
 	}
 	dir := t.TempDir()
 	h := &scriptRun{t: t, code: code, name: name, args: json.RawMessage(argsJSON), progress: &bytes.Buffer{}}
-	h.fake = &fakeExec{reports: reports, fixes: fixes, statuses: statuses}
+	h.fake = &fakeExec{reports: reports, statuses: statuses}
 	h.cfg = engine.Config{
 		RunDir:       filepath.Join(dir, "run"),
 		WorkDir:      filepath.Join(dir, "work"),
@@ -98,7 +98,7 @@ func callByLabel(calls []engine.Call) map[string]engine.Call {
 func checkReplay(t *testing.T, script, argsJSON string, reports map[string]string) {
 	t.Helper()
 	run := func() (json.RawMessage, *scriptRun) {
-		h := newScriptRun(t, script, argsJSON, reports, nil, nil)
+		h := newScriptRun(t, script, argsJSON, reports, nil)
 		return h.run(), h
 	}
 	result1, h1 := run()
@@ -165,7 +165,7 @@ func TestPanelMembers(t *testing.T) {
 	t.Parallel()
 
 	reports := panelReports()
-	h := newScriptRun(t, "panel.star", panelArgs(), reports, nil, nil)
+	h := newScriptRun(t, "panel.star", panelArgs(), reports, nil)
 	result := h.run()
 	// Entries in member order with sorted keys; values are the validated json
 	// blocks; artifacts are named by label, so two opus roles do not collide.
@@ -235,7 +235,7 @@ func TestPanelPartialFailure(t *testing.T) {
 		"opus": "Looks good.\n\n```json\n{\"decision\": \"ship\", \"confidence\": 3}\n```\n",
 	}
 	statuses := map[string]engine.Status{"astra": engine.StatusFailed}
-	h := newScriptRun(t, "panel.star", argsJSON, reports, nil, statuses)
+	h := newScriptRun(t, "panel.star", argsJSON, reports, statuses)
 	members := decodePanel(t, h.run())
 	if len(members) != 2 {
 		t.Fatalf("got %d members, want 2", len(members))
@@ -267,7 +267,7 @@ func TestPanelNoSchema(t *testing.T) {
 		]
 	}`
 	reports := map[string]string{"neon": "Free-form analysis without any json block.\n"}
-	h := newScriptRun(t, "panel.star", argsJSON, reports, nil, nil)
+	h := newScriptRun(t, "panel.star", argsJSON, reports, nil)
 	members := decodePanel(t, h.run())
 	if len(members) != 1 || members[0].Status != "ok" {
 		t.Fatalf("members: %+v, want one ok member", members)
@@ -301,7 +301,7 @@ func TestPanelNoSchema(t *testing.T) {
 func TestPanelMissingBrief(t *testing.T) {
 	t.Parallel()
 
-	h := newScriptRun(t, "panel.star", `{"members": [{"model": "opus", "effort": "max", "role": "Decider"}]}`, nil, nil, nil)
+	h := newScriptRun(t, "panel.star", `{"members": [{"model": "opus", "effort": "max", "role": "Decider"}]}`, nil, nil)
 	err := h.runErr()
 	if err == nil || !strings.Contains(err.Error(), "panel: args needs prompt or brief_path") {
 		t.Errorf("err = %v, want the clean missing-brief failure", err)
@@ -336,7 +336,7 @@ func TestPanelDuplicateArtifact(t *testing.T) {
 		}`, "panel-out/opus.md"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newScriptRun(t, "panel.star", tc.argsJSON, nil, nil, nil)
+			h := newScriptRun(t, "panel.star", tc.argsJSON, nil, nil)
 			err := h.runErr()
 			if err == nil || !strings.Contains(err.Error(), "duplicate artifact path "+tc.wantPath) {
 				t.Errorf("err = %v, want the duplicate artifact failure naming %s", err, tc.wantPath)
@@ -359,7 +359,7 @@ func TestPanelMemberLabelPathEscape(t *testing.T) {
 		"members": [
 			{"model": "opus", "effort": "max", "role": "Decider", "label": "../escape"}
 		]
-	}`, nil, nil, nil)
+	}`, nil, nil)
 	err := h.runErr()
 	if err == nil || !strings.Contains(err.Error(), "forbidden path character") {
 		t.Errorf("err = %v, want the check_name rejection", err)
@@ -407,7 +407,7 @@ func TestPanelCustomPhaseMatchesPlan(t *testing.T) {
 		]
 	}`
 	reports := map[string]string{"opus": "Ship it.\n"}
-	h := newScriptRun(t, "panel.star", argsJSON, reports, nil, nil)
+	h := newScriptRun(t, "panel.star", argsJSON, reports, nil)
 	h.run()
 	want := []engine.PlanStage{{Name: "council"}}
 	if got := planStages(t, h.cfg.RunDir); !reflect.DeepEqual(got, want) {
@@ -430,7 +430,7 @@ func TestPanelNoAllowFallback(t *testing.T) {
 		]
 	}`
 	reports := map[string]string{"rev1": "Ship it.", "rev2": "Wait."}
-	h := newScriptRun(t, "panel.star", argsJSON, reports, nil, nil)
+	h := newScriptRun(t, "panel.star", argsJSON, reports, nil)
 	h.run()
 	if n := len(h.fake.calls); n != 2 {
 		t.Fatalf("want 2 member calls, got %d", n)

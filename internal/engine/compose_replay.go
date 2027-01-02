@@ -52,11 +52,11 @@ func (h *host) composeTree(t *starlark.Thread, b *starlark.Builtin, args starlar
 		}
 		runIDs = append(runIDs, id)
 	}
-	sources, rootBase, err := h.r.resolveComposeSources(path, runIDs)
+	sources, rootBase, err := h.r.resolveComposeSources(runIDs)
 	if err != nil {
 		return nil, h.r.fail(err)
 	}
-	return h.r.composeAndReplay(t, path, rootBase, sources)
+	return h.r.composeAndReplay(path, rootBase, sources)
 }
 
 // composeRunID reads one receipts element: either an implement() receipt dict
@@ -89,7 +89,7 @@ func composeRunID(v starlark.Value, i int) (string, error) {
 // TreeOID and a recorded worktree), duplicates are refused, and every source
 // must share one common base commit. Nothing here is trusted from the
 // script's dicts, so a forged receipt or an arbitrary run_id fails closed.
-func (r *runner) resolveComposeSources(path string, runIDs []string) ([]ComposeSource, string, error) {
+func (r *runner) resolveComposeSources(runIDs []string) ([]ComposeSource, string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	// One snapshot of the journal index serves every run_id: a second

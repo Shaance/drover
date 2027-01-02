@@ -187,7 +187,7 @@ func herderData(m *meta, op, runID string, extra ...string) (json.RawMessage, st
 		Error string          `json:"error"`
 	}
 	if err := json.Unmarshal(out.Bytes(), &env); err != nil {
-		return nil, "", fmt.Errorf("herder %s %s: unreadable reply: %v", op, runID, err)
+		return nil, "", fmt.Errorf("herder %s %s: unreadable reply: %w", op, runID, err)
 	}
 	if runErr != nil || !env.OK {
 		var d map[string]json.RawMessage

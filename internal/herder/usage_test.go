@@ -56,7 +56,7 @@ func TestRunReportUsageAdoption(t *testing.T) {
 			{Cmd: "wait", SetState: "finished", SetReport: validReport, AttemptUsage: entries},
 		}}
 		b, _, _ := newTestBackend(t, sc, nil)
-		out := mustRun(t, b, testCall(1))
+		out := mustRun(t, b, testCall())
 		if out.Usage == nil {
 			t.Fatal("outcome carries no usage")
 		}
@@ -75,7 +75,7 @@ func TestRunReportUsageAdoption(t *testing.T) {
 			{Cmd: "wait", SetState: "finished", SetReport: validReport},
 		}}
 		b, _, _ := newTestBackend(t, sc, nil)
-		out := mustRun(t, b, testCall(1))
+		out := mustRun(t, b, testCall())
 		if out.Usage != nil {
 			t.Errorf("usage = %+v, want nil against a 0.14.0-shaped reply", out.Usage)
 		}
@@ -95,7 +95,7 @@ func TestCorrectTurn2UsageAdoption(t *testing.T) {
 		{Cmd: "resume", SetReport: validReport, AttemptUsage: []herdertest.AttemptUsage{u2}},
 	}}
 	b, _, _ := newTestBackend(t, sc, nil)
-	call := testCall(1)
+	call := testCall()
 	prev := mustRun(t, b, call)
 	if prev.Usage == nil {
 		t.Fatal("turn 1 outcome carries no usage")
@@ -143,10 +143,10 @@ func TestRunDirectPRAAdoption(t *testing.T) {
 			ChangedFiles: &changed,
 		},
 	}}
-	b, _, _ := newDirectBackend(t, repo, head, sc, nil, 0)
+	b, _, _ := newDirectBackend(t, repo, head, sc)
 	// The call's own check fails, so the stub's stored verification entry
 	// says fail; only the top-level PR A verification says pass.
-	out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "false"))
+	out, err := b.RunDirect(context.Background(), directCall(t, head, "false"))
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)
 	}
@@ -192,8 +192,8 @@ func TestRunDirectPRAEmptyChangedFiles(t *testing.T) {
 			ChangedFiles: &empty,
 		},
 	}}
-	b, _, _ := newDirectBackend(t, repo, head, sc, nil, 0)
-	out, err := b.RunDirect(context.Background(), directCall(t, head, 1, "true"))
+	b, _, _ := newDirectBackend(t, repo, head, sc)
+	out, err := b.RunDirect(context.Background(), directCall(t, head, "true"))
 	if err != nil {
 		t.Fatalf("RunDirect: %v", err)
 	}

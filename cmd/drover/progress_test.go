@@ -339,7 +339,7 @@ func TestCLIPlainHeartbeatCarriesLabel(t *testing.T) {
 	now := time.Now().UTC()
 	at := func(d time.Duration) string { return now.Add(-d).UTC().Format(time.RFC3339Nano) }
 	dir := craftRun(t, e, "run-hb1", &meta{Status: "running", ScriptName: "w.star", Repo: e.repo, Started: at(10 * time.Minute)},
-		obsDispatch("k1", "main/a0", "reviewer-7", at(9*time.Minute), 1),
+		obsDispatch("k1", "main/a0", "reviewer-7", at(9*time.Minute)),
 	)
 	var buf bytes.Buffer
 	v := &liveView{w: &buf, runDir: dir, runID: "run-hb1", seen: map[string]callState{}}

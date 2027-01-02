@@ -1,6 +1,7 @@
 package herdertest_test
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,8 +33,8 @@ func TestStubFifoSelfTimeout(t *testing.T) {
 	join := startChild(t, cmd)
 	// Nobody ever releases the FIFO: the stub must exit on its own.
 	err := join()
-	exitErr, ok := err.(*exec.ExitError)
-	if !ok || exitErr.ExitCode() != 92 {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 92 {
 		t.Fatalf("stub exit %v, want exit code 92 (self-timeout)", err)
 	}
 	// The receipt was claimed before the block; the run was never published.

@@ -31,7 +31,7 @@ import (
 // deterministic commit message the composer writes (ComposedCommitMessage), so
 // the composed commit OID is bound to the journal-derived source identity the
 // key hashes.
-func (r *runner) composeAndReplay(t *starlark.Thread, path, rootBase string, sources []ComposeSource) (starlark.Value, error) {
+func (r *runner) composeAndReplay(path, rootBase string, sources []ComposeSource) (starlark.Value, error) {
 	if err := r.composeStop(); err != nil {
 		return nil, err
 	}
@@ -55,7 +55,7 @@ func (r *runner) composeAndReplay(t *starlark.Thread, path, rootBase string, sou
 		if err := r.ensureComposed(rec); err != nil {
 			return nil, r.fail(fmt.Errorf("compose_tree: %w", err))
 		}
-		return compositionResult(t, rec.CommitOID, rec.TreeOID, rec.BaseSHA, runIDs)
+		return compositionResult(rec.CommitOID, rec.TreeOID, rec.BaseSHA, runIDs)
 	}
 	// Fresh composition: the git work runs outside r.mu so concurrent
 	// script threads are not blocked while the object database is written.
@@ -67,7 +67,7 @@ func (r *runner) composeAndReplay(t *starlark.Thread, path, rootBase string, sou
 	if err := r.persistComposition(rec, pack); err != nil {
 		return nil, r.fail(fmt.Errorf("compose_tree: %w", err))
 	}
-	return compositionResult(t, commitOID, treeOID, rootBase, runIDs)
+	return compositionResult(commitOID, treeOID, rootBase, runIDs)
 }
 
 // composeStop is the stop-latch gate for compose_tree(): a cancelled context
@@ -269,7 +269,7 @@ func upsertComposition(recs []ComposedTree, rec ComposedTree) []ComposedTree {
 }
 
 // compositionResult builds the frozen dict compose_tree() returns.
-func compositionResult(t *starlark.Thread, commit, tree, base string, runIDs []string) (starlark.Value, error) {
+func compositionResult(commit, tree, base string, runIDs []string) (starlark.Value, error) {
 	srcs := make([]starlark.Value, 0, len(runIDs))
 	for _, id := range runIDs {
 		srcs = append(srcs, starlark.String(id))

@@ -64,16 +64,16 @@ func newTestBackendAt(t *testing.T, runDir string, sc herdertest.Scenario, check
 	return New(cfg, checkPin), stateDir, runDir
 }
 
-// okBackend is newTestBackend with the finishedWait(validReport) scenario.
+// okBackend is newTestBackend with the finishedWait() scenario.
 func okBackend(t *testing.T) (*Backend, string) {
 	t.Helper()
-	b, stateDir, _ := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWait(validReport)}}, nil)
+	b, stateDir, _ := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWait()}}, nil)
 	return b, stateDir
 }
 
-func testCall(attempt int) engine.Call {
+func testCall() engine.Call {
 	return engine.Call{
-		Key: testKey, Path: "main/agent0", Attempt: attempt,
+		Key: testKey, Path: "main/agent0", Attempt: 1,
 		DispatchedAt: time.Now(),
 		Prompt:       "review this code",
 		Options:      engine.Options{Model: "m", Label: "a", Schema: json.RawMessage(`{"type":"object","properties":{"verdict":{"type":"string"}}}`)},
@@ -82,9 +82,9 @@ func testCall(attempt int) engine.Call {
 }
 
 // finishedWait returns a scenario rule that makes every wait answer finished
-// with the given report text.
-func finishedWait(report string) herdertest.Rule {
-	return herdertest.Rule{Cmd: "wait", SetState: "finished", SetReport: report}
+// with the valid report text.
+func finishedWait() herdertest.Rule {
+	return herdertest.Rule{Cmd: "wait", SetState: "finished", SetReport: validReport}
 }
 
 // finishedWaitOnce is finishedWait for the first wait only, so a later wait
@@ -95,7 +95,7 @@ func finishedWaitOnce(report string) herdertest.Rule {
 
 const validReport = "Full report.\n\n```json\n{\"verdict\": \"approve\"}\n```\n"
 
-// wantDelta is the complete corrective delta for testCall(1) with the problem
+// wantDelta is the complete corrective delta for testCall() with the problem
 // "missing fenced json block", written out independently of the renderer.
 const wantDelta = `<task>
 The previous reply failed validation: missing fenced json block
@@ -158,7 +158,7 @@ func countCmd(t *testing.T, stateDir, cmd string) int {
 	return n
 }
 
-// wantBrief is the complete dispatch brief for testCall(1), written out independently of the
+// wantBrief is the complete dispatch brief for testCall(), written out independently of the
 // renderer: the contract tests compare against this literal, not against a re-render.
 const wantBrief = `<task>
 review this code
@@ -237,8 +237,8 @@ func TestShieldSurvivesExec(t *testing.T) {
 func TestRunOKPath(t *testing.T) {
 	t.Parallel()
 
-	b, stateDir, runDir := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWait(validReport)}}, nil)
-	call := testCall(1)
+	b, stateDir, runDir := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWait()}}, nil)
+	call := testCall()
 	call.Route.Executor = "claude"
 	call.Route.Profile = "claude-max"
 	out := mustRun(t, b, call)
@@ -314,7 +314,7 @@ func TestRunStopFlows(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			b, stateDir, _ := newTestBackend(t, herdertest.Scenario{Rules: tc.rules}, nil)
-			out := mustRun(t, b, testCall(1))
+			out := mustRun(t, b, testCall())
 			if out.Status() != tc.want || out.Text != tc.text {
 				t.Fatalf("outcome %+v, want status %v text %q", out, tc.want, tc.text)
 			}
@@ -350,7 +350,7 @@ func TestRunStopFailsStillLive(t *testing.T) {
 		{Cmd: "stop", Exit: &exit1, Envelope: json.RawMessage(`{"ok":false,"data":null,"error":"cannot stop: observation state blocked"}`)},
 	}}
 	b, stateDir, _ := newTestBackend(t, sc, nil)
-	_, err := b.Run(context.Background(), testCall(1))
+	_, err := b.Run(context.Background(), testCall())
 	if err == nil || !strings.Contains(err.Error(), "is still blocked after stop") {
 		t.Fatalf("got %v, want a still-live Go error", err)
 	}
@@ -370,7 +370,7 @@ func TestRunIsolatedRepo(t *testing.T) {
 			`{"ok":false,"data":{"outcome":"isolated_repo","executor":"claude","matched":"/Users/x/Work"},"error":null}`)},
 	}}
 	b, stateDir, _ := newTestBackend(t, sc, nil)
-	call := testCall(1)
+	call := testCall()
 	call.Route.Executor = "claude"
 	out := mustRun(t, b, call)
 	if out.Status() != engine.StatusFailed {
@@ -399,7 +399,7 @@ func TestRunIsolatedRepoReattachRefused(t *testing.T) {
 			`{"ok":false,"data":{"outcome":"isolated_repo","executor":"claude","matched":"/Users/x/Work"},"error":null}`)},
 	}}
 	b, stateDir, _ := newTestBackend(t, sc, nil)
-	call := testCall(1)
+	call := testCall()
 	call.Route.Executor = "claude"
 	// First invocation: the dispatch launches, the run finishes with a valid report, the wait reply is unreadable — the attempt stays open.
 	if _, err := b.Run(context.Background(), call); err == nil {
@@ -439,7 +439,7 @@ func TestRunIsolatedRepoRetryRefused(t *testing.T) {
 			`{"ok":false,"data":{"outcome":"isolated_repo","executor":"claude","matched":"/Users/x/Work"},"error":null}`)},
 	}}
 	b, stateDir, _ := newTestBackend(t, sc, nil)
-	call := testCall(1)
+	call := testCall()
 	call.Route.Executor = "claude"
 	if _, err := b.Run(context.Background(), call); err == nil ||
 		!strings.Contains(err.Error(), "restore the gateway configuration or reroute") {
@@ -471,7 +471,7 @@ func TestCorrectIsolatedRepoSettlesFailed(t *testing.T) {
 				`{"ok":false,"data":{"outcome":"isolated_repo","executor":"claude","matched":"/Users/x/Work"},"error":null}`)},
 		}}
 		b, _, _ := newTestBackend(t, sc, nil)
-		call := testCall(1)
+		call := testCall()
 		call.Reattached = reattached
 		first := mustRun(t, b, call)
 		out, err := b.Correct(context.Background(), call, first, "problem")
@@ -500,7 +500,7 @@ func TestCorrectIsolatedRepoRetryRefused(t *testing.T) {
 			`{"ok":false,"data":{"outcome":"isolated_repo","executor":"claude","matched":"/Users/x/Work"},"error":null}`)},
 	}}
 	b, stateDir, _ := newTestBackend(t, sc, nil)
-	call := testCall(1)
+	call := testCall()
 	call.Route.Executor = "claude"
 	first := mustRun(t, b, call)
 	// Try 0's reply carries no known outcome, try 1 is refused for isolation:
@@ -541,7 +541,7 @@ func TestRunRefusalErrors(t *testing.T) {
 				{Cmd: "dispatch", Exit: &exit1, Envelope: json.RawMessage(tc.envelope)},
 			}}
 			b, stateDir, _ := newTestBackend(t, sc, nil)
-			_, err := b.Run(context.Background(), testCall(1))
+			_, err := b.Run(context.Background(), testCall())
 			for _, want := range tc.want {
 				if err == nil || !strings.Contains(err.Error(), want) {
 					t.Fatalf("got %v, want a Go error naming %s", err, want)
@@ -564,10 +564,10 @@ func TestRunCheckoutBusyRetry(t *testing.T) {
 	t.Run("recovers", func(t *testing.T) {
 		sc := herdertest.Scenario{Rules: []herdertest.Rule{
 			{Cmd: "dispatch", Limit: 2, Exit: &exit1, Envelope: busy},
-			finishedWait(validReport),
+			finishedWait(),
 		}}
 		b, stateDir, _ := newTestBackend(t, sc, nil)
-		out := mustRun(t, b, testCall(1))
+		out := mustRun(t, b, testCall())
 		if out.Status() != engine.StatusOK {
 			t.Fatalf("outcome %+v", out)
 		}
@@ -586,7 +586,7 @@ func TestRunCheckoutBusyRetry(t *testing.T) {
 			{Cmd: "dispatch", Limit: 99, Exit: &exit1, Envelope: busy},
 		}}
 		b, stateDir, _ := newTestBackend(t, sc, nil)
-		_, err := b.Run(context.Background(), testCall(1))
+		_, err := b.Run(context.Background(), testCall())
 		if err == nil || !strings.Contains(err.Error(), "after 3 retries") {
 			t.Fatalf("got %v, want bounded retry error", err)
 		}
@@ -613,7 +613,7 @@ func TestRunUnknownOutcomeRetry(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b, stateDir, _ := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{tc.rule}}, nil)
-			_, err := b.Run(context.Background(), testCall(1))
+			_, err := b.Run(context.Background(), testCall())
 			if err == nil || !strings.Contains(err.Error(), "after 3 retries") {
 				t.Fatalf("got %v, want bounded retry error", err)
 			}
@@ -639,14 +639,14 @@ func TestRunNotFound(t *testing.T) {
 			notFound,
 		}}
 		b, _, _ := newTestBackend(t, sc, nil)
-		out := mustRun(t, b, testCall(1))
+		out := mustRun(t, b, testCall())
 		if out.Status() != engine.StatusUnresolved || out.RunRef != "stub-9999" {
 			t.Fatalf("outcome %+v, want unresolved with the receipt's run ID", out)
 		}
 	})
 	t.Run("after fresh dispatch is a Go error", func(t *testing.T) {
 		b, _, _ := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{notFound}}, nil)
-		_, err := b.Run(context.Background(), testCall(1))
+		_, err := b.Run(context.Background(), testCall())
 		if err == nil || !strings.Contains(err.Error(), "not_found") {
 			t.Fatalf("got %v, want not_found Go error", err)
 		}
@@ -674,7 +674,7 @@ func TestRunObserverDataNull(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b, stateDir, _ := newTestBackend(t, herdertest.Scenario{Rules: tc.rules}, nil)
-			_, err := b.Run(context.Background(), testCall(1))
+			_, err := b.Run(context.Background(), testCall())
 			if err == nil || !strings.Contains(err.Error(), "operational read error") {
 				t.Fatalf("got %v, want herder's error text in the Go error", err)
 			}
@@ -717,7 +717,7 @@ func TestRunFinishedWithoutReport(t *testing.T) {
 				rules = append(rules, herdertest.Rule{Cmd: "report", Envelope: json.RawMessage(tc.envelope)})
 			}
 			b, _, _ := newTestBackend(t, herdertest.Scenario{Rules: rules}, nil)
-			call := testCall(1)
+			call := testCall()
 			if tc.noSchema {
 				call.Options.Schema = nil
 			}
@@ -749,7 +749,7 @@ func TestCorrectBlankReportKeepsSchemaSettle(t *testing.T) {
 		finishedWaitOnce("turn one without a json block"),
 		{Cmd: "resume", SetReport: " \n"},
 	}}, nil)
-	call := testCall(1)
+	call := testCall()
 	first := mustRun(t, b, call)
 	corr := mustCorrect(t, b, call, first, "missing fenced json block")
 	if corr.Status() != engine.StatusOK || corr.Text != " \n" {
@@ -780,7 +780,7 @@ func TestRunTurnMismatch(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b, stateDir, _ := newTestBackend(t, herdertest.Scenario{Rules: tc.rules}, nil)
-			_, err := b.Run(context.Background(), testCall(1))
+			_, err := b.Run(context.Background(), testCall())
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("got %v, want a Go error naming %q", err, tc.wantErr)
 			}
@@ -802,7 +802,7 @@ func TestCorrectMissingReservation(t *testing.T) {
 	}}
 	b, stateDir, _ := newTestBackend(t, sc, nil)
 	prev := engine.OK("turn one", "stub-0001")
-	if _, err := b.Correct(context.Background(), testCall(1), prev, "problem"); err == nil ||
+	if _, err := b.Correct(context.Background(), testCall(), prev, "problem"); err == nil ||
 		!strings.Contains(err.Error(), "reserves no turn") {
 		t.Fatalf("got %v, want a missing-reservation Go error", err)
 	}
@@ -821,7 +821,7 @@ func TestCorrectSavesTurn1BeforeResume(t *testing.T) {
 		finishedWaitOnce("turn one without a json block"),
 		{Cmd: "resume", RequireFileGlob: filepath.Join(runDir, "briefs", "*-turn1.json"), SetReport: validReport},
 	}}, nil)
-	call := testCall(1)
+	call := testCall()
 	first := mustRun(t, b, call)
 	if first.Status() != engine.StatusOK {
 		t.Fatalf("first turn %+v", first)
@@ -893,7 +893,7 @@ func TestCorrectAfterManualAdvance(t *testing.T) {
 		{Cmd: "resume", SetReport: "turn three report"},
 	}}
 	b, stateDir, _ := newTestBackend(t, sc, nil)
-	call := testCall(1)
+	call := testCall()
 	first := mustRun(t, b, call)
 	advanceResume(t, stateDir, herdertest.RunIDs(t, stateDir)[0])
 	corr := mustCorrect(t, b, call, first, "missing fenced json block")
@@ -912,7 +912,7 @@ func TestCorrectReplayAfterCrash(t *testing.T) {
 		{Cmd: "resume", SetReport: validReport},
 	}}
 	b, stateDir, runDir := newTestBackend(t, sc, nil)
-	call := testCall(1)
+	call := testCall()
 	first := mustRun(t, b, call)
 	mustCorrect(t, b, call, first, "missing fenced json block")
 	logLen := len(herdertest.ReadLog(t, stateDir))
@@ -972,7 +972,7 @@ func TestCorrectReplayKeepsReservedTurn(t *testing.T) {
 		{Cmd: "wait", Limit: 1, Exit: &exit1, Envelope: json.RawMessage(`{"ok":false,"data":null,"error":"observer lost"}`)},
 	}}
 	b, stateDir, _ := newTestBackend(t, sc, nil)
-	call := testCall(1)
+	call := testCall()
 	first := mustRun(t, b, call)
 	if _, err := b.Correct(context.Background(), call, first, "missing fenced json block"); err == nil {
 		t.Fatal("want the post-correction wait to fail")
@@ -1025,7 +1025,7 @@ func TestRunUnreadableTurn1(t *testing.T) {
 				{Cmd: "resume", SetReport: validReport},
 			}}
 			b, stateDir, runDir := newTestBackend(t, sc, nil)
-			call := testCall(1)
+			call := testCall()
 			first := mustRun(t, b, call)
 			mustCorrect(t, b, call, first, "missing fenced json block")
 			logLen := len(herdertest.ReadLog(t, stateDir))
@@ -1102,7 +1102,7 @@ func TestPinChecked(t *testing.T) {
 	t.Run("before dispatch", func(t *testing.T) {
 		b, stateDir := okBackend(t)
 		b.checkPin = func(context.Context) error { return pinErr }
-		if _, err := b.Run(context.Background(), testCall(1)); !errors.Is(err, pinErr) {
+		if _, err := b.Run(context.Background(), testCall()); !errors.Is(err, pinErr) {
 			t.Fatalf("got %v, want the pin error", err)
 		}
 		if n := len(herdertest.ReadLog(t, stateDir)); n != 0 {
@@ -1113,7 +1113,7 @@ func TestPinChecked(t *testing.T) {
 		calls := 0
 		b, stateDir, _ := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{
 			{Cmd: "dispatch", Limit: 1, Exit: &exit1, Envelope: busy},
-			finishedWait(validReport),
+			finishedWait(),
 		}}, func(context.Context) error {
 			calls++
 			if calls > 1 {
@@ -1121,7 +1121,7 @@ func TestPinChecked(t *testing.T) {
 			}
 			return nil
 		})
-		if _, err := b.Run(context.Background(), testCall(1)); !errors.Is(err, pinErr) {
+		if _, err := b.Run(context.Background(), testCall()); !errors.Is(err, pinErr) {
 			t.Fatalf("got %v, want the pin error before the retry", err)
 		}
 		if n := countCmd(t, stateDir, "dispatch"); n != 1 {
@@ -1133,7 +1133,7 @@ func TestPinChecked(t *testing.T) {
 			finishedWaitOnce("turn one without a json block"),
 			{Cmd: "resume", SetReport: validReport},
 		}}, nil)
-		call := testCall(1)
+		call := testCall()
 		first := mustRun(t, b, call)
 		b.checkPin = func(context.Context) error { return pinErr }
 		if _, err := b.Correct(context.Background(), call, first, "missing fenced json block"); !errors.Is(err, pinErr) {
@@ -1153,7 +1153,7 @@ func TestPinChecked(t *testing.T) {
 			}
 			return nil
 		}
-		if _, err := b.Run(context.Background(), testCall(1)); !errors.Is(err, pinErr) {
+		if _, err := b.Run(context.Background(), testCall()); !errors.Is(err, pinErr) {
 			t.Fatalf("got %v, want the post-settle pin error", err)
 		}
 	})
@@ -1162,7 +1162,7 @@ func TestPinChecked(t *testing.T) {
 		defer cancel()
 		b, stateDir := okBackend(t)
 		b.checkPin = func(context.Context) error { cancel(); return nil }
-		if _, err := b.Run(ctx, testCall(1)); !errors.Is(err, context.Canceled) {
+		if _, err := b.Run(ctx, testCall()); !errors.Is(err, context.Canceled) {
 			t.Fatalf("got %v, want context.Canceled", err)
 		}
 		if n := len(herdertest.ReadLog(t, stateDir)); n != 0 {
@@ -1273,7 +1273,7 @@ func TestCancelDuringWait(t *testing.T) {
 		{Cmd: "wait", Fifo: fifo},
 	}}, nil)
 	err := cancelDuring(t, stateDir, fifo, "wait", false, func(ctx context.Context) error {
-		_, err := b.Run(ctx, testCall(1))
+		_, err := b.Run(ctx, testCall())
 		return err
 	})
 	if !errors.Is(err, context.Canceled) {
@@ -1296,7 +1296,7 @@ func TestCancelDuringStopMutator(t *testing.T) {
 		{Cmd: "stop", Fifo: fifo},
 	}}, nil)
 	err := cancelDuring(t, stateDir, fifo, "stop", true, func(ctx context.Context) error {
-		_, err := b.Run(ctx, testCall(1))
+		_, err := b.Run(ctx, testCall())
 		return err
 	})
 	if !errors.Is(err, context.Canceled) {
@@ -1321,10 +1321,10 @@ func TestCancelDuringDispatchMutator(t *testing.T) {
 		fifo := herdertest.Mkfifo(t, t.TempDir(), "gate")
 		b, stateDir, _ := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{
 			{Cmd: "dispatch", Fifo: fifo},
-			finishedWait(validReport),
+			finishedWait(),
 		}}, nil)
 		err := cancelDuring(t, stateDir, fifo, "dispatch", true, func(ctx context.Context) error {
-			_, err := b.Run(ctx, testCall(1))
+			_, err := b.Run(ctx, testCall())
 			return err
 		})
 		if !errors.Is(err, context.Canceled) {
@@ -1410,7 +1410,7 @@ func TestRemainingFromDispatchedAt(t *testing.T) {
 	t.Parallel()
 
 	b, stateDir := okBackend(t)
-	call := testCall(1)
+	call := testCall()
 	call.DispatchedAt = time.Now().Add(-2 * time.Minute) // past the 1m deadline
 	if _, err := b.Run(context.Background(), call); err != nil {
 		t.Fatal(err)
@@ -1461,7 +1461,7 @@ func TestBriefContract(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b, stateDir := okBackend(t)
-			call := testCall(1)
+			call := testCall()
 			if !tc.schema {
 				call.Options.Schema = nil
 			}
@@ -1485,7 +1485,7 @@ func TestEngineRunOnBackend(t *testing.T) {
 		{Cmd: "dispatch", RequireContains: &herdertest.FileContains{Path: journalPath, Substr: `"type":"dispatch"`},
 			CreateRun: true, Exit: &exit1, Envelope: json.RawMessage(
 				`{"ok":false,"data":{"run_id":"{{run_id}}","run":{"id":"{{run_id}}","attempt":1,"request_attempts":{}},"launch_error":"background session stayed idle for 30s with no report","pane_error":null},"error":null}`)},
-		finishedWait(validReport),
+		finishedWait(),
 	}}
 	b, stateDir, _ := newTestBackendAt(t, runDir, sc, nil)
 	cfg := engine.Config{RunDir: runDir, WorkDir: t.TempDir(), Exec: b, Routes: fakeResolver{}}
@@ -1651,8 +1651,8 @@ func waitForLog(t *testing.T, stateDir, cmd string) {
 func TestRunBriefWriteFailure(t *testing.T) {
 	t.Parallel()
 
-	b, stateDir, runDir := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWait(validReport)}}, nil)
-	call := testCall(1)
+	b, stateDir, runDir := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWait()}}, nil)
+	call := testCall()
 	briefs := filepath.Join(runDir, "briefs")
 	if err := os.MkdirAll(briefs, 0o755); err != nil {
 		t.Fatal(err)
@@ -1686,7 +1686,7 @@ func TestRunRequestIDTooLong(t *testing.T) {
 	t.Parallel()
 
 	b, stateDir := okBackend(t)
-	call := testCall(1)
+	call := testCall()
 	call.Key = strings.Repeat("k", 200)
 	if _, err := b.Run(context.Background(), call); err == nil || !strings.Contains(err.Error(), "over herder's 200-byte limit") {
 		t.Fatalf("got %v, want a request-ID-too-long error", err)
@@ -1700,13 +1700,13 @@ func TestRunRequestIDTooLong(t *testing.T) {
 func TestRunBriefMismatchRefused(t *testing.T) {
 	t.Parallel()
 
-	b, stateDir, runDir := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWait(validReport)}}, nil)
+	b, stateDir, runDir := newTestBackend(t, herdertest.Scenario{Rules: []herdertest.Rule{finishedWait()}}, nil)
 	briefPath := filepath.Join(runDir, "briefs", testKey+"-1.md")
 	if err := os.MkdirAll(filepath.Dir(briefPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	mustWrite(t, briefPath, []byte("different bytes"), 0o644)
-	if _, err := b.Run(context.Background(), testCall(1)); err == nil || !strings.Contains(err.Error(), "existing bytes differ") {
+	if _, err := b.Run(context.Background(), testCall()); err == nil || !strings.Contains(err.Error(), "existing bytes differ") {
 		t.Fatalf("got %v, want a differing-brief error", err)
 	}
 	if n := len(herdertest.ReadLog(t, stateDir)); n != 0 {
@@ -1722,7 +1722,7 @@ func TestCorrectTurn1WriteFailure(t *testing.T) {
 		finishedWaitOnce("turn one without a json block"),
 		{Cmd: "resume", SetReport: validReport},
 	}}, nil)
-	call := testCall(1)
+	call := testCall()
 	first := mustRun(t, b, call)
 	briefs := filepath.Join(runDir, "briefs")
 	restore := makeReadOnly(t, briefs)
@@ -1754,7 +1754,7 @@ func TestCorrectDeltaWriteFailure(t *testing.T) {
 		finishedWaitOnce("turn one without a json block"),
 		{Cmd: "resume", SetReport: validReport},
 	}}, nil)
-	call := testCall(1)
+	call := testCall()
 	first := mustRun(t, b, call)
 	briefs := filepath.Join(runDir, "briefs")
 	// Legacy pre-v5 turn-1 record (no "turn" key): writeTurn1 must preserve
@@ -1786,7 +1786,7 @@ func TestCancelDuringCorrect(t *testing.T) {
 		finishedWaitOnce("turn one without a json block"),
 		{Cmd: "resume", Fifo: fifo, SetReport: validReport},
 	}}, nil)
-	call := testCall(1)
+	call := testCall()
 	first := mustRun(t, b, call)
 	err := cancelDuring(t, stateDir, fifo, "resume", true, func(ctx context.Context) error {
 		_, err := b.Correct(ctx, call, first, "problem")
@@ -1820,7 +1820,7 @@ func TestCorrectInFlightDuringResume(t *testing.T) {
 		finishedWaitOnce("turn one without a json block"),
 		{Cmd: "resume", Fifo: fifo, Exit: &exit1, Envelope: json.RawMessage(`{"ok":false,"data":null,"error":"reply lost"}`)},
 	}}, nil)
-	call := testCall(1)
+	call := testCall()
 	first := mustRun(t, b, call)
 	err := cancelDuring(t, stateDir, fifo, "resume", true, func(ctx context.Context) error {
 		_, err := b.Correct(ctx, call, first, "problem")

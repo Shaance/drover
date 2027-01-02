@@ -33,7 +33,7 @@ func recheckJSON() string {
 // fix round cut from the composed commit, and an approving recheck. The packet
 // and fix worktrees are real linked worktrees of e.repo, so the landing
 // exercises the whole git path.
-func integratedShipRun(t *testing.T, e *cliEnv, fixPacket, findingPacket string, extraChecks bool) (runID, runDir string) {
+func integratedShipRun(t *testing.T, e *cliEnv, findingPacket string, extraChecks bool) (runID, runDir string) {
 	t.Helper()
 	changedA := []string{"a/one.txt"}
 	changedB := []string{"b/two.txt"}
@@ -136,18 +136,17 @@ func readMarkerLog(t *testing.T, e *cliEnv) []string {
 // file, snapshotted so its receipt is content-bound. Its journal pair sits at a
 // path and label of its own, which is how a scenario plants a head the finished
 // run never produced (a pre-resume attempt) or a plain packet on the run base.
-// It returns the worktree path.
-func appendSyntheticPacket(t *testing.T, e *cliEnv, runDir, label, base, file, content string) string {
+func appendSyntheticPacket(t *testing.T, e *cliEnv, runDir, label, base, file, content string) {
 	t.Helper()
-	return appendSyntheticCall(t, e, runDir, label, "main/implement-"+label, label+"-key", label+"-run",
+	appendSyntheticCall(t, e, runDir, label, "main/implement-"+label, label+"-key", label+"-run",
 		"2026-01-01T00:00:00Z", base, file, content)
 }
 
 // appendSyntheticCall appends one settled direct call to a finished run's
 // journal under the given path, call key, herder run ID and settle time: a real
 // detached worktree cut from base holding content in one file, snapshotted so
-// its receipt is content-bound. It returns the worktree path.
-func appendSyntheticCall(t *testing.T, e *cliEnv, runDir, label, path, key, runRef, at, base, file, content string) string {
+// its receipt is content-bound.
+func appendSyntheticCall(t *testing.T, e *cliEnv, runDir, label, path, key, runRef, at, base, file, content string) {
 	t.Helper()
 	wt := filepath.Join(t.TempDir(), "wt-"+label)
 	git(t, e.repo, "worktree", "add", "--detach", wt, base)
@@ -171,7 +170,6 @@ func appendSyntheticCall(t *testing.T, e *cliEnv, runDir, label, path, key, runR
 	}, "\n")
 	journal := mustRead(t, filepath.Join(runDir, "journal.jsonl"))
 	mustWrite(t, filepath.Join(runDir, "journal.jsonl"), append(append(journal, []byte(lines)...), '\n'))
-	return wt
 }
 
 // synthPacketSpec is one implemented packet the integrated-ship fixture
@@ -608,7 +606,7 @@ func TestLandIntegratedShipEndToEnd(t *testing.T) {
 	t.Parallel()
 
 	e := newCLIEnv(t, herdertest.Scenario{})
-	runID, runDir := integratedShipRun(t, e, "fix-p2", "p2", true)
+	runID, runDir := integratedShipRun(t, e, "p2", true)
 	// The landing's combinedVerify is what these markers prove: clear the ones
 	// the packet verifies wrote, so only the landing's re-run is left.
 	if err := os.Remove(markerLog(t, e)); err != nil && !os.IsNotExist(err) {
@@ -793,7 +791,7 @@ func TestLandMultiFixSameComposedBase(t *testing.T) {
 	e := newCLIEnv(t, herdertest.Scenario{})
 	// A screen-level finding attributed to "*" targets BOTH packets, so both
 	// fixes are cut from the composed commit.
-	runID, runDir := integratedShipRun(t, e, "*", "*", false)
+	runID, runDir := integratedShipRun(t, e, "*", false)
 	recs, err := engine.ReadCompositions(runDir)
 	if err != nil || len(recs) < 2 {
 		t.Fatalf("ReadCompositions = %v (err %v), want the composed tree and its recomposition", recs, err)
@@ -1621,7 +1619,7 @@ func TestLandIntegratedShipLandsVerdictReceiptAfterRouteRestore(t *testing.T) {
 	base := strings.TrimSpace(git(t, e.repo, "rev-parse", "HEAD"))
 	// The alternate route's key at the SAME path, settled AFTER the verdict's
 	// receipt: exactly what a --route round-trip replay leaves in the journal.
-	wtAlt := appendSyntheticCall(t, e, runDir, "p1-alt", p1.Path, p1.Key+"-alt", "p1-alt-run",
+	appendSyntheticCall(t, e, runDir, "p1-alt", p1.Path, p1.Key+"-alt", "p1-alt-run",
 		"2030-01-01T00:00:00Z", base, "alt.txt", "alt\n")
 
 	stdout, stderr, code := e.run("land", runID, "--commit", "--json")
@@ -1645,7 +1643,6 @@ func TestLandIntegratedShipLandsVerdictReceiptAfterRouteRestore(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(e.repo, "alt.txt")); err == nil {
 		t.Error("the alternate-route call's change reached the landed tree; p1 landed from the latest settle instead of the verdict's receipt")
 	}
-	_ = wtAlt
 }
 
 // TestLandIntegratedShipIgnoresObsoleteFix (C15): on a resumed integrated ship
